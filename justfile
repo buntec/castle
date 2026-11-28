@@ -35,7 +35,7 @@ ci: lint
 run *args:
     CASTLE_DB='{{dev_db}}' cargo run --quiet -- "$@"
 
-# Index paths into the dev index and print stats, e.g. `just try ~/Sync/Photos`
+# Index paths into the dev index and print stats; add --rehash to re-extract unchanged files, e.g. `just try --rehash ~/Sync/Photos`
 try +paths:
     CASTLE_DB='{{dev_db}}' cargo run --release --quiet -- index "$@"
     CASTLE_DB='{{dev_db}}' cargo run --release --quiet -- stats
