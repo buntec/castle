@@ -1,6 +1,7 @@
 use anyhow::Result;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use serde::Serialize;
 
 use crate::db;
 use crate::store::Store;
@@ -11,7 +12,7 @@ pub struct LatLon {
     lon: f64,
 }
 
-fn parse_latlon(s: &str) -> Result<LatLon, String> {
+pub fn parse_latlon(s: &str) -> Result<LatLon, String> {
     let (a, b) = s.split_once(',').ok_or("expected LAT,LON")?;
     let lat: f64 = a.trim().parse().map_err(|_| "invalid latitude")?;
     let lon: f64 = b.trim().parse().map_err(|_| "invalid longitude")?;
@@ -21,7 +22,7 @@ fn parse_latlon(s: &str) -> Result<LatLon, String> {
     Ok(LatLon { lat, lon })
 }
 
-fn parse_radius(s: &str) -> Result<f64, String> {
+pub fn parse_radius(s: &str) -> Result<f64, String> {
     match s.parse::<f64>() {
         Ok(r) if r.is_finite() && r >= 0.0 => Ok(r),
         _ => Err("expected a distance in km, 0 or more".into()),
@@ -64,8 +65,11 @@ pub struct FindArgs {
     pub export: Option<std::path::PathBuf>,
 }
 
+#[derive(Serialize)]
 pub struct Hit {
     pub hash: String,
+    pub size: i64,
+    pub kind: String,
     pub mime: Option<String>,
     pub taken_at: Option<String>,
     /// Source paths, sorted.
@@ -86,7 +90,7 @@ impl FindArgs {
 /// Run a search. Returns at most `a.limit()` hits and whether more matched.
 pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
     let mut sql = String::from(
-        "SELECT b.hash, b.mime, m.taken_at, m.lat, m.lon
+        "SELECT b.hash, b.size, b.kind, b.mime, m.taken_at, m.lat, m.lon
          FROM blobs b LEFT JOIN media m ON m.hash = b.hash WHERE 1",
     );
     let mut args: Vec<Value> = Vec::new();
@@ -145,11 +149,16 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |r| {
         Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, Option<f64>>(3)?,
-            r.get::<_, Option<f64>>(4)?,
+            Hit {
+                hash: r.get(0)?,
+                size: r.get(1)?,
+                kind: r.get(2)?,
+                mime: r.get(3)?,
+                taken_at: r.get(4)?,
+                paths: Vec::new(),
+            },
+            r.get::<_, Option<f64>>(5)?,
+            r.get::<_, Option<f64>>(6)?,
         ))
     })?;
 
@@ -157,7 +166,7 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
         conn.prepare("SELECT path FROM provenance WHERE hash = ?1 ORDER BY path")?;
     let mut hits = Vec::new();
     for row in rows {
-        let (hash, mime, taken_at, lat, lon) = row?;
+        let (mut hit, lat, lon) = row?;
         if let (Some(c), Some(lat), Some(lon)) = (a.near, lat, lon)
             && haversine_km(c.lat, c.lon, lat, lon) > a.radius
         {
@@ -166,15 +175,10 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
         if hits.len() >= a.limit() {
             return Ok((hits, true));
         }
-        let paths = paths_stmt
-            .query_map([&hash], |r| r.get(0))?
+        hit.paths = paths_stmt
+            .query_map([&hit.hash], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        hits.push(Hit {
-            hash,
-            mime,
-            taken_at,
-            paths,
-        });
+        hits.push(hit);
     }
     Ok((hits, false))
 }
@@ -222,61 +226,78 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn show(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
+#[derive(Serialize)]
+pub struct SourceRef {
+    pub device: String,
+    pub path: String,
+}
+
+/// Everything the index knows about one blob.
+#[derive(Serialize)]
+pub struct BlobInfo {
+    pub hash: String,
+    pub size: i64,
+    pub kind: String,
+    pub mime: Option<String>,
+    /// Unix seconds of the first ingest.
+    pub first_seen: i64,
+    pub taken_at: Option<String>,
+    /// Where `taken_at` came from: `exif` or `filename`.
+    pub taken_source: Option<String>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    /// Camera make and model, joined.
+    pub camera: Option<String>,
+    /// Sorted by device, then path.
+    pub sources: Vec<SourceRef>,
+    /// The start of the extracted text, at most the requested length.
+    pub text: Option<String>,
+    /// Whether the extracted text goes on after `text`.
+    pub text_truncated: bool,
+}
+
+/// Look up one blob by hash prefix, with up to `text_chars` characters of its
+/// extracted text.
+pub fn blob_info(conn: &Connection, prefix: &str, text_chars: usize) -> Result<BlobInfo> {
     let hash = db::resolve(conn, prefix)?;
-    let (size, mime, first_seen): (i64, Option<String>, i64) = conn.query_row(
-        "SELECT size, mime, first_seen FROM blobs WHERE hash = ?1",
+    let (size, kind, mime, first_seen) = conn.query_row(
+        "SELECT size, kind, mime, first_seen FROM blobs WHERE hash = ?1",
         [&hash],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-
-    println!("hash        {hash}");
-    println!("stored at   {}", store.blob_path(&hash).display());
-    println!("size        {} ({size} bytes)", human_bytes(size));
-    println!("mime        {}", mime.as_deref().unwrap_or("-"));
-    println!("ingested    {first_seen} (unix)");
-
     let media = conn
         .query_row(
-            "SELECT taken_at, lat, lon, make, model, taken_source FROM media WHERE hash = ?1",
+            "SELECT taken_at, taken_source, lat, lon, make, model FROM media WHERE hash = ?1",
             [&hash],
             |r| {
                 Ok((
                     r.get::<_, Option<String>>(0)?,
-                    r.get::<_, Option<f64>>(1)?,
+                    r.get::<_, Option<String>>(1)?,
                     r.get::<_, Option<f64>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<f64>>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .optional()?;
-    if let Some((taken, lat, lon, make, model, source)) = media {
-        let source = source.map(|s| format!(" (from {s})")).unwrap_or_default();
-        println!("taken at    {}{source}", taken.as_deref().unwrap_or("-"));
-        if let (Some(lat), Some(lon)) = (lat, lon) {
-            println!("location    {lat:.6},{lon:.6}");
-        }
-        let camera = [make, model]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !camera.is_empty() {
-            println!("camera      {camera}");
-        }
-    }
+    let (taken_at, taken_source, lat, lon, make, model) = media.unwrap_or_default();
+    let camera = [make, model]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
 
-    println!("ingested from:");
     let mut stmt =
         conn.prepare("SELECT device, path FROM provenance WHERE hash = ?1 ORDER BY device, path")?;
-    for row in stmt.query_map([&hash], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })? {
-        let (device, path) = row?;
-        println!("  {device}:{path}");
-    }
+    let sources = stmt
+        .query_map([&hash], |r| {
+            Ok(SourceRef {
+                device: r.get(0)?,
+                path: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
 
     let body: Option<String> = conn
         .query_row(
@@ -285,31 +306,99 @@ pub fn show(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(body) = body {
-        let preview: String = body.chars().take(300).collect();
+    let (text, text_truncated) = match body {
+        Some(body) => {
+            let text: String = body.chars().take(text_chars).collect();
+            let truncated = text.len() < body.len();
+            (Some(text), truncated)
+        }
+        None => (None, false),
+    };
+
+    Ok(BlobInfo {
+        hash,
+        size,
+        kind,
+        mime,
+        first_seen,
+        taken_at,
+        taken_source,
+        lat,
+        lon,
+        camera: (!camera.is_empty()).then_some(camera),
+        sources,
+        text,
+        text_truncated,
+    })
+}
+
+pub fn show(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
+    let b = blob_info(conn, prefix, 300)?;
+    println!("hash        {}", b.hash);
+    println!("stored at   {}", store.blob_path(&b.hash).display());
+    println!("size        {} ({} bytes)", human_bytes(b.size), b.size);
+    println!("mime        {}", b.mime.as_deref().unwrap_or("-"));
+    println!("ingested    {} (unix)", b.first_seen);
+
+    if b.taken_at.is_some() || b.lat.is_some() || b.camera.is_some() {
+        let source = b
+            .taken_source
+            .map(|s| format!(" (from {s})"))
+            .unwrap_or_default();
         println!(
-            "text:\n{preview}{}",
-            if body.chars().nth(300).is_some() {
-                "…"
-            } else {
-                ""
-            }
+            "taken at    {}{source}",
+            b.taken_at.as_deref().unwrap_or("-")
         );
+        if let (Some(lat), Some(lon)) = (b.lat, b.lon) {
+            println!("location    {lat:.6},{lon:.6}");
+        }
+        if let Some(camera) = &b.camera {
+            println!("camera      {camera}");
+        }
+    }
+
+    println!("ingested from:");
+    for s in &b.sources {
+        println!("  {}:{}", s.device, s.path);
+    }
+    if let Some(text) = b.text {
+        println!("text:\n{text}{}", if b.text_truncated { "…" } else { "" });
     }
     Ok(())
 }
 
-pub fn stats(conn: &Connection) -> Result<()> {
-    let one = |sql: &str| -> rusqlite::Result<i64> { conn.query_row(sql, [], |r| r.get(0)) };
+#[derive(Serialize)]
+pub struct Group {
+    /// A kind or a MIME type.
+    pub name: String,
+    pub count: i64,
+    pub bytes: i64,
+}
 
-    let files = one("SELECT count(*) FROM provenance")?;
-    let disk = one("SELECT coalesce(sum(size), 0) FROM provenance")?;
-    let blobs = one("SELECT count(*) FROM blobs")?;
-    let unique = one("SELECT coalesce(sum(size), 0) FROM blobs")?;
-    let images = one("SELECT count(*) FROM blobs WHERE kind = 'image'")?;
-    let taken = one("SELECT count(*) FROM media WHERE taken_at IS NOT NULL")?;
-    let from_name = one("SELECT count(*) FROM media WHERE taken_source = 'filename'")?;
-    let gps = one("SELECT count(*) FROM media WHERE lat IS NOT NULL")?;
+#[derive(Serialize)]
+pub struct Stats {
+    /// Ingested source files, and their total size.
+    pub sources: i64,
+    pub source_bytes: i64,
+    /// Stored blobs, and their total size.
+    pub blobs: i64,
+    pub blob_bytes: i64,
+    pub by_kind: Vec<Group>,
+    pub images: i64,
+    pub with_time: i64,
+    /// Of `with_time`, how many got it from the file name.
+    pub time_from_name: i64,
+    pub with_gps: i64,
+    pub documents: i64,
+    pub documents_with_text: i64,
+    pub texts: i64,
+    pub texts_indexed: i64,
+    /// The 12 largest MIME types by total size; `unknown` for none.
+    pub top_types: Vec<Group>,
+}
+
+pub fn stats_of(conn: &Connection) -> Result<Stats> {
+    let one = |sql: &str| -> rusqlite::Result<i64> { conn.query_row(sql, [], |r| r.get(0)) };
     let with_text = |kind: &str| -> rusqlite::Result<i64> {
         conn.query_row(
             "SELECT count(*) FROM blobs b JOIN text_fts t ON t.rowid = b.id WHERE b.kind = ?1",
@@ -317,11 +406,41 @@ pub fn stats(conn: &Connection) -> Result<()> {
             |r| r.get(0),
         )
     };
-    let docs = one("SELECT count(*) FROM blobs WHERE kind = 'document'")?;
-    let docs_text = with_text("document")?;
-    let texts = one("SELECT count(*) FROM blobs WHERE kind = 'text'")?;
-    let texts_indexed = with_text("text")?;
+    let groups = |sql: &str| -> Result<Vec<Group>> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Group {
+                name: r.get(0)?,
+                count: r.get(1)?,
+                bytes: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    Ok(Stats {
+        sources: one("SELECT count(*) FROM provenance")?,
+        source_bytes: one("SELECT coalesce(sum(size), 0) FROM provenance")?,
+        blobs: one("SELECT count(*) FROM blobs")?,
+        blob_bytes: one("SELECT coalesce(sum(size), 0) FROM blobs")?,
+        by_kind: groups("SELECT kind, count(*), sum(size) FROM blobs GROUP BY 1 ORDER BY 3 DESC")?,
+        images: one("SELECT count(*) FROM blobs WHERE kind = 'image'")?,
+        with_time: one("SELECT count(*) FROM media WHERE taken_at IS NOT NULL")?,
+        time_from_name: one("SELECT count(*) FROM media WHERE taken_source = 'filename'")?,
+        with_gps: one("SELECT count(*) FROM media WHERE lat IS NOT NULL")?,
+        documents: one("SELECT count(*) FROM blobs WHERE kind = 'document'")?,
+        documents_with_text: with_text("document")?,
+        texts: one("SELECT count(*) FROM blobs WHERE kind = 'text'")?,
+        texts_indexed: with_text("text")?,
+        top_types: groups(
+            "SELECT coalesce(mime, 'unknown'), count(*), sum(size) FROM blobs
+             GROUP BY 1 ORDER BY 3 DESC LIMIT 12",
+        )?,
+    })
+}
 
+pub fn stats(conn: &Connection) -> Result<()> {
+    let s = stats_of(conn)?;
+    let (files, disk, blobs, unique) = (s.sources, s.source_bytes, s.blobs, s.blob_bytes);
     println!("sources         {files:>10}  {:>10}", human_bytes(disk));
     println!("stored blobs    {blobs:>10}  {:>10}", human_bytes(unique));
     println!(
@@ -336,46 +455,50 @@ pub fn stats(conn: &Connection) -> Result<()> {
     );
 
     println!("\nby kind:");
-    let mut stmt =
-        conn.prepare("SELECT kind, count(*), sum(size) FROM blobs GROUP BY 1 ORDER BY 3 DESC")?;
-    for row in stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-        ))
-    })? {
-        let (kind, n, bytes) = row?;
-        println!("  {kind:<12}  {n:>10}  {:>10}", human_bytes(bytes));
+    for g in &s.by_kind {
+        println!(
+            "  {:<12}  {:>10}  {:>10}",
+            g.name,
+            g.count,
+            human_bytes(g.bytes)
+        );
     }
 
-    println!("\nimages          {images:>10}");
-    println!("  with time     {taken:>10}  ({from_name} from filename)");
-    println!("  with GPS      {gps:>10}");
-    println!("documents       {docs:>10}");
-    println!("  with text     {docs_text:>10}");
-    println!("text files      {texts:>10}");
-    println!("  indexed       {texts_indexed:>10}");
+    println!("\nimages          {:>10}", s.images);
+    println!(
+        "  with time     {:>10}  ({} from filename)",
+        s.with_time, s.time_from_name
+    );
+    println!("  with GPS      {:>10}", s.with_gps);
+    println!("documents       {:>10}", s.documents);
+    println!("  with text     {:>10}", s.documents_with_text);
+    println!("text files      {:>10}", s.texts);
+    println!("  indexed       {:>10}", s.texts_indexed);
 
     println!("\ntop types by size:");
-    let mut stmt = conn.prepare(
-        "SELECT coalesce(mime, 'unknown'), count(*), sum(size) FROM blobs
-         GROUP BY 1 ORDER BY 3 DESC LIMIT 12",
-    )?;
-    for row in stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-        ))
-    })? {
-        let (mime, n, bytes) = row?;
-        println!("  {mime:<32} {n:>8}  {:>10}", human_bytes(bytes));
+    for g in &s.top_types {
+        println!(
+            "  {:<32} {:>8}  {:>10}",
+            g.name,
+            g.count,
+            human_bytes(g.bytes)
+        );
     }
     Ok(())
 }
 
-pub fn dups(conn: &Connection, limit: usize) -> Result<()> {
+/// Content ingested from more than one path.
+#[derive(Serialize)]
+pub struct Dup {
+    pub hash: String,
+    pub size: i64,
+    pub copies: i64,
+    /// Sorted by path.
+    pub sources: Vec<SourceRef>,
+}
+
+/// The `limit` duplicates that waste the most bytes, most first.
+pub fn dups_of(conn: &Connection, limit: usize) -> Result<Vec<Dup>> {
     let mut stmt = conn.prepare(
         "SELECT b.hash, b.size, count(*) AS n FROM provenance p JOIN blobs b USING (hash)
          GROUP BY b.hash HAVING n > 1 ORDER BY (n - 1) * b.size DESC LIMIT ?1",
@@ -383,7 +506,7 @@ pub fn dups(conn: &Connection, limit: usize) -> Result<()> {
     let mut paths_stmt =
         conn.prepare("SELECT device, path FROM provenance WHERE hash = ?1 ORDER BY path")?;
     let rows = stmt
-        .query_map(params![limit as i64], |r| {
+        .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
@@ -391,21 +514,41 @@ pub fn dups(conn: &Connection, limit: usize) -> Result<()> {
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if rows.is_empty() {
+    rows.into_iter()
+        .map(|(hash, size, copies)| {
+            let sources = paths_stmt
+                .query_map([&hash], |r| {
+                    Ok(SourceRef {
+                        device: r.get(0)?,
+                        path: r.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(Dup {
+                hash,
+                size,
+                copies,
+                sources,
+            })
+        })
+        .collect()
+}
+
+pub fn dups(conn: &Connection, limit: usize) -> Result<()> {
+    let dups = dups_of(conn, limit)?;
+    if dups.is_empty() {
         println!("no duplicates");
     }
-    for (hash, size, n) in rows {
+    for d in dups {
         println!(
-            "{}  {n} copies × {}  (wasted {})",
-            &hash[..12],
-            human_bytes(size),
-            human_bytes((n - 1) * size)
+            "{}  {} copies × {}  (wasted {})",
+            &d.hash[..12],
+            d.copies,
+            human_bytes(d.size),
+            human_bytes((d.copies - 1) * d.size)
         );
-        for row in paths_stmt.query_map([&hash], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })? {
-            let (device, path) = row?;
-            println!("    {device}:{path}");
+        for s in &d.sources {
+            println!("    {}:{}", s.device, s.path);
         }
     }
     Ok(())

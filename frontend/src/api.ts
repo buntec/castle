@@ -1,0 +1,172 @@
+// The castle serve API. Every call but `signIn` needs the session cookie.
+
+export type Kind =
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'document'
+  | 'text'
+  | 'archive'
+  | 'other';
+
+export const KINDS: Kind[] = [
+  'image',
+  'video',
+  'audio',
+  'document',
+  'text',
+  'archive',
+  'other',
+];
+
+export type Hit = {
+  hash: string;
+  size: number;
+  kind: Kind;
+  mime: string | null;
+  taken_at: string | null;
+  paths: string[];
+};
+
+export type FindReply = {hits: Hit[]; truncated: boolean};
+
+export type SourceRef = {device: string; path: string};
+
+export type Blob = {
+  hash: string;
+  size: number;
+  kind: Kind;
+  mime: string | null;
+  first_seen: number;
+  taken_at: string | null;
+  taken_source: string | null;
+  lat: number | null;
+  lon: number | null;
+  camera: string | null;
+  sources: SourceRef[];
+  text: string | null;
+  text_truncated: boolean;
+  name: string;
+};
+
+export type Group = {name: string; count: number; bytes: number};
+
+export type Stats = {
+  sources: number;
+  source_bytes: number;
+  blobs: number;
+  blob_bytes: number;
+  by_kind: Group[];
+  images: number;
+  with_time: number;
+  time_from_name: number;
+  with_gps: number;
+  documents: number;
+  documents_with_text: number;
+  texts: number;
+  texts_indexed: number;
+  top_types: Group[];
+};
+
+export type Dup = {
+  hash: string;
+  size: number;
+  copies: number;
+  sources: SourceRef[];
+};
+
+export type Filters = {
+  text: string;
+  path: string;
+  mime: string;
+  kind: Kind | null;
+  after: string;
+  before: string;
+  near: string;
+  radius: string;
+};
+
+export const NO_FILTERS: Filters = {
+  text: '',
+  path: '',
+  mime: '',
+  kind: null,
+  after: '',
+  before: '',
+  near: '',
+  radius: '',
+};
+
+/** The browser has no session: it must open the link castle serve printed. */
+export class SignedOut extends Error {}
+
+/** An API error, with the server's explanation. */
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function get<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, {signal, credentials: 'same-origin'});
+  if (res.status === 401) {
+    throw new SignedOut();
+  }
+  if (!res.ok) {
+    throw new ApiError(res.status, await errorMessage(res));
+  }
+  return (await res.json()) as T;
+}
+
+async function errorMessage(res: Response): Promise<string> {
+  try {
+    const body = (await res.json()) as {error?: string};
+    return body.error ?? res.statusText;
+  } catch {
+    return res.statusText;
+  }
+}
+
+export async function signIn(token: string): Promise<void> {
+  const res = await fetch('/api/session', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({token}),
+  });
+  if (!res.ok) {
+    throw new ApiError(res.status, await errorMessage(res));
+  }
+}
+
+export function find(
+  filters: Filters,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<FindReply> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value != null && value.trim() !== '') {
+      params.set(key, value.trim());
+    }
+  }
+  params.set('limit', String(limit));
+  return get(`/api/find?${params}`, signal);
+}
+
+export function blob(hash: string, signal?: AbortSignal): Promise<Blob> {
+  return get(`/api/blobs/${hash}`, signal);
+}
+
+export function stats(signal?: AbortSignal): Promise<Stats> {
+  return get('/api/stats', signal);
+}
+
+export function dups(limit: number, signal?: AbortSignal): Promise<Dup[]> {
+  return get(`/api/dups?limit=${limit}`, signal);
+}
+
+export function contentUrl(hash: string, download = false): string {
+  return `/api/blobs/${hash}/content${download ? '?download=1' : ''}`;
+}

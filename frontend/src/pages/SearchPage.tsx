@@ -1,0 +1,310 @@
+import {useEffect, useMemo, useState} from 'react';
+import {Banner} from '@astryxdesign/core/Banner';
+import {Button} from '@astryxdesign/core/Button';
+import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {Icon} from '@astryxdesign/core/Icon';
+import {
+  HStack,
+  LayoutContent,
+  LayoutHeader,
+  StackItem,
+  VStack,
+} from '@astryxdesign/core/Layout';
+import {Link} from '@astryxdesign/core/Link';
+import {ProgressBar} from '@astryxdesign/core/ProgressBar';
+import {Section} from '@astryxdesign/core/Section';
+import {Selector} from '@astryxdesign/core/Selector';
+import {Table, pixel, proportional} from '@astryxdesign/core/Table';
+import type {TableColumn} from '@astryxdesign/core/Table';
+import {Heading, Text} from '@astryxdesign/core/Text';
+import {TextInput} from '@astryxdesign/core/TextInput';
+import {Search as SearchIcon} from 'lucide-react';
+import {ApiError, find, KINDS, NO_FILTERS, SignedOut} from '../api';
+import type {Filters, FindReply, Hit, Kind} from '../api';
+import {DetailFrame} from '../components/DetailFrame';
+import {bytes, count, splitPath, takenAt} from '../format';
+
+const PAGE = 100;
+/** Typing pauses this long before a search runs. */
+const DEBOUNCE_MS = 250;
+
+type Props = {
+  filters: Filters;
+  onFiltersChange: (filters: Filters) => void;
+  selected: string | null;
+  onSelect: (hash: string | null) => void;
+  onSignedOut: () => void;
+};
+
+export function SearchPage({
+  filters,
+  onFiltersChange,
+  selected,
+  onSelect,
+  onSignedOut,
+}: Props) {
+  const [limit, setLimit] = useState(PAGE);
+  const [reply, setReply] = useState<FindReply | null>(null);
+  const [error, setError] = useState<ApiError | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [retry, setRetry] = useState(0);
+
+  const set = <K extends keyof Filters>(key: K, value: Filters[K]) => {
+    setLimit(PAGE);
+    onFiltersChange({...filters, [key]: value});
+  };
+
+  useEffect(() => {
+    const abort = new AbortController();
+    setIsLoading(true);
+    const timer = window.setTimeout(() => {
+      find(filters, limit, abort.signal)
+        .then(r => {
+          setReply(r);
+          setError(null);
+        })
+        .catch((e: unknown) => {
+          if (abort.signal.aborted) return;
+          if (e instanceof SignedOut) onSignedOut();
+          else setError(e instanceof ApiError ? e : new ApiError(0, String(e)));
+        })
+        .finally(() => {
+          if (!abort.signal.aborted) setIsLoading(false);
+        });
+    }, DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      abort.abort();
+    };
+  }, [filters, limit, retry, onSignedOut]);
+
+  const hasFilters = Object.values(filters).some(v => v != null && v !== '');
+  const hits = reply?.hits ?? [];
+
+  const columns = useMemo<TableColumn<Hit>[]>(
+    () => [
+      {
+        key: 'name',
+        header: 'Name',
+        width: proportional(3, {minWidth: 240}),
+        renderCell: hit => {
+          const [name, dir] = splitPath(hit.paths[0] ?? hit.hash);
+          const more = hit.paths.length > 1 ? ` · +${hit.paths.length - 1} more` : '';
+          return (
+            <VStack gap={0.5}>
+              <Link onClick={() => onSelect(hit.hash)} weight="medium">
+                {name}
+              </Link>
+              <Text type="supporting" color="secondary" maxLines={1}>
+                {dir + more}
+              </Text>
+            </VStack>
+          );
+        },
+      },
+      {
+        key: 'taken_at',
+        header: 'Taken',
+        width: pixel(180),
+        renderCell: hit => <Text hasTabularNumbers>{takenAt(hit.taken_at)}</Text>,
+      },
+      {
+        key: 'mime',
+        header: 'Type',
+        width: proportional(1, {minWidth: 140}),
+        renderCell: hit => (
+          <Text color="secondary" maxLines={1}>
+            {hit.mime ?? hit.kind}
+          </Text>
+        ),
+      },
+      {
+        key: 'size',
+        header: 'Size',
+        width: pixel(100),
+        align: 'end',
+        renderCell: hit => <Text hasTabularNumbers>{bytes(hit.size)}</Text>,
+      },
+    ],
+    [onSelect],
+  );
+
+  const header = (
+    <LayoutHeader hasDivider label="Search">
+      <VStack gap={0}>
+        {isLoading && <ProgressBar label="Searching" isLabelHidden isIndeterminate />}
+        <Section variant="transparent" padding={4}>
+          <VStack gap={3}>
+            <HStack gap={3} vAlign="end" wrap="wrap">
+              <StackItem size="fill">
+                <TextInput
+                  label="Text"
+                  isLabelHidden
+                  type="search"
+                  placeholder='Search the text of your files: lease AND 2019, "exact phrase"'
+                  startIcon={SearchIcon}
+                  value={filters.text}
+                  onChange={v => set('text', v)}
+                  hasClear
+                  hasAutoFocus
+                />
+              </StackItem>
+              <Selector
+                label="Kind"
+                isLabelHidden
+                placeholder="Any kind"
+                options={KINDS.map(k => ({value: k, label: k}))}
+                value={filters.kind}
+                onChange={v => set('kind', v as Kind | null)}
+                hasClear
+                width={160}
+              />
+            </HStack>
+            <HStack gap={3} wrap="wrap" vAlign="end">
+              <TextInput
+                label="Path contains"
+                size="sm"
+                placeholder="taxes/2021"
+                value={filters.path}
+                onChange={v => set('path', v)}
+                hasClear
+                width={200}
+              />
+              <TextInput
+                label="Type starts with"
+                size="sm"
+                placeholder="image/"
+                value={filters.mime}
+                onChange={v => set('mime', v)}
+                hasClear
+                width={160}
+              />
+              <TextInput
+                label="Taken from"
+                size="sm"
+                placeholder="2019-06"
+                value={filters.after}
+                onChange={v => set('after', v)}
+                hasClear
+                width={130}
+              />
+              <TextInput
+                label="Taken before"
+                size="sm"
+                placeholder="2019-07"
+                value={filters.before}
+                onChange={v => set('before', v)}
+                hasClear
+                width={130}
+              />
+              <TextInput
+                label="Near"
+                size="sm"
+                placeholder="38.72,-9.14"
+                value={filters.near}
+                onChange={v => set('near', v)}
+                hasClear
+                width={180}
+              />
+              <TextInput
+                label="Radius (km)"
+                size="sm"
+                inputMode="decimal"
+                placeholder="5"
+                value={filters.radius}
+                onChange={v => set('radius', v)}
+                isDisabled={filters.near.trim() === ''}
+                width={100}
+              />
+              {hasFilters && (
+                <Button
+                  label="Clear all"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => onFiltersChange(NO_FILTERS)}
+                />
+              )}
+            </HStack>
+          </VStack>
+        </Section>
+      </VStack>
+    </LayoutHeader>
+  );
+
+  const content = (
+    <LayoutContent role="main" padding={4} label="Results">
+      <VStack gap={4}>
+        {error != null && (
+          <Banner
+            status={error.status === 503 ? 'warning' : 'error'}
+            title={error.status === 503 ? 'The store is busy' : 'Search failed'}
+            description={error.message}
+            endContent={
+              error.status === 400 ? undefined : (
+                <Button label="Retry" size="sm" onClick={() => setRetry(r => r + 1)} />
+              )
+            }
+          />
+        )}
+        {reply != null && hits.length === 0 ? (
+          <EmptyState
+            icon={<Icon icon={SearchIcon} size="lg" />}
+            title={hasFilters ? 'No files match' : 'The store is empty'}
+            description={
+              hasFilters
+                ? 'Try fewer words or clear a filter.'
+                : 'Add files with `castle ingest <folder>`, then reload this page.'
+            }
+            actions={
+              hasFilters ? (
+                <Button label="Clear all" onClick={() => onFiltersChange(NO_FILTERS)} />
+              ) : undefined
+            }
+          />
+        ) : (
+          reply != null && (
+            <VStack gap={2}>
+              <Heading level={1}>
+                {reply.truncated
+                  ? `First ${count(hits.length)} matches`
+                  : `${count(hits.length)} ${hits.length === 1 ? 'file' : 'files'}`}
+              </Heading>
+              <Table<Hit>
+                data={hits}
+                columns={columns}
+                idKey="hash"
+                density="balanced"
+                dividers="rows"
+                hasHover
+                verticalAlign="top"
+              />
+              {reply.truncated && (
+                <HStack hAlign="center" paddingBlock={2}>
+                  <Button
+                    label={`Show ${PAGE} more`}
+                    isLoading={isLoading}
+                    onClick={() => setLimit(l => l + PAGE)}
+                  />
+                </HStack>
+              )}
+            </VStack>
+          )
+        )}
+      </VStack>
+    </LayoutContent>
+  );
+
+  return (
+    <DetailFrame
+      header={header}
+      content={content}
+      selected={selected}
+      onSelect={onSelect}
+      onFindNearby={latlon => {
+        onSelect(null);
+        set('near', latlon);
+      }}
+      onSignedOut={onSignedOut}
+    />
+  );
+}

@@ -159,6 +159,23 @@ impl Store {
         }
     }
 
+    /// Like `lock_shared`, but fails with `Busy` instead of waiting while
+    /// another castle process changes the store.
+    pub fn try_lock_shared(&self) -> Result<Option<StoreLock>> {
+        match File::open(self.root.join(LOCK)) {
+            Ok(file) => try_acquire(file, false).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).context("opening the store lock"),
+        }
+    }
+
+    /// Like `lock_exclusive`, but fails with `Busy` instead of waiting.
+    pub fn try_lock_exclusive(&self) -> Result<StoreLock> {
+        self.ensure_lock_file()?;
+        let file = OpenOptions::new().write(true).open(self.root.join(LOCK))?;
+        try_acquire(file, true)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -333,6 +350,31 @@ fn acquire(file: File, exclusive: bool) -> Result<StoreLock> {
         Err(TryLockError::Error(e)) => return Err(e).context("locking the store"),
     }
     Ok(StoreLock { _file: file })
+}
+
+/// Another castle process holds the store lock.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("another castle process is changing the store")
+    }
+}
+
+impl std::error::Error for Busy {}
+
+fn try_acquire(file: File, exclusive: bool) -> Result<StoreLock> {
+    let attempt = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match attempt {
+        Ok(()) => Ok(StoreLock { _file: file }),
+        Err(TryLockError::WouldBlock) => Err(Busy.into()),
+        Err(TryLockError::Error(e)) => Err(e).context("locking the store"),
+    }
 }
 
 /// BLAKE3 of a file's content, as lowercase hex. Reads the file in a stream

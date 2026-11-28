@@ -3,3 +3,5 @@
 *.sqlite-wal
 *.sqlite-shm
 /.dev
+/frontend/node_modules
+/frontend/dist

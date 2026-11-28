@@ -109,7 +109,7 @@ pub fn default_opener() -> String {
 
 /// A fresh directory under the system temp dir, created atomically with mode
 /// 0700 so no other user can read or replace what is exported into it.
-fn private_temp_dir() -> Result<PathBuf> {
+pub(crate) fn private_temp_dir() -> Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let base = std::env::temp_dir();
     loop {
@@ -263,7 +263,11 @@ fn numbered(name: &str, n: u32) -> String {
 
 /// The file name the blob was most recently ingested with, with an extension
 /// added from the detected type if it has none, and that source's mtime (ns).
-fn export_name(store: &Store, conn: &Connection, hash: &str) -> Result<(String, Option<i64>)> {
+pub(crate) fn export_name(
+    store: &Store,
+    conn: &Connection,
+    hash: &str,
+) -> Result<(String, Option<i64>)> {
     let latest: Option<(String, Option<i64>, Option<i64>)> = conn
         .query_row(
             "SELECT path, mtime_ns, mtime FROM provenance WHERE hash = ?1

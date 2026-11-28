@@ -29,7 +29,7 @@ lint:
     cargo clippy --all-targets --locked -- -D warnings
 
 # Everything CI checks: lint and tests
-ci: lint
+ci: lint check-frontend
     cargo test --locked
 
 # Run castle against the dev store, e.g. `just run find --mime image/`
@@ -40,6 +40,22 @@ run *args:
 try +paths:
     CASTLE_STORE='{{dev_store}}' cargo run --release --quiet -- ingest "$@"
     @[ -d '{{dev_store}}' ] && CASTLE_STORE='{{dev_store}}' cargo run --release --quiet -- stats || true
+
+# Serve the web UI for the dev store (release build)
+serve *args:
+    CASTLE_STORE='{{dev_store}}' cargo run --release --quiet -- serve "$@"
+
+# Develop the web UI with hot reload: the backend on :8072 for the dev store,
+# Vite on http://localhost:5173 (signed in by the link it opens)
+dev:
+    #!/usr/bin/env sh
+    CASTLE_STORE='{{dev_store}}' CASTLE_WEB_TOKEN=dev cargo run --quiet -- serve --no-open --port 8072 &
+    trap 'kill $! 2>/dev/null' EXIT INT TERM
+    cd frontend && bunx vite --open '/#token=dev'
+
+# Type-check the web UI and check it against the Astryx conventions
+check-frontend:
+    cd frontend && bunx tsc && bunx astryx doctor --built .
 
 # Delete the dev store
 reset:

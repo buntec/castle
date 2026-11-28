@@ -1,0 +1,81 @@
+import type {ReactNode} from 'react';
+import {BottomSheet} from '@astryxdesign/core/BottomSheet';
+import {useMediaQuery} from '@astryxdesign/core/hooks';
+import {Layout, LayoutPanel} from '@astryxdesign/core/Layout';
+import {ResizeHandle, useResizable} from '@astryxdesign/core/Resizable';
+import {BlobDetail} from './BlobDetail';
+
+// A phone has no width to spare for a side panel; it gets a sheet instead.
+const COMPACT_QUERY =
+  '(max-width: 768px), (max-width: 1024px) and (pointer: coarse) and (hover: none)';
+
+type Props = {
+  header: ReactNode;
+  content: ReactNode;
+  /** The blob whose details are open. */
+  selected: string | null;
+  onSelect: (hash: string | null) => void;
+  onFindNearby?: (latlon: string) => void;
+  onSignedOut: () => void;
+};
+
+/**
+ * A page with a list of blobs and, for the selected one, a resizable details
+ * panel beside it (a bottom sheet on small screens).
+ */
+export function DetailFrame({
+  header,
+  content,
+  selected,
+  onSelect,
+  onFindNearby,
+  onSignedOut,
+}: Props) {
+  const isCompact = useMediaQuery(COMPACT_QUERY);
+  const width = useResizable({
+    defaultSize: 440,
+    minSize: 320,
+    maxSize: 900,
+    autoSaveId: 'castle-detail-width',
+  });
+
+  const detail = (compact: boolean) =>
+    selected == null ? null : (
+      <BlobDetail
+        hash={selected}
+        onClose={() => onSelect(null)}
+        onFindNearby={onFindNearby}
+        onSignedOut={onSignedOut}
+        isCompact={compact}
+      />
+    );
+
+  const panel =
+    selected == null || isCompact ? undefined : (
+      <>
+        <ResizeHandle
+          resizable={width.props}
+          isReversed
+          isAlwaysVisible={false}
+          label="Resize details"
+        />
+        <LayoutPanel resizable={width.props} hasDivider padding={0} label="Details">
+          {detail(false)}
+        </LayoutPanel>
+      </>
+    );
+
+  return (
+    <>
+      <Layout height="fill" padding={0} header={header} content={content} end={panel} />
+      <BottomSheet
+        isOpen={isCompact && selected != null}
+        onOpenChange={open => !open && onSelect(null)}
+        label="Details"
+        height="tall"
+        padding={0}>
+        {detail(true)}
+      </BottomSheet>
+    </>
+  );
+}

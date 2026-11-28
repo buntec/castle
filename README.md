@@ -11,6 +11,9 @@ hash and found through their metadata, not through a folder hierarchy.
 
 ## Usage
 
+Building needs Rust and [Bun](https://bun.sh), which builds the web UI that is
+embedded in the binary.
+
 ```sh
 cargo install --path .
 
@@ -29,6 +32,8 @@ castle show 6d941b40                          # everything known about one blob
 castle open 6d941b40                          # open with the default app
 castle export 6d941b40 0a1f2e -o ~/Desktop    # copy out under the original names
 castle find --after 2019-06 --before 2019-07 --export ~/june-2019   # all matches
+
+castle serve                                  # web UI on localhost: search, view, download
 
 castle remove 6d941b40                        # delete for good (asks first)
 castle verify [--full]                        # log, store and index agree? --full re-hashes everything
@@ -54,6 +59,17 @@ again. `castle ingest` exits with an error if any file could not be ingested
 (files that were stored stay stored), so a script can safely gate the deletion
 of originals on its exit status. Once ingested, originals can be deleted: the
 store has the content, and the index remembers where it came from.
+
+`castle serve` serves a web UI on 127.0.0.1 (port 8071, or a free port if that
+is taken; `--port` to choose) and opens it in the browser (`--no-open` to only
+print the link). It searches with the same filters as `find`, shows photos,
+videos, audio and PDFs, and downloads files under their original names; it
+never changes the store. The printed link carries a random token that signs a
+browser in until the server stops; the server answers only requests for
+`localhost`, `127.0.0.1` or `[::1]`, and only signed-in browsers get the API. A
+stored file is shown in the browser only if it is an image (not SVG), video,
+audio or PDF, and in a sandbox; everything else is a download. While another
+castle command changes the store the UI says so instead of waiting.
 
 Commands that change the store (`ingest`, `remove`, `reindex`) take an
 exclusive lock on it; the others take a shared lock, open the index read-only
@@ -183,6 +199,13 @@ Common tasks are in the [`justfile`](justfile). Run `just` to list them.
 `just ci` runs the same checks as CI. `just try <dirs>` ingests into a
 repo-local `.dev/store`, so experiments never touch your real store.
 
+The web UI lives in [`frontend/`](frontend) (React, TypeScript, Vite and the
+[Astryx](https://github.com/meta/astryx) design system; its conventions are in
+`frontend/AGENTS.md`). `build.rs` builds it into `frontend/dist` with Bun.
+`just dev` runs it with hot reload against the dev store, and
+`just check-frontend` type-checks it and runs `astryx doctor`.
+`CASTLE_WEB_TOKEN` fixes the sign-in token, for development only.
+
 ## Known gaps / next steps
 
 - [ ] Tags and corrections as log records
@@ -191,6 +214,7 @@ repo-local `.dev/store`, so experiments never touch your real store.
 - [ ] Video metadata (creation time, GPS) via `ffprobe`
 - [ ] EXIF inside camera RAW files: untested (HEIC verified)
 - [ ] Non-UTF-8 paths are currently stored lossily
+- [ ] Web UI: thumbnails (photos load at full size), a photo grid
 
 ## License
 

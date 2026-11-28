@@ -7,6 +7,7 @@ mod maintenance;
 mod query;
 mod store;
 mod tools;
+mod web;
 
 use std::path::{Path, PathBuf};
 
@@ -92,6 +93,15 @@ enum Cmd {
         #[arg(long)]
         full: bool,
     },
+    /// Serve a web UI for searching and viewing the store on localhost
+    Serve {
+        /// Port on 127.0.0.1 [default: 8071, or any free port if it is taken]
+        #[arg(long)]
+        port: Option<u16>,
+        /// Do not open the UI in the default browser
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Run a command while no ingest or removal can change the store, e.g. a
     /// backup: `castle locked -- restic backup ...`. Exits with its status.
     Locked {
@@ -150,6 +160,16 @@ fn main() -> Result<()> {
             .with_context(|| format!("running {}", command[0].to_string_lossy()))?;
         drop(_lock);
         std::process::exit(status.code().unwrap_or(1));
+    }
+
+    if let Cmd::Serve { port, no_open } = cli.cmd {
+        return web::serve(
+            root,
+            web::Options {
+                port,
+                open: !no_open,
+            },
+        );
     }
 
     let changes_store = matches!(
@@ -269,7 +289,7 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
         Cmd::Export { hashes, to } => export::export(store, conn, &hashes, &to),
         Cmd::Open { .. } => unreachable!("handled before running other commands"),
         Cmd::Remove { hashes, yes } => maintenance::remove(store, conn, &hashes, hostname, yes),
-        Cmd::Reindex | Cmd::Locked { .. } => {
+        Cmd::Reindex | Cmd::Locked { .. } | Cmd::Serve { .. } => {
             unreachable!("handled before running other commands")
         }
         Cmd::Verify { full } => {

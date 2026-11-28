@@ -1,0 +1,122 @@
+import {useCallback, useEffect, useState} from 'react';
+import {AppShell} from '@astryxdesign/core/AppShell';
+import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {Center} from '@astryxdesign/core/Center';
+import {Spinner} from '@astryxdesign/core/Spinner';
+import {TopNav, TopNavHeading, TopNavItem} from '@astryxdesign/core/TopNav';
+import {NO_FILTERS, signIn} from './api';
+import type {Filters} from './api';
+import {DupsPage} from './pages/DupsPage';
+import {SearchPage} from './pages/SearchPage';
+import {StatsPage} from './pages/StatsPage';
+
+type Page = 'search' | 'stats' | 'dups';
+
+function pageOf(hash: string): Page {
+  if (hash.startsWith('#/stats')) return 'stats';
+  if (hash.startsWith('#/dups')) return 'dups';
+  return 'search';
+}
+
+function go(page: Page) {
+  window.location.hash = page === 'search' ? '#/' : `#/${page}`;
+}
+
+type Session = 'signing-in' | 'ready' | 'signed-out' | {error: string};
+
+/** The link castle serve prints carries a token in its fragment: `#token=…`. */
+function tokenFromUrl(): string | null {
+  const match = /^#token=([0-9A-Za-z_-]+)$/.exec(window.location.hash);
+  return match ? match[1] : null;
+}
+
+export function App() {
+  const [session, setSession] = useState<Session>(() =>
+    tokenFromUrl() != null ? 'signing-in' : 'ready',
+  );
+  const [page, setPage] = useState<Page>(() => pageOf(window.location.hash));
+  const [filters, setFilters] = useState<Filters>(NO_FILTERS);
+  const [selected, setSelected] = useState<string | null>(null);
+
+  useEffect(() => {
+    const token = tokenFromUrl();
+    if (token == null) return;
+    // Drop the token from the address bar and history right away.
+    window.history.replaceState(null, '', '#/');
+    signIn(token)
+      .then(() => setSession('ready'))
+      .catch((e: unknown) => setSession({error: e instanceof Error ? e.message : String(e)}));
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => {
+      setPage(pageOf(window.location.hash));
+      setSelected(null);
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+
+  const onSignedOut = useCallback(() => setSession('signed-out'), []);
+  const showSearch = useCallback((f: Partial<Filters>) => {
+    setFilters({...NO_FILTERS, ...f});
+    go('search');
+  }, []);
+  const onShowKind = useCallback((kind: Filters['kind']) => showSearch({kind}), [showSearch]);
+  const onShowMime = useCallback((mime: string) => showSearch({mime}), [showSearch]);
+
+  const nav = (
+    <TopNav
+      label="Main"
+      heading={<TopNavHeading heading="castle" headingHref="#/" />}
+      startContent={
+        <>
+          <TopNavItem label="Search" href="#/" isSelected={page === 'search'} />
+          <TopNavItem label="Statistics" href="#/stats" isSelected={page === 'stats'} />
+          <TopNavItem label="Duplicates" href="#/dups" isSelected={page === 'dups'} />
+        </>
+      }
+    />
+  );
+
+  let body;
+  if (session === 'signing-in') {
+    body = (
+      <Center>
+        <Spinner size="lg" label="Signing in" />
+      </Center>
+    );
+  } else if (session === 'signed-out' || typeof session === 'object') {
+    body = (
+      <Center>
+        <EmptyState
+          title={typeof session === 'object' ? 'Could not sign in' : 'Not signed in'}
+          description={
+            (typeof session === 'object' ? `${session.error}. ` : '') +
+            'Open the link that `castle serve` printed when it started. ' +
+            'It signs this browser in until the server stops.'
+          }
+          headingLevel={1}
+        />
+      </Center>
+    );
+  } else if (page === 'stats') {
+    body = (
+      <StatsPage onSignedOut={onSignedOut} onShowKind={onShowKind} onShowMime={onShowMime} />
+    );
+  } else if (page === 'dups') {
+    body = <DupsPage selected={selected} onSelect={setSelected} onSignedOut={onSignedOut} />;
+  } else {
+    body = (
+      <SearchPage
+        filters={filters}
+        onFiltersChange={setFilters}
+        selected={selected}
+        onSelect={setSelected}
+        onSignedOut={onSignedOut}
+      />
+    );
+  }
+
+  return <AppShell topNav={nav}>{body}</AppShell>;
+}
