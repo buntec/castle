@@ -233,7 +233,7 @@ fn main() -> Result<()> {
     // first is rebuilt under the exclusive lock, which is then given up again.
     let store = Store::open(&root)?;
     let mut lock = store.lock_shared()?;
-    if maintenance::needs_rebuild(&store)? {
+    if maintenance::rebuild_before_reading(&store)? {
         drop(lock);
         {
             let writable = Store::open_writable(&root)?;
@@ -242,6 +242,7 @@ fn main() -> Result<()> {
         }
         lock = store.lock_shared()?;
     }
+    maintenance::note_stale(&store)?;
     let mut conn = read_index(&store)?;
     if let Cmd::Open { hashes } = &cli.cmd {
         let paths = export::prepare_open(&store, &conn, hashes)?;
@@ -255,15 +256,15 @@ fn main() -> Result<()> {
     result
 }
 
-/// The index for reading: read-only if current, empty for a store without
-/// history, or replayed from the log in memory if it needs a rebuild that this
-/// command may not perform (a dry run).
+/// The index for reading: read-only if current or stale, empty for a store
+/// without history, or replayed from the log in memory if it needs a rebuild
+/// that this command may not perform (a dry run).
 fn read_index(store: &Store) -> Result<rusqlite::Connection> {
-    if maintenance::needs_rebuild(store)? {
+    if maintenance::needs_rebuild(store)? && !maintenance::is_stale(store)? {
         return maintenance::replay_minimal(store);
     }
     match db::state(&store.index_path())? {
-        db::State::Current => db::open_read_only(&store.index_path()),
+        db::State::Current | db::State::Stale => db::open_read_only(&store.index_path()),
         _ => db::memory(),
     }
 }

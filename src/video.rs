@@ -79,16 +79,24 @@ fn from_probe(json: &Value) -> Media {
 
     // Apple's local time with offset is better than the UTC creation_time,
     // which also changes when a video is re-encoded or edited.
-    let taken_at = values(&["com.apple.quicktime.creationdate", "creation_time"])
-        .into_iter()
-        .find_map(iso_date);
-    let (lat, lon) = values(&[
+    // ffprobe joins the values of a repeated tag with `;`: each is a candidate.
+    let candidates = |names: &[&str]| -> Vec<String> {
+        values(names)
+            .iter()
+            .flat_map(|v| v.split(';'))
+            .map(|v| v.trim().to_string())
+            .collect()
+    };
+    let taken_at = candidates(&["com.apple.quicktime.creationdate", "creation_time"])
+        .iter()
+        .find_map(|s| iso_date(s));
+    let (lat, lon) = candidates(&[
         "com.apple.quicktime.location.ISO6709",
         "location",
         "location-eng",
     ])
-    .into_iter()
-    .find_map(iso6709)
+    .iter()
+    .find_map(|s| iso6709(s))
     .map_or((None, None), |(lat, lon)| (Some(lat), Some(lon)));
     let text = |names: &[&str]| values(names).first().map(|s| s.to_string());
 
@@ -108,11 +116,10 @@ fn from_probe(json: &Value) -> Media {
 
 /// A container date (`2019-06-14T10:30:45.000000Z`,
 /// `2019-06-14T12:30:45+0200`, `2019-06-14 12:30:45`) as castle's
-/// `2019-06-14T12:30:45[+02:00|Z]`. A value repeated as `a;b` (ffprobe joins
-/// duplicate tags) counts by its first part. None for malformed dates and the
-/// zero dates of QuickTime (1904) and Unix (1970).
+/// `2019-06-14T12:30:45[+02:00|Z]`. None for malformed dates and the zero
+/// dates of QuickTime (1904) and Unix (1970).
 fn iso_date(raw: &str) -> Option<String> {
-    let raw = raw.split(';').next()?.trim();
+    let raw = raw.trim();
     let b = raw.as_bytes();
     if b.len() < 19 || !matches!(b[10], b'T' | b' ') {
         return None;
@@ -250,10 +257,7 @@ pub mod tests {
                 Some("2019-06-14T12:30:45-07:00"),
             ),
             ("2019-06-14 12:30:45", Some("2019-06-14T12:30:45")),
-            (
-                "2019-06-14T10:30:45.000000Z;2019-06-14T10:30:45Z",
-                Some("2019-06-14T10:30:45Z"),
-            ),
+            ("2019-06-14T10:30:45Z;2019-06-14T10:30:45Z", None),
             ("1904-01-01T00:00:00.000000Z", None),
             ("1970-01-01T00:00:00Z", None),
             ("2019-02-30T00:00:00Z", None),
@@ -336,6 +340,25 @@ pub mod tests {
     }
 
     #[test]
+    fn every_value_of_a_repeated_tag_is_tried() {
+        // ffprobe's output for a MOV with two of each Apple tag: a placeholder
+        // date first, and the same position twice.
+        let json = json!({"format": {"tags": {
+            "creation_time": "2019-06-14T10:30:45.000000Z",
+            "com.apple.quicktime.creationdate": "1970-01-01T00:00:00Z;2019-06-14T12:30:45+0200",
+            "com.apple.quicktime.location.ISO6709": "+38.7223-009.1393/;+38.7223-009.1393/",
+        }}});
+        let m = from_probe(&json);
+        assert_eq!(m.taken_at.as_deref(), Some("2019-06-14T12:30:45+02:00"));
+        assert!((m.lat.unwrap() - 38.7223).abs() < 1e-9);
+        assert!((m.lon.unwrap() + 9.1393).abs() < 1e-9);
+        // A bad first position falls back to the next.
+        let json =
+            json!({"format": {"tags": {"location": "+00.0000+000.0000/;+38.7223-009.1393/"}}});
+        assert!(from_probe(&json).lat.is_some());
+    }
+
+    #[test]
     fn no_tags_no_media() {
         assert_eq!(from_probe(&json!({})), Media::default());
         assert_eq!(
@@ -364,14 +387,12 @@ pub mod tests {
         std::fs::create_dir_all(dir).unwrap();
         let out = dir.join(name);
         let mut cmd = Command::new(ffmpeg);
-        cmd.args([
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
+        // MPEG-4 Part 2 is built into ffmpeg and fits MP4, MOV and 3GP.
+        cmd.args(["-v", "error", "-y", "-f", "lavfi"]).args([
             "-i",
-            "color=c=black:s=16x16:d=0.1",
+            "color=c=black:s=176x144:d=0.1",
+            "-c:v",
+            "mpeg4",
         ]);
         for (k, v) in tags {
             cmd.arg("-metadata").arg(format!("{k}={v}"));

@@ -20,8 +20,17 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use crate::extract::{self, Analysis, Media};
 use crate::store;
 
-/// Bump on any schema change; an index with another version is rebuilt.
-const SCHEMA_VERSION: i64 = 8;
+/// Bump on any change to the tables; an index with another version cannot be
+/// read and is rebuilt.
+const SCHEMA_VERSION: i64 = 7;
+
+/// Bump when analysis finds more in the same tables (say, a new kind of
+/// metadata). An index with another version is still readable, just missing
+/// that: commands that can write to the store rebuild it, and a read-only
+/// copy is read as it is. Kept in `meta`; indexes without it count as 0.
+///
+/// 1: video metadata (ffprobe), 3GP recognised as video.
+pub const ANALYSIS_VERSION: i64 = 1;
 
 const SCHEMA: &str = r#"
 -- One row per stored content.
@@ -70,6 +79,12 @@ CREATE TABLE IF NOT EXISTS media (
 CREATE INDEX IF NOT EXISTS media_taken ON media(taken_at);
 CREATE INDEX IF NOT EXISTS media_geo   ON media(lat, lon);
 
+-- About the index itself: `analysis` = ANALYSIS_VERSION.
+CREATE TABLE IF NOT EXISTS meta (
+    key    TEXT PRIMARY KEY,
+    value  INTEGER NOT NULL
+);
+
 -- rowid = blobs.id. Always address rows by rowid: filtering an FTS5 table on any
 -- other column is a full scan.
 CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(body);
@@ -81,8 +96,11 @@ pub enum State {
     Current,
     /// No index file or no tables yet.
     Missing,
-    /// Written by another version of castle.
+    /// Written by another version of castle, with other tables.
     Outdated,
+    /// Readable, but analysed by another version of castle: lacks (or has
+    /// more of) what `ANALYSIS_VERSION` covers.
+    Stale,
     /// A write was interrupted (a crash during a transaction): its rollback
     /// journal is still there, and a read-only connection cannot roll it back.
     /// `recover` does, under the exclusive lock.
@@ -121,12 +139,36 @@ pub fn state(path: &Path) -> Result<State> {
         [],
         |r| r.get(0),
     )?;
+    if !has_tables {
+        return Ok(State::Missing);
+    }
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    Ok(match (has_tables, version == SCHEMA_VERSION) {
-        (false, _) => State::Missing,
-        (true, true) => State::Current,
-        (true, false) => State::Outdated,
+    if version != SCHEMA_VERSION {
+        return Ok(State::Outdated);
+    }
+    Ok(if analysis_version(&conn)? == ANALYSIS_VERSION {
+        State::Current
+    } else {
+        State::Stale
     })
+}
+
+/// The analysis version an index was built with; 0 before it was recorded.
+fn analysis_version(conn: &Connection) -> Result<i64> {
+    let has_meta: bool = conn.query_row(
+        "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_meta {
+        return Ok(0);
+    }
+    Ok(conn
+        .query_row("SELECT value FROM meta WHERE key = 'analysis'", [], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .unwrap_or(0))
 }
 
 /// Open a current index for changes, or create one for a store without
@@ -144,7 +186,7 @@ pub fn open(path: &Path) -> Result<Connection> {
             }
             return create(path);
         }
-        State::Outdated | State::Interrupted => {
+        State::Outdated | State::Stale | State::Interrupted => {
             bail!("{} needs `castle reindex`", path.display())
         }
     }
@@ -167,7 +209,8 @@ pub fn recover(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Open a current index read-only: writes nothing, not even journal files.
+/// Open a current or stale index read-only: writes nothing, not even journal
+/// files.
 pub fn open_read_only(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening {}", path.display()))?;
@@ -189,6 +232,10 @@ pub fn create(path: &Path) -> Result<Connection> {
     conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
     conn.execute_batch(SCHEMA)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('analysis', ?1)",
+        [ANALYSIS_VERSION],
+    )?;
     prepare(&conn)?;
     Ok(conn)
 }

@@ -91,6 +91,22 @@ impl Store {
         Ok(store)
     }
 
+    /// Whether this process can create files in the store's directory, as a
+    /// rebuild of the index must; not on a read-only copy or mount, or in
+    /// another user's store. Tested with a file that is removed again at once.
+    pub fn can_write(&self) -> bool {
+        let probe = self
+            .root
+            .join(format!(".castle-write-test-{}", std::process::id()));
+        match private_options().write(true).create_new(true).open(&probe) {
+            Ok(_) => {
+                let _ = fs::remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Open a store for changes, creating it if `root` is missing or an empty
     /// directory.
     pub fn open_or_create(root: &Path) -> Result<Store> {
