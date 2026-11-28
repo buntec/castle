@@ -5,6 +5,7 @@ edition = "2024"
 description = "Self-hosted content-addressed archive for immutable personal files"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/buntec/castle"
 keywords = ["archive", "content-addressed", "blake3", "exif", "search"]
 categories = ["command-line-utilities", "filesystem"]
 
