@@ -355,7 +355,7 @@ struct FindQuery {
     no_text: bool,
     after: Option<String>,
     before: Option<String>,
-    /// `LAT,LON`
+    /// `LAT,LON` or a place name
     near: Option<String>,
     /// km
     radius: Option<String>,
@@ -376,7 +376,7 @@ impl FindQuery {
             return Err(bad_request(format!("unknown kind {k}")));
         }
         let near = given(self.near)
-            .map(|s| query::parse_latlon(&s))
+            .map(|s| query::parse_near(&s))
             .transpose()
             .map_err(bad_request)?;
         let text = given(self.text);
@@ -420,15 +420,25 @@ struct FindReply {
     hits: Vec<query::Hit>,
     /// More blobs matched than `limit`.
     truncated: bool,
+    /// The place `near` named and its coordinates, when it was a name.
+    near_place: Option<String>,
 }
 
 async fn find(State(app): State<Shared>, Query(q): Query<FindQuery>) -> Result<Response, ApiError> {
     let args = q.into_args()?;
+    let near_place = args
+        .near
+        .filter(|at| at.place.is_some())
+        .map(|at| at.to_string());
     let reply = with_index(&app, move |_, conn| {
         // Errors here are nearly always the query's, such as FTS5 syntax.
         let (hits, truncated) =
             query::search(conn, &args).map_err(|e| bad_request(format!("{e:#}")))?;
-        Ok(FindReply { hits, truncated })
+        Ok(FindReply {
+            hits,
+            truncated,
+            near_place,
+        })
     })
     .await?;
     Ok(axum::Json(reply).into_response())
@@ -781,7 +791,19 @@ mod tests {
             sizes.len() > 1 && sizes.is_sorted_by(|a, b| a >= b),
             "{sizes:?}"
         );
-        for bad in ["sort=nonsense", "order=sideways"] {
+        // A place name says which place it was taken to be; coordinates don't.
+        let (status, _, body) = call(&app, get("/api/find?near=Paris,%20Texas", c)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let place = reply["near_place"].as_str().unwrap();
+        assert!(
+            place.starts_with("Paris, Texas, United States ("),
+            "{place}"
+        );
+        let (_, _, body) = call(&app, get("/api/find?near=38.72,-9.14", c)).await;
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(reply["near_place"].is_null(), "{body}");
+        for bad in ["sort=nonsense", "order=sideways", "near=Xyzzyville"] {
             let (status, _, _) = call(&app, get(&format!("/api/find?{bad}"), c)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
         }

@@ -24,6 +24,7 @@ castle stats                                  # sources, stored blobs, duplicati
 castle find 'lease AND 2019'                  # full-text (SQLite FTS5 syntax)
 castle find --mime image/ --after 2019-06 --before 2019-07
 castle find --near 38.72,-9.14 --radius 10    # photos taken within 10 km of Lisbon
+castle find --near 'Paris, Texas'             # or near a city or town, 5 km by default
 castle find --path taxes                      # paths the content was ingested from
 castle find --kind document 'Mietvertrag'     # kinds: image video audio document text archive other
 castle find --kind document invoice --paths   # stored files, for piping
@@ -82,6 +83,17 @@ exclusive lock on it; the others take a shared lock, open the index read-only
 and write nothing (`ingest --dry-run` included), so they also work on a
 read-only copy of a store. A second castle process waits until the store is
 free.
+
+`--near` takes a city or town by name as well as coordinates. Names come from
+an offline list of about 34,000 places (GeoNames places with 15,000 or more
+people, plus capitals and city districts) built into the binary, so a search
+never leaves your machine. A name ignores case, accents and hyphens, and can be
+in another language (`München`, `Lisboa`). It means the most populous place
+whose main name it is, or, if there is none, the most populous place with the
+name as an alternate name. Narrow it with a region or country after commas:
+`Paris, Texas`, `Paris, TX`, `Paris, US`. `find` prints which place it chose,
+and the web UI shows it above the results. A country or region on its own is
+not a place to search near.
 
 Each device writes its own log, named after `--device` (default: the
 hostname). Device names must not be empty.
@@ -224,6 +236,9 @@ The web UI lives in [`frontend/`](frontend) (React, TypeScript, Vite and the
 `just check-frontend` type-checks it and runs `astryx doctor`.
 `CASTLE_WEB_TOKEN` fixes the sign-in token, for development only.
 
+`data/places.tsv` and `data/countries.tsv` are generated from GeoNames by
+`just places` (`scripts/places.py`, which downloads the current data).
+
 ## Known gaps / next steps
 
 - [ ] Tags and corrections as log records
@@ -237,3 +252,7 @@ The web UI lives in [`frontend/`](frontend) (React, TypeScript, Vite and the
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+The place names in `data/` are from [GeoNames](https://www.geonames.org/),
+licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/),
+trimmed and filtered by `scripts/places.py`.

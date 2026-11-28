@@ -28,7 +28,12 @@ export type Hit = {
   paths: string[];
 };
 
-export type FindReply = {hits: Hit[]; truncated: boolean};
+export type FindReply = {
+  hits: Hit[];
+  truncated: boolean;
+  /** The place a Near name resolved to, with its coordinates. */
+  near_place: string | null;
+};
 
 export type SourceRef = {device: string; path: string};
 

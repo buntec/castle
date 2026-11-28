@@ -57,6 +57,10 @@ dev:
 check-frontend:
     cd frontend && bunx tsc && bunx astryx doctor --built .
 
+# Regenerate the place names for `--near` from GeoNames (downloads them)
+places:
+    python3 scripts/places.py
+
 # Delete the dev store
 reset:
     rm -rf '{{justfile_directory()}}/.dev'

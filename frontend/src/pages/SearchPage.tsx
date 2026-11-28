@@ -279,7 +279,7 @@ export function SearchPage({
               <TextInput
                 label="Near"
                 size="sm"
-                labelTooltip="Where a photo was taken, as latitude,longitude in degrees, e.g. 38.72,-9.14"
+                labelTooltip="Where a photo was taken: a city or town (Paris, or Paris, Texas) or latitude,longitude in degrees, e.g. 38.72,-9.14"
                 value={filters.near}
                 onChange={v => set('near', v)}
                 hasClear
@@ -396,6 +396,12 @@ export function SearchPage({
                   />
                 </SegmentedControl>
               </HStack>
+              {/* A name can mean several places: say which one was searched. */}
+              {reply.near_place != null && (
+                <Text type="supporting" color="secondary">
+                  Near {reply.near_place}
+                </Text>
+              )}
               {view === 'grid' ? (
                 <PhotoGrid hits={hits} onSelect={onSelect} />
               ) : (
