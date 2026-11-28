@@ -456,10 +456,13 @@ async fn content(
     })
     .await?;
     // Blobs never change; one removed meanwhile is a 404 from here.
-    let res = tower_http::services::ServeFile::new(path)
+    let res = match tower_http::services::ServeFile::new(path)
         .oneshot(req)
         .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    {
+        Ok(res) => res,
+        Err(never) => match never {},
+    };
     let mut res = res.map(Body::new);
     if !(res.status().is_success() || res.status() == StatusCode::NOT_MODIFIED) {
         return Ok(res);
