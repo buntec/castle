@@ -30,7 +30,10 @@ pub fn read(path: &Path) -> Option<Media> {
     cmd.args([
         "-v",
         "quiet",
-        // Only the file itself: no network, no other files it refers to.
+        // No network. Local files a crafted file refers to can still be
+        // opened (an HLS-like playlist, say; QuickTime's external references
+        // are off by default), but only tags are read from the output, so
+        // the worst is wrong metadata for this file.
         "-protocol_whitelist",
         "file",
         "-print_format",

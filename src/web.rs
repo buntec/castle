@@ -87,9 +87,7 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         let lock = store.lock_shared()?;
         if maintenance::rebuild_before_reading(&store)? {
             drop(lock);
-            let writable = Store::open_writable(&root)?;
-            let _exclusive = writable.lock_exclusive()?;
-            crate::rebuild_if_needed(&writable)?;
+            crate::rebuild_for_reading(&root, true)?;
         } else {
             maintenance::note_stale(&store)?;
         }
@@ -320,11 +318,7 @@ async fn with_index<T: Send + 'static>(
         // Another process may have left the index needing a rebuild.
         if maintenance::rebuild_before_reading(&store)? {
             drop(lock);
-            {
-                let writable = Store::open_writable(&root)?;
-                let _exclusive = writable.try_lock_exclusive()?;
-                crate::rebuild_if_needed(&writable)?;
-            }
+            crate::rebuild_for_reading(&root, false)?;
             lock = store.try_lock_shared()?;
         }
         let conn = crate::read_index(&store)?;

@@ -82,9 +82,9 @@ exclusive lock on it; the others take a shared lock, open the index read-only
 and write nothing (`ingest --dry-run` included), so they also work on a
 read-only copy of a store. A second castle process waits until the store is
 free. The exception is an index left by an older castle: any command rebuilds
-it first if it can write to the store. On a read-only copy, an index that only
-lacks newer metadata (such as that of videos) is used as it is, with a note;
-one whose tables have changed cannot be read there.
+it first if it can write to the store. On a read-only copy (or if the rebuild
+fails), an index that only lacks newer metadata (such as that of videos) is used
+as it is, with a note; one whose tables have changed cannot be read there.
 
 Each device writes its own log, named after `--device` (default: the
 hostname). Device names must not be empty.

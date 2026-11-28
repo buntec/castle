@@ -93,11 +93,15 @@ impl Store {
 
     /// Whether this process can create files in the store's directory, as a
     /// rebuild of the index must; not on a read-only copy or mount, or in
-    /// another user's store. Tested with a file that is removed again at once.
+    /// another user's store. Tested with a file that is removed again at once,
+    /// named uniquely so that threads testing at once do not collide.
     pub fn can_write(&self) -> bool {
-        let probe = self
-            .root
-            .join(format!(".castle-write-test-{}", std::process::id()));
+        static PROBES: AtomicU64 = AtomicU64::new(0);
+        let probe = self.root.join(format!(
+            ".castle-write-test-{}-{}",
+            std::process::id(),
+            PROBES.fetch_add(1, Ordering::Relaxed)
+        ));
         match private_options().write(true).create_new(true).open(&probe) {
             Ok(_) => {
                 let _ = fs::remove_file(&probe);

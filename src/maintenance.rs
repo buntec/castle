@@ -127,7 +127,8 @@ pub fn rebuild_before_reading(store: &Store) -> Result<bool> {
     Ok(!(is_stale(store)? && !store.can_write()))
 }
 
-/// The note for a stale index that is read as it is.
+/// The note for a stale index that is read as it is because the store cannot
+/// be written to (`rebuild_before_reading` said no).
 pub fn note_stale(store: &Store) -> Result<()> {
     if is_stale(store)? {
         eprintln!(
@@ -246,12 +247,13 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
     ocr::report_incomplete("run `castle reindex --ocr` again");
 
     let index = store.index_path();
-    // Read errors may be transient: keep a working index rather than replace
-    // it with one that lacks those blobs; a stale one still works too. (Missing
-    // blobs are permanent, and an outdated or missing index is no better, so
-    // those are swapped in.)
+    // Read errors may be transient: keep a current index rather than replace
+    // it with one that lacks those blobs. (Missing blobs are permanent, and an
+    // outdated, stale or missing index is no better: kept, it would be rebuilt
+    // again by every command, and could not be written to. So the new one is
+    // swapped in, and a later `castle reindex` adds those blobs.)
     if summary.errors > 0
-        && matches!(db::state(&index)?, db::State::Current | db::State::Stale)
+        && db::state(&index)? == db::State::Current
         && !root.join(REBUILDING).exists()
     {
         for f in with_companions(&new_path) {
@@ -790,9 +792,9 @@ mod tests {
         video_with(&dir.join("src"), "clip.mp4", &tags);
         ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
         let upgraded = snapshot(&conn);
-        // What castle 7 left: no meta table, no metadata for videos.
+        // What castle 7 left: version 7, no metadata for videos.
         conn.execute_batch(
-            "DROP TABLE meta;
+            "PRAGMA user_version = 7;
              DELETE FROM media WHERE hash IN (SELECT hash FROM blobs WHERE kind = 'video');",
         )
         .unwrap();
@@ -866,6 +868,62 @@ mod tests {
         assert_eq!(snapshot(&conn), before);
         assert!(!store.root().join("index.sqlite.new").exists());
         store::make_private(&store.blob_path(&fox), 0o400).unwrap();
+    }
+
+    /// A stale index is not kept over read errors: kept, it would be rebuilt
+    /// by every command and could not be written to.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_blobs_do_not_keep_a_stale_index() {
+        let (dir, store, mut conn) = setup("reindex-unreadable-stale");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        conn.pragma_update(None, "user_version", 7).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        drop(conn);
+        store::make_private(&store.blob_path(&fox), 0o000).unwrap();
+        if fs::read(store.blob_path(&fox)).is_ok() {
+            return; // running as root
+        }
+        crate::rebuild_if_needed(&store).unwrap();
+        assert_eq!(db::state(&store.index_path()).unwrap(), db::State::Current);
+        assert!(!needs_rebuild(&store).unwrap());
+        // Writable again: ingest works, and a reindex brings the blob back.
+        let mut conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM blobs"), 1);
+        store::make_private(&store.blob_path(&fox), 0o400).unwrap();
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        drop(conn);
+        assert!(reindex(&store, None).unwrap().complete());
+        let conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM blobs"), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A reader that cannot rebuild a stale index, for any reason, reads it
+    /// as it is; one that cannot rebuild an outdated index fails.
+    #[test]
+    fn failed_rebuild_falls_back_to_a_stale_index_only() {
+        let (dir, store, mut conn) = setup("stale-rebuild-fails");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        conn.pragma_update(None, "user_version", 7).unwrap();
+        drop(conn);
+        // The rebuild's new index cannot be created.
+        fs::create_dir(store.root().join("index.sqlite.new")).unwrap();
+        assert!(
+            rebuild_before_reading(&store).unwrap(),
+            "the store is writable"
+        );
+        crate::rebuild_for_reading(store.root(), true).unwrap();
+        assert_eq!(db::state(&store.index_path()).unwrap(), db::State::Stale);
+        let conn = crate::read_index(&store).unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM blobs"), 2);
+        drop(conn);
+
+        let rw = rusqlite::Connection::open(store.index_path()).unwrap();
+        rw.pragma_update(None, "user_version", 1).unwrap();
+        drop(rw);
+        assert!(crate::rebuild_for_reading(store.root(), true).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

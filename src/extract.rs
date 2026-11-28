@@ -132,14 +132,15 @@ fn sniff(head: &[u8]) -> Option<String> {
 
 /// 3GPP and 3GPP2 files (old phones; Android's camera and recorder still
 /// write them), which `infer` does not know: an ISO media `ftyp` box whose
-/// major brand is `3gp*` or `3g2*`.
+/// major brand is one of 3GPP's `3g*` brands (`3gp`, `3ge`, `3gg`, `3gr`,
+/// `3gs`, `3gt`, …), or `3g2*` for 3GPP2.
 fn iso_media_3gpp(head: &[u8]) -> Option<&'static str> {
     if head.get(4..8)? != b"ftyp" {
         return None;
     }
     match head.get(8..11)? {
-        b"3gp" => Some("video/3gpp"),
         b"3g2" => Some("video/3gpp2"),
+        [b'3', b'g', c] if c.is_ascii_lowercase() => Some("video/3gpp"),
         _ => None,
     }
 }
@@ -425,6 +426,8 @@ mod tests {
         assert_eq!(sniff(&head(b"3gp4")).as_deref(), Some("video/3gpp"));
         assert_eq!(sniff(&head(b"3gp6")).as_deref(), Some("video/3gpp"));
         assert_eq!(sniff(&head(b"3g2a")).as_deref(), Some("video/3gpp2"));
+        assert_eq!(sniff(&head(b"3gr6")).as_deref(), Some("video/3gpp"));
+        assert_eq!(sniff(&head(b"3ge7")).as_deref(), Some("video/3gpp"));
         assert_eq!(kind_of(Some("video/3gpp")), "video");
         assert_eq!(iso_media_3gpp(b"\0\0\0\x1cftyp3g"), None, "cut short");
         assert_eq!(iso_media_3gpp(b"\0\0\0\x1cmoov3gp4"), None);
