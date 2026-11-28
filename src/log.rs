@@ -296,8 +296,11 @@ pub fn read_all(store: &Store) -> Result<Vec<Record>> {
 }
 
 /// The log file name for a device: letters, digits, `-`, `_` and non-leading
-/// `.` are kept, every other byte is percent-encoded, so different device names
-/// never share a file and the name is never empty, `.` or `..`.
+/// `.` are kept, every other byte is percent-encoded, so the name is never
+/// empty, `.` or `..`, and device names differing in other characters never
+/// share a file. On case-insensitive filesystems (the macOS default), names
+/// differing only in case do share one; that is harmless, because every record
+/// carries its device, and replay reads records, not file names.
 fn file_name_for(device: &str) -> Result<String> {
     if device.trim().is_empty() {
         bail!("the device name must not be empty");

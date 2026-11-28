@@ -54,6 +54,10 @@ pub struct Summary {
     pub errors: u64,
 }
 
+/// What a worker reports for one source: the outcome, the size and mtime that
+/// belong to the stored bytes, and whether the source changed meanwhile.
+type Processed = (Outcome, Stat, bool);
+
 struct Candidate {
     path: PathBuf,
 }
@@ -187,7 +191,7 @@ pub fn ingest(
 fn write_results(
     store: &Store,
     conn: &mut Connection,
-    receiver: mpsc::Receiver<(Candidate, Result<(Outcome, Stat)>)>,
+    receiver: mpsc::Receiver<(Candidate, Result<Processed>)>,
     opts: &Options,
     now: i64,
     total: usize,
@@ -201,14 +205,15 @@ fn write_results(
         for (c, result) in receiver {
             summary.processed += 1;
             let path = c.path.to_string_lossy();
-            let (result, stat) = match result {
-                Ok((outcome, stat)) => (Ok(outcome), stat),
+            let (result, stat, changed) = match result {
+                Ok((outcome, stat, changed)) => (Ok(outcome), stat, changed),
                 Err(e) => (
                     Err(e),
                     Stat {
                         size: 0,
                         mtime_ns: None,
                     },
+                    false,
                 ),
             };
             match result {
@@ -233,11 +238,37 @@ fn write_results(
                     }
                 }
                 Ok(Outcome::Known(_)) if dry_run => summary.known += 1,
-                Ok(outcome @ (Outcome::Stored(..) | Outcome::Known(_))) => {
+                Ok(outcome @ (Outcome::Stored(..) | Outcome::Known(_))) => 'file: {
                     let (hash, analysis) = match outcome {
                         Outcome::Stored(h, a) => (h, Some(a)),
                         Outcome::Known(h) => (h, None),
                         _ => unreachable!(),
+                    };
+                    // "New" means new to the index. Workers race: one can find the
+                    // blob already on disk (Known) before the worker that stored it
+                    // reports back, so decide here, in arrival order. Analyse
+                    // before logging: a blob that cannot be read is this file's
+                    // error, not the run's, and must not leave a log record the
+                    // index lacks.
+                    let new = if db::has_blob(&tx, &hash)? {
+                        None
+                    } else {
+                        let analysed = match analysis {
+                            Some(a) => Ok(a),
+                            None => extract::analyze(&store.blob_path(&hash)),
+                        };
+                        match analysed {
+                            Ok(a) => Some(a),
+                            Err(e) => {
+                                eprintln!(
+                                    "error: {}: reading stored blob {}: {e:#}",
+                                    c.path.display(),
+                                    &hash[..12]
+                                );
+                                summary.errors += 1;
+                                break 'file;
+                            }
+                        }
                     };
                     let log = log.as_mut().expect("log is open unless dry run");
                     let mtime = stat.mtime_ns.map(|ns| ns.div_euclid(1_000_000_000));
@@ -254,19 +285,13 @@ fn write_results(
                     if opts.allow_removed {
                         db::unmark_removed(&tx, &hash)?;
                     }
-                    // "New" means new to the index. Workers race: one can find the
-                    // blob already on disk (Known) before the worker that stored it
-                    // reports back, so decide here, in arrival order.
-                    if db::has_blob(&tx, &hash)? {
-                        summary.known += 1;
-                    } else {
-                        let a = match analysis {
-                            Some(a) => a,
-                            None => extract::analyze(&store.blob_path(&hash))?,
-                        };
-                        db::put_blob(&tx, &hash, stat.size, &a, now)?;
-                        summary.new_blobs += 1;
-                        summary.new_bytes += stat.size;
+                    match new {
+                        None => summary.known += 1,
+                        Some(a) => {
+                            db::put_blob(&tx, &hash, stat.size, &a, now)?;
+                            summary.new_blobs += 1;
+                            summary.new_bytes += stat.size;
+                        }
                     }
                     db::add_provenance(
                         &tx,
@@ -281,6 +306,14 @@ fn write_results(
                             seq,
                         },
                     )?;
+                    if changed {
+                        eprintln!(
+                            "error: {} changed while being ingested; the version read \
+                             was stored, ingest it again to store the current one",
+                            c.path.display()
+                        );
+                        summary.errors += 1;
+                    }
                 }
             }
             if summary.processed.is_multiple_of(BATCH) {
@@ -302,14 +335,15 @@ fn write_results(
 
 /// Hash and (unless a dry run) store one source. Its size and mtime are taken
 /// before hashing and checked again afterwards, so the recorded values belong
-/// to the bytes that were hashed and stored; a file that changes meanwhile is
-/// an error, to be ingested again once it is stable.
+/// to the bytes that were hashed and stored. If the file changed meanwhile, the
+/// flag is set: the stored version is still logged (with no mtime), and the
+/// file counts as an error, to be ingested again once it is stable.
 fn process(
     store: &Store,
     src: &Path,
     removed: &HashSet<String>,
     dry_run: bool,
-) -> Result<(Outcome, Stat)> {
+) -> Result<Processed> {
     let before = Stat::of(src)?;
     let hash = store::hash_file(src)?;
     let outcome = if removed.contains(&hash) {
@@ -329,13 +363,39 @@ fn process(
             Put::Existing => Outcome::Known(hash),
         }
     };
-    if Stat::of(src)? != before {
-        bail!(
+    if Stat::of(src)? == before {
+        return Ok((outcome, before, false));
+    }
+    changed_meanwhile(store, src, outcome, dry_run)
+}
+
+/// The source changed while it was ingested. What is in the store is a version
+/// that really existed, so it is logged rather than left as an unlogged blob:
+/// with the stored file's size and no mtime, so the next ingest hashes the
+/// source again and picks up the new version. Without a stored version (dry
+/// run, removed content) it is simply an error.
+fn changed_meanwhile(
+    store: &Store,
+    src: &Path,
+    outcome: Outcome,
+    dry_run: bool,
+) -> Result<Processed> {
+    let hash = match &outcome {
+        Outcome::Stored(h, _) | Outcome::Known(h) if !dry_run => h.clone(),
+        _ => bail!(
             "{} changed while being ingested; ingest it again",
             src.display()
-        );
-    }
-    Ok((outcome, before))
+        ),
+    };
+    let size = fs::metadata(store.blob_path(&hash))?.len();
+    Ok((
+        outcome,
+        Stat {
+            size,
+            mtime_ns: None,
+        },
+        true,
+    ))
 }
 
 /// Collect source files, skipping excluded names, the store itself, and paths
@@ -603,6 +663,21 @@ pub mod tests {
     }
 
     #[test]
+    fn a_source_that_changed_meanwhile_is_logged_without_mtime() {
+        let (dir, store, _conn) = setup("ingest-changed");
+        let src = dir.join("src/a/note.txt");
+        let hash = store::hash_file(&src).unwrap();
+        store.put(&src, &hash).unwrap();
+        let (_, stat, changed) =
+            changed_meanwhile(&store, &src, Outcome::Known(hash.clone()), false).unwrap();
+        assert!(changed);
+        assert_eq!((stat.size, stat.mtime_ns), (19, None));
+        // Nothing stored to log: an error.
+        assert!(changed_meanwhile(&store, &src, Outcome::WouldStore(hash.clone()), true).is_err());
+        assert!(changed_meanwhile(&store, &src, Outcome::Removed(hash), false).is_err());
+    }
+
+    #[test]
     fn overlapping_roots_and_the_store_itself_are_handled() {
         let (dir, store, mut conn) = setup("ingest-overlap");
         let roots = [
@@ -657,5 +732,25 @@ pub mod tests {
         );
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_stored_blob_fails_only_its_file() {
+        let (dir, store, mut conn) = setup("ingest-unreadable-blob");
+        // Left on disk, unindexed and unlogged, by an interrupted ingest.
+        let other = dir.join("src/b/other.txt");
+        let hash = store::hash_file(&other).unwrap();
+        store.put(&other, &hash).unwrap();
+        store::make_private(&store.blob_path(&hash), 0o000).unwrap();
+        if fs::read(store.blob_path(&hash)).is_ok() {
+            return; // running as root
+        }
+        let s = ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        assert_eq!((s.processed, s.new_blobs, s.errors), (3, 1, 1));
+        let logged = crate::log::read_all(&store).unwrap();
+        assert_eq!(logged.len(), 2, "no log record without an index entry");
+        assert!(logged.iter().all(|r| r.hash() != hash));
+        store::make_private(&store.blob_path(&hash), 0o400).unwrap();
     }
 }

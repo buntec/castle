@@ -83,12 +83,37 @@ pub enum State {
     Missing,
     /// Written by another version of castle.
     Outdated,
+    /// A write was interrupted (a crash during a transaction): its rollback
+    /// journal is still there, and a read-only connection cannot roll it back.
+    /// `recover` does, under the exclusive lock.
+    Interrupted,
+}
+
+/// The rollback journal SQLite keeps next to `path` during a write.
+fn journal_path(path: &Path) -> std::path::PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push("-journal");
+    s.into()
+}
+
+/// SQLite's rule for a journal that must be rolled back (no writer is active
+/// under the store lock): it exists and its first byte is not zero. A journal
+/// cut short before its first sync starts with a zeroed header and is ignored.
+fn has_hot_journal(path: &Path) -> bool {
+    use std::io::Read;
+    let mut first = [0u8; 1];
+    std::fs::File::open(journal_path(path))
+        .and_then(|mut f| f.read_exact(&mut first))
+        .is_ok_and(|()| first[0] != 0)
 }
 
 /// Inspect the index without changing it.
 pub fn state(path: &Path) -> Result<State> {
     if !path.exists() {
         return Ok(State::Missing);
+    }
+    if has_hot_journal(path) {
+        return Ok(State::Interrupted);
     }
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let has_tables: bool = conn.query_row(
@@ -109,13 +134,37 @@ pub fn state(path: &Path) -> Result<State> {
 pub fn open(path: &Path) -> Result<Connection> {
     match state(path)? {
         State::Current => {}
-        State::Missing => return create(path),
-        State::Outdated => bail!("{} needs `castle reindex`", path.display()),
+        State::Missing => {
+            // A file without tables holds nothing (say, a crash while it was
+            // being created); `create` refuses to reuse an existing file.
+            if path.exists() {
+                std::fs::remove_file(path)
+                    .with_context(|| format!("removing empty {}", path.display()))?;
+                let _ = std::fs::remove_file(journal_path(path));
+            }
+            return create(path);
+        }
+        State::Outdated | State::Interrupted => {
+            bail!("{} needs `castle reindex`", path.display())
+        }
     }
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
     conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
     prepare(&conn)?;
     Ok(conn)
+}
+
+/// Roll back a write that was interrupted, if any, by opening the index for
+/// writing once. Call only under the store's exclusive lock.
+pub fn recover(path: &Path) -> Result<()> {
+    if state(path)? == State::Interrupted {
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .with_context(|| format!("rolling back an interrupted write to {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Open a current index read-only: writes nothing, not even journal files.
@@ -535,6 +584,53 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn interrupted_writes_are_detected_and_rolled_back() {
+        let dir = crate::store::tests::temp_dir("db-hot-journal");
+        let path = dir.join("index.sqlite");
+        let conn = create(&path).unwrap();
+        put_blob(&conn, H, 3, &analysis("text/plain", None), 1).unwrap();
+        // Snapshot the files mid-transaction, after the cache spilled (which
+        // syncs the journal and makes it hot): a crash leaves exactly this.
+        conn.execute_batch("PRAGMA cache_size = 1; BEGIN; DELETE FROM blobs;")
+            .unwrap();
+        for i in 0..2000 {
+            conn.execute(
+                "INSERT INTO text_fts (rowid, body) VALUES (?1, ?2)",
+                params![i + 100, "filler ".repeat(50)],
+            )
+            .unwrap();
+        }
+        let crashed = dir.join("crashed.sqlite");
+        std::fs::copy(&path, &crashed).unwrap();
+        std::fs::copy(journal_path(&path), journal_path(&crashed)).unwrap();
+        drop(conn);
+
+        assert_eq!(state(&crashed).unwrap(), State::Interrupted);
+        assert!(open(&crashed).is_err());
+        recover(&crashed).unwrap();
+        assert_eq!(state(&crashed).unwrap(), State::Current);
+        assert_eq!(
+            count(
+                &open_read_only(&crashed).unwrap(),
+                "SELECT count(*) FROM blobs"
+            ),
+            1,
+            "the interrupted delete was rolled back"
+        );
+    }
+
+    #[test]
+    fn an_index_file_without_tables_is_replaced() {
+        let dir = crate::store::tests::temp_dir("db-empty-file");
+        let path = dir.join("index.sqlite");
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(state(&path).unwrap(), State::Missing);
+        let conn = open(&path).unwrap();
+        put_blob(&conn, H, 3, &analysis("text/plain", None), 1).unwrap();
+        assert_eq!(state(&path).unwrap(), State::Current);
     }
 
     #[test]

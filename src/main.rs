@@ -126,6 +126,8 @@ fn main() -> Result<()> {
             let conn = read_index(&store)?;
             (lock, conn)
         } else {
+            // Refuse what a real ingest would refuse.
+            store::check_creatable(&root)?;
             (None, db::memory()?)
         };
         return run(cli.cmd, &store, &mut conn, &hostname);
@@ -191,6 +193,8 @@ fn read_index(store: &Store) -> Result<rusqlite::Connection> {
 /// Rebuild the index if it is missing, outdated or half-swapped. Call with
 /// the exclusive lock held.
 fn rebuild_if_needed(store: &Store) -> Result<()> {
+    // A crash during a write leaves a journal that only a writer can roll back.
+    db::recover(&store.index_path())?;
     if maintenance::needs_rebuild(store)? {
         eprintln!("the index is missing or outdated; rebuilding it from the store first");
         let summary = maintenance::reindex(store)?;

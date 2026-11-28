@@ -177,19 +177,20 @@ fn stage(blob: &Path, staging: &Path, mtime_ns: Option<i64>) -> Result<PathBuf> 
     let staged = staging.join("file");
     // Copying to a path that does not exist lets the OS clone the file.
     fs::copy(blob, &staged)?;
-    finish_copy(&staged, default_perms, mtime_ns)?;
+    finish_copy(&staged, default_perms, mtime_ns);
     Ok(staged)
 }
 
 /// Permissions and mtime for an exported copy. Filesystems that cannot store
-/// them (FAT, some network shares) are no reason to fail the export.
-fn finish_copy(path: &Path, perms: fs::Permissions, mtime_ns: Option<i64>) -> io::Result<()> {
+/// them (FAT, some network shares) are no reason to fail the export, and
+/// neither is a copy left read-only because its permissions could not be set.
+fn finish_copy(path: &Path, perms: fs::Permissions, mtime_ns: Option<i64>) {
     let _ = fs::set_permissions(path, perms);
-    if let Some(ns) = mtime_ns {
-        let t = crate::ingest::from_unix_nanos(ns);
-        let _ = File::options().write(true).open(path)?.set_modified(t);
+    if let Some(ns) = mtime_ns
+        && let Ok(file) = File::options().write(true).open(path)
+    {
+        let _ = file.set_modified(crate::ingest::from_unix_nanos(ns));
     }
-    Ok(())
 }
 
 /// Give the staged file its final name without ever replacing a file: try
@@ -229,10 +230,10 @@ fn copy_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     let md = fs::metadata(from)?;
     let result = io::copy(&mut File::open(from)?, &mut out)
         .and_then(|_| out.sync_all())
-        .and_then(|()| {
+        .map(|()| {
             drop(out);
             let mtime = md.modified().ok().and_then(crate::ingest::unix_nanos);
-            finish_copy(to, md.permissions(), mtime)
+            finish_copy(to, md.permissions(), mtime);
         });
     if result.is_err() {
         let _ = fs::remove_file(to);

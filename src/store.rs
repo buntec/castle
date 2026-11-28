@@ -11,7 +11,10 @@
 //!
 //! Everything under the store is private to its owner (directories 0700, files
 //! 0600, blobs 0400): the index and log hold file names and text of private files.
-//! Files are created with these modes, never loosened and then tightened.
+//! Store files are created with these modes. The one exception is a copy in
+//! progress: `fs::copy` (which can clone instead of copying) gives it the
+//! source's mode until it is made read-only, but it sits in `tmp/`, which only
+//! the owner can enter.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader};
@@ -92,12 +95,7 @@ impl Store {
         if Store::at(root).exists() {
             return Store::open_writable(root);
         }
-        if root.exists() && fs::read_dir(root)?.next().is_some() {
-            bail!(
-                "{} is not empty and not a castle store; refusing to write into it",
-                root.display()
-            );
-        }
+        check_creatable(root)?;
         create_dirs_synced(root)?;
         make_private(root, 0o700)?;
         for dir in ["blobs", "log", "tmp"] {
@@ -213,6 +211,8 @@ impl Store {
         }
         let tmp = self.root.join("tmp").join(tmp_name());
         let result = (|| -> Result<Put> {
+            // tmp/ is 0700, so the source's mode on the copy exposes nothing
+            // before it is tightened here.
             fs::copy(src, &tmp).with_context(|| format!("copying {}", src.display()))?;
             make_private(&tmp, 0o400)?;
             File::open(&tmp)?.sync_all()?;
@@ -300,6 +300,18 @@ impl Store {
         found.sort();
         Ok(found)
     }
+}
+
+/// Fails unless a new store may be created at `root`: it must be missing or an
+/// empty directory. Changes nothing.
+pub fn check_creatable(root: &Path) -> Result<()> {
+    if root.exists() && fs::read_dir(root)?.next().is_some() {
+        bail!(
+            "{} is not empty and not a castle store; refusing to write into it",
+            root.display()
+        );
+    }
+    Ok(())
 }
 
 fn acquire(file: File, exclusive: bool) -> Result<StoreLock> {

@@ -103,7 +103,8 @@ pub fn needs_rebuild(store: &Store) -> Result<bool> {
     }
     Ok(match db::state(&store.index_path())? {
         db::State::Current => false,
-        db::State::Outdated => true,
+        // Usually just a rollback: `rebuild_if_needed` tries `db::recover` first.
+        db::State::Outdated | db::State::Interrupted => true,
         db::State::Missing => log::has_records(store)?,
     })
 }
@@ -251,8 +252,11 @@ pub fn reindex(store: &Store) -> Result<ReindexSummary> {
 /// blobs that are only on disk, to clean up after interrupted operations: a
 /// removed blob still on disk is just deleted, and a blob that was never logged
 /// (an interrupted ingest) is deleted without a tombstone, since it was never
-/// part of the archive; ingesting its original later works as usual. Call with
-/// the exclusive lock held.
+/// part of the archive; ingesting its original later works as usual. Whether a
+/// blob was logged is decided by the log, not the index, which can lag behind
+/// it after a crash. Files are deleted only after log and index say so, so an
+/// interruption leaves at worst a removed blob on disk, which this cleans up.
+/// Call with the exclusive lock held.
 pub fn remove(
     store: &Store,
     conn: &mut Connection,
@@ -261,6 +265,7 @@ pub fn remove(
     yes: bool,
 ) -> Result<()> {
     let removed = db::removed_set(conn)?;
+    let logged: HashSet<String> = replay(store)?.sources.into_keys().collect();
     let mut hashes = Vec::new();
     for p in prefixes {
         let mut found = db::matching(conn, p)?;
@@ -287,8 +292,10 @@ pub fn remove(
             if indexed.is_none() {
                 let why = if removed.contains(h) {
                     "removed before, but still on disk"
+                } else if logged.contains(h) {
+                    "in the log, but not in the index"
                 } else {
-                    "on disk, but not in the index"
+                    "on disk, but never logged"
                 };
                 eprintln!("    ({why})");
             }
@@ -319,7 +326,10 @@ pub fn remove(
     let now = unix_secs(SystemTime::now()).unwrap_or(0);
     let indexed = db::indexed_set(conn)?;
     let mut log = LogWriter::open(store, device)?;
-    for h in hashes.iter().filter(|h| indexed.contains(*h)) {
+    for h in hashes
+        .iter()
+        .filter(|h| indexed.contains(*h) || logged.contains(*h))
+    {
         log.append(Record::Remove {
             seq: 0,
             hash: h.clone(),
@@ -329,12 +339,16 @@ pub fn remove(
     log.sync()?;
     let tx = conn.transaction()?;
     for h in &hashes {
-        store.delete(h)?;
         if indexed.contains(h) {
             db::remove_blob(&tx, h, now)?;
+        } else if logged.contains(h) {
+            db::mark_removed(&tx, h, now)?;
         }
     }
     tx.commit()?;
+    for h in &hashes {
+        store.delete(h)?;
+    }
     eprintln!("removed {} blob(s), {}", hashes.len(), human_bytes(total));
     Ok(())
 }
@@ -819,6 +833,33 @@ mod tests {
             (1, 0),
             "its original can be ingested"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn removing_a_logged_blob_missing_from_the_index_tombstones_it() {
+        let (dir, store, mut conn) = setup("remove-lagging-index");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let other = hash_of(&conn, "other.txt");
+        // A crash between syncing the log and committing the index.
+        conn.execute_batch(&format!(
+            "DELETE FROM text_fts WHERE rowid = (SELECT id FROM blobs WHERE hash = '{other}');
+             DELETE FROM provenance WHERE hash = '{other}';
+             DELETE FROM blobs WHERE hash = '{other}';"
+        ))
+        .unwrap();
+        remove(
+            &store,
+            &mut conn,
+            std::slice::from_ref(&other),
+            "test",
+            true,
+        )
+        .unwrap();
+        assert!(!store.has(&other));
+        assert_eq!(verify(&store, &conn, false).unwrap().problems(), 0);
+        let (_, s) = rebuild(&store, conn);
+        assert!(s.complete(), "the log no longer expects the blob");
         fs::remove_dir_all(&dir).unwrap();
     }
 
