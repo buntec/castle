@@ -181,7 +181,7 @@ fn qualifiers(g: &Gazetteer, parts: &[Part]) -> Option<Vec<Qualifier>> {
     if parts.is_empty() {
         return Some(Vec::new());
     }
-    (1..=parts.len()).rev().find_map(|n| {
+    (1..=parts.len().min(MAX_NAME_PARTS)).rev().find_map(|n| {
         let folded = Part::folded(&parts[..n]);
         if !g.qualifiers.contains(&folded) {
             return None;
@@ -192,6 +192,13 @@ fn qualifiers(g: &Gazetteer, parts: &[Part]) -> Option<Vec<Qualifier>> {
         Some(rest)
     })
 }
+
+/// The most commas a name, region or country has in the data, plus one: no
+/// name or qualifier is longer than this many parts.
+const MAX_NAME_PARTS: usize = 3;
+/// A name and qualifiers: more than any real place needs, and few enough
+/// that trying every split stays cheap.
+const MAX_PARTS: usize = 8;
 
 /// The place `query` names: `NAME[, REGION or COUNTRY]...`.
 pub fn lookup(query: &str) -> Result<&'static Place, String> {
@@ -205,10 +212,13 @@ pub fn lookup(query: &str) -> Result<&'static Place, String> {
     if parts.iter().any(|p| p.folded.is_empty()) {
         return Err("expected a place name, e.g. `Paris` or `Paris, Texas`".into());
     }
+    if parts.len() > MAX_PARTS {
+        return Err(format!("too many commas: at most {}", MAX_PARTS - 1));
+    }
     let g = gazetteer();
     // Names can contain commas too (`Mianzhu, Deyang, Sichuan`): the longest
     // name that the rest qualifies wins.
-    for n in (1..=parts.len()).rev() {
+    for n in (1..=parts.len().min(MAX_NAME_PARTS)).rev() {
         let Some(candidates) = g.by_name.get(&Part::folded(&parts[..n])) else {
             continue;
         };
@@ -242,9 +252,19 @@ pub fn lookup(query: &str) -> Result<&'static Place, String> {
     Err(format!("unknown place {:?}", query.trim()))
 }
 
-/// Fails if a qualifier is the country of some of the places and the region
-/// of others, as `CA` in `Richmond, CA`: population would pick between
-/// Canada and California, so ask instead. `places` are most populous first.
+/// What a qualifier says about a place it fits.
+#[derive(PartialEq)]
+enum Meaning<'a> {
+    Country,
+    /// A region, by country and region name.
+    Region(&'a str, &'a str),
+}
+
+/// Fails if a qualifier means different things for different places: the
+/// country of some and the region of others (`CA` in `Richmond, CA`: Canada
+/// or California?), or regions in different countries (`NE`: Nebraska or
+/// Neuchâtel?). Population would pick, so ask instead. `places` are most
+/// populous first.
 fn check_unambiguous(
     g: &Gazetteer,
     query: &str,
@@ -252,18 +272,31 @@ fn check_unambiguous(
     qualifiers: &[Qualifier],
 ) -> Result<(), String> {
     for q in qualifiers {
-        let only = |want_country: bool| {
-            places.iter().find(|p| {
-                let (country, region) = qualifies(g, p, &q.folded);
-                country != region && country == want_country
-            })
-        };
-        if let (Some(as_country), Some(as_region)) = (only(true), only(false)) {
+        // The most populous place for each meaning.
+        let mut meanings: Vec<(Meaning, &Place)> = Vec::new();
+        for &p in places {
+            let meaning = match qualifies(g, p, &q.folded) {
+                // Both at once (`Singapore`) is no reading of its own.
+                (true, true) | (false, false) => continue,
+                (true, false) => Meaning::Country,
+                (false, true) => Meaning::Region(p.country, p.region),
+            };
+            if !meanings.iter().any(|(m, _)| *m == meaning) {
+                meanings.push((meaning, p));
+            }
+        }
+        if let [(m1, p1), (m2, p2), ..] = &meanings[..] {
+            let describe = |m: &Meaning, p: &Place| match m {
+                Meaning::Country => format!("the country of {p}"),
+                Meaning::Region(..) => format!("the region of {p}"),
+            };
             return Err(format!(
-                "{:?} is ambiguous: {:?} is the country of {as_country} and the region of \
-                 {as_region}; write the region or country out in full, or give both",
+                "{:?} is ambiguous: {:?} is {} and {}; write the region or country out in full, \
+                 or give both",
                 query.trim(),
                 q.typed,
+                describe(m1, p1),
+                describe(m2, p2),
             ));
         }
     }
@@ -346,6 +379,61 @@ mod tests {
         );
         // A qualifier that is both for the same place is fine.
         assert_eq!(place("Singapore, Singapore"), "Singapore, Singapore");
+    }
+
+    #[test]
+    fn a_region_code_in_two_countries_is_an_error() {
+        // No main name in the data has this yet, so build the places.
+        let g = Gazetteer {
+            places: Vec::new(),
+            by_name: HashMap::new(),
+            countries: HashMap::new(),
+            qualifiers: HashSet::new(),
+            country_names: HashMap::from([("US", "United States"), ("CH", "Switzerland")]),
+        };
+        let at = |country, region| Place {
+            name: "Springfield",
+            country,
+            region,
+            region_code: "NE",
+            lat: 0.0,
+            lon: 0.0,
+        };
+        let (nebraska, neuchatel) = (at("US", "Nebraska"), at("CH", "Neuchâtel"));
+        let ne = [Qualifier {
+            folded: "ne".into(),
+            typed: "NE".into(),
+        }];
+        let e = check_unambiguous(&g, "Springfield, NE", &[&nebraska, &neuchatel], &ne);
+        assert!(
+            e.unwrap_err()
+                .contains("\"NE\" is the region of Springfield, Nebraska")
+        );
+        // Two places in the same region are one meaning.
+        assert!(check_unambiguous(&g, "Springfield, NE", &[&nebraska, &nebraska], &ne).is_ok());
+    }
+
+    #[test]
+    fn no_name_or_qualifier_is_longer_than_max_name_parts() {
+        let g = gazetteer();
+        let parts = |s: &str| s.split(',').count();
+        let longest = g
+            .places
+            .iter()
+            .flat_map(|p| [parts(p.name), parts(p.region)])
+            .chain(g.country_names.values().map(|n| parts(n)))
+            .max();
+        assert!(longest <= Some(MAX_NAME_PARTS), "{longest:?}");
+    }
+
+    #[test]
+    fn many_commas_are_rejected_quickly() {
+        let q = format!("Paris{}", ", CA".repeat(5000));
+        assert!(lookup(&q).unwrap_err().starts_with("too many commas"));
+        assert_eq!(
+            place("Paris, Texas, US, Texas, US"),
+            "Paris, Texas, United States"
+        );
     }
 
     #[test]

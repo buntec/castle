@@ -421,7 +421,10 @@ struct FindReply {
 }
 
 async fn find(State(app): State<Shared>, Query(q): Query<FindQuery>) -> Result<Response, ApiError> {
-    let args = q.into_args()?;
+    // Off the async threads: the first place name loads the gazetteer.
+    let args = tokio::task::spawn_blocking(move || q.into_args())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))??;
     let near_place = args
         .near
         .filter(|at| at.place.is_some())

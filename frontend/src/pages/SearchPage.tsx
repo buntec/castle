@@ -331,7 +331,7 @@ export function SearchPage({
             title={hasFilters ? 'No files match' : 'The store is empty'}
             description={
               hasFilters
-                ? reply.near_place != null
+                ? reply.near_place != null && error == null
                   ? // A name can mean several places: say which one was searched.
                     `Searched near ${reply.near_place}. Try a larger radius, fewer words or clear a filter.`
                   : 'Try fewer words or clear a filter.'
@@ -399,8 +399,9 @@ export function SearchPage({
                   />
                 </SegmentedControl>
               </HStack>
-              {/* A name can mean several places: say which one was searched. */}
-              {reply.near_place != null && (
+              {/* A name can mean several places: say which one was searched,
+                  unless the search shown is not the one in the filters. */}
+              {reply.near_place != null && error == null && (
                 <Text type="supporting" color="secondary">
                   Near {reply.near_place}
                 </Text>

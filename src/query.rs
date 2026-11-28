@@ -27,25 +27,29 @@ impl std::fmt::Display for LatLon {
 
 /// `LAT,LON` in decimal degrees, or a place name (see `places::lookup`).
 pub fn parse_near(s: &str) -> Result<LatLon, String> {
-    // Two numbers are coordinates, even out of range: a typo there must not
-    // turn into a place search.
-    if let Some((a, b)) = s.split_once(',')
-        && let (Ok(lat), Ok(lon)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
-    {
-        if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
-            return Err("coordinates out of range".into());
-        }
+    // A value that starts with a number is coordinates, so a typo in them
+    // gets a coordinate error, not a place search. Only finite numbers count:
+    // Rust parses `nan` and `inf`, and Nan is a city in Thailand.
+    let number = |t: &str| t.trim().parse::<f64>().ok().filter(|x| x.is_finite());
+    let first = s.split(',').next().unwrap_or_default();
+    if number(first).is_none() {
+        let place = places::lookup(s)?;
         return Ok(LatLon {
-            lat,
-            lon,
-            place: None,
+            lat: place.lat,
+            lon: place.lon,
+            place: Some(place),
         });
     }
-    let place = places::lookup(s)?;
+    let (a, b) = s.split_once(',').ok_or("expected LAT,LON")?;
+    let lat = number(a).ok_or("invalid latitude")?;
+    let lon = number(b).ok_or("invalid longitude")?;
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return Err("coordinates out of range".into());
+    }
     Ok(LatLon {
-        lat: place.lat,
-        lon: place.lon,
-        place: Some(place),
+        lat,
+        lon,
+        place: None,
     })
 }
 
@@ -969,8 +973,24 @@ mod tests {
         let at = parse_near("38.72,-9.14").unwrap();
         assert_eq!((at.lat, at.lon), (38.72, -9.14));
         assert!(at.place.is_none());
-        assert!(parse_near("91,0").is_err());
+        assert_eq!(parse_near("91,0").unwrap_err(), "coordinates out of range");
         assert!(parse_near("nope").is_err());
+        // Mistyped coordinates get coordinate errors.
+        assert_eq!(parse_near("38.72,-9.14x").unwrap_err(), "invalid longitude");
+        assert_eq!(
+            parse_near("38.72, -9.14, 5").unwrap_err(),
+            "invalid longitude"
+        );
+        assert_eq!(parse_near("38.72").unwrap_err(), "expected LAT,LON");
+        assert_eq!(parse_near("38.72,").unwrap_err(), "invalid longitude");
+        // `nan` and `inf` are not numbers here.
+        assert_eq!(parse_near("Nan, Nan").unwrap().place.unwrap().country, "TH");
+        assert!(
+            parse_near("inf,0")
+                .unwrap_err()
+                .starts_with("unknown place")
+        );
+        assert_eq!(parse_near("0,inf").unwrap_err(), "invalid longitude");
         // Places are looked up only when it isn't two numbers.
         let at = parse_near("Lisbon").unwrap();
         assert!((at.lat - 38.72).abs() < 0.1 && (at.lon + 9.14).abs() < 0.1);
