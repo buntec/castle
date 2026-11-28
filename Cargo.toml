@@ -1,0 +1,20 @@
+[package]
+name = "castle"
+version = "0.1.0"
+edition = "2024"
+description = "Self-hosted content-addressed archive for immutable personal files"
+license = "MIT"
+readme = "README.md"
+keywords = ["archive", "content-addressed", "blake3", "exif", "search"]
+categories = ["command-line-utilities", "filesystem"]
+
+[dependencies]
+anyhow = "1.0.105"
+blake3 = { version = "1.8.8", features = ["mmap", "rayon"] }
+clap = { version = "4.6.10", features = ["derive"] }
+gethostname = "1.1.0"
+infer = "0.22.0"
+kamadak-exif = "0.6.2"
+rayon = "1.12.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+walkdir = "2.5.1"
