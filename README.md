@@ -23,7 +23,7 @@ castle stats                                  # sources, stored blobs, duplicati
 
 castle find 'lease AND 2019'                  # full-text (SQLite FTS5 syntax)
 castle find --mime image/ --after 2019-06 --before 2019-07
-castle find --near 38.72,-9.14 --radius 10    # photos taken within 10 km of Lisbon
+castle find --near 38.72,-9.14 --radius 10    # photos and videos taken within 10 km of Lisbon
 castle find --near 'Paris, Texas'             # or near a city or town, 5 km by default
 castle find --path taxes                      # paths the content was ingested from
 castle find --kind document 'Mietvertrag'     # kinds: image video audio document text archive other
@@ -82,7 +82,10 @@ Commands that change the store (`ingest`, `remove`, `reindex`) take an
 exclusive lock on it; the others take a shared lock, open the index read-only
 and write nothing (`ingest --dry-run` included), so they also work on a
 read-only copy of a store. A second castle process waits until the store is
-free.
+free. The exception is an index left by an older castle: any command rebuilds
+it first if it can write to the store. On a read-only copy (or if the rebuild
+fails), an index that only lacks newer metadata (such as that of videos) is used
+as it is, with a note; one whose tables have changed cannot be read there.
 
 `--near` takes a city or town by name as well as coordinates. Names come from
 an offline list of about 34,000 places (GeoNames places with 15,000 or more
@@ -158,12 +161,21 @@ still be ingested later.
 | `blobs`      | one row per stored content: hash, size, sniffed MIME type, kind |
 | `provenance` | every (device, path) a blob was ingested from: size, mtime, when |
 | `removed`    | tombstones of removed content                                   |
-| `media`      | capture time (EXIF, else parsed from a filename), GPS, camera   |
+| `media`      | capture time, GPS, camera of photos (EXIF) and videos (ffprobe) |
 | `text_fts`   | FTS5 over text, PDFs and DjVu (first 1 MiB of text per blob)    |
 
 Text from PDFs and DjVu comes from `pdftotext` (poppler) and `djvutxt`
 (djvulibre) when they are on `PATH`. Without them those files are stored and
 indexed without text; install the tool and run `castle reindex`.
+
+Capture time, location and camera of videos come from their container tags,
+(MP4, QuickTime, 3GP and the other formats ffmpeg reads),
+read by `ffprobe` (ffmpeg) when it is on `PATH`; without it videos are indexed
+without them (install it and run `castle reindex`). Apple's local creation date
+is preferred; otherwise the time is the container's `creation_time`, which is
+UTC (shown with a `Z`), though some cameras write local time there. Photos
+and videos with no capture time in their metadata are dated from a source
+filename such as `IMG_20150614_123045.jpg` or `VID_20150614_123045.mp4`.
 
 Scanned PDFs have no text layer. `ingest` and `reindex` say how many they
 found, and `find --no-text` lists them. `castle reindex --ocr` OCRs them with
@@ -244,7 +256,6 @@ The web UI lives in [`frontend/`](frontend) (React, TypeScript, Vite and the
 - [ ] Tags and corrections as log records
 - [ ] Replication: copy missing blobs and log records to a second store
 - [ ] `castle remove` keeps the removed content's source paths in the log
-- [ ] Video metadata (creation time, GPS) via `ffprobe`
 - [ ] EXIF inside camera RAW files: untested (HEIC verified)
 - [ ] Non-UTF-8 paths are currently stored lossily
 - [ ] Web UI: previews of HEIC and RAW photos and of videos

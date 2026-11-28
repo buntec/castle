@@ -10,6 +10,7 @@ mod query;
 mod store;
 mod thumb;
 mod tools;
+mod video;
 mod web;
 
 use std::path::{Path, PathBuf};
@@ -233,14 +234,12 @@ fn main() -> Result<()> {
     // first is rebuilt under the exclusive lock, which is then given up again.
     let store = Store::open(&root)?;
     let mut lock = store.lock_shared()?;
-    if maintenance::needs_rebuild(&store)? {
+    if maintenance::rebuild_before_reading(&store)? {
         drop(lock);
-        {
-            let writable = Store::open_writable(&root)?;
-            let _exclusive = writable.lock_exclusive()?;
-            rebuild_if_needed(&writable)?;
-        }
+        rebuild_for_reading(&root, true)?;
         lock = store.lock_shared()?;
+    } else {
+        maintenance::note_stale(&store)?;
     }
     let mut conn = read_index(&store)?;
     if let Cmd::Open { hashes } = &cli.cmd {
@@ -255,17 +254,46 @@ fn main() -> Result<()> {
     result
 }
 
-/// The index for reading: read-only if current, empty for a store without
-/// history, or replayed from the log in memory if it needs a rebuild that this
-/// command may not perform (a dry run).
+/// The index for reading: read-only if current or stale, empty for a store
+/// without history, or replayed from the log in memory if it needs a rebuild
+/// that this command may not perform (a dry run).
 fn read_index(store: &Store) -> Result<rusqlite::Connection> {
-    if maintenance::needs_rebuild(store)? {
+    if maintenance::needs_rebuild(store)? && !maintenance::is_stale(store)? {
         return maintenance::replay_minimal(store);
     }
     match db::state(&store.index_path())? {
-        db::State::Current => db::open_read_only(&store.index_path()),
+        db::State::Current | db::State::Stale => db::open_read_only(&store.index_path()),
         _ => db::memory(),
     }
+}
+
+/// For a command that only reads: rebuild the index under the exclusive lock
+/// (waiting for it, or failing if it is taken), then give the lock up again.
+/// If a stale index cannot be rebuilt (the store or its index cannot be
+/// changed by this user, say), it is read as it is instead.
+pub fn rebuild_for_reading(root: &Path, wait: bool) -> Result<()> {
+    let fall_back = |e: anyhow::Error| -> Result<()> {
+        if maintenance::is_stale(&Store::open(root)?)? {
+            eprintln!(
+                "note: the index was built by an older castle and lacks newer metadata \
+                 (such as that of videos), but could not be rebuilt ({e:#}); using it as it is"
+            );
+            Ok(())
+        } else {
+            Err(e)
+        }
+    };
+    let writable = match Store::open_writable(root) {
+        Ok(w) => w,
+        Err(e) => return fall_back(e),
+    };
+    // Waiting for, or failing to get, the lock is no reason to fall back.
+    let _exclusive = if wait {
+        writable.lock_exclusive()?
+    } else {
+        writable.try_lock_exclusive()?
+    };
+    rebuild_if_needed(&writable).or_else(fall_back)
 }
 
 /// Rebuild the index if it is missing, outdated or half-swapped. Call with

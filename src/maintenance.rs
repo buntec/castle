@@ -95,8 +95,9 @@ fn add_sources(conn: &Connection, hash: &str, sources: &[LoggedSource]) -> Resul
     Ok(())
 }
 
-/// True if the index must be rebuilt before use: it is outdated, an earlier
-/// rebuild was interrupted, or it is missing although the store has history.
+/// True if the index should be rebuilt before use: it is outdated or stale,
+/// an earlier rebuild was interrupted, or it is missing although the store has
+/// history.
 pub fn needs_rebuild(store: &Store) -> Result<bool> {
     if store.root().join(REBUILDING).exists() {
         return Ok(true);
@@ -104,9 +105,39 @@ pub fn needs_rebuild(store: &Store) -> Result<bool> {
     Ok(match db::state(&store.index_path())? {
         db::State::Current => false,
         // Usually just a rollback: `rebuild_if_needed` tries `db::recover` first.
-        db::State::Outdated | db::State::Interrupted => true,
+        db::State::Outdated | db::State::Stale | db::State::Interrupted => true,
         db::State::Missing => log::has_records(store)?,
     })
+}
+
+/// True if the index is readable as it is, but was analysed by another
+/// version of castle (`db::State::Stale`), and no rebuild was interrupted.
+pub fn is_stale(store: &Store) -> Result<bool> {
+    Ok(!store.root().join(REBUILDING).exists()
+        && db::state(&store.index_path())? == db::State::Stale)
+}
+
+/// For a command that only reads: whether to rebuild the index first, under
+/// the exclusive lock. A stale index in a store this process cannot write to
+/// (a read-only copy or mount) is read as it is.
+pub fn rebuild_before_reading(store: &Store) -> Result<bool> {
+    if !needs_rebuild(store)? {
+        return Ok(false);
+    }
+    Ok(!(is_stale(store)? && !store.can_write()))
+}
+
+/// The note for a stale index that is read as it is because the store cannot
+/// be written to (`rebuild_before_reading` said no).
+pub fn note_stale(store: &Store) -> Result<()> {
+    if is_stale(store)? {
+        eprintln!(
+            "note: the index was built by an older castle and lacks newer metadata \
+             (such as that of videos); the store is read-only, so it is used as it is. \
+             Run `castle reindex` where the store can be written to update it"
+        );
+    }
+    Ok(())
 }
 
 /// An in-memory index with just provenance and tombstones, replayed from the
@@ -216,9 +247,11 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
     ocr::report_incomplete("run `castle reindex --ocr` again");
 
     let index = store.index_path();
-    // Read errors may be transient: keep a working index rather than replace
+    // Read errors may be transient: keep a current index rather than replace
     // it with one that lacks those blobs. (Missing blobs are permanent, and an
-    // outdated or missing index is no better, so those are swapped in.)
+    // outdated, stale or missing index is no better: kept, it would be rebuilt
+    // again by every command, and could not be written to. So the new one is
+    // swapped in, and a later `castle reindex` adds those blobs.)
     if summary.errors > 0
         && db::state(&index)? == db::State::Current
         && !root.join(REBUILDING).exists()
@@ -671,6 +704,135 @@ mod tests {
     }
 
     #[test]
+    fn videos_get_capture_metadata_and_dates_from_names() {
+        use crate::video::tests::{have_ffmpeg, video_with};
+        if !have_ffmpeg() {
+            return;
+        }
+        let (dir, store, mut conn) = setup("videos");
+        let src = dir.join("src");
+        let tagged = [
+            ("creation_time", "2019-06-14T10:30:45Z"),
+            ("location", "+38.7223-009.1393/"),
+        ];
+        video_with(&src, "clip.mp4", &tagged);
+        // No tags (ffmpeg writes no creation_time unless asked), so the name
+        // dates it.
+        video_with(&src, "VID_20150614_123045.mp4", &[]);
+        // 3GP, which content sniffing must recognise by its brand.
+        let sydney = [
+            ("creation_time", "2021-03-02T01:02:03Z"),
+            ("location", "-33.8688+151.2093/"),
+        ];
+        video_with(&src, "phone.3gp", &sydney);
+        ingest(&store, &mut conn, &[src], &opts()).unwrap();
+
+        // Found by kind, date and position.
+        let found = crate::query::search(
+            &conn,
+            &crate::query::FindArgs {
+                kind: Some("video".into()),
+                after: Some("2021-03".into()),
+                before: Some("2021-04".into()),
+                near: Some(crate::query::parse_near("-33.87,151.21").unwrap()),
+                radius: 5.0,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .0;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].mime.as_deref(), Some("video/3gpp"));
+        assert!(found[0].paths[0].ends_with("phone.3gp"));
+
+        let media = |suffix: &str| -> (Option<String>, Option<String>, Option<f64>) {
+            conn.query_row(
+                "SELECT taken_at, taken_source, lat FROM media WHERE hash = ?1",
+                [hash_of(&conn, suffix)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        let (at, source, lat) = media("clip.mp4");
+        assert_eq!(at.as_deref(), Some("2019-06-14T10:30:45Z"));
+        assert_eq!(source.as_deref(), Some("metadata"));
+        assert!((lat.unwrap() - 38.7223).abs() < 1e-9);
+        let (at, source, _) = media("VID_20150614_123045.mp4");
+        assert_eq!(at.as_deref(), Some("2015-06-14T12:30:45"));
+        assert_eq!(source.as_deref(), Some("filename"));
+
+        let s = crate::query::stats_of(&conn).unwrap();
+        let v = &s.videos;
+        assert_eq!(
+            (v.count, v.with_time, v.time_from_name, v.with_gps),
+            (3, 3, 1, 2)
+        );
+        assert_eq!(s.images.with_time, 0, "videos are not counted as photos");
+
+        // A rebuild reproduces both.
+        let before = snapshot(&conn);
+        let (conn, _) = rebuild(&store, conn);
+        assert_eq!(snapshot(&conn), before);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An index from before video metadata: current tables, analysis
+    /// version 0. Readable as it is in a read-only store; upgraded, with the
+    /// videos' metadata, where the store can be written.
+    #[cfg(unix)]
+    #[test]
+    fn stale_index_is_read_as_is_when_read_only_and_upgraded_otherwise() {
+        use crate::video::tests::{have_ffmpeg, video_with};
+        use std::os::unix::fs::PermissionsExt;
+        if !have_ffmpeg() {
+            return;
+        }
+        let (dir, store, mut conn) = setup("stale-index");
+        let tags = [("creation_time", "2019-06-14T10:30:45Z")];
+        video_with(&dir.join("src"), "clip.mp4", &tags);
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let upgraded = snapshot(&conn);
+        // What castle 7 left: version 7, no metadata for videos.
+        conn.execute_batch(
+            "PRAGMA user_version = 7;
+             DELETE FROM media WHERE hash IN (SELECT hash FROM blobs WHERE kind = 'video');",
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(db::state(&store.index_path()).unwrap(), db::State::Stale);
+        assert!(needs_rebuild(&store).unwrap());
+
+        // Read-only (as a copy or mount would be): read as it is.
+        let root = store.root().to_path_buf();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+        if store.can_write() {
+            // Running as root: permissions do not stop writes.
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            return fs::remove_dir_all(&dir).unwrap();
+        }
+        let read_only = !rebuild_before_reading(&store).unwrap();
+        let conn = crate::read_index(&store);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(read_only, "a read-only store is not rebuilt");
+        let conn = conn.unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM blobs"), 3);
+        assert_eq!(count(&conn, "SELECT count(*) FROM provenance"), 4);
+        drop(conn);
+        assert!(!root.read_dir().unwrap().any(|e| {
+            let name = e.unwrap().file_name();
+            name.to_string_lossy().starts_with(".castle-write-test")
+        }));
+
+        // Writable: rebuilt, and the video gets its metadata.
+        assert!(rebuild_before_reading(&store).unwrap());
+        crate::rebuild_if_needed(&store).unwrap();
+        assert_eq!(db::state(&store.index_path()).unwrap(), db::State::Current);
+        let conn = db::open_read_only(&store.index_path()).unwrap();
+        assert_eq!(snapshot(&conn), upgraded);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn failed_replay_keeps_the_old_index() {
         let (dir, store, mut conn) = setup("reindex-bad-log");
         ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
@@ -706,6 +868,62 @@ mod tests {
         assert_eq!(snapshot(&conn), before);
         assert!(!store.root().join("index.sqlite.new").exists());
         store::make_private(&store.blob_path(&fox), 0o400).unwrap();
+    }
+
+    /// A stale index is not kept over read errors: kept, it would be rebuilt
+    /// by every command and could not be written to.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_blobs_do_not_keep_a_stale_index() {
+        let (dir, store, mut conn) = setup("reindex-unreadable-stale");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        conn.pragma_update(None, "user_version", 7).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        drop(conn);
+        store::make_private(&store.blob_path(&fox), 0o000).unwrap();
+        if fs::read(store.blob_path(&fox)).is_ok() {
+            return; // running as root
+        }
+        crate::rebuild_if_needed(&store).unwrap();
+        assert_eq!(db::state(&store.index_path()).unwrap(), db::State::Current);
+        assert!(!needs_rebuild(&store).unwrap());
+        // Writable again: ingest works, and a reindex brings the blob back.
+        let mut conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM blobs"), 1);
+        store::make_private(&store.blob_path(&fox), 0o400).unwrap();
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        drop(conn);
+        assert!(reindex(&store, None).unwrap().complete());
+        let conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM blobs"), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A reader that cannot rebuild a stale index, for any reason, reads it
+    /// as it is; one that cannot rebuild an outdated index fails.
+    #[test]
+    fn failed_rebuild_falls_back_to_a_stale_index_only() {
+        let (dir, store, mut conn) = setup("stale-rebuild-fails");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        conn.pragma_update(None, "user_version", 7).unwrap();
+        drop(conn);
+        // The rebuild's new index cannot be created.
+        fs::create_dir(store.root().join("index.sqlite.new")).unwrap();
+        assert!(
+            rebuild_before_reading(&store).unwrap(),
+            "the store is writable"
+        );
+        crate::rebuild_for_reading(store.root(), true).unwrap();
+        assert_eq!(db::state(&store.index_path()).unwrap(), db::State::Stale);
+        let conn = crate::read_index(&store).unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM blobs"), 2);
+        drop(conn);
+
+        let rw = rusqlite::Connection::open(store.index_path()).unwrap();
+        rw.pragma_update(None, "user_version", 1).unwrap();
+        drop(rw);
+        assert!(crate::rebuild_for_reading(store.root(), true).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

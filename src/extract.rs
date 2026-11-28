@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 use anyhow::Result;
 
 use crate::store::Store;
-use crate::{ocr, tools};
+use crate::{ocr, tools, video};
 
 /// Bytes read for type sniffing.
 const SNIFF_LEN: u64 = 8 * 1024;
@@ -89,6 +89,7 @@ fn analyze_file(path: &Path, scanned: impl FnOnce() -> Option<String>) -> Result
 
     let media = match kind {
         "image" => read_exif(path),
+        "video" => video::read(path),
         _ => None,
     };
 
@@ -120,10 +121,28 @@ fn sniff(head: &[u8]) -> Option<String> {
     if let Some(t) = infer::get(head) {
         return Some(t.mime_type().to_string());
     }
+    if let Some(mime) = iso_media_3gpp(head) {
+        return Some(mime.to_string());
+    }
     if is_mpeg_audio(head) {
         return Some("audio/mpeg".to_string());
     }
     looks_like_text(head).then(|| "text/plain".to_string())
+}
+
+/// 3GPP and 3GPP2 files (old phones; Android's camera and recorder still
+/// write them), which `infer` does not know: an ISO media `ftyp` box whose
+/// major brand is one of 3GPP's `3g*` brands (`3gp`, `3ge`, `3gg`, `3gr`,
+/// `3gs`, `3gt`, …), or `3g2*` for 3GPP2.
+fn iso_media_3gpp(head: &[u8]) -> Option<&'static str> {
+    if head.get(4..8)? != b"ftyp" {
+        return None;
+    }
+    match head.get(8..11)? {
+        b"3g2" => Some("video/3gpp2"),
+        [b'3', b'g', c] if c.is_ascii_lowercase() => Some("video/3gpp"),
+        _ => None,
+    }
 }
 
 /// Coarse category used for filtering and statistics.
@@ -338,13 +357,14 @@ fn read_exif(path: &Path) -> Option<Media> {
 /// such as `0000:00:00 00:00:00`.
 fn exif_date(raw: &str, offset: Option<&str>) -> Option<String> {
     let dt = exif::DateTime::from_ascii(raw.as_bytes()).ok()?;
-    let valid = (1800..=2100).contains(&dt.year)
-        && (1..=12).contains(&dt.month)
-        && dt.day >= 1
-        && u32::from(dt.day) <= days_in_month(u32::from(dt.year), u32::from(dt.month))
-        && dt.hour < 24
-        && dt.minute < 60
-        && dt.second <= 60;
+    let valid = exif_date_valid(
+        dt.year.into(),
+        dt.month.into(),
+        dt.day.into(),
+        dt.hour.into(),
+        dt.minute.into(),
+        dt.second.into(),
+    );
     if !valid {
         return None;
     }
@@ -356,6 +376,17 @@ fn exif_date(raw: &str, offset: Option<&str>) -> Option<String> {
         s.push_str(off);
     }
     Some(s)
+}
+
+/// A plausible capture date and time (a leap second allowed).
+pub fn exif_date_valid(y: u32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> bool {
+    (1800..=2100).contains(&y)
+        && (1..=12).contains(&mo)
+        && d >= 1
+        && d <= days_in_month(y, mo)
+        && h < 24
+        && mi < 60
+        && s <= 60
 }
 
 /// `+HH:MM` or `-HH:MM` within ±14:00.
@@ -388,6 +419,19 @@ fn dms_to_decimal(parts: &[f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sniffs_3gpp_by_brand() {
+        let head = |brand: &[u8]| [&[0, 0, 0, 0x1c][..], b"ftyp", brand, &[0; 20]].concat();
+        assert_eq!(sniff(&head(b"3gp4")).as_deref(), Some("video/3gpp"));
+        assert_eq!(sniff(&head(b"3gp6")).as_deref(), Some("video/3gpp"));
+        assert_eq!(sniff(&head(b"3g2a")).as_deref(), Some("video/3gpp2"));
+        assert_eq!(sniff(&head(b"3gr6")).as_deref(), Some("video/3gpp"));
+        assert_eq!(sniff(&head(b"3ge7")).as_deref(), Some("video/3gpp"));
+        assert_eq!(kind_of(Some("video/3gpp")), "video");
+        assert_eq!(iso_media_3gpp(b"\0\0\0\x1cftyp3g"), None, "cut short");
+        assert_eq!(iso_media_3gpp(b"\0\0\0\x1cmoov3gp4"), None);
+    }
 
     #[test]
     fn exif_dates() {

@@ -1,8 +1,8 @@
-//! Text extraction through external command-line tools (pdftotext, djvutxt;
-//! pdfinfo, pdftoppm and tesseract for OCR).
+//! External command-line tools: pdftotext and djvutxt for text (pdfinfo,
+//! pdftoppm and tesseract for OCR), ffprobe for video metadata.
 //!
 //! Tools are optional: when one is missing, the file is still indexed, just
-//! without text, and `castle ingest` / `castle reindex` report how many files
+//! without what the tool would have found, and `castle ingest` / `castle reindex` report how many files
 //! were affected.
 
 use std::io::Read;
@@ -20,6 +20,8 @@ pub const TIMEOUT: Duration = Duration::from_secs(60);
 pub struct Tool {
     pub name: &'static str,
     pub package: &'static str,
+    /// What files that needed the tool are indexed without when it is missing.
+    pub without: &'static str,
     args: &'static [&'static str],
     path: OnceLock<Option<PathBuf>>,
     /// Files that needed this tool while it was missing.
@@ -27,10 +29,16 @@ pub struct Tool {
 }
 
 impl Tool {
-    const fn new(name: &'static str, package: &'static str, args: &'static [&'static str]) -> Self {
+    const fn new(
+        name: &'static str,
+        package: &'static str,
+        without: &'static str,
+        args: &'static [&'static str],
+    ) -> Self {
         Tool {
             name,
             package,
+            without,
             args,
             path: OnceLock::new(),
             skipped: AtomicU64::new(0),
@@ -43,14 +51,16 @@ impl Tool {
     }
 }
 
-pub static PDFTOTEXT: Tool = Tool::new("pdftotext", "poppler", &["-q", "-enc", "UTF-8"]);
-pub static DJVUTXT: Tool = Tool::new("djvutxt", "djvulibre", &[]);
+const TEXT: &str = "text";
+pub static PDFTOTEXT: Tool = Tool::new("pdftotext", "poppler", TEXT, &["-q", "-enc", "UTF-8"]);
+pub static DJVUTXT: Tool = Tool::new("djvutxt", "djvulibre", TEXT, &[]);
+pub static FFPROBE: Tool = Tool::new("ffprobe", "ffmpeg", "capture time or location", &[]);
 // For OCR (`--ocr`), which checks for them up front instead of counting.
-pub static PDFINFO: Tool = Tool::new("pdfinfo", "poppler", &[]);
-pub static PDFTOPPM: Tool = Tool::new("pdftoppm", "poppler", &[]);
-pub static TESSERACT: Tool = Tool::new("tesseract", "tesseract", &[]);
+pub static PDFINFO: Tool = Tool::new("pdfinfo", "poppler", TEXT, &[]);
+pub static PDFTOPPM: Tool = Tool::new("pdftoppm", "poppler", TEXT, &[]);
+pub static TESSERACT: Tool = Tool::new("tesseract", "tesseract", TEXT, &[]);
 
-pub const ALL: [&Tool; 2] = [&PDFTOTEXT, &DJVUTXT];
+pub const ALL: [&Tool; 3] = [&PDFTOTEXT, &DJVUTXT, &FFPROBE];
 
 /// Run `tool <args> <file> [-]` and return at most `limit` bytes of its output
 /// as text. Returns None when the tool is missing, fails without output, times
@@ -151,8 +161,8 @@ pub fn report_skipped(then: &str) {
         let n = tool.skipped.swap(0, Ordering::Relaxed);
         if n > 0 {
             eprintln!(
-                "note: {n} files indexed without text: `{}` not found (install {}), then {then}",
-                tool.name, tool.package
+                "note: {n} files indexed without {}: `{}` not found (install {}), then {then}",
+                tool.without, tool.name, tool.package
             );
         }
     }
@@ -209,7 +219,7 @@ pub mod tests {
 
     #[test]
     fn missing_tool_is_counted_not_fatal() {
-        static NOPE: Tool = Tool::new("castle-no-such-tool", "none", &[]);
+        static NOPE: Tool = Tool::new("castle-no-such-tool", "none", TEXT, &[]);
         assert_eq!(extract_text(&NOPE, Path::new("/dev/null"), 10), None);
         assert_eq!(NOPE.skipped.load(Ordering::Relaxed), 1);
     }

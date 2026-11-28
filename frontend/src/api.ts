@@ -62,15 +62,22 @@ export type Stats = {
   blobs: number;
   blob_bytes: number;
   by_kind: Group[];
-  images: number;
-  with_time: number;
-  time_from_name: number;
-  with_gps: number;
+  images: Coverage;
+  videos: Coverage;
   documents: number;
   documents_with_text: number;
   texts: number;
   texts_indexed: number;
   top_types: Group[];
+};
+
+/** How many photos or videos have a capture time and a location. */
+export type Coverage = {
+  count: number;
+  with_time: number;
+  /** Of `with_time`, how many got it from the file name. */
+  time_from_name: number;
+  with_gps: number;
 };
 
 export type Dup = {

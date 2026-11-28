@@ -44,5 +44,5 @@ jobs:
       # Optional text extractors and OCR; their tests are skipped where missing
       # (macOS). On Linux the OCR tests fail without them, so they really run.
       - if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends poppler-utils djvulibre-bin tesseract-ocr tesseract-ocr-eng
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends poppler-utils djvulibre-bin tesseract-ocr tesseract-ocr-eng ffmpeg
       - run: cargo test --locked
