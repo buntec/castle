@@ -134,6 +134,49 @@ indexed without text; install the tool and run `castle reindex`.
 Skipped by default: `.stfolder`, `.stversions`, `.stignore`, `.DS_Store` and
 Syncthing temp files. Add more with `--exclude NAME`.
 
+## Backups
+
+The store is plain files that never change plus append-only logs, which any
+file backup tool handles well. With [restic](https://restic.net), which also
+encrypts and deduplicates:
+
+```sh
+STORE=~/.local/share/castle/store
+
+# Back up. `castle locked` holds off ingests and removals while the command
+# runs (searches keep working), so the snapshot is consistent. The index and
+# tmp/ are derived or transient, so they are left out.
+castle locked -- restic backup \
+    --exclude "$STORE/tmp" --exclude "$STORE/index.sqlite*" \
+    --exclude "$STORE/index.rebuilding" "$STORE"
+
+# Restore, rebuild the index, check everything against the log.
+restic restore latest --target /tmp/restored
+castle --store "/tmp/restored$STORE" reindex
+castle --store "/tmp/restored$STORE" verify --full
+```
+
+Always back up through `castle locked` (or while no castle command is
+running). A backup taken during an ingest can capture log records whose blobs
+it read before they existed: a restore of such a snapshot is missing those files.
+
+Restore into an empty directory from time to time and run `verify --full`: a
+backup is only as good as the last restore that worked.
+
+**Removing content from backups too.** `castle remove` deletes a blob from the
+store, but existing snapshots still contain it. To purge it everywhere:
+
+```sh
+castle remove 6d941b40                  # note the full hash it prints
+restic rewrite --forget --exclude "$STORE/blobs/6d/94/<full hash>"
+restic prune
+```
+
+Snapshots older than the removal then report that blob as missing when
+restored (their log does not record the removal yet); snapshots taken after it
+are consistent. Note that the log, in the store and in every snapshot, still
+records the path the removed content was ingested from.
+
 ## Development
 
 Common tasks are in the [`justfile`](justfile). Run `just` to list them.
@@ -144,6 +187,7 @@ repo-local `.dev/store`, so experiments never touch your real store.
 
 - [ ] Tags and corrections as log records
 - [ ] Replication: copy missing blobs and log records to a second store
+- [ ] `castle remove` keeps the removed content's source paths in the log
 - [ ] Video metadata (creation time, GPS) via `ffprobe`
 - [ ] EXIF inside camera RAW files: untested (HEIC verified)
 - [ ] Non-UTF-8 paths are currently stored lossily

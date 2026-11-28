@@ -10,7 +10,7 @@ mod tools;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::store::Store;
@@ -86,11 +86,18 @@ enum Cmd {
     },
     /// Rebuild the index from the store's blobs and log
     Reindex,
-    /// Check that store and index agree
+    /// Check that log, store and index agree
     Verify {
         /// Also re-hash every blob to detect corruption (reads the whole store)
         #[arg(long)]
         full: bool,
+    },
+    /// Run a command while no ingest or removal can change the store, e.g. a
+    /// backup: `castle locked -- restic backup ...`. Exits with its status.
+    Locked {
+        /// The command and its arguments
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<std::ffi::OsString>,
     },
 }
 
@@ -131,6 +138,18 @@ fn main() -> Result<()> {
             (None, db::memory()?)
         };
         return run(cli.cmd, &store, &mut conn, &hostname);
+    }
+
+    if let Cmd::Locked { command } = &cli.cmd {
+        // Writable only to make sure the lock file exists; nothing else changes.
+        let store = Store::open_writable(&root)?;
+        let _lock = store.lock_shared()?;
+        let status = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .status()
+            .with_context(|| format!("running {}", command[0].to_string_lossy()))?;
+        drop(_lock);
+        std::process::exit(status.code().unwrap_or(1));
     }
 
     let changes_store = matches!(
@@ -250,7 +269,9 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
         Cmd::Export { hashes, to } => export::export(store, conn, &hashes, &to),
         Cmd::Open { .. } => unreachable!("handled before running other commands"),
         Cmd::Remove { hashes, yes } => maintenance::remove(store, conn, &hashes, hostname, yes),
-        Cmd::Reindex => unreachable!("handled before running other commands"),
+        Cmd::Reindex | Cmd::Locked { .. } => {
+            unreachable!("handled before running other commands")
+        }
         Cmd::Verify { full } => {
             let problems = maintenance::verify(store, conn, full)?.problems();
             if problems > 0 {
