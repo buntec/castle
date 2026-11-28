@@ -29,6 +29,35 @@ pub fn parse_radius(s: &str) -> Result<f64, String> {
     }
 }
 
+/// What search results are ordered by. Results without the value come last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum SortKey {
+    /// Capture time
+    #[default]
+    Taken,
+    /// File name of the first source path, ignoring case and accents
+    Name,
+    Size,
+    /// MIME type
+    Type,
+    /// Time of the first ingest
+    Added,
+}
+
+impl SortKey {
+    fn sql(self) -> &'static str {
+        match self {
+            SortKey::Taken => "m.taken_at",
+            SortKey::Name => {
+                "(SELECT name_key(min(p.path)) FROM provenance p WHERE p.hash = b.hash)"
+            }
+            SortKey::Size => "b.size",
+            SortKey::Type => "b.mime",
+            SortKey::Added => "b.first_seen",
+        }
+    }
+}
+
 #[derive(clap::Args, Default)]
 pub struct FindArgs {
     /// Full-text query over text content (SQLite FTS5 syntax: `invoice AND 2021`, `"exact phrase"`)
@@ -57,6 +86,12 @@ pub struct FindArgs {
     /// Radius for --near, in km
     #[arg(long, default_value_t = 5.0, value_parser = parse_radius)]
     pub radius: f64,
+    /// Order results by
+    #[arg(long, value_enum, default_value_t)]
+    pub sort: SortKey,
+    /// Reverse the order: latest, largest or Z first
+    #[arg(long)]
+    pub desc: bool,
     /// Maximum number of results [default: 50, or all with --export]
     #[arg(long)]
     pub limit: Option<usize>,
@@ -92,9 +127,10 @@ impl FindArgs {
 
 /// Run a search. Returns at most `a.limit()` hits and whether more matched.
 pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
-    let mut sql = String::from(
-        "SELECT b.hash, b.size, b.kind, b.mime, m.taken_at, m.lat, m.lon
+    let mut sql = format!(
+        "SELECT b.hash, b.size, b.kind, b.mime, m.taken_at, m.lat, m.lon, {sort} AS sort_key
          FROM blobs b LEFT JOIN media m ON m.hash = b.hash WHERE 1",
+        sort = a.sort.sql(),
     );
     if a.no_text {
         sql.push_str(" AND NOT EXISTS (SELECT 1 FROM text_fts t WHERE t.rowid = b.id)");
@@ -150,7 +186,11 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
             None => sql.push_str(" AND m.lon IS NOT NULL"),
         }
     }
-    sql.push_str(" ORDER BY m.taken_at IS NULL, m.taken_at, b.hash");
+    // The hash breaks ties, so a longer page of the same search starts the same.
+    let dir = if a.desc { "DESC" } else { "ASC" };
+    sql.push_str(&format!(
+        " ORDER BY sort_key IS NULL, sort_key {dir}, b.hash {dir}"
+    ));
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |r| {
@@ -684,6 +724,47 @@ mod tests {
             .collect();
         paths.sort();
         paths
+    }
+
+    /// First paths of the hits, in the order `search` returns them.
+    fn ordered(conn: &Connection, sort: SortKey, desc: bool) -> Vec<String> {
+        let a = FindArgs {
+            sort,
+            desc,
+            ..Default::default()
+        };
+        search(conn, &a)
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|h| h.paths[0].clone())
+            .collect()
+    }
+
+    #[test]
+    fn sorts_by_each_key_with_missing_values_last() {
+        let conn = index_with(&[
+            ("/z/b.txt", "text/plain", None),
+            ("/a/C.jpg", "image/jpeg", Some((0.0, 0.0))),
+            ("/m/Ä.pdf", "application/pdf", None),
+        ]);
+        conn.execute_batch(
+            "UPDATE blobs SET size = 30, first_seen = 3 WHERE mime = 'text/plain';
+             UPDATE blobs SET size = 10, first_seen = 1 WHERE mime = 'image/jpeg';
+             UPDATE blobs SET size = 20, first_seen = 2, mime = NULL WHERE mime = 'application/pdf';
+             INSERT INTO media (hash, taken_at)
+               SELECT hash, '2021-01-01T00:00:00' FROM blobs WHERE size = 30;",
+        )
+        .unwrap();
+        let (b, c, a) = ("/z/b.txt", "/a/C.jpg", "/m/Ä.pdf");
+        assert_eq!(ordered(&conn, SortKey::Name, false), [a, b, c]);
+        assert_eq!(ordered(&conn, SortKey::Name, true), [c, b, a]);
+        assert_eq!(ordered(&conn, SortKey::Size, true), [b, a, c]);
+        assert_eq!(ordered(&conn, SortKey::Added, false), [c, a, b]);
+        assert_eq!(ordered(&conn, SortKey::Taken, false), [c, b, a]);
+        assert_eq!(ordered(&conn, SortKey::Taken, true), [b, c, a]);
+        assert_eq!(ordered(&conn, SortKey::Type, false), [c, b, a]);
+        assert_eq!(ordered(&conn, SortKey::Type, true), [b, c, a]);
     }
 
     #[test]

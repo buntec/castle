@@ -1,4 +1,4 @@
-import {useEffect, useMemo, useState} from 'react';
+import {useCallback, useEffect, useMemo, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
@@ -16,13 +16,19 @@ import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Section} from '@astryxdesign/core/Section';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Selector} from '@astryxdesign/core/Selector';
-import {Table, pixel, proportional} from '@astryxdesign/core/Table';
-import type {TableColumn} from '@astryxdesign/core/Table';
+import {Table, pixel, proportional, useTableSortable} from '@astryxdesign/core/Table';
+import type {TableColumn, TableSortState} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
-import {LayoutGrid, List as ListIcon, Search as SearchIcon} from 'lucide-react';
-import {ApiError, find, KINDS, NO_FILTERS, SignedOut} from '../api';
-import type {Filters, FindReply, Hit, Kind} from '../api';
+import {
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
+  LayoutGrid,
+  List as ListIcon,
+  Search as SearchIcon,
+} from 'lucide-react';
+import {ApiError, DEFAULT_SORT, find, KINDS, NO_FILTERS, SignedOut, SORT_KEYS} from '../api';
+import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
 import {DetailFrame} from '../components/DetailFrame';
 import {PhotoGrid} from '../components/PhotoGrid';
 import {Preview} from '../components/Preview';
@@ -39,6 +45,8 @@ type Props = {
   onSelect: (hash: string | null) => void;
   view: ResultView;
   onViewChange: (view: ResultView) => void;
+  sort: Sort;
+  onSortChange: (sort: Sort) => void;
   onSignedOut: () => void;
 };
 
@@ -51,10 +59,15 @@ export function SearchPage({
   onSelect,
   view,
   onViewChange,
+  sort,
+  onSortChange,
   onSignedOut,
 }: Props) {
   const [limit, setLimit] = useState(PAGE);
-  const [reply, setReply] = useState<FindReply | null>(null);
+  // The rows on screen and the sort the server applied to them. Until a
+  // request for a new sort succeeds, the headers keep describing these rows.
+  const [shown, setShown] = useState<{reply: FindReply; sort: Sort} | null>(null);
+  const reply = shown?.reply ?? null;
   const [error, setError] = useState<ApiError | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -64,13 +77,49 @@ export function SearchPage({
     onFiltersChange({...filters, [key]: value});
   };
 
+  const changeSort = useCallback(
+    (next: Sort) => {
+      setLimit(PAGE);
+      onSortChange(next);
+    },
+    [onSortChange],
+  );
+
+  // The column headers show and change the same sort as the controls above.
+  const appliedSort = shown?.sort ?? sort;
+  const tableSort = useMemo<TableSortState<SortKey>>(
+    () => [
+      {
+        sortKey: appliedSort.key,
+        direction: appliedSort.isDescending ? 'descending' : 'ascending',
+      },
+    ],
+    [appliedSort],
+  );
+  const sortPlugin = useTableSortable<Hit, SortKey>({
+    sort: tableSort,
+    onSortChange: useCallback(
+      (next: TableSortState<SortKey>) => {
+        const [first] = next;
+        // The column menu's "Clear sort" sends no sort: back to the default.
+        changeSort(
+          first == null
+            ? DEFAULT_SORT
+            : {key: first.sortKey, isDescending: first.direction === 'descending'},
+        );
+      },
+      [changeSort],
+    ),
+    allowUnsortedState: false,
+  });
+
   useEffect(() => {
     const abort = new AbortController();
     setIsLoading(true);
     const timer = window.setTimeout(() => {
-      find(filters, limit, abort.signal)
+      find(filters, sort, limit, abort.signal)
         .then(r => {
-          setReply(r);
+          setShown({reply: r, sort});
           setError(null);
         })
         .catch((e: unknown) => {
@@ -86,7 +135,7 @@ export function SearchPage({
       window.clearTimeout(timer);
       abort.abort();
     };
-  }, [filters, limit, retry, onSignedOut]);
+  }, [filters, sort, limit, retry, onSignedOut]);
 
   const hasFilters = Object.values(filters).some(v => v != null && v !== '' && v !== false);
   const hits = reply?.hits ?? [];
@@ -103,6 +152,7 @@ export function SearchPage({
       {
         key: 'name',
         header: 'Name',
+        sortable: true,
         width: proportional(3, {minWidth: 240}),
         renderCell: hit => {
           const [name, dir] = splitPath(hit.paths[0] ?? hit.hash);
@@ -120,24 +170,27 @@ export function SearchPage({
         },
       },
       {
-        key: 'taken_at',
+        key: 'taken',
         header: 'Taken',
+        sortable: true,
         width: pixel(180),
         renderCell: hit => <Text hasTabularNumbers>{takenAt(hit.taken_at)}</Text>,
       },
       {
-        key: 'mime',
-        header: 'Type',
+        key: 'type',
+        header: 'MIME type',
+        sortable: true,
         width: proportional(1, {minWidth: 140}),
         renderCell: hit => (
           <Text color="secondary" maxLines={1}>
-            {hit.mime ?? hit.kind}
+            {hit.mime ?? 'Unknown'}
           </Text>
         ),
       },
       {
         key: 'size',
         header: 'Size',
+        sortable: true,
         width: pixel(100),
         align: 'end',
         renderCell: hit => <Text hasTabularNumbers>{bytes(hit.size)}</Text>,
@@ -290,7 +343,8 @@ export function SearchPage({
         ) : (
           reply != null && (
             <VStack gap={2}>
-              <HStack gap={3} vAlign="center">
+              {/* Wraps in a narrow pane instead of squeezing the controls. */}
+              <HStack gap={3} vAlign="center" wrap="wrap">
                 <StackItem size="fill">
                   <Heading level={1}>
                     {reply.truncated
@@ -298,6 +352,33 @@ export function SearchPage({
                       : `${count(hits.length)} ${hits.length === 1 ? 'file' : 'files'}`}
                   </Heading>
                 </StackItem>
+                <HStack gap={1} vAlign="center">
+                  <Selector
+                    label="Sort by"
+                    isLabelHidden
+                    size="sm"
+                    options={SORT_KEYS}
+                    value={sort.key}
+                    onChange={v => {
+                      if (v != null) changeSort({...sort, key: v as SortKey});
+                    }}
+                    width={140}
+                  />
+                  <Button
+                    label={`Reverse sort order, now ${sort.isDescending ? 'descending' : 'ascending'}`}
+                    tooltip={sort.isDescending ? 'Descending: reverse it' : 'Ascending: reverse it'}
+                    isIconOnly
+                    icon={
+                      <Icon
+                        icon={sort.isDescending ? ArrowDownWideNarrow : ArrowUpNarrowWide}
+                        size="sm"
+                      />
+                    }
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => changeSort({...sort, isDescending: !sort.isDescending})}
+                  />
+                </HStack>
                 <SegmentedControl
                   label="Show results as"
                   size="sm"
@@ -322,6 +403,7 @@ export function SearchPage({
                   data={hits}
                   columns={columns}
                   idKey="hash"
+                  plugins={{sort: sortPlugin}}
                   density="balanced"
                   dividers="rows"
                   hasHover

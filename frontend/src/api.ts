@@ -100,6 +100,21 @@ export const NO_FILTERS: Filters = {
   radius: '',
 };
 
+/** What results are ordered by; results without the value come last. */
+export type SortKey = 'taken' | 'name' | 'size' | 'type' | 'added';
+
+export const SORT_KEYS: {value: SortKey; label: string}[] = [
+  {value: 'taken', label: 'Date taken'},
+  {value: 'name', label: 'Name'},
+  {value: 'size', label: 'Size'},
+  {value: 'type', label: 'MIME type'},
+  {value: 'added', label: 'Date added'},
+];
+
+export type Sort = {key: SortKey; isDescending: boolean};
+
+export const DEFAULT_SORT: Sort = {key: 'taken', isDescending: false};
+
 /** The browser has no session: it must open the link castle serve printed. */
 export class SignedOut extends Error {}
 
@@ -145,6 +160,7 @@ export async function signIn(token: string): Promise<void> {
 
 export function find(
   filters: Filters,
+  sort: Sort,
   limit: number,
   signal?: AbortSignal,
 ): Promise<FindReply> {
@@ -158,6 +174,8 @@ export function find(
   if (noText) {
     params.set('no_text', 'true');
   }
+  params.set('sort', sort.key);
+  params.set('order', sort.isDescending ? 'desc' : 'asc');
   params.set('limit', String(limit));
   return get(`/api/find?${params}`, signal);
 }
