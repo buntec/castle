@@ -1,5 +1,8 @@
 # castle
 
+[![CI](https://github.com/buntec/castle/actions/workflows/ci.yml/badge.svg)](https://github.com/buntec/castle/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A self-hosted, content-addressed archive for immutable personal files (photos,
 videos, PDFs, scans, exported documents). Files are identified by their BLAKE3
 hash and found through their metadata, not through a folder hierarchy.
