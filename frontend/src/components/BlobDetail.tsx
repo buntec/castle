@@ -181,7 +181,7 @@ export function BlobDetail({
             <audio src={src} controls preload="metadata" aria-label={blob.name} />
           )}
           {preview === 'pdf' && (
-            <AspectRatio ratio={3 / 4}>
+            <AspectRatio ratio={3 / 4} fit="contain">
               <iframe src={src} title={blob.name} />
             </AspectRatio>
           )}
