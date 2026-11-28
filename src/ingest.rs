@@ -1,0 +1,420 @@
+//! `castle ingest`: copy files into the store, record them in the log, index them.
+//!
+//! Order of writes per file, so that a crash never loses data and never leaves a
+//! log record without its blob: blob (copied, synced, verified, renamed) → log
+//! record → index. A crash can at worst leave a blob without a log record, which
+//! `castle verify` reports.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+use rusqlite::Connection;
+use walkdir::{DirEntry, WalkDir};
+
+use crate::extract::{self, Analysis};
+use crate::log::{LogWriter, Record};
+use crate::store::{self, Put, Store};
+use crate::{db, tools};
+
+/// Skipped by default: Syncthing internals and OS litter.
+const DEFAULT_EXCLUDES: &[&str] = &[".stfolder", ".stversions", ".stignore", ".DS_Store"];
+/// Index transaction size; the log is synced before each commit.
+const BATCH: u64 = 500;
+
+pub struct Options {
+    pub device: String,
+    pub rehash: bool,
+    pub exclude: Vec<String>,
+    pub dry_run: bool,
+    pub allow_removed: bool,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Summary {
+    /// Files hashed in this run.
+    pub processed: u64,
+    /// Files skipped because the same path was already ingested with this size and mtime.
+    pub unchanged: u64,
+    /// Content copied into the store (or that would be, in a dry run).
+    pub new_blobs: u64,
+    pub new_bytes: u64,
+    /// Files whose content the store already had.
+    pub known: u64,
+    /// Files skipped because their content was removed from the store before.
+    pub removed: u64,
+    pub errors: u64,
+}
+
+struct Candidate {
+    path: PathBuf,
+    size: u64,
+    mtime: Option<i64>,
+}
+
+enum Outcome {
+    /// Copied into the store and analysed.
+    Stored(String, Analysis),
+    /// The store already had it.
+    Known(String),
+    /// Would be stored (dry run).
+    WouldStore(String),
+    /// Content was removed before; skipped.
+    Removed(String),
+}
+
+pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Options) -> Result<()> {
+    let s = ingest(store, conn, roots, opts)?;
+    let verb = if opts.dry_run {
+        "would store"
+    } else {
+        "stored"
+    };
+    eprintln!(
+        "{}: {} files processed: {verb} {} new ({}), {} already in store; \
+         {} unchanged since last ingest; {} previously removed; {} errors",
+        if opts.dry_run { "dry run" } else { "done" },
+        s.processed,
+        s.new_blobs,
+        crate::query::human_bytes(s.new_bytes as i64),
+        s.known,
+        s.unchanged,
+        s.removed,
+        s.errors
+    );
+    if s.removed > 0 && !opts.allow_removed {
+        eprintln!("note: pass --allow-removed to ingest previously removed content again");
+    }
+    for tool in tools::ALL {
+        let n = tool.skipped.load(std::sync::atomic::Ordering::Relaxed);
+        if n > 0 {
+            eprintln!(
+                "note: {n} files indexed without text: `{}` not found (install {}), \
+                 then run `castle reindex`",
+                tool.name, tool.package
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn ingest(
+    store: &Store,
+    conn: &mut Connection,
+    roots: &[PathBuf],
+    opts: &Options,
+) -> Result<Summary> {
+    let now = unix_secs(SystemTime::now()).unwrap_or(0);
+    let mut summary = Summary::default();
+    let candidates = walk(store, conn, roots, opts, &mut summary)?;
+    let total = candidates.len();
+    eprintln!("{total} files to process, {} unchanged", summary.unchanged);
+
+    let removed = if opts.allow_removed {
+        HashSet::new()
+    } else {
+        db::removed_set(conn)?
+    };
+    let mut log = if opts.dry_run {
+        None
+    } else {
+        Some(LogWriter::open(store, &opts.device)?)
+    };
+
+    // Workers: hash, copy, analyse. Writer (this thread): log, then index.
+    let (sender, receiver) = mpsc::sync_channel(256);
+    let dry_run = opts.dry_run;
+    std::thread::scope(|scope| -> Result<()> {
+        let removed = &removed;
+        scope.spawn(move || {
+            candidates.into_par_iter().for_each_with(sender, |s, c| {
+                let r = process(store, &c.path, removed, dry_run);
+                let _ = s.send((c, r));
+            });
+        });
+
+        let mut seen_this_run = HashSet::new();
+        let mut tx = conn.transaction()?;
+        for (c, result) in receiver {
+            summary.processed += 1;
+            let path = c.path.to_string_lossy();
+            match result {
+                Err(e) => {
+                    eprintln!("error: {}: {e:#}", c.path.display());
+                    summary.errors += 1;
+                }
+                Ok(Outcome::Removed(hash)) => {
+                    eprintln!(
+                        "skip: {} (content {} was removed from the store)",
+                        c.path.display(),
+                        &hash[..12]
+                    );
+                    summary.removed += 1;
+                }
+                Ok(Outcome::WouldStore(hash)) => {
+                    if seen_this_run.insert(hash) {
+                        summary.new_blobs += 1;
+                        summary.new_bytes += c.size;
+                    } else {
+                        summary.known += 1;
+                    }
+                }
+                Ok(outcome @ (Outcome::Stored(..) | Outcome::Known(_))) => {
+                    let (hash, analysis) = match outcome {
+                        Outcome::Stored(h, a) => (h, Some(a)),
+                        Outcome::Known(h) => (h, None),
+                        _ => unreachable!(),
+                    };
+                    if dry_run {
+                        summary.known += 1;
+                        continue;
+                    }
+                    let log = log.as_mut().expect("log is open unless dry run");
+                    log.append(&Record::Ingest {
+                        hash: hash.clone(),
+                        size: c.size,
+                        device: opts.device.clone(),
+                        path: path.to_string(),
+                        mtime: c.mtime,
+                        at: now,
+                    })?;
+                    if opts.allow_removed {
+                        db::unmark_removed(&tx, &hash)?;
+                    }
+                    // "New" means new to the index. Workers race: one can find the
+                    // blob already on disk (Known) before the worker that stored it
+                    // reports back, so decide here, in arrival order.
+                    if db::has_blob(&tx, &hash)? {
+                        summary.known += 1;
+                    } else {
+                        let a = match analysis {
+                            Some(a) => a,
+                            None => extract::analyze(&store.blob_path(&hash))?,
+                        };
+                        db::put_blob(&tx, &hash, c.size, &a, now)?;
+                        summary.new_blobs += 1;
+                        summary.new_bytes += c.size;
+                    }
+                    db::add_provenance(&tx, &opts.device, &path, &hash, c.size, c.mtime, now)?;
+                }
+            }
+            if summary.processed % BATCH == 0 {
+                if let Some(log) = log.as_mut() {
+                    log.sync()?;
+                }
+                tx.commit()?;
+                tx = conn.transaction()?;
+                eprintln!("  {}/{total}", summary.processed);
+            }
+        }
+        if let Some(log) = log.as_mut() {
+            log.sync()?;
+        }
+        tx.commit()?;
+        Ok(())
+    })?;
+
+    Ok(summary)
+}
+
+fn process(store: &Store, src: &Path, removed: &HashSet<String>, dry_run: bool) -> Result<Outcome> {
+    let hash = store::hash_file(src)?;
+    if removed.contains(&hash) {
+        return Ok(Outcome::Removed(hash));
+    }
+    if store.has(&hash) {
+        return Ok(Outcome::Known(hash));
+    }
+    if dry_run {
+        return Ok(Outcome::WouldStore(hash));
+    }
+    match store.put(src, &hash)? {
+        // Analyse the stored copy: it is what the index describes from now on.
+        Put::New => {
+            let analysis = extract::analyze(&store.blob_path(&hash))?;
+            Ok(Outcome::Stored(hash, analysis))
+        }
+        // Another worker stored the same content a moment ago.
+        Put::Existing => Ok(Outcome::Known(hash)),
+    }
+}
+
+/// Collect source files, skipping excluded names, the store itself, and paths
+/// ingested before with the same size and mtime.
+fn walk(
+    store: &Store,
+    conn: &Connection,
+    roots: &[PathBuf],
+    opts: &Options,
+    summary: &mut Summary,
+) -> Result<Vec<Candidate>> {
+    let store_root = store.root().to_path_buf();
+    let excluded = |e: &DirEntry| {
+        let name = e.file_name().to_string_lossy();
+        DEFAULT_EXCLUDES.contains(&name.as_ref())
+            || opts.exclude.iter().any(|x| *x == name)
+            || name.starts_with(".syncthing.")
+            || name.starts_with("~syncthing~")
+            || e.path().starts_with(&store_root)
+    };
+
+    let mut candidates = Vec::new();
+    for root in roots {
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("resolving {}", root.display()))?;
+        if store_root.starts_with(&root) && store_root != root {
+            eprintln!(
+                "note: skipping the store itself ({}) inside {}",
+                store_root.display(),
+                root.display()
+            );
+        }
+        for entry in WalkDir::new(&root)
+            .into_iter()
+            .filter_entry(|e| !excluded(e))
+        {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("warn: {e}");
+                    summary.errors += 1;
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let md = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("warn: {}: {e}", entry.path().display());
+                    summary.errors += 1;
+                    continue;
+                }
+            };
+            let size = md.len();
+            let mtime = md.modified().ok().and_then(unix_secs);
+            let path = entry.into_path();
+
+            if !opts.rehash
+                && db::last_ingest(conn, &opts.device, &path.to_string_lossy())?
+                    == Some((size as i64, mtime))
+            {
+                summary.unchanged += 1;
+                continue;
+            }
+            candidates.push(Candidate { path, size, mtime });
+        }
+    }
+    Ok(candidates)
+}
+
+pub fn unix_secs(t: SystemTime) -> Option<i64> {
+    t.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::store::tests::temp_dir;
+    use std::fs;
+
+    pub fn opts() -> Options {
+        Options {
+            device: "test".into(),
+            rehash: false,
+            exclude: vec![],
+            dry_run: false,
+            allow_removed: false,
+        }
+    }
+
+    pub fn setup(name: &str) -> (PathBuf, Store, Connection) {
+        let dir = temp_dir(name);
+        fs::create_dir_all(dir.join("src/a")).unwrap();
+        fs::create_dir_all(dir.join("src/b")).unwrap();
+        fs::create_dir_all(dir.join("src/.stversions")).unwrap();
+        fs::write(dir.join("src/a/note.txt"), "the quick brown fox").unwrap();
+        fs::write(dir.join("src/b/copy.txt"), "the quick brown fox").unwrap();
+        fs::write(dir.join("src/b/other.txt"), "something else").unwrap();
+        fs::write(dir.join("src/.stversions/old.txt"), "ignored").unwrap();
+        let store = Store::open_or_create(&dir.join("store")).unwrap();
+        let (conn, _) = db::open(&store.index_path()).unwrap();
+        (dir, store, conn)
+    }
+
+    pub fn count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn ingests_dedups_and_skips_unchanged() {
+        let (dir, store, mut conn) = setup("ingest");
+        let src = [dir.join("src")];
+
+        let s = ingest(&store, &mut conn, &src, &opts()).unwrap();
+        assert_eq!((s.processed, s.new_blobs, s.known, s.errors), (3, 2, 1, 0));
+        assert_eq!(store.list_blobs().unwrap().len(), 2);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM text_fts WHERE text_fts MATCH 'fox'"
+            ),
+            1
+        );
+        assert_eq!(count(&conn, "SELECT count(*) FROM provenance"), 3);
+        assert_eq!(crate::log::read_all(&store).unwrap().len(), 3);
+
+        let s = ingest(&store, &mut conn, &src, &opts()).unwrap();
+        assert_eq!((s.processed, s.unchanged), (0, 3));
+        assert_eq!(
+            crate::log::read_all(&store).unwrap().len(),
+            3,
+            "nothing new logged"
+        );
+
+        // Originals can go away; the store keeps the content.
+        fs::remove_dir_all(dir.join("src")).unwrap();
+        assert_eq!(store.list_blobs().unwrap().len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dry_run_writes_nothing() {
+        let (dir, store, mut conn) = setup("ingest-dry");
+        let o = Options {
+            dry_run: true,
+            ..opts()
+        };
+        let s = ingest(&store, &mut conn, &[dir.join("src")], &o).unwrap();
+        assert_eq!((s.processed, s.new_blobs, s.known), (3, 2, 1));
+        assert_eq!(s.new_bytes, 19 + 14);
+        assert!(store.list_blobs().unwrap().is_empty());
+        assert!(crate::log::read_all(&store).unwrap().is_empty());
+        assert_eq!(count(&conn, "SELECT count(*) FROM provenance"), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn never_ingests_the_store_into_itself() {
+        let (dir, _, _) = setup("ingest-self");
+        // A store inside the folder being ingested.
+        let store = Store::open_or_create(&dir.join("src/castle")).unwrap();
+        let (mut conn, _) = db::open(&store.index_path()).unwrap();
+        let s = ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        assert_eq!((s.processed, s.new_blobs), (3, 2));
+        let s = ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        assert_eq!(
+            (s.processed, s.unchanged),
+            (0, 3),
+            "blobs and index are not picked up"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

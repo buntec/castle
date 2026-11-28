@@ -1,6 +1,9 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+
+use crate::db;
+use crate::store::Store;
 
 #[derive(Clone, Copy, Debug)]
 pub struct LatLon {
@@ -22,7 +25,7 @@ fn parse_latlon(s: &str) -> Result<LatLon, String> {
 pub struct FindArgs {
     /// Full-text query over text content (SQLite FTS5 syntax: `invoice AND 2021`, `"exact phrase"`)
     pub text: Option<String>,
-    /// Substring of an original path (case-insensitive)
+    /// Substring of a path the content was ingested from (case-insensitive)
     #[arg(long)]
     pub path: Option<String>,
     /// MIME type prefix, e.g. `image/`, `application/pdf`
@@ -45,7 +48,7 @@ pub struct FindArgs {
     pub radius: f64,
     #[arg(long, default_value_t = 50)]
     pub limit: usize,
-    /// Print one path per result and nothing else (for piping)
+    /// Print the stored file of each result and nothing else (for piping)
     #[arg(long)]
     pub paths: bool,
 }
@@ -56,7 +59,7 @@ struct Hit {
     taken_at: Option<String>,
 }
 
-pub fn find(conn: &Connection, a: &FindArgs) -> Result<()> {
+pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
     let mut sql = String::from(
         "SELECT b.hash, b.mime, m.taken_at, m.lat, m.lon
          FROM blobs b LEFT JOIN media m ON m.hash = b.hash WHERE 1",
@@ -129,7 +132,7 @@ pub fn find(conn: &Connection, a: &FindArgs) -> Result<()> {
         let first = paths.first().map(String::as_str).unwrap_or("");
 
         if a.paths {
-            println!("{first}");
+            println!("{}", store.blob_path(&hit.hash).display());
         } else {
             let more = match paths.len() {
                 0 | 1 => String::new(),
@@ -153,28 +156,19 @@ pub fn find(conn: &Connection, a: &FindArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn show(conn: &Connection, prefix: &str) -> Result<()> {
-    if prefix.len() < 4 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
-        bail!("give at least 4 hex characters of a hash");
-    }
-    let mut stmt = conn.prepare(
-        "SELECT hash, size, mime, first_seen FROM blobs WHERE hash LIKE ?1 || '%' LIMIT 2",
+pub fn show(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
+    let hash = db::resolve(conn, prefix)?;
+    let (size, mime, first_seen): (i64, Option<String>, i64) = conn.query_row(
+        "SELECT size, mime, first_seen FROM blobs WHERE hash = ?1",
+        [&hash],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let found: Vec<(String, i64, Option<String>, i64)> = stmt
-        .query_map([prefix.to_lowercase()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    let (hash, size, mime, first_seen) = match found.len() {
-        0 => bail!("no blob matches {prefix}"),
-        1 => found.into_iter().next().unwrap(),
-        _ => bail!("{prefix} is ambiguous; give more characters"),
-    };
 
     println!("hash        {hash}");
+    println!("stored at   {}", store.blob_path(&hash).display());
     println!("size        {} ({size} bytes)", human_bytes(size));
     println!("mime        {}", mime.as_deref().unwrap_or("-"));
-    println!("first seen  {first_seen} (unix)");
+    println!("ingested    {first_seen} (unix)");
 
     let media = conn
         .query_row(
@@ -208,7 +202,7 @@ pub fn show(conn: &Connection, prefix: &str) -> Result<()> {
         }
     }
 
-    println!("seen at:");
+    println!("ingested from:");
     let mut stmt =
         conn.prepare("SELECT device, path FROM provenance WHERE hash = ?1 ORDER BY device, path")?;
     for row in stmt.query_map([&hash], |r| {
@@ -262,8 +256,8 @@ pub fn stats(conn: &Connection) -> Result<()> {
     let texts = one("SELECT count(*) FROM blobs WHERE kind = 'text'")?;
     let texts_indexed = with_text("text")?;
 
-    println!("files seen      {files:>10}  {:>10}", human_bytes(disk));
-    println!("unique blobs    {blobs:>10}  {:>10}", human_bytes(unique));
+    println!("sources         {files:>10}  {:>10}", human_bytes(disk));
+    println!("stored blobs    {blobs:>10}  {:>10}", human_bytes(unique));
     println!(
         "duplicates      {:>10}  {:>10}  ({:.1}% of bytes)",
         files - blobs,
@@ -359,7 +353,7 @@ fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * 6371.0 * a.sqrt().asin()
 }
 
-fn human_bytes(n: i64) -> String {
+pub fn human_bytes(n: i64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let mut v = n as f64;
     let mut i = 0;

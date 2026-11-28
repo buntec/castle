@@ -3,8 +3,9 @@
 # Pass recipe arguments through as "$@" so paths with spaces survive.
 set positional-arguments
 
-# Dev runs use a repo-local index so they never touch ~/.local/share/castle.
-dev_db := justfile_directory() / ".dev/index.sqlite"
+# Dev runs use a repo-local store so they never touch ~/.local/share/castle.
+# Ingesting copies files; on APFS/Btrfs/XFS the copies are clones and take no space.
+dev_store := justfile_directory() / ".dev/store"
 
 # List recipes
 default:
@@ -31,16 +32,16 @@ lint:
 ci: lint
     cargo test --locked
 
-# Run castle against the dev index, e.g. `just run find --mime image/`
+# Run castle against the dev store, e.g. `just run find --mime image/`
 run *args:
-    CASTLE_DB='{{dev_db}}' cargo run --quiet -- "$@"
+    CASTLE_STORE='{{dev_store}}' cargo run --quiet -- "$@"
 
-# Index paths into the dev index and print stats; add --rehash to re-extract unchanged files, e.g. `just try --rehash ~/Sync/Photos`
+# Ingest paths into the dev store and print stats, e.g. `just try ~/Sync/Photos` (`--dry-run` to preview)
 try +paths:
-    CASTLE_DB='{{dev_db}}' cargo run --release --quiet -- index "$@"
-    CASTLE_DB='{{dev_db}}' cargo run --release --quiet -- stats
+    CASTLE_STORE='{{dev_store}}' cargo run --release --quiet -- ingest "$@"
+    @[ -d '{{dev_store}}' ] && CASTLE_STORE='{{dev_store}}' cargo run --release --quiet -- stats || true
 
-# Delete the dev index
+# Delete the dev store
 reset:
     rm -rf '{{justfile_directory()}}/.dev'
 

@@ -1,4 +1,5 @@
-//! Per-file work: hashing, type sniffing, metadata and text extraction.
+//! Content analysis of a stored blob: type sniffing, metadata and text.
+//! A pure function of the bytes, so `castle reindex` reproduces it exactly.
 //! Runs in parallel; must not touch the database.
 
 use std::fs::File;
@@ -6,20 +7,17 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::tools;
 
 /// Bytes read for type sniffing.
 const SNIFF_LEN: u64 = 8 * 1024;
-/// Text beyond this is not indexed (the file is still hashed in full).
+/// Text beyond this is not indexed.
 const MAX_TEXT: u64 = 1024 * 1024;
-/// Files above this are hashed with multiple threads.
-const PARALLEL_HASH_MIN: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
-pub struct Extracted {
-    pub hash: String,
+pub struct Analysis {
     pub mime: Option<String>,
     pub kind: &'static str,
     pub media: Option<Media>,
@@ -37,34 +35,16 @@ pub struct Media {
     pub taken_source: Option<&'static str>,
 }
 
-pub fn extract(path: &Path, size: u64) -> Result<Extracted> {
-    let mut hasher = blake3::Hasher::new();
-    if size >= PARALLEL_HASH_MIN {
-        hasher.update_mmap_rayon(path)
-    } else {
-        hasher.update_mmap(path)
-    }
-    .with_context(|| format!("hashing {}", path.display()))?;
-    let hash = hasher.finalize().to_hex().to_string();
-
+/// Analyse the file at `path`. Dates from source filenames are applied separately
+/// (`db::fill_date_from_name`), because one blob can have many names.
+pub fn analyze(path: &Path) -> Result<Analysis> {
     let mut head = Vec::new();
     File::open(path)?.take(SNIFF_LEN).read_to_end(&mut head)?;
     let mime = sniff(&head);
     let kind = kind_of(mime.as_deref());
 
     let media = match kind {
-        "image" => {
-            let mut media = read_exif(path).unwrap_or_default();
-            if media.taken_at.is_none()
-                && let Some(date) = path
-                    .file_name()
-                    .and_then(|n| date_from_filename(&n.to_string_lossy()))
-            {
-                media.taken_at = Some(date);
-                media.taken_source = Some("filename");
-            }
-            (media != Media::default()).then_some(media)
-        }
+        "image" => read_exif(path),
         _ => None,
     };
 
@@ -79,8 +59,7 @@ pub fn extract(path: &Path, size: u64) -> Result<Extracted> {
         _ => None,
     };
 
-    Ok(Extracted {
-        hash,
+    Ok(Analysis {
         mime,
         kind,
         media,
@@ -210,7 +189,7 @@ fn mpeg_frame_len(h: &[u8]) -> Option<usize> {
 
 /// Capture date from names like `2005-06-14 12.30.45.jpg`, `20050614123045_001.jpg`,
 /// `IMG_20150614_123045.jpg` or `IMG-20150614-WA0001.jpg` (date only).
-fn date_from_filename(name: &str) -> Option<String> {
+pub fn date_from_filename(name: &str) -> Option<String> {
     static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?:^|[^0-9])((?:19|20)\d{2})[-_.]?(\d{2})[-_.]?(\d{2})(?:[ T_-]?(\d{2})[.:_-]?(\d{2})[.:_-]?(\d{2}))?(?:[^0-9]|$)",
@@ -365,7 +344,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let pdf = dir.join("lease.pdf");
         std::fs::write(&pdf, tools::tests::minimal_pdf("Mietvertrag")).unwrap();
-        let x = extract(&pdf, std::fs::metadata(&pdf).unwrap().len()).unwrap();
+        let x = analyze(&pdf).unwrap();
         assert_eq!(
             (x.mime.as_deref(), x.kind),
             (Some("application/pdf"), "document")
@@ -381,7 +360,7 @@ mod tests {
         let Some(djvu) = tools::tests::minimal_djvu(&dir, "Pachtvertrag") else {
             return;
         };
-        let x = extract(&djvu, std::fs::metadata(&djvu).unwrap().len()).unwrap();
+        let x = analyze(&djvu).unwrap();
         assert_eq!(
             (x.mime.as_deref(), x.kind),
             (Some("image/vnd.djvu"), "document")
