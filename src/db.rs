@@ -1,17 +1,22 @@
 //! The index is *derived* data: `castle reindex` rebuilds it from the store's blobs
 //! and log at any time. Change the schema freely.
+//!
+//! Opening an index never changes its contents: `state` says whether it is
+//! current, and rebuilding (`maintenance::reindex`) writes a complete new index
+//! next to the old one and swaps it in only when done.
 
 use std::collections::HashSet;
 use std::path::Path;
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::{Context, Result, bail};
+use rusqlite::functions::FunctionFlags;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::extract::{self, Analysis, Media};
+use crate::store;
 
-/// Bump on any schema change. An index with a different version is emptied on
-/// open and must be repopulated with `castle reindex`.
-const SCHEMA_VERSION: i64 = 5;
+/// Bump on any schema change; an index with another version is rebuilt.
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = r#"
 -- One row per stored content.
@@ -28,12 +33,15 @@ CREATE INDEX IF NOT EXISTS blobs_kind ON blobs(kind);
 -- Where content was ingested from. History: the same path can appear with
 -- different content, and the source may no longer exist.
 CREATE TABLE IF NOT EXISTS provenance (
-    device       TEXT NOT NULL,
-    path         TEXT NOT NULL,
-    hash         TEXT NOT NULL,
-    size         INTEGER NOT NULL,
-    mtime        INTEGER,              -- unix seconds, of the source file
-    ingested_at  INTEGER NOT NULL,
+    device    TEXT NOT NULL,
+    path      TEXT NOT NULL,
+    hash      TEXT NOT NULL,
+    size      INTEGER NOT NULL,
+    mtime     INTEGER,                 -- unix seconds, of the source file
+    mtime_ns  INTEGER,                 -- nanoseconds, where known
+    first_at  INTEGER NOT NULL,        -- first and latest ingest of this (path, content)
+    last_at   INTEGER NOT NULL,
+    last_seq  INTEGER NOT NULL,        -- log sequence number of the latest ingest
     PRIMARY KEY (device, path, hash)
 );
 CREATE INDEX IF NOT EXISTS provenance_hash ON provenance(hash);
@@ -62,34 +70,82 @@ CREATE INDEX IF NOT EXISTS media_geo   ON media(lat, lon);
 CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(body);
 "#;
 
-const TABLES: [&str; 5] = ["provenance", "removed", "media", "text_fts", "blobs"];
+#[derive(Debug, PartialEq)]
+pub enum State {
+    /// Up to date.
+    Current,
+    /// No index file or no tables yet.
+    Missing,
+    /// Written by another version of castle.
+    Outdated,
+}
 
-/// Open (or create) the index. The flag is true when an outdated index was
-/// emptied and needs `castle reindex`.
-pub fn open(path: &Path) -> Result<(Connection, bool)> {
-    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+/// Inspect the index without changing it.
+pub fn state(path: &Path) -> Result<State> {
+    if !path.exists() {
+        return Ok(State::Missing);
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let has_tables: bool = conn.query_row(
         "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'blobs'",
         [],
         |r| r.get(0),
     )?;
-    let outdated = has_tables && version != SCHEMA_VERSION;
-    if outdated {
-        drop_all(&conn)?;
-    }
-    conn.execute_batch(SCHEMA)?;
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    Ok((conn, outdated))
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    Ok(match (has_tables, version == SCHEMA_VERSION) {
+        (false, _) => State::Missing,
+        (true, true) => State::Current,
+        (true, false) => State::Outdated,
+    })
 }
 
-pub fn drop_all(conn: &Connection) -> Result<()> {
-    for t in TABLES {
-        conn.execute_batch(&format!("DROP TABLE IF EXISTS {t};"))?;
+/// Open a current index, or create one for a store without history.
+pub fn open(path: &Path) -> Result<Connection> {
+    match state(path)? {
+        State::Current => {}
+        State::Missing => return create(path),
+        State::Outdated => bail!("{} needs `castle reindex`", path.display()),
     }
+    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    prepare(&conn)?;
+    Ok(conn)
+}
+
+/// Open a current index read-only.
+pub fn open_read_only(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    prepare(&conn)?;
+    Ok(conn)
+}
+
+/// A new, empty index at `path` (which must not exist), private to its owner.
+pub fn create(path: &Path) -> Result<Connection> {
+    if path != Path::new(":memory:") {
+        store::write_private(path, b"")?;
+    }
+    let conn = Connection::open(path).with_context(|| format!("creating {}", path.display()))?;
     conn.execute_batch(SCHEMA)?;
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    if path != Path::new(":memory:") {
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    }
+    prepare(&conn)?;
+    Ok(conn)
+}
+
+pub fn memory() -> Result<Connection> {
+    create(Path::new(":memory:"))
+}
+
+/// Per-connection setup: SQL functions used by queries.
+fn prepare(conn: &Connection) -> Result<()> {
+    conn.create_scalar_function(
+        "unicode_lower",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase())),
+    )?;
     Ok(())
 }
 
@@ -141,22 +197,38 @@ fn write_media(conn: &Connection, hash: &str, m: &Media) -> Result<()> {
     Ok(())
 }
 
-pub fn add_provenance(
-    conn: &Connection,
-    device: &str,
-    path: &str,
-    hash: &str,
-    size: u64,
-    mtime: Option<i64>,
-    at: i64,
-) -> Result<()> {
+/// One ingest of a source path, as logged.
+pub struct Source<'a> {
+    pub device: &'a str,
+    pub path: &'a str,
+    pub hash: &'a str,
+    pub size: u64,
+    pub mtime: Option<i64>,
+    pub mtime_ns: Option<i64>,
+    pub at: i64,
+    pub seq: u64,
+}
+
+pub fn add_provenance(conn: &Connection, s: &Source) -> Result<()> {
     conn.prepare_cached(
-        "INSERT INTO provenance (device, path, hash, size, mtime, ingested_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT (device, path, hash) DO UPDATE SET size = excluded.size, mtime = excluded.mtime",
+        "INSERT INTO provenance
+             (device, path, hash, size, mtime, mtime_ns, first_at, last_at, last_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)
+         ON CONFLICT (device, path, hash) DO UPDATE SET
+             size = excluded.size, mtime = excluded.mtime, mtime_ns = excluded.mtime_ns,
+             last_at = excluded.last_at, last_seq = excluded.last_seq",
     )?
-    .execute(params![device, path, hash, size as i64, mtime, at])?;
-    fill_date_from_name(conn, hash, path)?;
+    .execute(params![
+        s.device,
+        s.path,
+        s.hash,
+        s.size as i64,
+        s.mtime,
+        s.mtime_ns,
+        s.at,
+        s.seq as i64
+    ])?;
+    fill_date_from_name(conn, s.hash, s.path)?;
     Ok(())
 }
 
@@ -198,23 +270,29 @@ pub fn fill_date_from_name(conn: &Connection, hash: &str, path: &str) -> Result<
     Ok(())
 }
 
-/// The most recent ingest of a source path: (size, mtime).
+/// The most recent ingest of a source path: (size, mtime in ns, hash).
 pub fn last_ingest(
     conn: &Connection,
     device: &str,
     path: &str,
-) -> Result<Option<(i64, Option<i64>)>> {
+) -> Result<Option<(i64, Option<i64>, String)>> {
     Ok(conn
         .prepare_cached(
-            "SELECT size, mtime FROM provenance WHERE device = ?1 AND path = ?2
-             ORDER BY ingested_at DESC LIMIT 1",
+            "SELECT size, mtime_ns, hash FROM provenance WHERE device = ?1 AND path = ?2
+             ORDER BY last_seq DESC, last_at DESC LIMIT 1",
         )?
-        .query_row([device, path], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row([device, path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?)
 }
 
 pub fn removed_set(conn: &Connection) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare("SELECT hash FROM removed")?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn indexed_set(conn: &Connection) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT hash FROM blobs")?;
     let rows = stmt.query_map([], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -245,17 +323,37 @@ pub fn remove_blob(conn: &Connection, hash: &str, at: i64) -> Result<()> {
 
 /// Resolve a hash prefix (at least 4 hex characters) to one indexed blob.
 pub fn resolve(conn: &Connection, prefix: &str) -> Result<String> {
-    if prefix.len() < 4 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
-        anyhow::bail!("{prefix}: give at least 4 hex characters of a hash");
-    }
-    let mut stmt = conn.prepare("SELECT hash FROM blobs WHERE hash LIKE ?1 || '%' LIMIT 2")?;
-    let found: Vec<String> = stmt
-        .query_map([prefix.to_lowercase()], |r| r.get(0))?
+    let found = matching(conn, "SELECT hash FROM blobs", prefix)?;
+    one_match(prefix, found)
+}
+
+/// Hashes in `sql`'s single column starting with `prefix`.
+pub fn matching(conn: &Connection, sql: &str, prefix: &str) -> Result<Vec<String>> {
+    check_prefix(prefix)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT * FROM ({sql}) WHERE substr(hash, 1, ?2) = ?1 LIMIT 2"
+    ))?;
+    let p = prefix.to_lowercase();
+    let found = stmt
+        .query_map(params![p, p.len() as i64], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    Ok(found)
+}
+
+pub fn check_prefix(prefix: &str) -> Result<()> {
+    if prefix.len() < 4 || prefix.len() > 64 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("{prefix}: give at least 4 hex characters of a hash");
+    }
+    Ok(())
+}
+
+pub fn one_match(prefix: &str, mut found: Vec<String>) -> Result<String> {
+    found.sort();
+    found.dedup();
     match found.len() {
-        0 => anyhow::bail!("no blob matches {prefix}"),
-        1 => Ok(found.into_iter().next().unwrap()),
-        _ => anyhow::bail!("{prefix} is ambiguous; give more characters"),
+        0 => bail!("no blob matches {prefix}"),
+        1 => Ok(found.remove(0)),
+        _ => bail!("{prefix} is ambiguous; give more characters"),
     }
 }
 
@@ -264,12 +362,6 @@ mod tests {
     use super::*;
 
     const H: &str = "abababababababababababababababababababababababababababababababab";
-
-    fn memory() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        conn
-    }
 
     fn analysis(mime: &str, text: Option<&str>) -> Analysis {
         Analysis {
@@ -284,9 +376,22 @@ mod tests {
         conn.query_row(sql, [], |r| r.get(0)).unwrap()
     }
 
+    fn src<'a>(path: &'a str, hash: &'a str, size: u64, at: i64, seq: u64) -> Source<'a> {
+        Source {
+            device: "d",
+            path,
+            hash,
+            size,
+            mtime: None,
+            mtime_ns: Some(at * 1_000_000_000),
+            at,
+            seq,
+        }
+    }
+
     #[test]
     fn put_blob_replaces_analysis() {
-        let conn = memory();
+        let conn = memory().unwrap();
         put_blob(&conn, H, 3, &analysis("application/octet-stream", None), 1).unwrap();
         put_blob(&conn, H, 3, &analysis("text/plain", Some("grüße")), 2).unwrap();
         put_blob(&conn, H, 3, &analysis("text/plain", Some("grüße")), 3).unwrap();
@@ -300,39 +405,45 @@ mod tests {
 
     #[test]
     fn provenance_keeps_history_and_dates_from_any_name() {
-        let conn = memory();
+        let conn = memory().unwrap();
         put_blob(&conn, H, 3, &analysis("image/jpeg", None), 1).unwrap();
-        add_provenance(&conn, "d", "/a/copy.jpg", H, 3, None, 1).unwrap();
+        add_provenance(&conn, &src("/a/copy.jpg", H, 3, 1, 1)).unwrap();
         assert_eq!(count(&conn, "SELECT count(*) FROM media"), 0);
-        add_provenance(&conn, "d", "/b/2005-06-14 12.30.45.jpg", H, 3, None, 2).unwrap();
-        add_provenance(&conn, "d", "/c/IMG_20990101_000000.jpg", H, 3, None, 3).unwrap();
+        add_provenance(&conn, &src("/b/2005-06-14 12.30.45.jpg", H, 3, 2, 2)).unwrap();
+        add_provenance(&conn, &src("/c/IMG_20990101_000000.jpg", H, 3, 3, 3)).unwrap();
         let taken: String = conn
             .query_row("SELECT taken_at FROM media", [], |r| r.get(0))
             .unwrap();
         assert_eq!(taken, "2005-06-14T12:30:45", "first date wins");
         assert_eq!(count(&conn, "SELECT count(*) FROM provenance"), 3);
 
-        // Same path, new content: both are history.
+        // Same path, new content: both are history; the latest ingest wins.
         let other = "cd".repeat(32);
-        add_provenance(&conn, "d", "/a/copy.jpg", &other, 4, Some(9), 5).unwrap();
+        add_provenance(&conn, &src("/a/copy.jpg", &other, 4, 5, 4)).unwrap();
         assert_eq!(
             last_ingest(&conn, "d", "/a/copy.jpg").unwrap(),
-            Some((4, Some(9)))
+            Some((4, Some(5_000_000_000), other.clone()))
+        );
+        // The path returns to its earlier content: that is the latest again.
+        add_provenance(&conn, &src("/a/copy.jpg", H, 3, 6, 5)).unwrap();
+        assert_eq!(
+            last_ingest(&conn, "d", "/a/copy.jpg").unwrap().unwrap().2,
+            H
         );
         assert_eq!(
             count(
                 &conn,
-                "SELECT count(*) FROM provenance WHERE path = '/a/copy.jpg'"
+                "SELECT first_at FROM provenance WHERE path = '/a/copy.jpg' AND hash = 'abababababababababababababababababababababababababababababababab'"
             ),
-            2
+            1
         );
     }
 
     #[test]
     fn remove_blob_deletes_everything_and_tombstones() {
-        let conn = memory();
+        let conn = memory().unwrap();
         put_blob(&conn, H, 3, &analysis("text/plain", Some("secret")), 1).unwrap();
-        add_provenance(&conn, "d", "/a.txt", H, 3, None, 1).unwrap();
+        add_provenance(&conn, &src("/a.txt", H, 3, 1, 1)).unwrap();
         remove_blob(&conn, H, 2).unwrap();
         for t in ["blobs", "provenance", "media", "text_fts"] {
             assert_eq!(count(&conn, &format!("SELECT count(*) FROM {t}")), 0, "{t}");
@@ -344,39 +455,44 @@ mod tests {
 
     #[test]
     fn resolve_prefixes() {
-        let conn = memory();
+        let conn = memory().unwrap();
         put_blob(&conn, H, 3, &analysis("text/plain", None), 1).unwrap();
-        put_blob(
-            &conn,
-            &format!("abab{}", "0".repeat(60)),
-            3,
-            &analysis("text/plain", None),
-            1,
-        )
-        .unwrap();
+        let similar = format!("abab{}", "0".repeat(60));
+        put_blob(&conn, &similar, 3, &analysis("text/plain", None), 1).unwrap();
         assert_eq!(resolve(&conn, "ababab").unwrap(), H);
         assert!(resolve(&conn, "abab").is_err(), "ambiguous");
         assert!(resolve(&conn, "ffff").is_err(), "no match");
         assert!(resolve(&conn, "ab").is_err(), "too short");
+        assert!(resolve(&conn, "ab%_").is_err(), "not hex");
     }
 
     #[test]
-    fn outdated_schema_is_emptied() {
-        let dir = crate::store::tests::temp_dir("db-schema");
+    fn opening_never_empties_an_index() {
+        let dir = crate::store::tests::temp_dir("db-state");
         let path = dir.join("index.sqlite");
+        assert_eq!(state(&path).unwrap(), State::Missing);
         {
             let old = Connection::open(&path).unwrap();
             old.execute_batch(
-                "CREATE TABLE blobs (hash TEXT PRIMARY KEY); INSERT INTO blobs VALUES ('x');",
+                "CREATE TABLE blobs (hash TEXT PRIMARY KEY); INSERT INTO blobs VALUES ('x');
+                 PRAGMA user_version = 5;",
             )
             .unwrap();
         }
-        let (conn, outdated) = open(&path).unwrap();
-        assert!(outdated);
-        assert_eq!(count(&conn, "SELECT count(*) FROM blobs"), 0);
-        drop(conn);
-        let (_, outdated) = open(&path).unwrap();
-        assert!(!outdated);
+        assert_eq!(state(&path).unwrap(), State::Outdated);
+        assert!(open(&path).is_err());
+        // Still the old contents: nothing was dropped.
+        let old = Connection::open(&path).unwrap();
+        assert_eq!(count(&old, "SELECT count(*) FROM blobs"), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unicode_lower_is_available() {
+        let conn = memory().unwrap();
+        let s: String = conn
+            .query_row("SELECT unicode_lower('Ümlaut ÅSA')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(s, "ümlaut åsa");
     }
 }

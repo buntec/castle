@@ -192,12 +192,13 @@ fn mpeg_frame_len(h: &[u8]) -> Option<usize> {
 pub fn date_from_filename(name: &str) -> Option<String> {
     static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"(?:^|[^0-9])((?:19|20)\d{2})[-_.]?(\d{2})[-_.]?(\d{2})(?:[ T_-]?(\d{2})[.:_-]?(\d{2})[.:_-]?(\d{2}))?(?:[^0-9]|$)",
+            // ASCII digits only: `\d` would also match other scripts' digits.
+            r"(?:^|[^0-9])((?:19|20)[0-9]{2})[-_.]?([0-9]{2})[-_.]?([0-9]{2})(?:[ T_-]?([0-9]{2})[.:_-]?([0-9]{2})[.:_-]?([0-9]{2}))?(?:[^0-9]|$)",
         )
         .unwrap()
     });
     for c in RE.captures_iter(name) {
-        let num = |i| c.get(i).map(|m| m.as_str().parse::<u32>().unwrap());
+        let num = |i| c.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
         let (y, mo, d) = (num(1)?, num(2)?, num(3)?);
         if !(1990..=2100).contains(&y)
             || !(1..=12).contains(&mo)
@@ -429,5 +430,8 @@ mod tests {
         assert_eq!(d("120050614.jpg"), None);
         assert_eq!(d("DSC01234.jpg"), None);
         assert_eq!(d("holiday.jpg"), None);
+        // Non-ASCII digits are not dates, and must not crash ingest.
+        assert_eq!(d("IMG_20٢٤0101.jpg"), None);
+        assert_eq!(d("２０１５-06-14.jpg"), None);
     }
 }

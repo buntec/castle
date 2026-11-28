@@ -1,16 +1,17 @@
 //! `castle ingest`: copy files into the store, record them in the log, index them.
+//! Runs under the store's exclusive lock.
 //!
 //! Order of writes per file, so that a crash never loses data and never leaves a
-//! log record without its blob: blob (copied, synced, verified, renamed) → log
-//! record → index. A crash can at worst leave a blob without a log record, which
-//! `castle verify` reports.
+//! log record without its blob: blob (copied, synced, verified, renamed, with
+//! every new directory entry synced) → log record (synced) → index. A crash can
+//! at worst leave a blob without a log record, which `castle verify` reports.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rusqlite::Connection;
 use walkdir::{DirEntry, WalkDir};
@@ -37,7 +38,8 @@ pub struct Options {
 pub struct Summary {
     /// Files hashed in this run.
     pub processed: u64,
-    /// Files skipped because the same path was already ingested with this size and mtime.
+    /// Files skipped: the same path was ingested before with this size and mtime,
+    /// and its content is still in the store.
     pub unchanged: u64,
     /// Content copied into the store (or that would be, in a dry run).
     pub new_blobs: u64,
@@ -46,13 +48,14 @@ pub struct Summary {
     pub known: u64,
     /// Files skipped because their content was removed from the store before.
     pub removed: u64,
+    /// Files or directories that could not be read or stored.
     pub errors: u64,
 }
 
 struct Candidate {
     path: PathBuf,
     size: u64,
-    mtime: Option<i64>,
+    mtime_ns: Option<i64>,
 }
 
 enum Outcome {
@@ -66,6 +69,8 @@ enum Outcome {
     Removed(String),
 }
 
+/// Ingest and print a summary. Fails if any file could not be ingested; files
+/// that were stored stay stored.
 pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Options) -> Result<()> {
     let s = ingest(store, conn, roots, opts)?;
     let verb = if opts.dry_run {
@@ -98,6 +103,13 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
             );
         }
     }
+    if s.errors > 0 {
+        bail!(
+            "{} files or directories could not be ingested (see errors above); \
+             do not delete originals that were not ingested",
+            s.errors
+        );
+    }
     Ok(())
 }
 
@@ -109,6 +121,9 @@ pub fn ingest(
 ) -> Result<Summary> {
     let now = unix_secs(SystemTime::now()).unwrap_or(0);
     let mut summary = Summary::default();
+    if !opts.dry_run {
+        store.clean_tmp()?;
+    }
     let candidates = walk(store, conn, roots, opts, &mut summary)?;
     let total = candidates.len();
     eprintln!("{total} files to process, {} unchanged", summary.unchanged);
@@ -162,23 +177,23 @@ pub fn ingest(
                         summary.known += 1;
                     }
                 }
+                Ok(Outcome::Known(_)) if dry_run => summary.known += 1,
                 Ok(outcome @ (Outcome::Stored(..) | Outcome::Known(_))) => {
                     let (hash, analysis) = match outcome {
                         Outcome::Stored(h, a) => (h, Some(a)),
                         Outcome::Known(h) => (h, None),
                         _ => unreachable!(),
                     };
-                    if dry_run {
-                        summary.known += 1;
-                        continue;
-                    }
                     let log = log.as_mut().expect("log is open unless dry run");
-                    log.append(&Record::Ingest {
+                    let mtime = c.mtime_ns.map(|ns| ns.div_euclid(1_000_000_000));
+                    let seq = log.append(Record::Ingest {
+                        seq: 0,
                         hash: hash.clone(),
                         size: c.size,
                         device: opts.device.clone(),
                         path: path.to_string(),
-                        mtime: c.mtime,
+                        mtime,
+                        mtime_ns: c.mtime_ns,
                         at: now,
                     })?;
                     if opts.allow_removed {
@@ -198,7 +213,19 @@ pub fn ingest(
                         summary.new_blobs += 1;
                         summary.new_bytes += c.size;
                     }
-                    db::add_provenance(&tx, &opts.device, &path, &hash, c.size, c.mtime, now)?;
+                    db::add_provenance(
+                        &tx,
+                        &db::Source {
+                            device: &opts.device,
+                            path: &path,
+                            hash: &hash,
+                            size: c.size,
+                            mtime,
+                            mtime_ns: c.mtime_ns,
+                            at: now,
+                            seq,
+                        },
+                    )?;
                 }
             }
             if summary.processed % BATCH == 0 {
@@ -243,7 +270,7 @@ fn process(store: &Store, src: &Path, removed: &HashSet<String>, dry_run: bool) 
 }
 
 /// Collect source files, skipping excluded names, the store itself, and paths
-/// ingested before with the same size and mtime.
+/// ingested before with the same size and mtime whose content is still stored.
 fn walk(
     store: &Store,
     conn: &Connection,
@@ -280,7 +307,7 @@ fn walk(
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) => {
-                    eprintln!("warn: {e}");
+                    eprintln!("error: {e}");
                     summary.errors += 1;
                     continue;
                 }
@@ -291,26 +318,50 @@ fn walk(
             let md = match entry.metadata() {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln!("warn: {}: {e}", entry.path().display());
+                    eprintln!("error: {}: {e}", entry.path().display());
                     summary.errors += 1;
                     continue;
                 }
             };
             let size = md.len();
-            let mtime = md.modified().ok().and_then(unix_secs);
+            let mtime_ns = md.modified().ok().and_then(unix_nanos);
             let path = entry.into_path();
 
-            if !opts.rehash
-                && db::last_ingest(conn, &opts.device, &path.to_string_lossy())?
-                    == Some((size as i64, mtime))
-            {
+            if !opts.rehash && unchanged(store, conn, &opts.device, &path, size, mtime_ns)? {
                 summary.unchanged += 1;
                 continue;
             }
-            candidates.push(Candidate { path, size, mtime });
+            candidates.push(Candidate {
+                path,
+                size,
+                mtime_ns,
+            });
         }
     }
     Ok(candidates)
+}
+
+/// A source can be skipped without hashing only if its last ingest recorded the
+/// same size and the same nanosecond mtime, and that content is still stored.
+/// Ingests without a nanosecond mtime (older castle versions, or filesystems
+/// without timestamps) are never trusted.
+fn unchanged(
+    store: &Store,
+    conn: &Connection,
+    device: &str,
+    path: &Path,
+    size: u64,
+    mtime_ns: Option<i64>,
+) -> Result<bool> {
+    let Some(mtime_ns) = mtime_ns else {
+        return Ok(false);
+    };
+    Ok(
+        match db::last_ingest(conn, device, &path.to_string_lossy())? {
+            Some((s, Some(m), hash)) => s == size as i64 && m == mtime_ns && store.has(&hash),
+            _ => false,
+        },
+    )
 }
 
 pub fn unix_secs(t: SystemTime) -> Option<i64> {
@@ -319,11 +370,18 @@ pub fn unix_secs(t: SystemTime) -> Option<i64> {
         .map(|d| d.as_secs() as i64)
 }
 
+pub fn unix_nanos(t: SystemTime) -> Option<i64> {
+    t.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
     use crate::store::tests::temp_dir;
-    use std::fs;
+    use std::fs::{self, File};
+    use std::time::Duration;
 
     pub fn opts() -> Options {
         Options {
@@ -345,12 +403,21 @@ pub mod tests {
         fs::write(dir.join("src/b/other.txt"), "something else").unwrap();
         fs::write(dir.join("src/.stversions/old.txt"), "ignored").unwrap();
         let store = Store::open_or_create(&dir.join("store")).unwrap();
-        let (conn, _) = db::open(&store.index_path()).unwrap();
+        let conn = db::open(&store.index_path()).unwrap();
         (dir, store, conn)
     }
 
     pub fn count(conn: &Connection, sql: &str) -> i64 {
         conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn set_mtime(path: &Path, t: SystemTime) {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
     }
 
     #[test]
@@ -360,7 +427,7 @@ pub mod tests {
 
         let s = ingest(&store, &mut conn, &src, &opts()).unwrap();
         assert_eq!((s.processed, s.new_blobs, s.known, s.errors), (3, 2, 1, 0));
-        assert_eq!(store.list_blobs().unwrap().len(), 2);
+        assert_eq!(store.list_blobs().unwrap().blobs.len(), 2);
         assert_eq!(
             count(
                 &conn,
@@ -381,7 +448,38 @@ pub mod tests {
 
         // Originals can go away; the store keeps the content.
         fs::remove_dir_all(dir.join("src")).unwrap();
-        assert_eq!(store.list_blobs().unwrap().len(), 2);
+        assert_eq!(store.list_blobs().unwrap().blobs.len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn same_size_and_second_but_new_content_is_not_skipped() {
+        let (dir, store, mut conn) = setup("ingest-subsecond");
+        let note = dir.join("src/a/note.txt");
+        let t = UNIX_EPOCH + Duration::new(1_700_000_000, 100);
+        set_mtime(&note, t);
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+
+        // Same length, same whole second, different bytes.
+        fs::write(&note, "THE QUICK BROWN FOX").unwrap();
+        set_mtime(&note, t + Duration::from_nanos(500));
+        let s = ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        assert_eq!((s.processed, s.new_blobs), (1, 1));
+        let new = store::hash_file(&note).unwrap();
+        assert!(store.has(&new), "the new version is stored");
+        assert_eq!(count(&conn, "SELECT count(*) FROM blobs"), 3);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lost_blob_is_stored_again_instead_of_skipped() {
+        let (dir, store, mut conn) = setup("ingest-lost");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let other = store::hash_file(&dir.join("src/b/other.txt")).unwrap();
+        fs::remove_file(store.blob_path(&other)).unwrap();
+        let s = ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        assert_eq!((s.unchanged, s.processed), (2, 1));
+        assert!(store.has(&other));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -395,7 +493,7 @@ pub mod tests {
         let s = ingest(&store, &mut conn, &[dir.join("src")], &o).unwrap();
         assert_eq!((s.processed, s.new_blobs, s.known), (3, 2, 1));
         assert_eq!(s.new_bytes, 19 + 14);
-        assert!(store.list_blobs().unwrap().is_empty());
+        assert!(store.list_blobs().unwrap().blobs.is_empty());
         assert!(crate::log::read_all(&store).unwrap().is_empty());
         assert_eq!(count(&conn, "SELECT count(*) FROM provenance"), 0);
         fs::remove_dir_all(&dir).unwrap();
@@ -406,7 +504,7 @@ pub mod tests {
         let (dir, _, _) = setup("ingest-self");
         // A store inside the folder being ingested.
         let store = Store::open_or_create(&dir.join("src/castle")).unwrap();
-        let (mut conn, _) = db::open(&store.index_path()).unwrap();
+        let mut conn = db::open(&store.index_path()).unwrap();
         let s = ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
         assert_eq!((s.processed, s.new_blobs), (3, 2));
         let s = ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
@@ -415,6 +513,27 @@ pub mod tests {
             (0, 3),
             "blobs and index are not picked up"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_files_make_the_run_fail_but_keep_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, store, mut conn) = setup("ingest-errors");
+        let locked = dir.join("src/b/other.txt");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&locked).is_ok() {
+            return; // running as root: permissions are not enforced
+        }
+        let err = run(&store, &mut conn, &[dir.join("src")], &opts()).unwrap_err();
+        assert!(err.to_string().contains("could not be ingested"), "{err}");
+        assert_eq!(
+            store.list_blobs().unwrap().blobs.len(),
+            1,
+            "readable files were stored"
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }

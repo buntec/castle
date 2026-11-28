@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use crate::db;
 use crate::store::Store;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct LatLon {
     lat: f64,
     lon: f64,
@@ -21,11 +21,11 @@ fn parse_latlon(s: &str) -> Result<LatLon, String> {
     Ok(LatLon { lat, lon })
 }
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Default)]
 pub struct FindArgs {
     /// Full-text query over text content (SQLite FTS5 syntax: `invoice AND 2021`, `"exact phrase"`)
     pub text: Option<String>,
-    /// Substring of a path the content was ingested from (case-insensitive)
+    /// Substring of a path the content was ingested from (literal, case-insensitive)
     #[arg(long)]
     pub path: Option<String>,
     /// MIME type prefix, e.g. `image/`, `application/pdf`
@@ -56,13 +56,16 @@ pub struct FindArgs {
     pub export: Option<std::path::PathBuf>,
 }
 
-struct Hit {
-    hash: String,
-    mime: Option<String>,
-    taken_at: Option<String>,
+pub struct Hit {
+    pub hash: String,
+    pub mime: Option<String>,
+    pub taken_at: Option<String>,
+    /// Source paths, sorted.
+    pub paths: Vec<String>,
 }
 
-pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
+/// Run a search. Returns at most `a.limit` hits and whether more matched.
+pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
     let mut sql = String::from(
         "SELECT b.hash, b.mime, m.taken_at, m.lat, m.lon
          FROM blobs b LEFT JOIN media m ON m.hash = b.hash WHERE 1",
@@ -80,13 +83,17 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
         );
     }
     if let Some(p) = &a.path {
+        // instr, not LIKE: `_` and `%` in the query are literal characters.
         push(
-            " AND EXISTS (SELECT 1 FROM provenance p WHERE p.hash = b.hash AND p.path LIKE ?)",
-            format!("%{p}%"),
+            " AND EXISTS (SELECT 1 FROM provenance p WHERE p.hash = b.hash \
+             AND instr(unicode_lower(p.path), ?) > 0)",
+            p.to_lowercase(),
         );
     }
     if let Some(m) = &a.mime {
-        push(" AND b.mime LIKE ?", format!("{m}%"));
+        // A literal prefix, not a LIKE pattern.
+        push(" AND substr(b.mime, 1, length(?)) =", m.clone());
+        push(" ?", m.clone());
     }
     if let Some(k) = &a.kind {
         push(" AND b.kind = ?", k.clone());
@@ -98,22 +105,26 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
         push(" AND m.taken_at < ?", t.clone());
     }
     if let Some(c) = a.near {
-        // Coarse bounding box in SQL, exact distance below.
-        let dlat = a.radius / 111.0;
-        let dlon = a.radius / (111.0 * c.lat.to_radians().cos().max(0.01));
-        sql.push_str(" AND m.lat BETWEEN ? AND ? AND m.lon BETWEEN ? AND ?");
-        args.extend([c.lat - dlat, c.lat + dlat, c.lon - dlon, c.lon + dlon].map(Value::Real));
+        // Conservative bounding box in SQL, exact distance below.
+        let b = bounding_box(c.lat, c.lon, a.radius);
+        sql.push_str(" AND m.lat BETWEEN ? AND ?");
+        args.extend([b.lat.0, b.lat.1].map(Value::Real));
+        if let Some(ranges) = b.lon {
+            let clauses = vec!["m.lon BETWEEN ? AND ?"; ranges.len()].join(" OR ");
+            sql.push_str(&format!(" AND ({clauses})"));
+            for (lo, hi) in ranges {
+                args.extend([lo, hi].map(Value::Real));
+            }
+        }
     }
     sql.push_str(" ORDER BY m.taken_at IS NULL, m.taken_at, b.hash");
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |r| {
         Ok((
-            Hit {
-                hash: r.get(0)?,
-                mime: r.get(1)?,
-                taken_at: r.get(2)?,
-            },
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
             r.get::<_, Option<f64>>(3)?,
             r.get::<_, Option<f64>>(4)?,
         ))
@@ -121,44 +132,55 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
 
     let mut paths_stmt =
         conn.prepare("SELECT path FROM provenance WHERE hash = ?1 ORDER BY path")?;
-    let mut shown = 0;
-    let mut truncated = false;
-    let mut to_export = Vec::new();
+    let mut hits = Vec::new();
     for row in rows {
-        let (hit, lat, lon) = row?;
+        let (hash, mime, taken_at, lat, lon) = row?;
         if let (Some(c), Some(lat), Some(lon)) = (a.near, lat, lon)
             && haversine_km(c.lat, c.lon, lat, lon) > a.radius
         {
             continue;
         }
-        let paths: Vec<String> = paths_stmt
-            .query_map([&hit.hash], |r| r.get(0))?
+        if hits.len() >= a.limit {
+            return Ok((hits, true));
+        }
+        let paths = paths_stmt
+            .query_map([&hash], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let first = paths.first().map(String::as_str).unwrap_or("");
-
-        if shown >= a.limit {
-            truncated = true;
-            break;
-        }
-        if a.export.is_some() {
-            to_export.push(hit.hash.clone());
-        } else if a.paths {
-            println!("{}", store.blob_path(&hit.hash).display());
-        } else {
-            let more = match paths.len() {
-                0 | 1 => String::new(),
-                n => format!("  (+{} more)", n - 1),
-            };
-            println!(
-                "{}  {:<25}  {:<24}  {first}{more}",
-                &hit.hash[..12],
-                hit.taken_at.as_deref().unwrap_or("-"),
-                hit.mime.as_deref().unwrap_or("-"),
-            );
-        }
-        shown += 1;
+        hits.push(Hit {
+            hash,
+            mime,
+            taken_at,
+            paths,
+        });
     }
-    if shown == 0 && !a.paths {
+    Ok((hits, false))
+}
+
+pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
+    let (hits, truncated) = search(conn, a)?;
+    if let Some(dir) = &a.export {
+        let hashes: Vec<String> = hits.iter().map(|h| h.hash.clone()).collect();
+        let exported = crate::export::export_hashes(store, conn, &hashes, dir)?;
+        eprintln!("exported {} files to {}", exported.len(), dir.display());
+    }
+    for hit in hits.iter().filter(|_| a.export.is_none()) {
+        if a.paths {
+            println!("{}", store.blob_path(&hit.hash).display());
+            continue;
+        }
+        let first = hit.paths.first().map(String::as_str).unwrap_or("");
+        let more = match hit.paths.len() {
+            0 | 1 => String::new(),
+            n => format!("  (+{} more)", n - 1),
+        };
+        println!(
+            "{}  {:<25}  {:<24}  {first}{more}",
+            &hit.hash[..12],
+            hit.taken_at.as_deref().unwrap_or("-"),
+            hit.mime.as_deref().unwrap_or("-"),
+        );
+    }
+    if hits.is_empty() && !a.paths {
         eprintln!("no matches");
     }
     if truncated {
@@ -166,10 +188,6 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
             "note: showing the first {} matches; use --limit for more",
             a.limit
         );
-    }
-    if let Some(dir) = &a.export {
-        let exported = crate::export::export_hashes(store, conn, &to_export, dir)?;
-        eprintln!("exported {} files to {}", exported.len(), dir.display());
     }
     Ok(())
 }
@@ -363,12 +381,56 @@ pub fn dups(conn: &Connection, limit: usize) -> Result<()> {
     Ok(())
 }
 
+const EARTH_RADIUS_KM: f64 = 6371.0;
+
+struct BoundingBox {
+    lat: (f64, f64),
+    /// Longitude ranges, split at the antimeridian; None when every longitude
+    /// can be within range (the circle contains a pole).
+    lon: Option<Vec<(f64, f64)>>,
+}
+
+/// The smallest latitude/longitude box containing every point within
+/// `radius_km` of (lat, lon) on a sphere, widened slightly for rounding.
+fn bounding_box(lat: f64, lon: f64, radius_km: f64) -> BoundingBox {
+    const MARGIN: f64 = 1e-6;
+    let d = (radius_km / EARTH_RADIUS_KM).max(0.0);
+    let dlat = d.to_degrees() + MARGIN;
+    let (lat_lo, lat_hi) = (lat - dlat, lat + dlat);
+    if lat_lo <= -90.0 || lat_hi >= 90.0 || d >= std::f64::consts::FRAC_PI_2 {
+        return BoundingBox {
+            lat: (lat_lo.max(-90.0), lat_hi.min(90.0)),
+            lon: None,
+        };
+    }
+    let ratio = d.sin() / lat.to_radians().cos();
+    if ratio >= 1.0 {
+        return BoundingBox {
+            lat: (lat_lo, lat_hi),
+            lon: None,
+        };
+    }
+    let dlon = ratio.asin().to_degrees() + MARGIN;
+    let (lo, hi) = (lon - dlon, lon + dlon);
+    let ranges = if lo < -180.0 {
+        vec![(lo + 360.0, 180.0), (-180.0, hi)]
+    } else if hi > 180.0 {
+        vec![(lo, 180.0), (-180.0, hi - 360.0)]
+    } else {
+        vec![(lo, hi)]
+    };
+    BoundingBox {
+        lat: (lat_lo, lat_hi),
+        lon: Some(ranges),
+    }
+}
+
 fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
     let dp = p2 - p1;
     let dl = (lon2 - lon1).to_radians();
     let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
-    2.0 * 6371.0 * a.sqrt().asin()
+    2.0 * EARTH_RADIUS_KM * a.sqrt().asin()
 }
 
 pub fn human_bytes(n: i64) -> String {
@@ -389,6 +451,150 @@ pub fn human_bytes(n: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extract::Analysis;
+
+    /// (source path, MIME type, optional (lat, lon))
+    type Fixture<'a> = (&'a str, &'a str, Option<(f64, f64)>);
+
+    fn index_with(files: &[Fixture]) -> Connection {
+        let conn = db::memory().unwrap();
+        for (i, (path, mime, geo)) in files.iter().enumerate() {
+            let hash = format!("{:064x}", i + 1);
+            let media = geo.map(|(lat, lon)| crate::extract::Media {
+                taken_at: Some("2020-01-01T00:00:00".into()),
+                lat: Some(lat),
+                lon: Some(lon),
+                ..Default::default()
+            });
+            let a = Analysis {
+                mime: Some(mime.to_string()),
+                kind: crate::extract::kind_of(Some(mime)),
+                media,
+                text: None,
+            };
+            db::put_blob(&conn, &hash, 1, &a, 1).unwrap();
+            db::add_provenance(
+                &conn,
+                &db::Source {
+                    device: "d",
+                    path,
+                    hash: &hash,
+                    size: 1,
+                    mtime: None,
+                    mtime_ns: None,
+                    at: 1,
+                    seq: i as u64 + 1,
+                },
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn found(conn: &Connection, a: FindArgs) -> Vec<String> {
+        let a = FindArgs { limit: 100, ..a };
+        let mut paths: Vec<String> = search(conn, &a)
+            .unwrap()
+            .0
+            .into_iter()
+            .flat_map(|h| h.paths)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn path_filter_is_a_literal_unicode_case_insensitive_substring() {
+        let conn = index_with(&[
+            ("/x/contains_x.txt", "text/plain", None),
+            ("/x/containsAx.txt", "text/plain", None),
+            ("/x/Ümlaut.txt", "text/plain", None),
+            ("/x/100%.txt", "text/plain", None),
+        ]);
+        let by_path = |p: &str| {
+            found(
+                &conn,
+                FindArgs {
+                    path: Some(p.into()),
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(by_path("_x"), ["/x/contains_x.txt"]);
+        assert_eq!(by_path("ümlaut"), ["/x/Ümlaut.txt"]);
+        assert_eq!(by_path("0%."), ["/x/100%.txt"]);
+        let by_mime = |m: &str| {
+            found(
+                &conn,
+                FindArgs {
+                    mime: Some(m.into()),
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(by_mime("text/").len(), 4);
+        assert!(by_mime("text/%").is_empty());
+    }
+
+    #[test]
+    fn near_works_across_the_antimeridian_and_at_the_poles() {
+        let conn = index_with(&[
+            ("/fiji.jpg", "image/jpeg", Some((0.0, -179.99))),
+            ("/pole.jpg", "image/jpeg", Some((89.99, 120.0))),
+            ("/far.jpg", "image/jpeg", Some((0.0, 170.0))),
+        ]);
+        let near = |lat, lon, radius| {
+            found(
+                &conn,
+                FindArgs {
+                    near: Some(LatLon { lat, lon }),
+                    radius,
+                    ..Default::default()
+                },
+            )
+        };
+        // ~2.2 km apart, on opposite sides of ±180°.
+        assert_eq!(near(0.0, 179.99, 5.0), ["/fiji.jpg"]);
+        // ~2.2 km from the pole photo, at a very different longitude.
+        assert_eq!(near(89.99, -60.0, 5.0), ["/pole.jpg"]);
+        assert!(near(0.0, 179.99, 1.0).is_empty());
+    }
+
+    #[test]
+    fn bounding_box_contains_the_circle() {
+        for (lat, lon, r) in [
+            (0.0, 179.99, 5.0),
+            (60.0, -179.9, 50.0),
+            (-89.9, 0.0, 30.0),
+            (45.0, 10.0, 0.0),
+        ] {
+            let b = bounding_box(lat, lon, r);
+            // Points on the circle at many bearings are inside the box.
+            for step in 0..360 {
+                let (plat, plon) = destination(lat, lon, f64::from(step), r);
+                assert!(
+                    plat >= b.lat.0 && plat <= b.lat.1,
+                    "lat {plat} for {lat},{lon},{r}"
+                );
+                if let Some(ranges) = &b.lon {
+                    assert!(
+                        ranges.iter().any(|(lo, hi)| plon >= *lo && plon <= *hi),
+                        "lon {plon} for {lat},{lon},{r}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Point at `km` from (lat, lon) along `bearing` degrees.
+    fn destination(lat: f64, lon: f64, bearing: f64, km: f64) -> (f64, f64) {
+        let d = km / EARTH_RADIUS_KM;
+        let (p1, l1, b) = (lat.to_radians(), lon.to_radians(), bearing.to_radians());
+        let p2 = (p1.sin() * d.cos() + p1.cos() * d.sin() * b.cos()).asin();
+        let l2 = l1 + (b.sin() * d.sin() * p1.cos()).atan2(d.cos() - p1.sin() * p2.sin());
+        let lon2 = (l2.to_degrees() + 540.0).rem_euclid(360.0) - 180.0;
+        (p2.to_degrees(), lon2)
+    }
 
     #[test]
     fn distance() {

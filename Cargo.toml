@@ -19,7 +19,7 @@ infer = "0.22.0"
 kamadak-exif = "0.6.2"
 rayon = "1.12.0"
 regex = "1.13.2"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "functions"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 wait-timeout = "0.2.1"

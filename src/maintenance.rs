@@ -1,13 +1,17 @@
-//! `castle remove`, `castle reindex` and `castle verify`.
+//! `castle remove`, `castle reindex` and `castle verify`, and log replay.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::SystemTime;
 
 use anyhow::{Result, bail};
 use rayon::prelude::*;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::db;
 use crate::extract;
@@ -16,8 +20,210 @@ use crate::log::{self, LogWriter, Record};
 use crate::query::human_bytes;
 use crate::store::{self, Store};
 
+/// Present while an index is being swapped in; an index next to it is not trusted.
+const REBUILDING: &str = "index.rebuilding";
+
+pub struct LoggedSource {
+    pub device: String,
+    pub path: String,
+    pub size: u64,
+    pub mtime: Option<i64>,
+    pub mtime_ns: Option<i64>,
+    pub at: i64,
+    pub seq: u64,
+}
+
+/// What the log says the store should contain.
+#[derive(Default)]
+pub struct Replayed {
+    /// Live content and every ingest of it, in log order.
+    pub sources: HashMap<String, Vec<LoggedSource>>,
+    /// Removed content and when.
+    pub removed: HashMap<String, i64>,
+}
+
+pub fn replay(store: &Store) -> Result<Replayed> {
+    let mut r = Replayed::default();
+    for record in log::read_all(store)? {
+        match record {
+            Record::Ingest {
+                seq,
+                hash,
+                size,
+                device,
+                path,
+                mtime,
+                mtime_ns,
+                at,
+            } => {
+                r.removed.remove(&hash);
+                r.sources.entry(hash).or_default().push(LoggedSource {
+                    device,
+                    path,
+                    size,
+                    mtime,
+                    mtime_ns,
+                    at,
+                    seq,
+                });
+            }
+            Record::Remove { hash, at, .. } => {
+                r.sources.remove(&hash);
+                r.removed.insert(hash, at);
+            }
+        }
+    }
+    Ok(r)
+}
+
+fn add_sources(conn: &Connection, hash: &str, sources: &[LoggedSource]) -> Result<()> {
+    for s in sources {
+        db::add_provenance(
+            conn,
+            &db::Source {
+                device: &s.device,
+                path: &s.path,
+                hash,
+                size: s.size,
+                mtime: s.mtime,
+                mtime_ns: s.mtime_ns,
+                at: s.at,
+                seq: s.seq,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// True if the index must be rebuilt before use: it is outdated, an earlier
+/// rebuild was interrupted, or it is missing although the store has history.
+pub fn needs_rebuild(store: &Store) -> Result<bool> {
+    if store.root().join(REBUILDING).exists() {
+        return Ok(true);
+    }
+    Ok(match db::state(&store.index_path())? {
+        db::State::Current => false,
+        db::State::Outdated => true,
+        db::State::Missing => log::has_records(store)?,
+    })
+}
+
+/// An in-memory index with just provenance and tombstones, replayed from the
+/// log: enough for `ingest --dry-run` when the real index is not current.
+pub fn replay_minimal(store: &Store) -> Result<Connection> {
+    let conn = db::memory()?;
+    if !store.exists() {
+        return Ok(conn);
+    }
+    let replayed = replay(store)?;
+    for (hash, sources) in &replayed.sources {
+        add_sources(&conn, hash, sources)?;
+    }
+    for (hash, at) in &replayed.removed {
+        db::mark_removed(&conn, hash, *at)?;
+    }
+    Ok(conn)
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct ReindexSummary {
+    pub blobs: u64,
+    pub sources: u64,
+    pub missing: u64,
+    pub errors: u64,
+}
+
+impl ReindexSummary {
+    pub fn complete(&self) -> bool {
+        self.missing == 0 && self.errors == 0
+    }
+}
+
+/// Rebuild the index from the store: replay the log, analyse every blob again,
+/// then swap the new index in. Call with the exclusive lock held and no open
+/// connection to the index. If the log cannot be replayed, the old index stays.
+pub fn reindex(store: &Store) -> Result<ReindexSummary> {
+    let replayed = replay(store)?;
+    let root = store.root();
+    let new_path = root.join("index.sqlite.new");
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{suffix}", new_path.display()));
+    }
+
+    let mut summary = ReindexSummary::default();
+    let mut conn = db::create(&new_path)?;
+    let hashes: Vec<String> = replayed.sources.keys().cloned().collect();
+    eprintln!("reindexing {} blobs", hashes.len());
+
+    let tx = conn.transaction()?;
+    for (h, at) in &replayed.removed {
+        db::mark_removed(&tx, h, *at)?;
+    }
+    let (sender, receiver) = mpsc::sync_channel(256);
+    std::thread::scope(|scope| -> Result<()> {
+        scope.spawn(move || {
+            hashes.into_par_iter().for_each_with(sender, |s, h| {
+                let path = store.blob_path(&h);
+                let r = if path.is_file() {
+                    extract::analyze(&path).map(Some)
+                } else {
+                    Ok(None)
+                };
+                let _ = s.send((h, r));
+            });
+        });
+        for (hash, result) in receiver {
+            let srcs = &replayed.sources[&hash];
+            match result {
+                Ok(Some(a)) => {
+                    let first = srcs.iter().map(|s| s.at).min().unwrap_or(0);
+                    db::put_blob(&tx, &hash, srcs[0].size, &a, first)?;
+                    add_sources(&tx, &hash, srcs)?;
+                    summary.blobs += 1;
+                    summary.sources += srcs.len() as u64;
+                }
+                Ok(None) => {
+                    eprintln!(
+                        "error: blob {} is in the log but missing from the store",
+                        &hash[..12]
+                    );
+                    summary.missing += 1;
+                }
+                Err(e) => {
+                    eprintln!("error: blob {}: {e:#}", &hash[..12]);
+                    summary.errors += 1;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    tx.commit()?;
+    // Leave a single self-contained file to rename into place.
+    conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
+    drop(conn);
+
+    let marker = root.join(REBUILDING);
+    store::write_private(&marker, b"")?;
+    let index = store.index_path();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = fs::remove_file(format!("{}{suffix}", index.display()));
+    }
+    fs::rename(&new_path, &index)?;
+    store::sync_dir(root)?;
+    fs::remove_file(&marker)?;
+    store::sync_dir(root)?;
+
+    eprintln!(
+        "reindexed {} blobs from {} sources; {} missing, {} errors",
+        summary.blobs, summary.sources, summary.missing, summary.errors
+    );
+    Ok(summary)
+}
+
 /// Delete blobs from the store for good. Each removal is logged first, so a
-/// rebuild or another replica does not bring the content back.
+/// rebuild or another replica does not bring the content back. Also accepts
+/// blobs that are only on disk (not logged, or already removed) to clean up
+/// after interrupted operations. Call with the exclusive lock held.
 pub fn remove(
     store: &Store,
     conn: &mut Connection,
@@ -25,26 +231,49 @@ pub fn remove(
     device: &str,
     yes: bool,
 ) -> Result<()> {
+    let on_disk = store.list_blobs()?.blobs;
+    let removed = db::removed_set(conn)?;
     let mut hashes = Vec::new();
     for p in prefixes {
-        let h = db::resolve(conn, p)?;
+        let mut found = db::matching(conn, "SELECT hash FROM blobs", p)?;
+        found.extend(
+            on_disk
+                .iter()
+                .filter(|h| h.starts_with(&p.to_lowercase()))
+                .cloned(),
+        );
+        let h = db::one_match(p, found)?;
         if !hashes.contains(&h) {
             hashes.push(h);
         }
     }
 
-    let mut stmt = conn.prepare("SELECT size FROM blobs WHERE hash = ?1")?;
-    let mut paths = conn.prepare("SELECT path FROM provenance WHERE hash = ?1 ORDER BY path")?;
     let mut total = 0;
-    for h in &hashes {
-        let size: i64 = stmt.query_row([h], |r| r.get(0))?;
-        total += size;
-        eprintln!("{}  {}", &h[..12], human_bytes(size));
-        for p in paths.query_map([h], |r| r.get::<_, String>(0))? {
-            eprintln!("    ingested from {}", p?);
+    {
+        let mut size_stmt = conn.prepare("SELECT size FROM blobs WHERE hash = ?1")?;
+        let mut paths =
+            conn.prepare("SELECT path FROM provenance WHERE hash = ?1 ORDER BY path")?;
+        for h in &hashes {
+            let indexed: Option<i64> = size_stmt.query_row([h], |r| r.get(0)).optional()?;
+            let size = match indexed {
+                Some(s) => s,
+                None => fs::metadata(store.blob_path(h)).map_or(0, |m| m.len() as i64),
+            };
+            total += size;
+            eprintln!("{}  {}", &h[..12], human_bytes(size));
+            if indexed.is_none() {
+                let why = if removed.contains(h) {
+                    "removed before, but still on disk"
+                } else {
+                    "on disk, but not in the index"
+                };
+                eprintln!("    ({why})");
+            }
+            for p in paths.query_map([h], |r| r.get::<_, String>(0))? {
+                eprintln!("    ingested from {}", p?);
+            }
         }
     }
-    drop((stmt, paths));
 
     if !yes {
         if !std::io::stdin().is_terminal() {
@@ -66,8 +295,9 @@ pub fn remove(
 
     let now = unix_secs(SystemTime::now()).unwrap_or(0);
     let mut log = LogWriter::open(store, device)?;
-    for h in &hashes {
-        log.append(&Record::Remove {
+    for h in hashes.iter().filter(|h| !removed.contains(*h)) {
+        log.append(Record::Remove {
+            seq: 0,
             hash: h.clone(),
             at: now,
         })?;
@@ -83,197 +313,136 @@ pub fn remove(
     Ok(())
 }
 
-struct Source {
-    device: String,
-    path: String,
-    size: u64,
-    mtime: Option<i64>,
-    at: i64,
-}
-
-#[derive(Debug, Default, PartialEq)]
-pub struct ReindexSummary {
-    pub blobs: u64,
-    pub sources: u64,
-    pub missing: u64,
-    pub errors: u64,
-}
-
-/// Rebuild the index from the store: replay the log, analyse every blob again.
-pub fn reindex(store: &Store, conn: &mut Connection) -> Result<ReindexSummary> {
-    let mut sources: HashMap<String, Vec<Source>> = HashMap::new();
-    let mut removed: HashMap<String, i64> = HashMap::new();
-    for record in log::read_all(store)? {
-        match record {
-            Record::Ingest {
-                hash,
-                size,
-                device,
-                path,
-                mtime,
-                at,
-            } => {
-                removed.remove(&hash);
-                sources.entry(hash).or_default().push(Source {
-                    device,
-                    path,
-                    size,
-                    mtime,
-                    at,
-                });
-            }
-            Record::Remove { hash, at } => {
-                sources.remove(&hash);
-                removed.insert(hash, at);
-            }
-        }
-    }
-
-    let mut summary = ReindexSummary::default();
-    let hashes: Vec<String> = sources.keys().cloned().collect();
-    eprintln!("reindexing {} blobs", hashes.len());
-
-    let tx = conn.transaction()?;
-    db::drop_all(&tx)?;
-    for (h, at) in &removed {
-        db::mark_removed(&tx, h, *at)?;
-    }
-    let (sender, receiver) = mpsc::sync_channel(256);
-    std::thread::scope(|scope| -> Result<()> {
-        scope.spawn(move || {
-            hashes.into_par_iter().for_each_with(sender, |s, h| {
-                let path = store.blob_path(&h);
-                let r = if path.is_file() {
-                    extract::analyze(&path).map(Some)
-                } else {
-                    Ok(None)
-                };
-                let _ = s.send((h, r));
-            });
-        });
-        for (hash, result) in receiver {
-            let srcs = &sources[&hash];
-            match result {
-                Ok(Some(a)) => {
-                    let first = srcs.iter().map(|s| s.at).min().unwrap_or(0);
-                    db::put_blob(&tx, &hash, srcs[0].size, &a, first)?;
-                    for s in srcs {
-                        db::add_provenance(&tx, &s.device, &s.path, &hash, s.size, s.mtime, s.at)?;
-                    }
-                    summary.blobs += 1;
-                    summary.sources += srcs.len() as u64;
-                }
-                Ok(None) => {
-                    eprintln!(
-                        "error: blob {} is in the log but missing from the store",
-                        &hash[..12]
-                    );
-                    summary.missing += 1;
-                }
-                Err(e) => {
-                    eprintln!("error: blob {}: {e:#}", &hash[..12]);
-                    summary.errors += 1;
-                }
-            }
-        }
-        Ok(())
-    })?;
-    tx.commit()?;
-    eprintln!(
-        "reindexed {} blobs from {} sources; {} missing, {} errors",
-        summary.blobs, summary.sources, summary.missing, summary.errors
-    );
-    Ok(summary)
-}
-
 #[derive(Debug, Default, PartialEq)]
 pub struct VerifySummary {
     pub checked: u64,
+    /// In the log, but not on disk.
     pub missing: Vec<String>,
-    pub unindexed: Vec<String>,
+    /// On disk, but neither logged nor removed.
+    pub unlogged: Vec<String>,
+    /// Removed in the log, but still on disk.
     pub not_removed: Vec<String>,
+    /// In the log, but not in the index (or the other way round).
+    pub index_mismatch: Vec<String>,
+    /// Files under blobs/ that are not at a canonical blob path.
+    pub misplaced: Vec<PathBuf>,
+    /// Content does not match its name.
     pub corrupt: Vec<String>,
 }
 
 impl VerifySummary {
     pub fn problems(&self) -> usize {
-        self.missing.len() + self.unindexed.len() + self.not_removed.len() + self.corrupt.len()
+        self.missing.len()
+            + self.unlogged.len()
+            + self.not_removed.len()
+            + self.index_mismatch.len()
+            + self.misplaced.len()
+            + self.corrupt.len()
     }
 }
 
-/// Check that store and index agree; with `full`, also re-hash every blob.
+/// Check that log, store and index agree; with `full`, also re-hash every blob.
+/// The log is the reference: what it says should exist must be on disk and in
+/// the index, and nothing else may be.
 pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySummary> {
-    let on_disk: HashSet<String> = store.list_blobs()?.into_iter().collect();
-    let mut stmt = conn.prepare("SELECT hash FROM blobs")?;
-    let indexed: HashSet<String> = stmt
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let removed = db::removed_set(conn)?;
+    let replayed = replay(store)?;
+    let listing = store.list_blobs()?;
+    let on_disk: HashSet<&String> = listing.blobs.iter().collect();
+    let live: HashSet<&String> = replayed.sources.keys().collect();
+    let removed: HashSet<&String> = replayed.removed.keys().collect();
+    let indexed = db::indexed_set(conn)?;
+    let indexed: HashSet<&String> = indexed.iter().collect();
 
+    let sorted = |set: Vec<&String>| {
+        let mut v: Vec<String> = set.into_iter().cloned().collect();
+        v.sort();
+        v
+    };
     let mut s = VerifySummary {
-        checked: on_disk.len() as u64,
-        missing: indexed.difference(&on_disk).cloned().collect(),
-        not_removed: on_disk.intersection(&removed).cloned().collect(),
-        unindexed: on_disk
-            .iter()
-            .filter(|h| !indexed.contains(*h) && !removed.contains(*h))
-            .cloned()
-            .collect(),
+        checked: listing.blobs.len() as u64,
+        missing: sorted(live.difference(&on_disk).copied().collect()),
+        unlogged: sorted(
+            on_disk
+                .iter()
+                .filter(|h| !live.contains(*h) && !removed.contains(*h))
+                .copied()
+                .collect(),
+        ),
+        not_removed: sorted(on_disk.intersection(&removed).copied().collect()),
+        index_mismatch: sorted(live.symmetric_difference(&indexed).copied().collect()),
+        misplaced: listing.misplaced.clone(),
         corrupt: Vec::new(),
     };
     if full {
-        let mut blobs: Vec<&String> = on_disk.iter().collect();
-        blobs.sort();
-        s.corrupt = blobs
+        let mut corrupt: Vec<String> = listing
+            .blobs
             .par_iter()
             .filter(|h| store::hash_file(&store.blob_path(h)).ok().as_deref() != Some(h.as_str()))
-            .map(|h| (*h).clone())
+            .cloned()
             .collect();
-    }
-    for v in [
-        &mut s.missing,
-        &mut s.unindexed,
-        &mut s.not_removed,
-        &mut s.corrupt,
-    ] {
-        v.sort();
+        corrupt.sort();
+        s.corrupt = corrupt;
     }
 
-    let report = |what: &str, hashes: &[String], fix: &str| {
-        for h in hashes {
-            eprintln!("{what}: {h}");
+    let report = |what: &str, items: Vec<String>, fix: &str| {
+        for i in &items {
+            eprintln!("{what}: {i}");
         }
-        if !hashes.is_empty() {
+        if !items.is_empty() {
             eprintln!("  -> {fix}");
         }
     };
     report(
         "missing from store",
-        &s.missing,
-        "content is lost unless you have another copy; `castle reindex` drops it from the index",
+        s.missing.clone(),
+        "the log says this content exists, but its file is gone; restore it from a backup \
+         or ingest the original again",
     );
     report(
-        "not in index",
-        &s.unindexed,
-        "stored but never logged (interrupted ingest?): ingest the original again, or `castle remove` it",
+        "not in the log",
+        s.unlogged.clone(),
+        "stored but never logged (interrupted ingest?): ingest the original again, \
+         or `castle remove` it",
     );
     report(
         "removed but still on disk",
-        &s.not_removed,
+        s.not_removed.clone(),
         "interrupted removal: run `castle remove` on it again",
     );
     report(
+        "index disagrees with the log",
+        s.index_mismatch.clone(),
+        "run `castle reindex`",
+    );
+    report(
+        "misplaced file in blobs/",
+        s.misplaced
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect(),
+        "not where castle expects a blob; move it out of the store and ingest it, or delete it",
+    );
+    report(
         "corrupt (content does not match its hash)",
-        &s.corrupt,
-        "restore from another copy",
+        s.corrupt.clone(),
+        "restore from a backup",
     );
     eprintln!(
-        "checked {} blobs{}: {} problems",
+        "checked {} blobs{} against the log: {} problems",
         s.checked,
         if full { " (full re-hash)" } else { "" },
         s.problems()
     );
     Ok(s)
+}
+
+/// The index file and its companion files.
+#[cfg(test)]
+fn index_files(index: &Path) -> Vec<PathBuf> {
+    ["", "-wal", "-shm", "-journal"]
+        .iter()
+        .map(|s| PathBuf::from(format!("{}{s}", index.display())))
+        .collect()
 }
 
 #[cfg(test)]
@@ -287,8 +456,9 @@ mod tests {
         let mut out = Vec::new();
         for sql in [
             "SELECT hash || ' ' || size || ' ' || coalesce(mime, '') || ' ' || kind || ' ' || first_seen FROM blobs ORDER BY hash",
-            "SELECT device || ' ' || path || ' ' || hash || ' ' || size || ' ' || ingested_at FROM provenance ORDER BY 1",
+            "SELECT device || ' ' || path || ' ' || hash || ' ' || size || ' ' || first_at || ' ' || last_at || ' ' || last_seq || ' ' || coalesce(mtime_ns, '') FROM provenance ORDER BY 1",
             "SELECT hash FROM removed ORDER BY hash",
+            "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(taken_source, '') FROM media ORDER BY 1",
             "SELECT b.hash || ' ' || t.body FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
         ] {
             let mut stmt = conn.prepare(sql).unwrap();
@@ -308,6 +478,12 @@ mod tests {
             |r| r.get(0),
         )
         .unwrap()
+    }
+
+    fn rebuild(store: &Store, conn: Connection) -> (Connection, ReindexSummary) {
+        drop(conn);
+        let s = reindex(store).unwrap();
+        (db::open(&store.index_path()).unwrap(), s)
     }
 
     #[test]
@@ -349,6 +525,30 @@ mod tests {
     }
 
     #[test]
+    fn removal_survives_losing_the_index() {
+        let (dir, store, mut conn) = setup("remove-index");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        remove(&store, &mut conn, std::slice::from_ref(&fox), "test", true).unwrap();
+        drop(conn);
+        fs::remove_file(store.index_path()).unwrap();
+
+        // A store with history and no index must be rebuilt, not started afresh.
+        assert!(needs_rebuild(&store).unwrap());
+        let s = reindex(&store).unwrap();
+        assert!(s.complete());
+        let mut conn = db::open(&store.index_path()).unwrap();
+        let again = Options {
+            rehash: true,
+            ..opts()
+        };
+        let s = ingest(&store, &mut conn, &[dir.join("src")], &again).unwrap();
+        assert_eq!((s.removed, s.new_blobs), (2, 0));
+        assert!(!store.has(&fox));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn reindex_reproduces_the_index() {
         let (dir, store, mut conn) = setup("reindex");
         fs::write(dir.join("src/2005-06-14 12.30.45.jpg"), jpeg_without_exif()).unwrap();
@@ -356,21 +556,6 @@ mod tests {
         let other = hash_of(&conn, "other.txt");
         remove(&store, &mut conn, &[other], "test", true).unwrap();
         let before = snapshot(&conn);
-        let taken = count(
-            &conn,
-            "SELECT count(*) FROM media WHERE taken_source = 'filename'",
-        );
-        assert_eq!(taken, 1);
-
-        // Throw the index away entirely and rebuild it from blobs + log.
-        drop(conn);
-        for ext in ["", "-wal", "-shm"] {
-            let _ = fs::remove_file(format!("{}{ext}", store.index_path().display()));
-        }
-        let (mut conn, _) = db::open(&store.index_path()).unwrap();
-        let s = reindex(&store, &mut conn).unwrap();
-        assert_eq!((s.blobs, s.missing, s.errors), (2, 0, 0));
-        assert_eq!(snapshot(&conn), before);
         assert_eq!(
             count(
                 &conn,
@@ -378,6 +563,52 @@ mod tests {
             ),
             1
         );
+
+        // Throw the index away entirely and rebuild it from blobs + log.
+        drop(conn);
+        for f in index_files(&store.index_path()) {
+            let _ = fs::remove_file(f);
+        }
+        let s = reindex(&store).unwrap();
+        assert_eq!((s.blobs, s.missing, s.errors), (2, 0, 0));
+        let conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(snapshot(&conn), before);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_replay_keeps_the_old_index() {
+        let (dir, store, mut conn) = setup("reindex-bad-log");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let before = snapshot(&conn);
+        drop(conn);
+        let log = store.log_dir().join("test.jsonl");
+        let mut text = fs::read_to_string(&log).unwrap();
+        text.push_str("{\"op\":\"remove\",\"hash\":\"abc\",\"at\":1}\n");
+        fs::write(&log, text).unwrap();
+
+        assert!(reindex(&store).is_err());
+        let conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(snapshot(&conn), before);
+        assert!(!store.root().join(REBUILDING).exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dry_run_replay_does_not_touch_an_outdated_index() {
+        let (dir, store, mut conn) = setup("dry-outdated");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        drop(conn);
+        assert!(needs_rebuild(&store).unwrap());
+        let mut minimal = replay_minimal(&store).unwrap();
+        let dry = Options {
+            dry_run: true,
+            ..opts()
+        };
+        let s = ingest(&store, &mut minimal, &[dir.join("src")], &dry).unwrap();
+        assert_eq!(s.unchanged, 3, "history comes from the log");
+        assert_eq!(db::state(&store.index_path()).unwrap(), db::State::Outdated);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -391,10 +622,7 @@ mod tests {
         let other = hash_of(&conn, "other.txt");
         // Corrupt one blob, delete the other behind castle's back, add a stray one.
         let blob = store.blob_path(&fox);
-        let mut perms = fs::metadata(&blob).unwrap().permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        fs::set_permissions(&blob, perms).unwrap();
+        store::make_private(&blob, 0o600).unwrap();
         fs::write(&blob, "tampered").unwrap();
         fs::remove_file(store.blob_path(&other)).unwrap();
         let stray_src = dir.join("stray.txt");
@@ -403,16 +631,93 @@ mod tests {
         store.put(&stray_src, &stray).unwrap();
 
         let quick = verify(&store, &conn, false).unwrap();
-        assert_eq!(
-            (quick.missing.clone(), quick.unindexed.clone()),
-            (vec![other.clone()], vec![stray.clone()])
-        );
+        assert_eq!(quick.missing, vec![other.clone()]);
+        assert_eq!(quick.unlogged, vec![stray.clone()]);
         assert!(
             quick.corrupt.is_empty(),
             "quick check does not read content"
         );
         let full = verify(&store, &conn, true).unwrap();
         assert_eq!(full.corrupt, vec![fox]);
+
+        // Reindexing cannot paper over the missing blob: it fails, and verify,
+        // which checks against the log, still reports it.
+        let (conn, s) = rebuild(&store, conn);
+        assert_eq!(s.missing, 1);
+        assert!(!s.complete());
+        assert_eq!(verify(&store, &conn, false).unwrap().missing, vec![other]);
+
+        // A blob moved out of its shard is reported, not silently ignored.
+        fs::rename(
+            store.blob_path(&stray),
+            dir.join("store/blobs").join(&stray),
+        )
+        .unwrap();
+        let moved = verify(&store, &conn, false).unwrap();
+        assert_eq!(moved.misplaced.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_removal_and_orphans_can_be_removed() {
+        let (dir, store, mut conn) = setup("remove-recovery");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+
+        // Removal logged and indexed, but the file deletion never happened.
+        let saved = dir.join("saved");
+        fs::copy(store.blob_path(&fox), &saved).unwrap();
+        remove(&store, &mut conn, std::slice::from_ref(&fox), "test", true).unwrap();
+        fs::copy(&saved, store.blob_path(&fox)).unwrap();
+        assert_eq!(
+            verify(&store, &conn, false).unwrap().not_removed,
+            vec![fox.clone()]
+        );
+        remove(&store, &mut conn, &[fox[..10].to_string()], "test", true).unwrap();
+        assert!(!store.has(&fox));
+
+        // A blob stored but never logged.
+        let stray_src = dir.join("stray.txt");
+        fs::write(&stray_src, "stray").unwrap();
+        let stray = store::hash_file(&stray_src).unwrap();
+        store.put(&stray_src, &stray).unwrap();
+        remove(
+            &store,
+            &mut conn,
+            std::slice::from_ref(&stray),
+            "test",
+            true,
+        )
+        .unwrap();
+        assert!(!store.has(&stray));
+        assert_eq!(verify(&store, &conn, true).unwrap().problems(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn restore_after_remove_in_the_same_second_survives_replay() {
+        let (dir, store, mut conn) = setup("restore-order");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        // Remove under one device name, restore under another whose log sorts first.
+        remove(
+            &store,
+            &mut conn,
+            std::slice::from_ref(&fox),
+            "zz-host",
+            true,
+        )
+        .unwrap();
+        let restore = Options {
+            device: "aa-other".into(),
+            allow_removed: true,
+            rehash: true,
+            ..opts()
+        };
+        ingest(&store, &mut conn, &[dir.join("src/a")], &restore).unwrap();
+        let (conn, _) = rebuild(&store, conn);
+        assert!(db::has_blob(&conn, &fox).unwrap());
+        assert!(db::removed_set(&conn).unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 
