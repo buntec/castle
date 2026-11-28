@@ -8,9 +8,30 @@ import {NO_FILTERS, signIn} from './api';
 import type {Filters} from './api';
 import {DupsPage} from './pages/DupsPage';
 import {SearchPage} from './pages/SearchPage';
+import type {ResultView} from './pages/SearchPage';
 import {StatsPage} from './pages/StatsPage';
 
 type Page = 'search' | 'stats' | 'dups';
+
+const VIEW_KEY = 'castle-view';
+
+// Storage is a convenience: a browser may refuse it (privacy settings,
+// policies), and then the app works without remembering.
+function readStored(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStored(key: string, value: string) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Not remembered; nothing else depends on it.
+  }
+}
 
 function pageOf(hash: string): Page {
   if (hash.startsWith('#/stats')) return 'stats';
@@ -37,6 +58,13 @@ export function App() {
   const [page, setPage] = useState<Page>(() => pageOf(window.location.hash));
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const [selected, setSelected] = useState<string | null>(null);
+  const [view, setView] = useState<ResultView>(() =>
+    readStored(VIEW_KEY) === 'grid' ? 'grid' : 'list',
+  );
+  const changeView = useCallback((v: ResultView) => {
+    setView(v);
+    writeStored(VIEW_KEY, v);
+  }, []);
 
   useEffect(() => {
     const token = tokenFromUrl();
@@ -113,6 +141,8 @@ export function App() {
         onFiltersChange={setFilters}
         selected={selected}
         onSelect={setSelected}
+        view={view}
+        onViewChange={changeView}
         onSignedOut={onSignedOut}
       />
     );

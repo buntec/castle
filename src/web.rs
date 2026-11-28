@@ -10,9 +10,10 @@
 //! files are served sandboxed and, unless they are media a browser shows
 //! without running anything, as downloads.
 //!
-//! Every request takes the shared store lock just long enough to read the
-//! index, without waiting for it: while an ingest or removal holds the store,
-//! the API answers 503 and the UI says so.
+//! Every request that reads the index takes the shared store lock just long
+//! enough to do so, without waiting for it: while an ingest or removal holds
+//! the store, the API answers 503 and the UI says so. Photo previews read
+//! only the blob, which needs no lock.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -33,7 +34,7 @@ use tower::ServiceExt;
 
 use crate::query::{self, FindArgs};
 use crate::store::{Busy, Store};
-use crate::{db, export, maintenance};
+use crate::{db, export, maintenance, thumb};
 
 #[derive(Embed)]
 #[folder = "frontend/dist"]
@@ -59,6 +60,20 @@ struct App {
     token: String,
     /// Includes the port: cookies are shared between ports of one host.
     cookie: String,
+    /// Previews are made one per core at a time; a page asks for many at once.
+    previews: Arc<tokio::sync::Semaphore>,
+}
+
+impl App {
+    fn new(root: PathBuf, token: String, cookie: String) -> App {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        App {
+            root,
+            token,
+            cookie,
+            previews: Arc::new(tokio::sync::Semaphore::new(cores)),
+        }
+    }
 }
 
 type Shared = Arc<App>;
@@ -88,11 +103,11 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
     runtime.block_on(async move {
         let listener = bind(opts.port).await?;
         let port = listener.local_addr()?.port();
-        let app = Arc::new(App {
-            root: root.clone(),
+        let app = Arc::new(App::new(
+            root.clone(),
             token,
-            cookie: format!("castle_session_{port}"),
-        });
+            format!("castle_session_{port}"),
+        ));
         let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
         eprintln!("serving {} at", root.display());
         println!("{url}");
@@ -127,6 +142,7 @@ fn router(app: Shared) -> Router {
         .route("/find", get(find))
         .route("/blobs/{hash}", get(blob))
         .route("/blobs/{hash}/content", get(content))
+        .route("/blobs/{hash}/thumbnail", get(thumbnail))
         .route("/stats", get(stats))
         .route("/dups", get(dups))
         .layer(middleware::from_fn_with_state(app.clone(), require_session))
@@ -440,10 +456,13 @@ async fn content(
     })
     .await?;
     // Blobs never change; one removed meanwhile is a 404 from here.
-    let res = tower_http::services::ServeFile::new(path)
+    let res = match tower_http::services::ServeFile::new(path)
         .oneshot(req)
         .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    {
+        Ok(res) => res,
+        Err(never) => match never {},
+    };
     let mut res = res.map(Body::new);
     if !(res.status().is_success() || res.status() == StatusCode::NOT_MODIFIED) {
         return Ok(res);
@@ -463,10 +482,7 @@ async fn content(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-cache"),
-    );
+    h.insert(header::CACHE_CONTROL, NO_STORE);
     // A stored file runs no scripts with this origin's rights. Chrome refuses
     // to show a sandboxed PDF; its viewer runs PDF scripts apart from the page.
     if viewable != Some("application/pdf") {
@@ -479,6 +495,55 @@ async fn content(
     }
     Ok(res)
 }
+
+/// A small JPEG preview of a photo; 404 for types without one. Needs the
+/// full hash, and neither the index nor the store lock: the hash names the
+/// blob and its bytes say its type. So previews keep coming while an ingest
+/// holds the store, and a page of them opens no index.
+async fn thumbnail(
+    State(app): State<Shared>,
+    UrlPath(hash): UrlPath<String>,
+) -> Result<Response, ApiError> {
+    if !crate::store::is_hash(&hash) {
+        return Err(not_found("previews need the full hash"));
+    }
+    // Blobs are complete and read-only once they are in the store; one
+    // removed meanwhile is a 404 below.
+    let path = Store::at(&app.root).blob_path(&hash);
+
+    // Owned and moved into the blocking task: a request cancelled while its
+    // preview is made must not free a permit for another decode meanwhile.
+    let permit = app
+        .previews
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let jpeg = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        thumb::thumbnail(&path)
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    // A broken or too large file, or one removed meanwhile.
+    .map_err(|e| not_found(format!("no preview: {e:#}")))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg")),
+            (header::CACHE_CONTROL, NO_STORE),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        Body::from(jpeg),
+    )
+        .into_response())
+}
+
+/// Stored files and their previews are never kept by the browser: a cached
+/// copy would outlive `castle remove`.
+const NO_STORE: HeaderValue = HeaderValue::from_static("no-store");
 
 /// Types a browser shows without running anything from the file. Everything
 /// else is a download, and SVG (which can hold scripts) is not an image here.
@@ -612,6 +677,9 @@ mod tests {
     #[tokio::test]
     async fn signed_in_browsers_search_and_view() {
         let (dir, store, mut conn) = crate::ingest::tests::setup("web");
+        image::RgbImage::from_pixel(800, 600, image::Rgb([200, 30, 30]))
+            .save(dir.join("src/a/photo.png"))
+            .unwrap();
         crate::ingest::ingest(
             &store,
             &mut conn,
@@ -620,11 +688,11 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        let app = router(Arc::new(App {
-            root: store.root().to_path_buf(),
-            token: "secret".into(),
-            cookie: "castle_session_1".into(),
-        }));
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
 
         // No session, wrong token, foreign host.
         assert_eq!(
@@ -695,6 +763,38 @@ mod tests {
                 .unwrap()
                 .starts_with("sandbox")
         );
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            "no-store",
+            "the browser keeps no copy of a stored file"
+        );
+
+        let (status, _, _) = call(&app, get(&format!("/api/blobs/{hash}/thumbnail"), c)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "text has no preview");
+        let (status, _, _) = call(
+            &app,
+            get(&format!("/api/blobs/{}/thumbnail", &hash[..8]), c),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "previews need the full hash");
+        let (status, _, body) = call(&app, get("/api/find?mime=image/png", c)).await;
+        assert_eq!(status, StatusCode::OK);
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let photo = reply["hits"][0]["hash"].as_str().unwrap().to_string();
+        let res = app
+            .clone()
+            .oneshot(get(&format!("/api/blobs/{photo}/thumbnail"), c))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(res.headers().get(header::ETAG).is_none());
+        let jpeg = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let preview = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((preview.width(), preview.height()), (320, 240));
 
         let (status, _, body) = call(&app, get("/api/dups", c)).await;
         assert_eq!(status, StatusCode::OK);
@@ -704,6 +804,9 @@ mod tests {
         let _exclusive = store.lock_exclusive().unwrap();
         let (status, _, _) = call(&app, get("/api/stats", c)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        // Previews need no index, so they keep coming.
+        let (status, _, _) = call(&app, get(&format!("/api/blobs/{photo}/thumbnail"), c)).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[test]

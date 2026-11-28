@@ -13,15 +13,18 @@ import {
 import {Link} from '@astryxdesign/core/Link';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Section} from '@astryxdesign/core/Section';
+import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Table, pixel, proportional} from '@astryxdesign/core/Table';
 import type {TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
-import {Search as SearchIcon} from 'lucide-react';
+import {LayoutGrid, List as ListIcon, Search as SearchIcon} from 'lucide-react';
 import {ApiError, find, KINDS, NO_FILTERS, SignedOut} from '../api';
 import type {Filters, FindReply, Hit, Kind} from '../api';
 import {DetailFrame} from '../components/DetailFrame';
+import {PhotoGrid} from '../components/PhotoGrid';
+import {Preview} from '../components/Preview';
 import {bytes, count, splitPath, takenAt} from '../format';
 
 const PAGE = 100;
@@ -33,14 +36,20 @@ type Props = {
   onFiltersChange: (filters: Filters) => void;
   selected: string | null;
   onSelect: (hash: string | null) => void;
+  view: ResultView;
+  onViewChange: (view: ResultView) => void;
   onSignedOut: () => void;
 };
+
+export type ResultView = 'list' | 'grid';
 
 export function SearchPage({
   filters,
   onFiltersChange,
   selected,
   onSelect,
+  view,
+  onViewChange,
   onSignedOut,
 }: Props) {
   const [limit, setLimit] = useState(PAGE);
@@ -83,6 +92,13 @@ export function SearchPage({
 
   const columns = useMemo<TableColumn<Hit>[]>(
     () => [
+      {
+        key: 'preview',
+        header: '',
+        // A 64px preview; the cell adds its padding.
+        width: pixel(92),
+        renderCell: hit => <Preview hash={hit.hash} kind={hit.kind} mime={hit.mime} alt="" />,
+      },
       {
         key: 'name',
         header: 'Name',
@@ -264,20 +280,44 @@ export function SearchPage({
         ) : (
           reply != null && (
             <VStack gap={2}>
-              <Heading level={1}>
-                {reply.truncated
-                  ? `First ${count(hits.length)} matches`
-                  : `${count(hits.length)} ${hits.length === 1 ? 'file' : 'files'}`}
-              </Heading>
-              <Table<Hit>
-                data={hits}
-                columns={columns}
-                idKey="hash"
-                density="balanced"
-                dividers="rows"
-                hasHover
-                verticalAlign="top"
-              />
+              <HStack gap={3} vAlign="center">
+                <StackItem size="fill">
+                  <Heading level={1}>
+                    {reply.truncated
+                      ? `First ${count(hits.length)} matches`
+                      : `${count(hits.length)} ${hits.length === 1 ? 'file' : 'files'}`}
+                  </Heading>
+                </StackItem>
+                <SegmentedControl
+                  label="Show results as"
+                  size="sm"
+                  value={view}
+                  onChange={v => onViewChange(v as ResultView)}>
+                  <SegmentedControlItem
+                    value="list"
+                    label="List"
+                    icon={<Icon icon={ListIcon} size="sm" />}
+                  />
+                  <SegmentedControlItem
+                    value="grid"
+                    label="Grid"
+                    icon={<Icon icon={LayoutGrid} size="sm" />}
+                  />
+                </SegmentedControl>
+              </HStack>
+              {view === 'grid' ? (
+                <PhotoGrid hits={hits} onSelect={onSelect} />
+              ) : (
+                <Table<Hit>
+                  data={hits}
+                  columns={columns}
+                  idKey="hash"
+                  density="balanced"
+                  dividers="rows"
+                  hasHover
+                  verticalAlign="top"
+                />
+              )}
               {reply.truncated && (
                 <HStack hAlign="center" paddingBlock={2}>
                   <Button
