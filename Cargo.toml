@@ -11,7 +11,7 @@ categories = ["command-line-utilities", "filesystem"]
 
 [dependencies]
 anyhow = "1.0.105"
-blake3 = { version = "1.8.8", features = ["mmap", "rayon"] }
+blake3 = "1.8.8"
 clap = { version = "4.6.10", features = ["derive"] }
 encoding_rs = "0.8.44"
 gethostname = "1.1.0"

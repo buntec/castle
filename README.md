@@ -28,7 +28,7 @@ castle show 6d941b40                          # everything known about one blob
 
 castle open 6d941b40                          # open with the default app
 castle export 6d941b40 0a1f2e -o ~/Desktop    # copy out under the original names
-castle find --after 2019-06 --before 2019-07 --limit 1000 --export ~/june-2019
+castle find --after 2019-06 --before 2019-07 --export ~/june-2019   # all matches
 
 castle remove 6d941b40                        # delete for good (asks first)
 castle verify [--full]                        # log, store and index agree? --full re-hashes everything
@@ -38,11 +38,14 @@ castle reindex                                # rebuild the index from the store
 Exported files get the name they were last ingested with (plus an extension
 detected from the content if the name had none) and the original modification
 time. Existing files are never overwritten: a different file with the same name
-gets a numbered name, an identical one is reused. Exported files get the
-permissions new files in the destination normally get (your umask applies).
-`castle open` exports into a new private temporary folder and runs `open`
-(macOS) or `xdg-open`, waiting for it to exit and failing if it reports an
-error; set `CASTLE_OPENER` to use something else.
+gets a numbered name (shortened if needed to fit the 255-byte name limit), an
+identical one is reused. Exported files get the permissions new files in the
+destination normally get (your umask applies). `find` shows 50 results unless
+you pass `--limit`; `find --export` exports all matches unless you pass one.
+`castle open` exports into a new private temporary folder, which the OS cleans
+up with the rest of its temp files, and runs `open` (macOS) or `xdg-open`,
+failing if it reports an error; set `CASTLE_OPENER` to use something else. The
+store is not locked while the opener runs.
 
 Re-running `castle ingest` on the same folders skips a file only if the same
 path was ingested before with the same size and the same modification time to
@@ -53,8 +56,13 @@ of originals on its exit status. Once ingested, originals can be deleted: the
 store has the content, and the index remembers where it came from.
 
 Commands that change the store (`ingest`, `remove`, `reindex`) take an
-exclusive lock on it; the others take a shared lock. A second castle process
-waits until the store is free.
+exclusive lock on it; the others take a shared lock, open the index read-only
+and write nothing (`ingest --dry-run` included), so they also work on a
+read-only copy of a store. A second castle process waits until the store is
+free.
+
+Each device writes its own log, named after `--device` (default: the
+hostname). Device names must not be empty.
 
 The store is `~/.local/share/castle/store`; use `--store` or `CASTLE_STORE`
 for another location. Copies are copy-on-write clones on APFS, Btrfs and XFS
@@ -73,8 +81,13 @@ index.sqlite           derived from blobs + log; `castle reindex` rebuilds it
 The store is private to its owner: directories are 0700, files 0600 and blobs
 0400. The index and log contain file names and the text of your files.
 
-Each file is copied to `tmp/`, synced, hashed again, made read-only and renamed
-into `blobs/`; every new directory on the way is synced into its parent. Only
+Each file is copied to `tmp/`, synced, hashed again, made read-only and linked
+into `blobs/`; every new directory on the way is synced into its parent. Its
+size and modification time are checked before and after: a file that changes
+while it is being ingested is reported as an error rather than recorded with
+values that do not match the stored bytes. Files are hashed by reading them,
+not by memory-mapping, so a file truncated meanwhile or a failing disk gives an
+error instead of a crash. Only
 then is its log record written and synced, and only after that is the index
 updated. A crash can at worst leave a blob without a log record, which
 `castle verify` reports. A log line cut short by a crash is moved aside the next
@@ -89,15 +102,20 @@ and line number, and the previous index stays in place.
 `castle reindex` builds a complete new index next to the old one and swaps it in
 when done; castle does the same automatically when the index is missing or from
 another version. It exits with an error if any logged blob is missing or
-unreadable. `castle verify` checks the store against the log, not just against
+unreadable; if blobs could not be read and the previous index is still current,
+the previous index is kept. `castle verify` checks the store against the log, not just against
 the index: logged blobs missing from disk, blobs on disk that were never logged,
-removed blobs still on disk, an index that disagrees with the log, and files in
-`blobs/` outside their expected location. `--full` also re-hashes every blob.
+removed blobs still on disk, an index whose blobs, sources or tombstones
+disagree with the log, and files in `blobs/` outside their expected location.
+`--full` also re-hashes every blob and reports read errors separately from
+corruption.
 
 `castle remove` logs a tombstone before deleting, so a rebuild does not bring the
 content back, and ingesting the same content again is refused unless you pass
 `--allow-removed`. It also accepts hashes of blobs that are only on disk, to
-clean up what `castle verify` reports after an interrupted ingest or removal.
+clean up what `castle verify` reports after an interrupted ingest or removal; a
+blob that was never logged is deleted without a tombstone, so its original can
+still be ingested later.
 
 ### Index
 

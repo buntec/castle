@@ -21,6 +21,13 @@ fn parse_latlon(s: &str) -> Result<LatLon, String> {
     Ok(LatLon { lat, lon })
 }
 
+fn parse_radius(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(r) if r.is_finite() && r >= 0.0 => Ok(r),
+        _ => Err("expected a distance in km, 0 or more".into()),
+    }
+}
+
 #[derive(clap::Args, Default)]
 pub struct FindArgs {
     /// Full-text query over text content (SQLite FTS5 syntax: `invoice AND 2021`, `"exact phrase"`)
@@ -44,10 +51,11 @@ pub struct FindArgs {
     #[arg(long, value_parser = parse_latlon, allow_hyphen_values = true)]
     pub near: Option<LatLon>,
     /// Radius for --near, in km
-    #[arg(long, default_value_t = 5.0)]
+    #[arg(long, default_value_t = 5.0, value_parser = parse_radius)]
     pub radius: f64,
-    #[arg(long, default_value_t = 50)]
-    pub limit: usize,
+    /// Maximum number of results [default: 50, or all with --export]
+    #[arg(long)]
+    pub limit: Option<usize>,
     /// Print the stored file of each result and nothing else (for piping)
     #[arg(long, conflicts_with = "export")]
     pub paths: bool,
@@ -64,7 +72,18 @@ pub struct Hit {
     pub paths: Vec<String>,
 }
 
-/// Run a search. Returns at most `a.limit` hits and whether more matched.
+impl FindArgs {
+    /// Results to return: `--limit`, else all when exporting, else 50.
+    pub fn limit(&self) -> usize {
+        self.limit.unwrap_or(if self.export.is_some() {
+            usize::MAX
+        } else {
+            50
+        })
+    }
+}
+
+/// Run a search. Returns at most `a.limit()` hits and whether more matched.
 pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
     let mut sql = String::from(
         "SELECT b.hash, b.mime, m.taken_at, m.lat, m.lon
@@ -109,12 +128,16 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
         let b = bounding_box(c.lat, c.lon, a.radius);
         sql.push_str(" AND m.lat BETWEEN ? AND ?");
         args.extend([b.lat.0, b.lat.1].map(Value::Real));
-        if let Some(ranges) = b.lon {
-            let clauses = vec!["m.lon BETWEEN ? AND ?"; ranges.len()].join(" OR ");
-            sql.push_str(&format!(" AND ({clauses})"));
-            for (lo, hi) in ranges {
-                args.extend([lo, hi].map(Value::Real));
+        match b.lon {
+            Some(ranges) => {
+                let clauses = vec!["m.lon BETWEEN ? AND ?"; ranges.len()].join(" OR ");
+                sql.push_str(&format!(" AND ({clauses})"));
+                for (lo, hi) in ranges {
+                    args.extend([lo, hi].map(Value::Real));
+                }
             }
+            // Any longitude qualifies, but there must be one.
+            None => sql.push_str(" AND m.lon IS NOT NULL"),
         }
     }
     sql.push_str(" ORDER BY m.taken_at IS NULL, m.taken_at, b.hash");
@@ -140,7 +163,7 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
         {
             continue;
         }
-        if hits.len() >= a.limit {
+        if hits.len() >= a.limit() {
             return Ok((hits, true));
         }
         let paths = paths_stmt
@@ -158,7 +181,9 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
 
 pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
     let (hits, truncated) = search(conn, a)?;
-    if let Some(dir) = &a.export {
+    if let Some(dir) = &a.export
+        && !hits.is_empty()
+    {
         let hashes: Vec<String> = hits.iter().map(|h| h.hash.clone()).collect();
         let exported = crate::export::export_hashes(store, conn, &hashes, dir)?;
         eprintln!("exported {} files to {}", exported.len(), dir.display());
@@ -184,9 +209,14 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
         eprintln!("no matches");
     }
     if truncated {
+        let verb = if a.export.is_some() {
+            "exported"
+        } else {
+            "showing"
+        };
         eprintln!(
-            "note: showing the first {} matches; use --limit for more",
-            a.limit
+            "note: {verb} the first {} matches; use --limit for more",
+            a.limit()
         );
     }
     Ok(())
@@ -259,7 +289,7 @@ pub fn show(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
         let preview: String = body.chars().take(300).collect();
         println!(
             "text:\n{preview}{}",
-            if body.chars().count() > 300 {
+            if body.chars().nth(300).is_some() {
                 "…"
             } else {
                 ""
@@ -430,14 +460,15 @@ fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let dp = p2 - p1;
     let dl = (lon2 - lon1).to_radians();
     let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
-    2.0 * EARTH_RADIUS_KM * a.sqrt().asin()
+    // Rounding can push `a` just above 1 for antipodal points; asin would be NaN.
+    2.0 * EARTH_RADIUS_KM * a.clamp(0.0, 1.0).sqrt().asin()
 }
 
 pub fn human_bytes(n: i64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let mut v = n as f64;
     let mut i = 0;
-    while v >= 1024.0 && i < UNITS.len() - 1 {
+    while v.abs() >= 1024.0 && i < UNITS.len() - 1 {
         v /= 1024.0;
         i += 1;
     }
@@ -492,7 +523,10 @@ mod tests {
     }
 
     fn found(conn: &Connection, a: FindArgs) -> Vec<String> {
-        let a = FindArgs { limit: 100, ..a };
+        let a = FindArgs {
+            limit: Some(100),
+            ..a
+        };
         let mut paths: Vec<String> = search(conn, &a)
             .unwrap()
             .0
@@ -558,6 +592,41 @@ mod tests {
         // ~2.2 km from the pole photo, at a very different longitude.
         assert_eq!(near(89.99, -60.0, 5.0), ["/pole.jpg"]);
         assert!(near(0.0, 179.99, 1.0).is_empty());
+        // Antipodes: exactly half the circumference away, no NaN.
+        assert!(
+            (haversine_km(0.0, 0.0, 0.0, 180.0) - EARTH_RADIUS_KM * std::f64::consts::PI).abs()
+                < 1e-6
+        );
+        assert!(!haversine_km(10.0, 20.0, -10.0, -160.0).is_nan());
+    }
+
+    #[test]
+    fn photos_without_a_longitude_never_match_near() {
+        let conn = index_with(&[("/half.jpg", "image/jpeg", Some((89.99, 0.0)))]);
+        conn.execute("UPDATE media SET lon = NULL", []).unwrap();
+        let a = FindArgs {
+            near: Some(LatLon {
+                lat: 89.99,
+                lon: 0.0,
+            }),
+            radius: 50.0,
+            ..Default::default()
+        };
+        assert!(found(&conn, a).is_empty());
+    }
+
+    #[test]
+    fn radius_and_limit_defaults() {
+        assert!(parse_radius("-5").is_err());
+        assert!(parse_radius("NaN").is_err());
+        assert!(parse_radius("inf").is_err());
+        assert_eq!(parse_radius("2.5"), Ok(2.5));
+        assert_eq!(FindArgs::default().limit(), 50);
+        let export = FindArgs {
+            export: Some("out".into()),
+            ..Default::default()
+        };
+        assert_eq!(export.limit(), usize::MAX);
     }
 
     #[test]
@@ -614,5 +683,6 @@ mod tests {
     fn bytes() {
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(1536), "1.5 KiB");
+        assert_eq!(human_bytes(-2048), "-2.0 KiB");
     }
 }

@@ -81,9 +81,9 @@ impl LogWriter {
     pub fn open(store: &Store, device: &str) -> Result<LogWriter> {
         let dir = store.log_dir();
         store::create_dirs_synced(&dir)?;
-        let path = dir.join(format!("{}.jsonl", file_safe(device)));
+        let path = dir.join(format!("{}.jsonl", file_name_for(device)?));
         let created = !path.exists();
-        let file = OpenOptions::new()
+        let file = store::private_options()
             .create(true)
             .read(true)
             .append(true)
@@ -108,8 +108,10 @@ impl LogWriter {
     pub fn append(&mut self, mut record: Record) -> Result<u64> {
         let seq = self.next_seq;
         record.set_seq(seq);
-        serde_json::to_writer(&mut self.out, &record)?;
-        self.out.write_all(b"\n")?;
+        // One write per record, newline included.
+        let mut line = serde_json::to_vec(&record)?;
+        line.push(b'\n');
+        self.out.write_all(&line)?;
         self.next_seq += 1;
         Ok(seq)
     }
@@ -134,14 +136,33 @@ impl Drop for LogWriter {
 /// after it would merge the next record into the broken line, so first: keep a
 /// complete record by adding the newline; move anything else aside.
 fn repair_tail(path: &Path) -> Result<()> {
-    let bytes = fs::read(path)?;
-    if bytes.is_empty() || bytes.ends_with(b"\n") {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
         return Ok(());
     }
-    let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let tail = &bytes[start..];
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    if parse_line(tail).is_ok() {
+    let mut last = [0u8; 1];
+    file.seek(SeekFrom::Start(len - 1))?;
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    // Find the start of the last line, reading backwards in growing chunks.
+    let mut window = 4096u64;
+    let (start, tail) = loop {
+        let from = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(from))?;
+        let mut buf = vec![0; (len - from) as usize];
+        file.read_exact(&mut buf)?;
+        if let Some(i) = buf.iter().rposition(|&b| b == b'\n') {
+            break (from + i as u64 + 1, buf.split_off(i + 1));
+        }
+        if from == 0 {
+            break (0, buf);
+        }
+        window *= 4;
+    };
+    if parse_line(&tail).is_ok() {
         file.seek(SeekFrom::End(0))?;
         file.write_all(b"\n")?;
         eprintln!(
@@ -154,8 +175,8 @@ fn repair_tail(path: &Path) -> Result<()> {
             std::process::id(),
             crate::ingest::unix_secs(std::time::SystemTime::now()).unwrap_or(0)
         ));
-        store::write_private(&aside, tail)?;
-        file.set_len(start as u64)?;
+        store::write_private(&aside, &tail)?;
+        file.set_len(start)?;
         eprintln!(
             "warn: {}: moved an incomplete last record (interrupted write) to {}",
             path.display(),
@@ -200,10 +221,19 @@ fn log_files(store: &Store) -> Result<Vec<PathBuf>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-        .collect();
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        // By name, not `extension()`: a log named just `.jsonl` (an empty device
+        // name in older versions) has no extension in Rust's terms.
+        if path.is_file()
+            && path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(".jsonl"))
+        {
+            files.push(path);
+        }
+    }
     files.sort();
     Ok(files)
 }
@@ -265,17 +295,22 @@ pub fn read_all(store: &Store) -> Result<Vec<Record>> {
     Ok(records.into_iter().map(|r| r.4).collect())
 }
 
-fn file_safe(device: &str) -> String {
-    device
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+/// The log file name for a device: letters, digits, `-`, `_` and non-leading
+/// `.` are kept, every other byte is percent-encoded, so different device names
+/// never share a file and the name is never empty, `.` or `..`.
+fn file_name_for(device: &str) -> Result<String> {
+    if device.trim().is_empty() {
+        bail!("the device name must not be empty");
+    }
+    let mut out = String::new();
+    for (i, b) in device.bytes().enumerate() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || (b == b'.' && i > 0) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -326,6 +361,14 @@ pub mod tests {
             .collect();
         assert_eq!(ops, [(1, true), (2, false), (3, true)]);
         assert!(store.log_dir().join("aa.jsonl").is_file());
+        assert_eq!(file_name_for("desk top/1").unwrap(), "desk%20top%2F1");
+        assert_ne!(file_name_for("a/b").unwrap(), file_name_for("a_b").unwrap());
+        assert_eq!(file_name_for(".").unwrap(), "%2E");
+        assert_eq!(file_name_for("..").unwrap(), "%2E.");
+        assert_eq!(file_name_for("host.local").unwrap(), "host.local");
+        assert!(file_name_for("").is_err());
+        assert!(file_name_for("  ").is_err());
+        assert!(LogWriter::open(&store, "").is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -350,6 +393,16 @@ pub mod tests {
             .collect();
         assert_eq!(order, ["c", "b", "d"]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_log_named_dot_jsonl_is_still_read() {
+        let dir = temp_dir("log-dotjsonl");
+        let store = Store::open_or_create(&dir.join("store")).unwrap();
+        let line = serde_json::to_string(&ingest_record(&h('a'), "", "/a", 1)).unwrap();
+        fs::write(store.log_dir().join(".jsonl"), format!("{line}\n")).unwrap();
+        assert_eq!(read_all(&store).unwrap().len(), 1);
+        assert!(has_records(&store).unwrap());
     }
 
     #[test]

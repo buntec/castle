@@ -7,7 +7,9 @@
 //! at worst leave a blob without a log record, which `castle verify` reports.
 
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -54,8 +56,23 @@ pub struct Summary {
 
 struct Candidate {
     path: PathBuf,
+}
+
+/// Size and mtime of a source, as observed while ingesting it.
+#[derive(Clone, Copy, PartialEq)]
+struct Stat {
     size: u64,
     mtime_ns: Option<i64>,
+}
+
+impl Stat {
+    fn of(path: &Path) -> Result<Stat> {
+        let md = fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+        Ok(Stat {
+            size: md.len(),
+            mtime_ns: md.modified().ok().and_then(unix_nanos),
+        })
+    }
 }
 
 enum Outcome {
@@ -93,16 +110,7 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
     if s.removed > 0 && !opts.allow_removed {
         eprintln!("note: pass --allow-removed to ingest previously removed content again");
     }
-    for tool in tools::ALL {
-        let n = tool.skipped.load(std::sync::atomic::Ordering::Relaxed);
-        if n > 0 {
-            eprintln!(
-                "note: {n} files indexed without text: `{}` not found (install {}), \
-                 then run `castle reindex`",
-                tool.name, tool.package
-            );
-        }
-    }
+    tools::report_skipped("run `castle reindex`");
     if s.errors > 0 {
         bail!(
             "{} files or directories could not be ingested (see errors above); \
@@ -139,23 +147,70 @@ pub fn ingest(
         Some(LogWriter::open(store, &opts.device)?)
     };
 
-    // Workers: hash, copy, analyse. Writer (this thread): log, then index.
+    // Workers: hash, copy, analyse. Writer (this thread): log, then index. If
+    // the writer fails (say, the disk is full), workers stop picking up files.
     let (sender, receiver) = mpsc::sync_channel(256);
     let dry_run = opts.dry_run;
+    let cancelled = AtomicBool::new(false);
     std::thread::scope(|scope| -> Result<()> {
         let removed = &removed;
+        let cancelled = &cancelled;
         scope.spawn(move || {
             candidates.into_par_iter().for_each_with(sender, |s, c| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
                 let r = process(store, &c.path, removed, dry_run);
                 let _ = s.send((c, r));
             });
         });
+        let result = write_results(
+            store,
+            conn,
+            receiver,
+            opts,
+            now,
+            total,
+            &mut summary,
+            &mut log,
+        );
+        if result.is_err() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        result
+    })?;
 
+    Ok(summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_results(
+    store: &Store,
+    conn: &mut Connection,
+    receiver: mpsc::Receiver<(Candidate, Result<(Outcome, Stat)>)>,
+    opts: &Options,
+    now: i64,
+    total: usize,
+    summary: &mut Summary,
+    log: &mut Option<LogWriter>,
+) -> Result<()> {
+    let dry_run = opts.dry_run;
+    {
         let mut seen_this_run = HashSet::new();
         let mut tx = conn.transaction()?;
         for (c, result) in receiver {
             summary.processed += 1;
             let path = c.path.to_string_lossy();
+            let (result, stat) = match result {
+                Ok((outcome, stat)) => (Ok(outcome), stat),
+                Err(e) => (
+                    Err(e),
+                    Stat {
+                        size: 0,
+                        mtime_ns: None,
+                    },
+                ),
+            };
             match result {
                 Err(e) => {
                     eprintln!("error: {}: {e:#}", c.path.display());
@@ -172,7 +227,7 @@ pub fn ingest(
                 Ok(Outcome::WouldStore(hash)) => {
                     if seen_this_run.insert(hash) {
                         summary.new_blobs += 1;
-                        summary.new_bytes += c.size;
+                        summary.new_bytes += stat.size;
                     } else {
                         summary.known += 1;
                     }
@@ -185,15 +240,15 @@ pub fn ingest(
                         _ => unreachable!(),
                     };
                     let log = log.as_mut().expect("log is open unless dry run");
-                    let mtime = c.mtime_ns.map(|ns| ns.div_euclid(1_000_000_000));
+                    let mtime = stat.mtime_ns.map(|ns| ns.div_euclid(1_000_000_000));
                     let seq = log.append(Record::Ingest {
                         seq: 0,
                         hash: hash.clone(),
-                        size: c.size,
+                        size: stat.size,
                         device: opts.device.clone(),
                         path: path.to_string(),
                         mtime,
-                        mtime_ns: c.mtime_ns,
+                        mtime_ns: stat.mtime_ns,
                         at: now,
                     })?;
                     if opts.allow_removed {
@@ -209,9 +264,9 @@ pub fn ingest(
                             Some(a) => a,
                             None => extract::analyze(&store.blob_path(&hash))?,
                         };
-                        db::put_blob(&tx, &hash, c.size, &a, now)?;
+                        db::put_blob(&tx, &hash, stat.size, &a, now)?;
                         summary.new_blobs += 1;
-                        summary.new_bytes += c.size;
+                        summary.new_bytes += stat.size;
                     }
                     db::add_provenance(
                         &tx,
@@ -219,16 +274,16 @@ pub fn ingest(
                             device: &opts.device,
                             path: &path,
                             hash: &hash,
-                            size: c.size,
+                            size: stat.size,
                             mtime,
-                            mtime_ns: c.mtime_ns,
+                            mtime_ns: stat.mtime_ns,
                             at: now,
                             seq,
                         },
                     )?;
                 }
             }
-            if summary.processed % BATCH == 0 {
+            if summary.processed.is_multiple_of(BATCH) {
                 if let Some(log) = log.as_mut() {
                     log.sync()?;
                 }
@@ -241,32 +296,46 @@ pub fn ingest(
             log.sync()?;
         }
         tx.commit()?;
-        Ok(())
-    })?;
-
-    Ok(summary)
+    }
+    Ok(())
 }
 
-fn process(store: &Store, src: &Path, removed: &HashSet<String>, dry_run: bool) -> Result<Outcome> {
+/// Hash and (unless a dry run) store one source. Its size and mtime are taken
+/// before hashing and checked again afterwards, so the recorded values belong
+/// to the bytes that were hashed and stored; a file that changes meanwhile is
+/// an error, to be ingested again once it is stable.
+fn process(
+    store: &Store,
+    src: &Path,
+    removed: &HashSet<String>,
+    dry_run: bool,
+) -> Result<(Outcome, Stat)> {
+    let before = Stat::of(src)?;
     let hash = store::hash_file(src)?;
-    if removed.contains(&hash) {
-        return Ok(Outcome::Removed(hash));
-    }
-    if store.has(&hash) {
-        return Ok(Outcome::Known(hash));
-    }
-    if dry_run {
-        return Ok(Outcome::WouldStore(hash));
-    }
-    match store.put(src, &hash)? {
-        // Analyse the stored copy: it is what the index describes from now on.
-        Put::New => {
-            let analysis = extract::analyze(&store.blob_path(&hash))?;
-            Ok(Outcome::Stored(hash, analysis))
+    let outcome = if removed.contains(&hash) {
+        Outcome::Removed(hash)
+    } else if store.has(&hash) {
+        Outcome::Known(hash)
+    } else if dry_run {
+        Outcome::WouldStore(hash)
+    } else {
+        match store.put(src, &hash)? {
+            // Analyse the stored copy: it is what the index describes from now on.
+            Put::New => {
+                let analysis = extract::analyze(&store.blob_path(&hash))?;
+                Outcome::Stored(hash, analysis)
+            }
+            // Another worker stored the same content a moment ago.
+            Put::Existing => Outcome::Known(hash),
         }
-        // Another worker stored the same content a moment ago.
-        Put::Existing => Ok(Outcome::Known(hash)),
+    };
+    if Stat::of(src)? != before {
+        bail!(
+            "{} changed while being ingested; ingest it again",
+            src.display()
+        );
     }
+    Ok((outcome, before))
 }
 
 /// Collect source files, skipping excluded names, the store itself, and paths
@@ -289,11 +358,17 @@ fn walk(
     };
 
     let mut candidates = Vec::new();
+    // Overlapping roots (`~/Photos ~/Photos/2020`) reach the same files twice.
+    let mut seen = HashSet::new();
     for root in roots {
         let root = root
             .canonicalize()
             .with_context(|| format!("resolving {}", root.display()))?;
-        if store_root.starts_with(&root) && store_root != root {
+        if root.starts_with(&store_root) {
+            eprintln!("note: skipping {}: it is inside the store", root.display());
+            continue;
+        }
+        if store_root.starts_with(&root) {
             eprintln!(
                 "note: skipping the store itself ({}) inside {}",
                 store_root.display(),
@@ -326,16 +401,15 @@ fn walk(
             let size = md.len();
             let mtime_ns = md.modified().ok().and_then(unix_nanos);
             let path = entry.into_path();
+            if !seen.insert(path.clone()) {
+                continue;
+            }
 
             if !opts.rehash && unchanged(store, conn, &opts.device, &path, size, mtime_ns)? {
                 summary.unchanged += 1;
                 continue;
             }
-            candidates.push(Candidate {
-                path,
-                size,
-                mtime_ns,
-            });
+            candidates.push(Candidate { path });
         }
     }
     Ok(candidates)
@@ -370,16 +444,28 @@ pub fn unix_secs(t: SystemTime) -> Option<i64> {
         .map(|d| d.as_secs() as i64)
 }
 
+/// Nanoseconds since the epoch; negative before 1970.
 pub fn unix_nanos(t: SystemTime) -> Option<i64> {
-    t.duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos()).ok(),
+        Err(e) => i64::try_from(e.duration().as_nanos()).ok().map(|n| -n),
+    }
+}
+
+/// The inverse of `unix_nanos`.
+pub fn from_unix_nanos(ns: i64) -> SystemTime {
+    let d = std::time::Duration::from_nanos(ns.unsigned_abs());
+    if ns >= 0 {
+        UNIX_EPOCH + d
+    } else {
+        UNIX_EPOCH - d
+    }
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::store::tests::temp_dir;
+    use crate::store::tests::{TestDir, temp_dir};
     use std::fs::{self, File};
     use std::time::Duration;
 
@@ -393,7 +479,7 @@ pub mod tests {
         }
     }
 
-    pub fn setup(name: &str) -> (PathBuf, Store, Connection) {
+    pub fn setup(name: &str) -> (TestDir, Store, Connection) {
         let dir = temp_dir(name);
         fs::create_dir_all(dir.join("src/a")).unwrap();
         fs::create_dir_all(dir.join("src/b")).unwrap();
@@ -514,6 +600,42 @@ pub mod tests {
             "blobs and index are not picked up"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn overlapping_roots_and_the_store_itself_are_handled() {
+        let (dir, store, mut conn) = setup("ingest-overlap");
+        let roots = [
+            dir.join("src"),
+            dir.join("src/b"),
+            store.root().to_path_buf(),
+        ];
+        let s = ingest(&store, &mut conn, &roots, &opts()).unwrap();
+        assert_eq!((s.processed, s.new_blobs, s.errors), (3, 2, 0));
+        assert_eq!(
+            crate::log::read_all(&store).unwrap().len(),
+            3,
+            "one record per file"
+        );
+    }
+
+    #[test]
+    fn pre_1970_mtimes_are_kept_and_skip_works() {
+        let (dir, store, mut conn) = setup("ingest-1960");
+        let note = dir.join("src/a/note.txt");
+        let t = UNIX_EPOCH - Duration::new(300_000_000, 250);
+        set_mtime(&note, t);
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let ns: i64 = conn
+            .query_row(
+                "SELECT mtime_ns FROM provenance WHERE path LIKE '%note.txt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(from_unix_nanos(ns), t);
+        let s = ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        assert_eq!(s.unchanged, 3);
     }
 
     #[cfg(unix)]

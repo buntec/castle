@@ -100,60 +100,115 @@ fn main() -> Result<()> {
         .store
         .or_else(|| std::env::var_os("CASTLE_STORE").map(PathBuf::from))
         .unwrap_or_else(default_store);
-    let hostname = || gethostname::gethostname().to_string_lossy().into_owned();
+    let hostname = gethostname::gethostname()
+        .to_string_lossy()
+        .trim()
+        .to_string();
+    let hostname = if hostname.is_empty() {
+        "unknown".to_string()
+    } else {
+        hostname
+    };
+    if let Cmd::Ingest {
+        device: Some(d), ..
+    } = &cli.cmd
+        && d.trim().is_empty()
+    {
+        anyhow::bail!("--device must not be empty");
+    }
 
     // A dry run must not create or change anything, not even an empty store.
     if let Cmd::Ingest { dry_run: true, .. } = cli.cmd {
         let store = Store::at(&root);
         let (_lock, mut conn) = if store.exists() {
             let store = Store::open(&root)?;
-            let lock = store.lock(false)?;
-            let conn = if maintenance::needs_rebuild(&store)? {
-                maintenance::replay_minimal(&store)?
-            } else {
-                db::open_read_only(&store.index_path())?
-            };
-            (Some(lock), conn)
+            let lock = store.lock_shared()?;
+            let conn = read_index(&store)?;
+            (lock, conn)
         } else {
             (None, db::memory()?)
         };
-        return run(cli.cmd, &store, &mut conn, &hostname());
+        return run(cli.cmd, &store, &mut conn, &hostname);
     }
 
-    let store = match cli.cmd {
-        Cmd::Ingest { .. } => Store::open_or_create(&root)?,
-        _ => Store::open(&root)?,
-    };
     let changes_store = matches!(
         cli.cmd,
         Cmd::Ingest { .. } | Cmd::Remove { .. } | Cmd::Reindex
     );
-    // Rebuilding the index is a change too.
-    let mut lock = store.lock(changes_store || maintenance::needs_rebuild(&store)?)?;
-    if let Cmd::Reindex = cli.cmd {
-        return finish_reindex(maintenance::reindex(&store)?);
+    if changes_store {
+        let store = match cli.cmd {
+            Cmd::Ingest { .. } => Store::open_or_create(&root)?,
+            _ => Store::open_writable(&root)?,
+        };
+        let _lock = store.lock_exclusive()?;
+        if let Cmd::Reindex = cli.cmd {
+            return finish_reindex(maintenance::reindex(&store)?);
+        }
+        rebuild_if_needed(&store)?;
+        let mut conn = db::open(&store.index_path())?;
+        return run(cli.cmd, &store, &mut conn, &hostname);
     }
+
+    // Reading: shared lock, read-only index. An index that must be rebuilt
+    // first is rebuilt under the exclusive lock, which is then given up again.
+    let store = Store::open(&root)?;
+    let mut lock = store.lock_shared()?;
     if maintenance::needs_rebuild(&store)? {
-        if !changes_store {
-            drop(lock);
-            lock = store.lock(true)?;
+        drop(lock);
+        {
+            let writable = Store::open_writable(&root)?;
+            let _exclusive = writable.lock_exclusive()?;
+            rebuild_if_needed(&writable)?;
         }
-        if maintenance::needs_rebuild(&store)? {
-            eprintln!("the index is missing or outdated; rebuilding it from the store first");
-            let summary = maintenance::reindex(&store)?;
-            if !summary.complete() {
-                eprintln!("warning: the rebuilt index is incomplete; run `castle verify`");
-            }
-        }
+        lock = store.lock_shared()?;
     }
-    let mut conn = db::open(&store.index_path())?;
-    let result = run(cli.cmd, &store, &mut conn, &hostname());
-    drop(conn);
+    let mut conn = read_index(&store)?;
+    if let Cmd::Open { hashes } = &cli.cmd {
+        let paths = export::prepare_open(&store, &conn, hashes)?;
+        // The opener may take its time; it needs nothing from the store.
+        drop(conn);
+        drop(lock);
+        return export::launch(&paths, &export::default_opener());
+    }
+    let result = run(cli.cmd, &store, &mut conn, &hostname);
     drop(lock);
     result
 }
 
+/// The index for reading: read-only if current, empty for a store without
+/// history, or replayed from the log in memory if it needs a rebuild that this
+/// command may not perform (a dry run).
+fn read_index(store: &Store) -> Result<rusqlite::Connection> {
+    if maintenance::needs_rebuild(store)? {
+        return maintenance::replay_minimal(store);
+    }
+    match db::state(&store.index_path())? {
+        db::State::Current => db::open_read_only(&store.index_path()),
+        _ => db::memory(),
+    }
+}
+
+/// Rebuild the index if it is missing, outdated or half-swapped. Call with
+/// the exclusive lock held.
+fn rebuild_if_needed(store: &Store) -> Result<()> {
+    if maintenance::needs_rebuild(store)? {
+        eprintln!("the index is missing or outdated; rebuilding it from the store first");
+        let summary = maintenance::reindex(store)?;
+        if !summary.complete() {
+            eprintln!("warning: the rebuilt index is incomplete; run `castle verify`");
+        }
+    }
+    Ok(())
+}
+
 fn finish_reindex(summary: maintenance::ReindexSummary) -> Result<()> {
+    if summary.kept_old {
+        anyhow::bail!(
+            "{} blobs could not be read; the previous index was kept. \
+             Run `castle verify --full`",
+            summary.errors
+        );
+    }
     if !summary.complete() {
         anyhow::bail!(
             "the index was rebuilt, but {} blobs are missing and {} could not be read; \
@@ -189,11 +244,9 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
         Cmd::Stats => query::stats(conn),
         Cmd::Dups { limit } => query::dups(conn, limit),
         Cmd::Export { hashes, to } => export::export(store, conn, &hashes, &to),
-        Cmd::Open { hashes } => {
-            export::open(store, conn, &hashes, &export::default_opener()).map(drop)
-        }
+        Cmd::Open { .. } => unreachable!("handled before running other commands"),
         Cmd::Remove { hashes, yes } => maintenance::remove(store, conn, &hashes, hostname, yes),
-        Cmd::Reindex => unreachable!("handled before opening the index"),
+        Cmd::Reindex => unreachable!("handled before running other commands"),
         Cmd::Verify { full } => {
             let problems = maintenance::verify(store, conn, full)?.problems();
             if problems > 0 {

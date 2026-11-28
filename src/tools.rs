@@ -1,7 +1,8 @@
 //! Text extraction through external command-line tools (pdftotext, djvutxt).
 //!
 //! Tools are optional: when one is missing, the file is still indexed, just
-//! without text, and `castle index` reports how many files were affected.
+//! without text, and `castle ingest` / `castle reindex` report how many files
+//! were affected.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -91,22 +92,71 @@ pub fn extract_text(tool: &Tool, file: &Path, limit: u64) -> Option<String> {
         let _ = child.kill();
         let _ = child.wait();
     }
-    let buf = reader.join().ok()?;
+    let mut buf = reader.join().ok()?;
+    trim_partial_char(&mut buf);
     let text = String::from_utf8_lossy(&buf);
     (!text.trim().is_empty()).then(|| text.into_owned())
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
+/// Output cut at a byte limit can end inside a multi-byte character: drop that
+/// fragment rather than index a replacement character.
+fn trim_partial_char(buf: &mut Vec<u8>) {
+    if let Err(e) = std::str::from_utf8(buf)
+        && e.error_len().is_none()
+    {
+        buf.truncate(e.valid_up_to());
+    }
+}
+
+/// Print a note for each tool that was missing while files needed it, and
+/// reset the counts.
+pub fn report_skipped(then: &str) {
+    for tool in ALL {
+        let n = tool.skipped.swap(0, Ordering::Relaxed);
+        if n > 0 {
+            eprintln!(
+                "note: {n} files indexed without text: `{}` not found (install {}), then {then}",
+                tool.name, tool.package
+            );
+        }
+    }
+}
+
+pub fn find_in_path(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
             .map(|dir| dir.join(name))
-            .find(|p| p.is_file())
+            .find(|p| is_executable(p))
     })
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(md) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        md.is_file() && md.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    md.is_file()
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn truncation_never_splits_a_character() {
+        let mut cut = "Grüße".as_bytes()[..3].to_vec();
+        trim_partial_char(&mut cut);
+        assert_eq!(cut, b"Gr");
+        // Invalid bytes inside are left for the lossy conversion.
+        let mut bad = vec![b'a', 0xff, b'b'];
+        trim_partial_char(&mut bad);
+        assert_eq!(bad.len(), 3);
+    }
 
     #[test]
     fn missing_tool_is_counted_not_fatal() {
@@ -130,6 +180,7 @@ pub mod tests {
         // Output is capped at the limit.
         let short = extract_text(&PDFTOTEXT, &pdf, 4).unwrap();
         assert_eq!(short.len(), 4);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

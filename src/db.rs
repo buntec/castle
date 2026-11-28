@@ -4,9 +4,14 @@
 //! Opening an index never changes its contents: `state` says whether it is
 //! current, and rebuilding (`maintenance::reindex`) writes a complete new index
 //! next to the old one and swaps it in only when done.
+//!
+//! The index uses SQLite's rollback journal, not WAL: the store lock already
+//! keeps writers apart from readers, and a single self-contained file can be
+//! opened read-only and swapped atomically.
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::functions::FunctionFlags;
@@ -16,7 +21,7 @@ use crate::extract::{self, Analysis, Media};
 use crate::store;
 
 /// Bump on any schema change; an index with another version is rebuilt.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = r#"
 -- One row per stored content.
@@ -99,7 +104,8 @@ pub fn state(path: &Path) -> Result<State> {
     })
 }
 
-/// Open a current index, or create one for a store without history.
+/// Open a current index for changes, or create one for a store without
+/// history. Call only under the store's exclusive lock.
 pub fn open(path: &Path) -> Result<Connection> {
     match state(path)? {
         State::Current => {}
@@ -107,29 +113,33 @@ pub fn open(path: &Path) -> Result<Connection> {
         State::Outdated => bail!("{} needs `castle reindex`", path.display()),
     }
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
     prepare(&conn)?;
     Ok(conn)
 }
 
-/// Open a current index read-only.
+/// Open a current index read-only: writes nothing, not even journal files.
 pub fn open_read_only(path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening {}", path.display()))?;
     prepare(&conn)?;
     Ok(conn)
 }
 
-/// A new, empty index at `path` (which must not exist), private to its owner.
+/// A new, empty index at `path`, private to its owner. Fails if `path` exists:
+/// an existing index is never truncated.
 pub fn create(path: &Path) -> Result<Connection> {
     if path != Path::new(":memory:") {
-        store::write_private(path, b"")?;
+        store::private_options()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .with_context(|| format!("creating {}", path.display()))?;
     }
     let conn = Connection::open(path).with_context(|| format!("creating {}", path.display()))?;
+    conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
     conn.execute_batch(SCHEMA)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    if path != Path::new(":memory:") {
-        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-    }
     prepare(&conn)?;
     Ok(conn)
 }
@@ -138,8 +148,9 @@ pub fn memory() -> Result<Connection> {
     create(Path::new(":memory:"))
 }
 
-/// Per-connection setup: SQL functions used by queries.
+/// Per-connection setup: lock timeout and SQL functions used by queries.
 fn prepare(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(30))?;
     conn.create_scalar_function(
         "unicode_lower",
         1,
@@ -291,6 +302,13 @@ pub fn removed_set(conn: &Connection) -> Result<HashSet<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Every (device, path, hash) source in the index.
+pub fn source_set(conn: &Connection) -> Result<HashSet<(String, String, String)>> {
+    let mut stmt = conn.prepare("SELECT device, path, hash FROM provenance")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 pub fn indexed_set(conn: &Connection) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare("SELECT hash FROM blobs")?;
     let rows = stmt.query_map([], |r| r.get(0))?;
@@ -323,19 +341,21 @@ pub fn remove_blob(conn: &Connection, hash: &str, at: i64) -> Result<()> {
 
 /// Resolve a hash prefix (at least 4 hex characters) to one indexed blob.
 pub fn resolve(conn: &Connection, prefix: &str) -> Result<String> {
-    let found = matching(conn, "SELECT hash FROM blobs", prefix)?;
+    let found = matching(conn, prefix)?;
     one_match(prefix, found)
 }
 
-/// Hashes in `sql`'s single column starting with `prefix`.
-pub fn matching(conn: &Connection, sql: &str, prefix: &str) -> Result<Vec<String>> {
+/// Up to two indexed hashes starting with `prefix`. A range on the hash column,
+/// so the unique index answers it: hashes are hex, and `g` sorts after every
+/// hex digit.
+pub fn matching(conn: &Connection, prefix: &str) -> Result<Vec<String>> {
     check_prefix(prefix)?;
-    let mut stmt = conn.prepare(&format!(
-        "SELECT * FROM ({sql}) WHERE substr(hash, 1, ?2) = ?1 LIMIT 2"
-    ))?;
-    let p = prefix.to_lowercase();
+    let lo = prefix.to_ascii_lowercase();
+    let hi = format!("{lo}g");
+    let mut stmt =
+        conn.prepare_cached("SELECT hash FROM blobs WHERE hash >= ?1 AND hash < ?2 LIMIT 2")?;
     let found = stmt
-        .query_map(params![p, p.len() as i64], |r| r.get(0))?
+        .query_map(params![lo, hi], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(found)
 }
@@ -485,6 +505,36 @@ mod tests {
         let old = Connection::open(&path).unwrap();
         assert_eq!(count(&old, "SELECT count(*) FROM blobs"), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prefix_lookup_uses_the_index() {
+        let conn = memory().unwrap();
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT hash FROM blobs WHERE hash >= 'abcd' AND hash < 'abcdg'",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("USING COVERING INDEX"), "{plan}");
+    }
+
+    #[test]
+    fn create_never_truncates() {
+        let dir = crate::store::tests::temp_dir("db-create");
+        let path = dir.join("index.sqlite");
+        let conn = create(&path).unwrap();
+        put_blob(&conn, H, 3, &analysis("text/plain", None), 1).unwrap();
+        drop(conn);
+        assert!(create(&path).is_err());
+        assert_eq!(
+            count(
+                &open_read_only(&path).unwrap(),
+                "SELECT count(*) FROM blobs"
+            ),
+            1
+        );
     }
 
     #[test]

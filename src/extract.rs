@@ -200,7 +200,7 @@ pub fn date_from_filename(name: &str) -> Option<String> {
     for c in RE.captures_iter(name) {
         let num = |i| c.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
         let (y, mo, d) = (num(1)?, num(2)?, num(3)?);
-        if !(1990..=2100).contains(&y)
+        if !(1900..=2099).contains(&y)
             || !(1..=12).contains(&mo)
             || d == 0
             || d > days_in_month(y, mo)
@@ -244,34 +244,37 @@ fn read_exif(path: &Path) -> Option<Media> {
         _ => None,
     };
 
-    let taken_at: Option<String> = ascii(Tag::DateTimeOriginal)
-        .or_else(|| ascii(Tag::DateTime))
-        .and_then(|s| exif::DateTime::from_ascii(s.as_bytes()).ok())
-        .map(|dt| {
-            let mut s = format!(
-                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-                dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
-            );
-            if let Some(off) = ascii(Tag::OffsetTimeOriginal) {
-                s.push_str(&off);
-            }
-            s
-        });
+    // Each date tag with its own offset tag; the first valid date wins, so a
+    // malformed or placeholder DateTimeOriginal falls back to the others.
+    let taken_at = [
+        (Tag::DateTimeOriginal, Tag::OffsetTimeOriginal),
+        (Tag::DateTimeDigitized, Tag::OffsetTimeDigitized),
+        (Tag::DateTime, Tag::OffsetTime),
+    ]
+    .into_iter()
+    .find_map(|(date, offset)| exif_date(&ascii(date)?, ascii(offset).as_deref()));
 
-    let coord = |value_tag, ref_tag, negative: &str| -> Option<f64> {
+    let coord = |value_tag, ref_tag, negative: &str, max: f64| -> Option<f64> {
         let Some(Value::Rational(r)) = field(value_tag) else {
             return None;
         };
         let parts: Vec<f64> = r.iter().map(|x| x.to_f64()).collect();
         let v = dms_to_decimal(&parts)?;
-        Some(if ascii(ref_tag).as_deref() == Some(negative) {
+        let v = if ascii(ref_tag).as_deref() == Some(negative) {
             -v
         } else {
             v
-        })
+        };
+        (v.abs() <= max).then_some(v)
     };
-    let lat = coord(Tag::GPSLatitude, Tag::GPSLatitudeRef, "S");
-    let lon = coord(Tag::GPSLongitude, Tag::GPSLongitudeRef, "W");
+    // Both or neither: half a position is not a position.
+    let (lat, lon) = match (
+        coord(Tag::GPSLatitude, Tag::GPSLatitudeRef, "S", 90.0),
+        coord(Tag::GPSLongitude, Tag::GPSLongitudeRef, "W", 180.0),
+    ) {
+        (Some(lat), Some(lon)) => (Some(lat), Some(lon)),
+        _ => (None, None),
+    };
 
     let media = Media {
         lat,
@@ -284,11 +287,53 @@ fn read_exif(path: &Path) -> Option<Media> {
     (media != Media::default()).then_some(media)
 }
 
+/// An EXIF date (`2019:06:14 12:30:45`) as ISO-8601, with its offset
+/// (`+02:00`) if that is well-formed. None for malformed or placeholder dates
+/// such as `0000:00:00 00:00:00`.
+fn exif_date(raw: &str, offset: Option<&str>) -> Option<String> {
+    let dt = exif::DateTime::from_ascii(raw.as_bytes()).ok()?;
+    let valid = (1800..=2100).contains(&dt.year)
+        && (1..=12).contains(&dt.month)
+        && dt.day >= 1
+        && u32::from(dt.day) <= days_in_month(u32::from(dt.year), u32::from(dt.month))
+        && dt.hour < 24
+        && dt.minute < 60
+        && dt.second <= 60;
+    if !valid {
+        return None;
+    }
+    let mut s = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    );
+    if let Some(off) = offset.filter(|o| is_utc_offset(o)) {
+        s.push_str(off);
+    }
+    Some(s)
+}
+
+/// `+HH:MM` or `-HH:MM` within ±14:00.
+fn is_utc_offset(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 6 || !matches!(b[0], b'+' | b'-') || b[3] != b':' {
+        return false;
+    }
+    let digits = |i: usize, j: usize| {
+        s[i..j]
+            .parse::<u32>()
+            .ok()
+            .filter(|_| s[i..j].bytes().all(|c| c.is_ascii_digit()))
+    };
+    matches!((digits(1, 3), digits(4, 6)), (Some(h), Some(m)) if m < 60 && h * 60 + m <= 14 * 60)
+}
+
+/// Degrees, minutes, seconds to decimal degrees. Signs come from the N/S/E/W
+/// reference tag only, so stray negative values are not applied twice.
 fn dms_to_decimal(parts: &[f64]) -> Option<f64> {
     let v = match parts {
-        [d] => *d,
-        [d, m] => d + m / 60.0,
-        [d, m, s, ..] => d + m / 60.0 + s / 3600.0,
+        [d] => d.abs(),
+        [d, m] => d.abs() + m.abs() / 60.0,
+        [d, m, s, ..] => d.abs() + m.abs() / 60.0 + s.abs() / 3600.0,
         [] => return None,
     };
     v.is_finite().then_some(v)
@@ -299,10 +344,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exif_dates() {
+        assert_eq!(
+            exif_date("2019:06:14 12:30:45", None).as_deref(),
+            Some("2019-06-14T12:30:45")
+        );
+        assert_eq!(
+            exif_date("2019:06:14 12:30:45", Some("+02:00")).as_deref(),
+            Some("2019-06-14T12:30:45+02:00")
+        );
+        // Malformed offsets are dropped, the date is kept.
+        assert_eq!(
+            exif_date("2019:06:14 12:30:45", Some("2h")).as_deref(),
+            Some("2019-06-14T12:30:45")
+        );
+        assert_eq!(
+            exif_date("2019:06:14 12:30:45", Some("+25:00")).as_deref(),
+            Some("2019-06-14T12:30:45")
+        );
+        // Placeholders and garbage are not dates.
+        assert_eq!(exif_date("0000:00:00 00:00:00", None), None);
+        assert_eq!(exif_date("    :  :     :  :  ", None), None);
+        assert_eq!(exif_date("2019:02:30 00:00:00", None), None);
+        assert!(is_utc_offset("-05:30"));
+        assert!(!is_utc_offset("+5:30"));
+        assert!(!is_utc_offset("Z"));
+    }
+
+    #[test]
     fn dms() {
         let v = dms_to_decimal(&[38.0, 42.0, 36.0]).unwrap();
         assert!((v - 38.71).abs() < 1e-9);
         assert_eq!(dms_to_decimal(&[]), None);
+        // A negative value with an S/W reference must not cancel out.
+        assert_eq!(dms_to_decimal(&[-38.0, 42.0, 36.0]), Some(v));
     }
 
     #[test]
@@ -430,6 +505,8 @@ mod tests {
         assert_eq!(d("120050614.jpg"), None);
         assert_eq!(d("DSC01234.jpg"), None);
         assert_eq!(d("holiday.jpg"), None);
+        // Scans of old photos are often named by their date.
+        assert_eq!(d("1975-07-04 scan.jpg").as_deref(), Some("1975-07-04"));
         // Non-ASCII digits are not dates, and must not crash ingest.
         assert_eq!(d("IMG_20٢٤0101.jpg"), None);
         assert_eq!(d("２０１５-06-14.jpg"), None);

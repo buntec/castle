@@ -13,7 +13,6 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension};
@@ -46,23 +45,29 @@ pub fn export_hashes(
         .collect()
 }
 
-/// Export each blob into a new private temporary folder and open it with the
-/// default application (`open` on macOS, `xdg-open` elsewhere, or `opener`).
-/// Waits for the opener command to exit and fails if it reports an error;
-/// `open` and `xdg-open` exit as soon as they have handed the file to an app.
-pub fn open(
-    store: &Store,
-    conn: &Connection,
-    prefixes: &[String],
-    opener: &str,
-) -> Result<Vec<PathBuf>> {
-    let mut opened = Vec::new();
-    for p in prefixes {
-        let hash = db::resolve(conn, p)?;
-        let dir = private_temp_dir()?;
-        let path = export_one(store, conn, &hash, &dir)?;
+/// Export blobs for `castle open`: each into a new private temporary folder.
+/// All prefixes are resolved first, so a bad one opens nothing. The folders
+/// are left for the OS to clean up with the rest of the temp directory.
+pub fn prepare_open(store: &Store, conn: &Connection, prefixes: &[String]) -> Result<Vec<PathBuf>> {
+    let hashes = prefixes
+        .iter()
+        .map(|p| db::resolve(conn, p))
+        .collect::<Result<Vec<_>>>()?;
+    hashes
+        .iter()
+        .map(|h| export_one(store, conn, h, &private_temp_dir()?))
+        .collect()
+}
+
+/// Open exported files with the default application (`open` on macOS,
+/// `xdg-open` elsewhere, or `opener`). Waits for the opener to exit and fails if
+/// it reports an error; `open` and `xdg-open` exit as soon as they have handed
+/// the file to an app. Needs no store access, so call it after releasing the
+/// store lock: a viewer that stays open must not block ingests.
+pub fn launch(paths: &[PathBuf], opener: &str) -> Result<()> {
+    for path in paths {
         let out = Command::new(opener)
-            .arg(&path)
+            .arg(path)
             .output()
             .with_context(|| format!("running {opener}"))?;
         if !out.status.success() {
@@ -76,9 +81,20 @@ pub fn open(
             );
         }
         println!("{}", path.display());
-        opened.push(path);
     }
-    Ok(opened)
+    Ok(())
+}
+
+#[cfg(test)]
+fn open(
+    store: &Store,
+    conn: &Connection,
+    prefixes: &[String],
+    opener: &str,
+) -> Result<Vec<PathBuf>> {
+    let paths = prepare_open(store, conn, prefixes)?;
+    launch(&paths, opener)?;
+    Ok(paths)
 }
 
 pub fn default_opener() -> String {
@@ -123,68 +139,69 @@ fn export_one(store: &Store, conn: &Connection, hash: &str, dir: &Path) -> Resul
         );
     }
     let (name, mtime_ns) = export_name(store, conn, hash)?;
-    let staged = stage(&blob, dir, mtime_ns)?;
-    let result = publish(&staged, dir, &name, hash);
-    let _ = fs::remove_file(&staged);
+    let staging = staging_dir(dir)?;
+    let result =
+        stage(&blob, &staging, mtime_ns).and_then(|staged| publish(&staged, dir, &name, hash));
+    let _ = fs::remove_dir_all(&staging);
     result
 }
 
-/// Copy the blob to a hidden staging file in `dir`, with the permissions a new
-/// file in `dir` gets by default (the umask applies) and the source's mtime.
-fn stage(blob: &Path, dir: &Path, mtime_ns: Option<i64>) -> Result<PathBuf> {
+/// A new hidden directory inside `dir`, created atomically with mode 0700: no
+/// one else can place or replace anything under the staging name in it.
+fn staging_dir(dir: &Path) -> Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let staged = loop {
+    loop {
         let candidate = dir.join(format!(
             ".castle-export-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        // Creating the file reveals the default mode for new files here.
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(_) => break candidate,
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e).with_context(|| format!("writing to {}", dir.display())),
         }
-    };
-    let result = (|| -> Result<()> {
-        let default_perms = fs::metadata(&staged)?.permissions();
-        fs::remove_file(&staged)?;
-        // Copying to a path that does not exist lets the OS clone the file.
-        fs::copy(blob, &staged)?;
-        fs::set_permissions(&staged, default_perms)?;
-        if let Some(ns) = mtime_ns.and_then(|n| u64::try_from(n).ok()) {
-            let t = UNIX_EPOCH + Duration::from_nanos(ns);
-            File::options().write(true).open(&staged)?.set_modified(t)?;
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => Ok(staged),
-        Err(e) => {
-            let _ = fs::remove_file(&staged);
-            Err(e.context(format!("exporting to {}", dir.display())))
-        }
     }
+}
+
+/// Copy the blob into `staging`, with the permissions a new file gets by
+/// default (the umask applies) and the source's mtime.
+fn stage(blob: &Path, staging: &Path, mtime_ns: Option<i64>) -> Result<PathBuf> {
+    // Creating a file reveals the default mode for new files.
+    let probe = staging.join("probe");
+    File::create(&probe)?;
+    let default_perms = fs::metadata(&probe)?.permissions();
+    let staged = staging.join("file");
+    // Copying to a path that does not exist lets the OS clone the file.
+    fs::copy(blob, &staged)?;
+    finish_copy(&staged, default_perms, mtime_ns)?;
+    Ok(staged)
+}
+
+/// Permissions and mtime for an exported copy. Filesystems that cannot store
+/// them (FAT, some network shares) are no reason to fail the export.
+fn finish_copy(path: &Path, perms: fs::Permissions, mtime_ns: Option<i64>) -> io::Result<()> {
+    let _ = fs::set_permissions(path, perms);
+    if let Some(ns) = mtime_ns {
+        let t = crate::ingest::from_unix_nanos(ns);
+        let _ = File::options().write(true).open(path)?.set_modified(t);
+    }
+    Ok(())
 }
 
 /// Give the staged file its final name without ever replacing a file: try
 /// `name`, then `stem (1).ext`, ...; an identical existing file is reused.
 fn publish(staged: &Path, dir: &Path, name: &str, hash: &str) -> Result<PathBuf> {
-    let (stem, ext) = split_name(name);
+    let identical = |p: &Path| p.is_file() && store::hash_file(p).ok().as_deref() == Some(hash);
     for n in 0.. {
-        let candidate = dir.join(match n {
-            0 => name.to_string(),
-            n => format!("{stem} ({n}){ext}"),
-        });
+        let candidate = dir.join(numbered(name, n));
         match fs::hard_link(staged, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if candidate.is_file() && store::hash_file(&candidate).ok().as_deref() == Some(hash)
-                {
+                if identical(&candidate) {
                     return Ok(candidate);
                 }
             }
@@ -192,7 +209,7 @@ fn publish(staged: &Path, dir: &Path, name: &str, hash: &str) -> Result<PathBuf>
             Err(_) => match copy_exclusive(staged, &candidate) {
                 Ok(()) => return Ok(candidate),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if store::hash_file(&candidate).ok().as_deref() == Some(hash) {
+                    if identical(&candidate) {
                         return Ok(candidate);
                     }
                 }
@@ -205,13 +222,42 @@ fn publish(staged: &Path, dir: &Path, name: &str, hash: &str) -> Result<PathBuf>
     unreachable!()
 }
 
+/// Copy without replacing anything, keeping the staged file's permissions and
+/// mtime.
 fn copy_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     let mut out = OpenOptions::new().write(true).create_new(true).open(to)?;
-    let result = io::copy(&mut File::open(from)?, &mut out).and_then(|_| out.sync_all());
+    let md = fs::metadata(from)?;
+    let result = io::copy(&mut File::open(from)?, &mut out)
+        .and_then(|_| out.sync_all())
+        .and_then(|()| {
+            drop(out);
+            let mtime = md.modified().ok().and_then(crate::ingest::unix_nanos);
+            finish_copy(to, md.permissions(), mtime)
+        });
     if result.is_err() {
         let _ = fs::remove_file(to);
     }
     result
+}
+
+/// Most filesystems limit a name to 255 bytes.
+const MAX_NAME: usize = 255;
+
+/// `name`, or `stem (n).ext` for n > 0, shortened (at a character boundary) to
+/// fit `MAX_NAME` bytes; the extension and number are kept.
+fn numbered(name: &str, n: u32) -> String {
+    let (stem, ext) = split_name(name);
+    let suffix = if n == 0 {
+        String::new()
+    } else {
+        format!(" ({n})")
+    };
+    let room = MAX_NAME.saturating_sub(suffix.len() + ext.len());
+    let mut end = stem.len().min(room);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}{ext}", &stem[..end])
 }
 
 /// The file name the blob was most recently ingested with, with an extension
@@ -265,6 +311,7 @@ mod tests {
     use super::*;
     use crate::ingest::ingest;
     use crate::ingest::tests::{opts, setup};
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn hash_of(conn: &Connection, suffix: &str) -> String {
         conn.query_row(
@@ -442,6 +489,27 @@ mod tests {
         let exported = export_hashes(&store, &conn, &[fox], &out).unwrap();
         assert_eq!(crate::store::tests::mode(&exported[0]), expected);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn long_names_are_shortened_to_fit() {
+        let long = format!("{}.jpg", "ä".repeat(200));
+        for n in [0, 1, 12] {
+            let name = numbered(&long, n);
+            assert!(name.len() <= MAX_NAME, "{}", name.len());
+            assert!(name.ends_with(".jpg"));
+        }
+        assert!(numbered(&long, 3).contains(" (3).jpg"));
+        assert_eq!(numbered("a.txt", 0), "a.txt");
+        assert_eq!(numbered("a.txt", 2), "a (2).txt");
+    }
+
+    #[test]
+    fn open_resolves_every_prefix_before_opening_anything() {
+        let (dir, store, mut conn) = setup("open-bad-prefix");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        assert!(prepare_open(&store, &conn, &[fox[..8].to_string(), "ffffff".into()]).is_err());
     }
 
     #[test]

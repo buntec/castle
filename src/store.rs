@@ -11,18 +11,18 @@
 //!
 //! Everything under the store is private to its owner (directories 0700, files
 //! 0600, blobs 0400): the index and log hold file names and text of private files.
+//! Files are created with these modes, never loosened and then tightened.
 
-use std::fs::{self, File, TryLockError};
-use std::io;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 
 const MARKER: &str = "castle-store.json";
+const LOCK: &str = "lock";
 const FORMAT: u64 = 1;
-/// Files above this are hashed with multiple threads.
-const PARALLEL_HASH_MIN: u64 = 16 * 1024 * 1024;
 
 pub struct Store {
     root: PathBuf,
@@ -64,7 +64,7 @@ impl Store {
         self.root.join(MARKER).is_file()
     }
 
-    /// Open an existing store.
+    /// Open an existing store for reading. Changes nothing on disk.
     pub fn open(root: &Path) -> Result<Store> {
         let store = Store::at(root);
         if !store.exists() {
@@ -74,14 +74,23 @@ impl Store {
             );
         }
         store.check_marker()?;
-        make_private(&store.root, 0o700)?;
         Ok(store)
     }
 
-    /// Open a store, creating it if `root` is missing or an empty directory.
+    /// Open an existing store for changes: also makes sure it is private and
+    /// has its lock file.
+    pub fn open_writable(root: &Path) -> Result<Store> {
+        let store = Store::open(root)?;
+        make_private(&store.root, 0o700)?;
+        store.ensure_lock_file()?;
+        Ok(store)
+    }
+
+    /// Open a store for changes, creating it if `root` is missing or an empty
+    /// directory.
     pub fn open_or_create(root: &Path) -> Result<Store> {
         if Store::at(root).exists() {
-            return Store::open(root);
+            return Store::open_writable(root);
         }
         if root.exists() && fs::read_dir(root)?.next().is_some() {
             bail!(
@@ -100,7 +109,7 @@ impl Store {
         )?;
         sync_dir(root)?;
         eprintln!("created store at {}", root.display());
-        Store::open(root)
+        Store::open_writable(root)
     }
 
     fn check_marker(&self) -> Result<()> {
@@ -123,37 +132,33 @@ impl Store {
         }
     }
 
-    /// Take the store lock: exclusive for anything that changes the store, shared
-    /// for reads. Waits (with a message) while another castle process holds it.
-    pub fn lock(&self, exclusive: bool) -> Result<StoreLock> {
-        let path = self.root.join("lock");
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        make_private(&path, 0o600)?;
-        let attempt = if exclusive {
-            file.try_lock()
-        } else {
-            file.try_lock_shared()
-        };
-        match attempt {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                eprintln!("waiting for another castle process using this store to finish...");
-                if exclusive {
-                    file.lock()?
-                } else {
-                    file.lock_shared()?
-                }
-            }
-            Err(TryLockError::Error(e)) => {
-                return Err(e).with_context(|| format!("locking {}", path.display()));
-            }
+    fn ensure_lock_file(&self) -> Result<()> {
+        let path = self.root.join(LOCK);
+        match private_options().write(true).create_new(true).open(&path) {
+            Ok(_) => sync_dir(&self.root),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => make_private(&path, 0o600),
+            Err(e) => Err(e).with_context(|| format!("creating {}", path.display())),
         }
-        Ok(StoreLock { _file: file })
+    }
+
+    /// Take the exclusive lock, for anything that changes the store. Waits (with
+    /// a message) while another castle process holds the lock.
+    pub fn lock_exclusive(&self) -> Result<StoreLock> {
+        self.ensure_lock_file()?;
+        let file = OpenOptions::new().write(true).open(self.root.join(LOCK))?;
+        acquire(file, true)
+    }
+
+    /// Take the shared lock, for reading. Opens the lock file read-only and never
+    /// creates it, so reading changes nothing on disk. A store that has never
+    /// been changed by this version of castle has no lock file; then there is
+    /// nothing to wait for and this returns None.
+    pub fn lock_shared(&self) -> Result<Option<StoreLock>> {
+        match File::open(self.root.join(LOCK)) {
+            Ok(file) => acquire(file, false).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).context("opening the store lock"),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -197,16 +202,17 @@ impl Store {
     ///
     /// The copy is written to `tmp/`, synced, hashed again (so the stored bytes are
     /// exactly what `hash` names, even if `src` changed meanwhile), made read-only
-    /// and renamed into place; every new directory entry on the way is synced
-    /// before this returns. On APFS, Btrfs and XFS the copy is a copy-on-write
-    /// clone when source and store are on the same volume.
+    /// and published with a hard link, which fails if another worker published the
+    /// same content first; every new directory entry on the way is synced before
+    /// this returns. On APFS, Btrfs and XFS the copy is a copy-on-write clone when
+    /// source and store are on the same volume.
     pub fn put(&self, src: &Path, hash: &str) -> Result<Put> {
         let dest = self.blob_path(hash);
         if dest.is_file() {
             return Ok(Put::Existing);
         }
         let tmp = self.root.join("tmp").join(tmp_name());
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<Put> {
             fs::copy(src, &tmp).with_context(|| format!("copying {}", src.display()))?;
             make_private(&tmp, 0o400)?;
             File::open(&tmp)?.sync_all()?;
@@ -216,13 +222,21 @@ impl Store {
             }
             let dir = dest.parent().expect("blob path has a parent");
             create_dirs_synced(dir)?;
-            fs::rename(&tmp, &dest)?;
-            sync_dir(dir)
+            let put = match fs::hard_link(&tmp, &dest) {
+                Ok(()) => Put::New,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Put::Existing,
+                // Filesystems without hard links: a rename, checked first.
+                Err(_) if !dest.exists() => {
+                    fs::rename(&tmp, &dest)?;
+                    Put::New
+                }
+                Err(_) => Put::Existing,
+            };
+            sync_dir(dir)?;
+            Ok(put)
         })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result.map(|()| Put::New)
+        let _ = fs::remove_file(&tmp);
+        result
     }
 
     /// Delete a blob. Returns false if it was not there.
@@ -258,18 +272,67 @@ impl Store {
         listing.misplaced.sort();
         Ok(listing)
     }
+
+    /// Blobs on disk whose hash starts with `prefix` (at least 4 hex characters):
+    /// all of them live in one shard directory, so only that one is read.
+    pub fn blobs_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let prefix = prefix.to_ascii_lowercase();
+        if prefix.len() < 4 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("{prefix}: give at least 4 hex characters of a hash");
+        }
+        let shard = self
+            .root
+            .join("blobs")
+            .join(&prefix[0..2])
+            .join(&prefix[2..4]);
+        let entries = match fs::read_dir(&shard) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", shard.display())),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if is_hash(&name) && name.starts_with(&prefix) {
+                found.push(name);
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
 }
 
-/// BLAKE3 of a file's content, as lowercase hex.
-pub fn hash_file(path: &Path) -> Result<String> {
-    let size = fs::metadata(path)?.len();
-    let mut hasher = blake3::Hasher::new();
-    if size >= PARALLEL_HASH_MIN {
-        hasher.update_mmap_rayon(path)
+fn acquire(file: File, exclusive: bool) -> Result<StoreLock> {
+    let attempt = if exclusive {
+        file.try_lock()
     } else {
-        hasher.update_mmap(path)
+        file.try_lock_shared()
+    };
+    match attempt {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            eprintln!("waiting for another castle process using this store to finish...");
+            if exclusive {
+                file.lock()?
+            } else {
+                file.lock_shared()?
+            }
+        }
+        Err(TryLockError::Error(e)) => return Err(e).context("locking the store"),
     }
-    .with_context(|| format!("hashing {}", path.display()))?;
+    Ok(StoreLock { _file: file })
+}
+
+/// BLAKE3 of a file's content, as lowercase hex. Reads the file in a stream
+/// rather than memory-mapping it: a file truncated by another program while it
+/// is being hashed, or a read error from a failing disk, then is an ordinary
+/// error instead of a crash (SIGBUS).
+pub fn hash_file(path: &Path) -> Result<String> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher
+        .update_reader(BufReader::with_capacity(1 << 20, file))
+        .with_context(|| format!("reading {}", path.display()))?;
     Ok(hasher.finalize().to_hex().to_string())
 }
 
@@ -310,11 +373,27 @@ pub fn create_dirs_synced(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write a new file readable only by its owner.
+/// OpenOptions that create files readable and writable only by their owner.
+pub fn private_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+/// Write a file readable only by its owner (created with mode 0600), and sync it.
 pub fn write_private(path: &Path, content: &[u8]) -> Result<()> {
-    fs::write(path, content)?;
+    use std::io::Write;
+    let mut file = private_options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    // In case it existed before with other permissions.
     make_private(path, 0o600)?;
-    File::open(path)?.sync_all()?;
+    file.write_all(content)?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -349,11 +428,36 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
 pub mod tests {
     use super::*;
 
-    pub fn temp_dir(name: &str) -> PathBuf {
+    /// A temporary directory for one test, removed when dropped, also when the
+    /// test fails.
+    pub struct TestDir(PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TestDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            // Read-only test files (0000, blobs at 0400) do not stop removal on
+            // Unix, where it depends on directory permissions only.
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub fn temp_dir(name: &str) -> TestDir {
         let dir = std::env::temp_dir().join(format!("castle-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TestDir(dir)
     }
 
     #[cfg(unix)]
@@ -377,11 +481,38 @@ pub mod tests {
         assert!(fs::metadata(&blob).unwrap().permissions().readonly());
         assert_eq!(store.list_blobs().unwrap().blobs, vec![hash.clone()]);
         assert_eq!(fs::read_dir(dir.join("store/tmp")).unwrap().count(), 0);
+        assert_eq!(
+            store.blobs_with_prefix(&hash[..6]).unwrap(),
+            vec![hash.clone()]
+        );
+        assert!(store.blobs_with_prefix("ffff").unwrap().is_empty());
 
         assert!(store.delete(&hash).unwrap());
         assert!(!store.delete(&hash).unwrap());
         assert!(!store.has(&hash));
-        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_puts_of_the_same_content_store_it_once() {
+        let dir = temp_dir("store-race");
+        let store = Store::open_or_create(&dir.join("store")).unwrap();
+        let sources: Vec<PathBuf> = (0..16)
+            .map(|i| {
+                let p = dir.join(format!("copy{i}"));
+                fs::write(&p, "same content").unwrap();
+                p
+            })
+            .collect();
+        let hash = hash_file(&sources[0]).unwrap();
+        let results: Vec<Put> = std::thread::scope(|s| {
+            let handles: Vec<_> = sources
+                .iter()
+                .map(|p| s.spawn(|| store.put(p, &hash).unwrap()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results.iter().filter(|r| **r == Put::New).count(), 1);
+        assert_eq!(fs::read_dir(dir.join("store/tmp")).unwrap().count(), 0);
     }
 
     #[test]
@@ -394,7 +525,12 @@ pub mod tests {
         assert!(store.put(&src, &wrong).is_err());
         assert!(!store.has(&wrong));
         assert_eq!(fs::read_dir(dir.join("store/tmp")).unwrap().count(), 0);
-        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hashing_a_missing_or_unreadable_file_is_an_error() {
+        let dir = temp_dir("store-hash");
+        assert!(hash_file(&dir.join("nope")).is_err());
     }
 
     #[test]
@@ -413,7 +549,6 @@ pub mod tests {
         let err = Store::open(&dir).err().unwrap().to_string();
         assert!(err.contains("Upgrade castle"), "{err}");
         assert!(!dir.join("index.sqlite").exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -429,25 +564,36 @@ pub mod tests {
         let listing = store.list_blobs().unwrap();
         assert!(listing.blobs.is_empty());
         assert_eq!(listing.misplaced, vec![moved]);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn exclusive_lock_excludes() {
         let dir = temp_dir("store-lock");
         let store = Store::open_or_create(&dir.join("store")).unwrap();
-        let _held = store.lock(true).unwrap();
-        let other = File::options()
-            .write(true)
-            .open(dir.join("store/lock"))
-            .unwrap();
+        let held = store.lock_exclusive().unwrap();
+        let other = File::open(dir.join("store/lock")).unwrap();
         assert!(matches!(
             other.try_lock_shared(),
             Err(TryLockError::WouldBlock)
         ));
-        drop(_held);
-        assert!(other.try_lock().is_ok());
-        fs::remove_dir_all(&dir).unwrap();
+        drop(held);
+        assert!(store.lock_shared().unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reading_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("store-read-only");
+        let root = dir.join("store");
+        Store::open_or_create(&root).unwrap();
+        fs::remove_file(root.join(LOCK)).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+        // A store we may not write to can still be opened and locked for reading.
+        let store = Store::open(&root).unwrap();
+        assert!(store.lock_shared().unwrap().is_none());
+        assert_eq!(mode(&root), 0o500);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[cfg(unix)]
@@ -460,9 +606,9 @@ pub mod tests {
         store.put(&src, &hash_file(&src).unwrap()).unwrap();
         assert_eq!(mode(store.root()), 0o700);
         assert_eq!(mode(&store.root().join(MARKER)), 0o600);
+        assert_eq!(mode(&store.root().join(LOCK)), 0o600);
         let blob = store.blob_path(&hash_file(&src).unwrap());
         assert_eq!(mode(&blob), 0o400);
         assert_eq!(mode(blob.parent().unwrap()), 0o700);
-        fs::remove_dir_all(&dir).unwrap();
     }
 }
