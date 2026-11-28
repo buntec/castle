@@ -69,7 +69,7 @@ pub fn find(conn: &Connection, a: &FindArgs) -> Result<()> {
 
     if let Some(q) = &a.text {
         push(
-            " AND b.hash IN (SELECT hash FROM text_fts WHERE text_fts MATCH ?)",
+            " AND b.id IN (SELECT rowid FROM text_fts WHERE text_fts MATCH ?)",
             q.clone(),
         );
     }
@@ -219,9 +219,11 @@ pub fn show(conn: &Connection, prefix: &str) -> Result<()> {
     }
 
     let body: Option<String> = conn
-        .query_row("SELECT body FROM text_fts WHERE hash = ?1", [&hash], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT body FROM text_fts WHERE rowid = (SELECT id FROM blobs WHERE hash = ?1)",
+            [&hash],
+            |r| r.get(0),
+        )
         .optional()?;
     if let Some(body) = body {
         let preview: String = body.chars().take(300).collect();
@@ -250,7 +252,7 @@ pub fn stats(conn: &Connection) -> Result<()> {
     let gps = one("SELECT count(*) FROM media WHERE lat IS NOT NULL")?;
     let with_text = |kind: &str| -> rusqlite::Result<i64> {
         conn.query_row(
-            "SELECT count(*) FROM blobs b JOIN text_fts t ON t.hash = b.hash WHERE b.kind = ?1",
+            "SELECT count(*) FROM blobs b JOIN text_fts t ON t.rowid = b.id WHERE b.kind = ?1",
             [kind],
             |r| r.get(0),
         )

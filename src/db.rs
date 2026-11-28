@@ -10,13 +10,14 @@ use crate::extract::{Extracted, Media};
 
 /// Bump on any schema change. An index with a different version is dropped and
 /// rebuilt on open, which is safe because the index is derived.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = r#"
 
 -- One row per unique content.
 CREATE TABLE IF NOT EXISTS blobs (
-    hash        TEXT PRIMARY KEY,      -- BLAKE3, hex
+    id          INTEGER PRIMARY KEY,   -- stable key for text_fts rows
+    hash        TEXT NOT NULL UNIQUE,  -- BLAKE3, hex
     size        INTEGER NOT NULL,
     mime        TEXT,
     kind        TEXT NOT NULL,         -- image | video | audio | document | text | archive | other
@@ -49,7 +50,9 @@ CREATE TABLE IF NOT EXISTS media (
 CREATE INDEX IF NOT EXISTS media_taken ON media(taken_at);
 CREATE INDEX IF NOT EXISTS media_geo   ON media(lat, lon);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(hash UNINDEXED, body);
+-- rowid = blobs.id. Always address rows by rowid: filtering an FTS5 table on any
+-- other column is a full scan.
+CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(body);
 "#;
 
 pub fn default_path() -> PathBuf {
@@ -106,11 +109,15 @@ pub fn insert(
         .prepare_cached("SELECT 1 FROM blobs WHERE hash = ?1")?
         .exists([&x.hash])?;
 
-    conn.prepare_cached(
-        "INSERT INTO blobs (hash, size, mime, kind, first_seen) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (hash) DO UPDATE SET mime = excluded.mime, kind = excluded.kind",
-    )?
-    .execute(params![x.hash, size as i64, x.mime, x.kind, now])?;
+    let id: i64 = conn
+        .prepare_cached(
+            "INSERT INTO blobs (hash, size, mime, kind, first_seen) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (hash) DO UPDATE SET mime = excluded.mime, kind = excluded.kind
+             RETURNING id",
+        )?
+        .query_row(params![x.hash, size as i64, x.mime, x.kind, now], |r| {
+            r.get(0)
+        })?;
 
     // Media is per blob, but a filename date comes from one particular path.
     // Keep a date found via another path when this one has none.
@@ -144,11 +151,11 @@ pub fn insert(
         ])?;
     }
 
-    conn.prepare_cached("DELETE FROM text_fts WHERE hash = ?1")?
-        .execute([&x.hash])?;
+    conn.prepare_cached("DELETE FROM text_fts WHERE rowid = ?1")?
+        .execute([id])?;
     if let Some(body) = &x.text {
-        conn.prepare_cached("INSERT INTO text_fts (hash, body) VALUES (?1, ?2)")?
-            .execute(params![x.hash, body])?;
+        conn.prepare_cached("INSERT INTO text_fts (rowid, body) VALUES (?1, ?2)")?
+            .execute(params![id, body])?;
     }
 
     conn.prepare_cached(
