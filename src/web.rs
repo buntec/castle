@@ -60,7 +60,7 @@ struct App {
     /// Includes the port: cookies are shared between ports of one host.
     cookie: String,
     /// Previews are made one per core at a time; a page asks for many at once.
-    previews: tokio::sync::Semaphore,
+    previews: Arc<tokio::sync::Semaphore>,
 }
 
 impl App {
@@ -70,7 +70,7 @@ impl App {
             root,
             token,
             cookie,
-            previews: tokio::sync::Semaphore::new(cores),
+            previews: Arc::new(tokio::sync::Semaphore::new(cores)),
         }
     }
 }
@@ -478,10 +478,7 @@ async fn content(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-cache"),
-    );
+    h.insert(header::CACHE_CONTROL, NO_STORE);
     // A stored file runs no scripts with this origin's rights. Chrome refuses
     // to show a sandboxed PDF; its viewer runs PDF scripts apart from the page.
     if viewable != Some("application/pdf") {
@@ -495,67 +492,58 @@ async fn content(
     Ok(res)
 }
 
-/// A small JPEG preview of a photo; 404 for types without one. Blobs never
-/// change, so the ETag is the hash and revalidating costs no decoding.
+/// A small JPEG preview of a photo; 404 for types without one.
 async fn thumbnail(
     State(app): State<Shared>,
     UrlPath(hash): UrlPath<String>,
-    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let (hash, path, mime) = with_index(&app, move |store, conn| {
+    let (path, mime) = with_index(&app, move |store, conn| {
         let hash = db::resolve(conn, &hash).map_err(not_found)?;
         let mime: Option<String> = conn
             .query_row("SELECT mime FROM blobs WHERE hash = ?1", [&hash], |r| {
                 r.get(0)
             })
             .map_err(anyhow::Error::from)?;
-        let path = store.blob_path(&hash);
-        Ok((hash, path, mime))
+        Ok((store.blob_path(&hash), mime))
     })
     .await?;
     let mime = mime
         .filter(|m| thumb::supports(m))
         .ok_or_else(|| not_found("castle makes no previews of this type"))?;
 
-    let etag = format!("\"preview{}-{hash}\"", thumb::MAX_EDGE);
-    let cached = headers
-        .get_all(header::IF_NONE_MATCH)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .any(|tag| tag.trim() == etag);
-    let common = [
-        (header::ETAG, header_value(&etag)),
-        (
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("private, no-cache"),
-        ),
-        (
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ),
-    ];
-    if cached && path.is_file() {
-        return Ok((StatusCode::NOT_MODIFIED, common).into_response());
-    }
-
-    let _permit = app
+    // Owned and moved into the blocking task: a request cancelled while its
+    // preview is made must not free a permit for another decode meanwhile.
+    let permit = app
         .previews
-        .acquire()
+        .clone()
+        .acquire_owned()
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let jpeg = tokio::task::spawn_blocking(move || thumb::thumbnail(&path, &mime))
-        .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        // A broken file, or one removed meanwhile.
-        .map_err(|e| not_found(format!("no preview: {e:#}")))?;
+    let jpeg = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        thumb::thumbnail(&path, &mime)
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    // A broken or too large file, or one removed meanwhile.
+    .map_err(|e| not_found(format!("no preview: {e:#}")))?;
     Ok((
-        common,
-        [(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"))],
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg")),
+            (header::CACHE_CONTROL, NO_STORE),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
         Body::from(jpeg),
     )
         .into_response())
 }
+
+/// Stored files and their previews are never kept by the browser: a cached
+/// copy would outlive `castle remove`.
+const NO_STORE: HeaderValue = HeaderValue::from_static("no-store");
 
 /// Types a browser shows without running anything from the file. Everything
 /// else is a download, and SVG (which can hold scripts) is not an image here.
@@ -689,6 +677,9 @@ mod tests {
     #[tokio::test]
     async fn signed_in_browsers_search_and_view() {
         let (dir, store, mut conn) = crate::ingest::tests::setup("web");
+        image::RgbImage::from_pixel(800, 600, image::Rgb([200, 30, 30]))
+            .save(dir.join("src/a/photo.png"))
+            .unwrap();
         crate::ingest::ingest(
             &store,
             &mut conn,
@@ -775,6 +766,29 @@ mod tests {
 
         let (status, _, _) = call(&app, get(&format!("/api/blobs/{hash}/thumbnail"), c)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "text has no preview");
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            "no-store",
+            "the browser keeps no copy of a stored file"
+        );
+        let (status, _, body) = call(&app, get("/api/find?mime=image/png", c)).await;
+        assert_eq!(status, StatusCode::OK);
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let photo = reply["hits"][0]["hash"].as_str().unwrap().to_string();
+        let res = app
+            .clone()
+            .oneshot(get(&format!("/api/blobs/{photo}/thumbnail"), c))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(res.headers().get(header::ETAG).is_none());
+        let jpeg = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let preview = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((preview.width(), preview.height()), (320, 240));
 
         let (status, _, body) = call(&app, get("/api/dups", c)).await;
         assert_eq!(status, StatusCode::OK);

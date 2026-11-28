@@ -13,6 +13,26 @@ import {StatsPage} from './pages/StatsPage';
 
 type Page = 'search' | 'stats' | 'dups';
 
+const VIEW_KEY = 'castle-view';
+
+// Storage is a convenience: a browser may refuse it (privacy settings,
+// policies), and then the app works without remembering.
+function readStored(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStored(key: string, value: string) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Not remembered; nothing else depends on it.
+  }
+}
+
 function pageOf(hash: string): Page {
   if (hash.startsWith('#/stats')) return 'stats';
   if (hash.startsWith('#/dups')) return 'dups';
@@ -39,11 +59,11 @@ export function App() {
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const [selected, setSelected] = useState<string | null>(null);
   const [view, setView] = useState<ResultView>(() =>
-    localStorage.getItem('castle-view') === 'grid' ? 'grid' : 'list',
+    readStored(VIEW_KEY) === 'grid' ? 'grid' : 'list',
   );
   const changeView = useCallback((v: ResultView) => {
-    localStorage.setItem('castle-view', v);
     setView(v);
+    writeStored(VIEW_KEY, v);
   }, []);
 
   useEffect(() => {

@@ -6,20 +6,26 @@
 //! a preview of a 12-megapixel photo takes milliseconds. Other formats are
 //! decoded in full. The EXIF orientation is applied, since the preview
 //! carries no EXIF of its own.
+//!
+//! Every step is bounded by `MAX_DECODE_BYTES`, checked before the memory is
+//! asked for, since several previews are made at once.
 
 use std::fs::File;
-use std::io::{BufReader, Cursor};
+use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use image::metadata::Orientation;
-use image::{DynamicImage, GrayImage, ImageReader, Limits, RgbImage};
+use image::{DynamicImage, GrayImage, ImageDecoder, ImageReader, Limits, RgbImage, RgbaImage};
 
 /// Longest edge of a preview, in pixels: sharp at twice the size it is shown.
 pub const MAX_EDGE: u32 = 320;
 const QUALITY: u8 = 80;
-/// Bounds the memory a hostile or broken file can make a decoder allocate.
+/// Bounds the memory one preview may use: what a decoder allocates, and the
+/// file itself, which some decoders read whole.
 const MAX_DECODE_BYTES: u64 = 256 << 20;
+/// A JPEG's EXIF segment comes right after its start; it is at most 64 KiB.
+const JPEG_EXIF_WINDOW: u64 = 256 << 10;
 
 /// Whether `thumbnail` can read this type. HEIC and RAW need other decoders.
 pub fn supports(mime: &str) -> bool {
@@ -34,55 +40,98 @@ pub fn thumbnail(path: &Path, mime: &str) -> Result<Vec<u8>> {
     if !supports(mime) {
         bail!("no preview for {mime}");
     }
-    let mut img = match mime {
-        "image/jpeg" => decode_jpeg_scaled(path).or_else(|_| decode_full(path))?,
+    let size = std::fs::metadata(path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .len();
+    if size > MAX_DECODE_BYTES {
+        bail!("too large for a preview ({size} bytes)");
+    }
+    let (img, orientation) = match mime {
+        "image/jpeg" => match decode_jpeg_scaled(path)? {
+            Some(img) => (img, jpeg_orientation(path)),
+            // Rare pixel formats, which the full decoder knows better.
+            None => decode_full(path)?,
+        },
         _ => decode_full(path)?,
     };
-    // `thumbnail` would also enlarge a smaller image.
-    if img.width() > MAX_EDGE || img.height() > MAX_EDGE {
-        img = img.thumbnail(MAX_EDGE, MAX_EDGE);
-    }
-    if let Some(o) = orientation(path) {
+    let mut img = shrink(img);
+    if let Some(o) = orientation {
         img.apply_orientation(o);
     }
-    encode(img)
+    encode(&img)
 }
 
-fn decode_jpeg_scaled(path: &Path) -> Result<DynamicImage> {
+/// Decode a JPEG at the smallest scale at least `MAX_EDGE` on each side.
+/// None for pixel formats other than RGB and 8-bit gray.
+fn decode_jpeg_scaled(path: &Path) -> Result<Option<DynamicImage>> {
+    use jpeg_decoder::{CodingProcess, PixelFormat};
+
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut decoder = jpeg_decoder::Decoder::new(BufReader::new(file));
     decoder.set_max_decoding_buffer_size(MAX_DECODE_BYTES as usize);
+    decoder.read_info()?;
+    let info = decoder.info().context("JPEG without a frame")?;
+    // Progressive and lossless JPEGs keep every coefficient of the full-size
+    // image while decoding, whatever the output scale: two bytes per sample.
+    let components: u64 = match info.pixel_format {
+        PixelFormat::L8 | PixelFormat::L16 => 1,
+        PixelFormat::RGB24 => 3,
+        PixelFormat::CMYK32 => 4,
+    };
+    let full = u64::from(info.width) * u64::from(info.height) * components * 2;
+    if info.coding_process != CodingProcess::DctSequential && full > MAX_DECODE_BYTES {
+        bail!(
+            "{}x{} {:?} JPEG is too large for a preview",
+            info.width,
+            info.height,
+            info.coding_process
+        );
+    }
+    if !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8) {
+        return Ok(None);
+    }
+
     let edge = MAX_EDGE as u16;
     decoder.scale(edge, edge)?;
     let pixels = decoder.decode()?;
     let info = decoder.info().context("JPEG without a frame")?;
     let (w, h) = (u32::from(info.width), u32::from(info.height));
     let img = match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => {
-            RgbImage::from_raw(w, h, pixels).map(DynamicImage::from)
-        }
-        jpeg_decoder::PixelFormat::L8 => GrayImage::from_raw(w, h, pixels).map(DynamicImage::from),
-        // Rare; the full decoder knows their conventions.
-        other => bail!("{other:?} JPEG"),
+        PixelFormat::RGB24 => RgbImage::from_raw(w, h, pixels).map(DynamicImage::from),
+        _ => GrayImage::from_raw(w, h, pixels).map(DynamicImage::from),
     };
-    img.context("JPEG pixels do not match its size")
+    img.context("JPEG pixels do not match its size").map(Some)
 }
 
-fn decode_full(path: &Path) -> Result<DynamicImage> {
+/// Decode in full, within the memory limit, and read the orientation with
+/// the format's own decoder (which reads only the tags, unlike reading the
+/// EXIF of a TIFF, which is the whole file).
+fn decode_full(path: &Path) -> Result<(DynamicImage, Option<Orientation>)> {
     let mut reader = ImageReader::open(path)
         .with_context(|| format!("opening {}", path.display()))?
         .with_guessed_format()?;
     let mut limits = Limits::default();
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     reader.limits(limits);
-    Ok(reader.decode()?)
+    let mut decoder = reader.into_decoder()?;
+    let orientation = decoder
+        .orientation()
+        .ok()
+        .filter(|o| *o != Orientation::NoTransforms);
+    Ok((DynamicImage::from_decoder(decoder)?, orientation))
 }
 
-/// The EXIF orientation, if the file has one other than upright.
-fn orientation(path: &Path) -> Option<Orientation> {
-    let file = File::open(path).ok()?;
+/// The EXIF orientation of a JPEG, if other than upright. Reads only the
+/// start of the file, where the EXIF segment is.
+fn jpeg_orientation(path: &Path) -> Option<Orientation> {
+    let mut head = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(JPEG_EXIF_WINDOW)
+        .read_to_end(&mut head)
+        .ok()?;
     let exif = exif::Reader::new()
-        .read_from_container(&mut BufReader::new(file))
+        .read_from_container(&mut Cursor::new(head))
         .ok()?;
     let value = exif
         .get_field(exif::Tag::Orientation, exif::In::PRIMARY)?
@@ -91,23 +140,58 @@ fn orientation(path: &Path) -> Option<Orientation> {
     Orientation::from_exif(u8::try_from(value).ok()?).filter(|o| *o != Orientation::NoTransforms)
 }
 
-/// JPEG, with transparency flattened onto white.
-fn encode(img: DynamicImage) -> Result<Vec<u8>> {
-    let rgb = if img.color().has_alpha() {
-        let rgba = img.to_rgba8();
-        let mut rgb = RgbImage::new(rgba.width(), rgba.height());
-        for (out, px) in rgb.pixels_mut().zip(rgba.pixels()) {
-            let a = u16::from(px[3]);
-            for c in 0..3 {
-                out[c] = ((u16::from(px[c]) * a + 255 * (255 - a)) / 255) as u8;
-            }
+/// At most `MAX_EDGE` on each side (never enlarged), without transparency.
+/// Transparent pixels are composited onto white. Their colors must not bleed
+/// into visible edges while resizing, so the resize works on premultiplied
+/// values, in place: no second full-size copy.
+fn shrink(img: DynamicImage) -> DynamicImage {
+    let fits = img.width() <= MAX_EDGE && img.height() <= MAX_EDGE;
+    if !img.color().has_alpha() {
+        return if fits {
+            img
+        } else {
+            img.thumbnail(MAX_EDGE, MAX_EDGE)
+        };
+    }
+    let mut rgba = img.into_rgba8();
+    for px in rgba.pixels_mut() {
+        let a = u16::from(px[3]);
+        for c in 0..3 {
+            px[c] = ((u16::from(px[c]) * a + 127) / 255) as u8;
         }
-        rgb
+    }
+    let rgba: RgbaImage = if fits {
+        rgba
     } else {
-        img.to_rgb8()
+        let (w, h) = fit(rgba.width(), rgba.height());
+        image::imageops::thumbnail(&rgba, w, h)
     };
+    // Premultiplied over white: color + (1 - alpha) * white.
+    let mut rgb = RgbImage::new(rgba.width(), rgba.height());
+    for (out, px) in rgb.pixels_mut().zip(rgba.pixels()) {
+        for c in 0..3 {
+            out[c] = (u16::from(px[c]) + 255 - u16::from(px[3])).min(255) as u8;
+        }
+    }
+    DynamicImage::from(rgb)
+}
+
+/// The size within `MAX_EDGE` × `MAX_EDGE` with the same aspect ratio.
+fn fit(w: u32, h: u32) -> (u32, u32) {
+    let (w, h) = (u64::from(w), u64::from(h));
+    let edge = u64::from(MAX_EDGE);
+    let (nw, nh) = if w >= h {
+        (edge, (h * edge + w / 2) / w)
+    } else {
+        ((w * edge + h / 2) / h, edge)
+    };
+    (nw.max(1) as u32, nh.max(1) as u32)
+}
+
+fn encode(img: &DynamicImage) -> Result<Vec<u8>> {
     let mut out = Cursor::new(Vec::new());
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, QUALITY).encode_image(&rgb)?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, QUALITY)
+        .encode_image(&img.to_rgb8())?;
     Ok(out.into_inner())
 }
 
@@ -170,12 +254,45 @@ mod tests {
         );
     }
 
+    /// A progressive JPEG header for a `w`×`h` color image, and no image data.
+    fn progressive_header(w: u16, h: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xC2, 0, 17, 8];
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.push(3);
+        for id in 1..=3 {
+            out.extend_from_slice(&[id, 0x11, 0]);
+        }
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    #[test]
+    fn huge_progressive_jpegs_are_refused_before_decoding() {
+        let dir = temp_dir("thumb-huge");
+        let path = dir.join("huge.jpg");
+        // 60000² × 3 samples × 2 bytes of coefficients: about 20 GiB.
+        std::fs::write(&path, progressive_header(60000, 60000)).unwrap();
+        let err = thumbnail(&path, "image/jpeg").unwrap_err();
+        assert!(
+            err.to_string().contains("DctProgressive JPEG is too large"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn fitting() {
+        assert_eq!(fit(2000, 1000), (320, 160));
+        assert_eq!(fit(1000, 2000), (160, 320));
+        assert_eq!(fit(10000, 1), (320, 1));
+    }
+
     #[test]
     fn previews_are_upright() {
         let dir = temp_dir("thumb-orientation");
         let path = dir.join("rotated.jpg");
         std::fs::write(&path, with_orientation_6(&jpeg(1000, 500))).unwrap();
-        assert_eq!(orientation(&path), Some(Orientation::Rotate90));
+        assert_eq!(jpeg_orientation(&path), Some(Orientation::Rotate90));
         assert_eq!(
             size_of(&thumbnail(&path, "image/jpeg").unwrap()),
             (160, 320)
@@ -195,6 +312,25 @@ mod tests {
         assert!(img.get_pixel(10, 10)[0] > 240, "flattened onto white");
 
         assert!(thumbnail(&path, "image/heic").is_err());
+
+        // White on transparent black: resizing must not darken the edge.
+        let logo = dir.join("logo.png");
+        RgbaImage::from_fn(640, 640, |x, _| {
+            if x < 320 {
+                image::Rgba([255, 255, 255, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
+        })
+        .save(&logo)
+        .unwrap();
+        let preview = image::load_from_memory(&thumbnail(&logo, "image/png").unwrap())
+            .unwrap()
+            .to_rgb8();
+        for x in [0, 100, 158, 159, 160, 161, 300] {
+            let px = preview.get_pixel(x, 100);
+            assert!(px.0.iter().all(|&c| c > 245), "{x}: {px:?}");
+        }
         let broken = dir.join("broken.jpg");
         std::fs::write(&broken, b"\xFF\xD8 not really").unwrap();
         assert!(thumbnail(&broken, "image/jpeg").is_err());

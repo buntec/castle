@@ -65,8 +65,9 @@ is taken; `--port` to choose) and opens it in the browser (`--no-open` to only
 print the link). It searches with the same filters as `find`, as a list or a
 grid of photo previews, shows photos, videos, audio and PDFs, and downloads
 files under their original names; it never changes the store. Previews
-(JPEG, PNG, GIF, WebP, TIFF and BMP; not HEIC or RAW) are made when they are
-asked for and never written to disk, so none outlives a `castle remove`. The printed link carries a random token that signs a
+(JPEG, PNG, GIF, WebP, TIFF and BMP up to 256 MiB; not HEIC or RAW) are made
+when they are asked for and never written to disk, and the browser is told not
+to store previews or files either, so no copy outlives a `castle remove`. The printed link carries a random token that signs a
 browser in until the server stops; the server answers only requests for
 `localhost`, `127.0.0.1` or `[::1]`, and only signed-in browsers get the API. A
 stored file is shown in the browser only if it is an image (not SVG), video,

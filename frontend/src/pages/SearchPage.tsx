@@ -19,13 +19,12 @@ import {Table, pixel, proportional} from '@astryxdesign/core/Table';
 import type {TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
-import {Thumbnail} from '@astryxdesign/core/Thumbnail';
 import {LayoutGrid, List as ListIcon, Search as SearchIcon} from 'lucide-react';
-import {ApiError, find, hasThumbnail, KINDS, NO_FILTERS, SignedOut, thumbnailUrl} from '../api';
+import {ApiError, find, KINDS, NO_FILTERS, SignedOut} from '../api';
 import type {Filters, FindReply, Hit, Kind} from '../api';
 import {DetailFrame} from '../components/DetailFrame';
-import {KindIcon} from '../components/KindIcon';
 import {PhotoGrid} from '../components/PhotoGrid';
+import {Preview} from '../components/Preview';
 import {bytes, count, splitPath, takenAt} from '../format';
 
 const PAGE = 100;
@@ -96,19 +95,9 @@ export function SearchPage({
       {
         key: 'preview',
         header: '',
-        // Thumbnail is 64px square; the cell adds its padding.
-        width: pixel(96),
-        renderCell: hit =>
-          hasThumbnail(hit.mime) ? (
-            <Thumbnail
-              src={thumbnailUrl(hit.hash)}
-              alt=""
-              label={hit.paths[0] ?? hit.hash}
-              onClick={() => onSelect(hit.hash)}
-            />
-          ) : (
-            <KindIcon kind={hit.kind} />
-          ),
+        // A 64px preview; the cell adds its padding.
+        width: pixel(92),
+        renderCell: hit => <Preview hash={hit.hash} kind={hit.kind} mime={hit.mime} alt="" />,
       },
       {
         key: 'name',
