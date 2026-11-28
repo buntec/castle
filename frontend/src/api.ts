@@ -104,7 +104,7 @@ export const SORT_KEYS: {value: SortKey; label: string}[] = [
   {value: 'taken', label: 'Date taken'},
   {value: 'name', label: 'Name'},
   {value: 'size', label: 'Size'},
-  {value: 'type', label: 'Type'},
+  {value: 'type', label: 'MIME type'},
   {value: 'added', label: 'Date added'},
 ];
 

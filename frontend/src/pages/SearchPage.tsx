@@ -26,7 +26,7 @@ import {
   List as ListIcon,
   Search as SearchIcon,
 } from 'lucide-react';
-import {ApiError, find, KINDS, NO_FILTERS, SignedOut, SORT_KEYS} from '../api';
+import {ApiError, DEFAULT_SORT, find, KINDS, NO_FILTERS, SignedOut, SORT_KEYS} from '../api';
 import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
 import {DetailFrame} from '../components/DetailFrame';
 import {PhotoGrid} from '../components/PhotoGrid';
@@ -63,7 +63,10 @@ export function SearchPage({
   onSignedOut,
 }: Props) {
   const [limit, setLimit] = useState(PAGE);
-  const [reply, setReply] = useState<FindReply | null>(null);
+  // The rows on screen and the sort the server applied to them. Until a
+  // request for a new sort succeeds, the headers keep describing these rows.
+  const [shown, setShown] = useState<{reply: FindReply; sort: Sort} | null>(null);
+  const reply = shown?.reply ?? null;
   const [error, setError] = useState<ApiError | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -82,18 +85,27 @@ export function SearchPage({
   );
 
   // The column headers show and change the same sort as the controls above.
+  const appliedSort = shown?.sort ?? sort;
   const tableSort = useMemo<TableSortState<SortKey>>(
-    () => [{sortKey: sort.key, direction: sort.isDescending ? 'descending' : 'ascending'}],
-    [sort],
+    () => [
+      {
+        sortKey: appliedSort.key,
+        direction: appliedSort.isDescending ? 'descending' : 'ascending',
+      },
+    ],
+    [appliedSort],
   );
   const sortPlugin = useTableSortable<Hit, SortKey>({
     sort: tableSort,
     onSortChange: useCallback(
       (next: TableSortState<SortKey>) => {
         const [first] = next;
-        if (first != null) {
-          changeSort({key: first.sortKey, isDescending: first.direction === 'descending'});
-        }
+        // The column menu's "Clear sort" sends no sort: back to the default.
+        changeSort(
+          first == null
+            ? DEFAULT_SORT
+            : {key: first.sortKey, isDescending: first.direction === 'descending'},
+        );
       },
       [changeSort],
     ),
@@ -106,7 +118,7 @@ export function SearchPage({
     const timer = window.setTimeout(() => {
       find(filters, sort, limit, abort.signal)
         .then(r => {
-          setReply(r);
+          setShown({reply: r, sort});
           setError(null);
         })
         .catch((e: unknown) => {
@@ -165,12 +177,12 @@ export function SearchPage({
       },
       {
         key: 'type',
-        header: 'Type',
+        header: 'MIME type',
         sortable: true,
         width: proportional(1, {minWidth: 140}),
         renderCell: hit => (
           <Text color="secondary" maxLines={1}>
-            {hit.mime ?? hit.kind}
+            {hit.mime ?? 'Unknown'}
           </Text>
         ),
       },
@@ -321,7 +333,8 @@ export function SearchPage({
         ) : (
           reply != null && (
             <VStack gap={2}>
-              <HStack gap={3} vAlign="center">
+              {/* Wraps in a narrow pane instead of squeezing the controls. */}
+              <HStack gap={3} vAlign="center" wrap="wrap">
                 <StackItem size="fill">
                   <Heading level={1}>
                     {reply.truncated
