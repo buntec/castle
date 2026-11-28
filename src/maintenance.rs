@@ -150,6 +150,8 @@ impl ReindexSummary {
 pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSummary> {
     let replayed = replay(store)?;
     let root = store.root();
+    // Restored from a backup, the store may lack tmp/, which OCR needs.
+    store.clean_tmp()?;
     let new_path = root.join("index.sqlite.new");
     for f in with_companions(&new_path) {
         let _ = fs::remove_file(f);
@@ -209,6 +211,7 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
     drop(conn);
     tools::report_skipped("run `castle reindex` again");
     extract::report_without_text(ocr.is_some());
+    ocr::report_incomplete("run `castle reindex --ocr` again");
 
     let index = store.index_path();
     // Read errors may be transient: keep a working index rather than replace

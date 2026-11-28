@@ -118,6 +118,7 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
     }
     tools::report_skipped("run `castle reindex`");
     extract::report_without_text(opts.ocr.is_some());
+    ocr::report_incomplete("run `castle reindex --ocr`");
     if s.errors > 0 {
         bail!(
             "{} files or directories could not be ingested (see errors above); \

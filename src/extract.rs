@@ -59,26 +59,12 @@ pub fn analyze(store: &Store, hash: &str, ocr: Option<&ocr::Options>) -> Result<
 }
 
 /// Text of a PDF without a text layer: kept OCR text, else (with `ocr`) the
-/// result of OCR, which is then kept.
+/// result of OCR.
 fn scanned_text(store: &Store, hash: &str, ocr: Option<&ocr::Options>) -> Option<String> {
-    let text = match (store.read_ocr(hash), ocr) {
-        (Some(kept), _) => kept,
-        (None, None) => return None,
-        (None, Some(o)) => {
-            let text = ocr::pdf_text(store, &store.blob_path(hash), &o.langs, MAX_TEXT)?;
-            let found = if text.trim().is_empty() {
-                "no text"
-            } else {
-                "text"
-            };
-            eprintln!("ocr: {}: {found}", &hash[..12]);
-            if let Err(e) = store.write_ocr(hash, &text) {
-                eprintln!("warn: {e:#}; OCR will run again next time");
-            }
-            text
-        }
-    };
-    (!text.trim().is_empty()).then_some(text)
+    match ocr {
+        Some(o) => o.text_of(store, hash, MAX_TEXT),
+        None => store.read_ocr(hash).filter(|t| !t.trim().is_empty()),
+    }
 }
 
 /// Print a note if PDFs without text were analysed, and reset the count.

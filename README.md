@@ -160,7 +160,8 @@ does the same for new content as it arrives. Pick languages with
 `--ocr-lang deu+eng` (default `eng`). OCR takes seconds per page, so its
 result is kept in the store under `ocr/`, and later rebuilds, with or without
 `--ocr`, reuse it; to OCR a file again, delete its file there and run
-`castle reindex --ocr`. DjVu scans are not OCRed yet.
+`castle reindex --ocr`. If OCR fails on a page, what it read is searchable
+but not kept, and the next `--ocr` run tries again. DjVu scans are not OCRed yet.
 
 Skipped by default: `.stfolder`, `.stversions`, `.stignore`, `.DS_Store` and
 Syncthing temp files. Add more with `--exclude NAME`.
@@ -200,7 +201,8 @@ store, but existing snapshots still contain it. To purge it everywhere:
 
 ```sh
 castle remove 6d941b40                  # note the full hash it prints
-restic rewrite --forget --exclude "$STORE/blobs/6d/94/<full hash>"
+restic rewrite --forget --exclude "$STORE/blobs/6d/94/<full hash>" \
+    --exclude "$STORE/ocr/6d/94/<full hash>"   # its OCR text, if it is a scan
 restic prune
 ```
 
