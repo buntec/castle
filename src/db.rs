@@ -206,18 +206,24 @@ fn prepare(conn: &Connection) -> Result<()> {
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase())),
     )?;
-    // The part of a source path after its last `/`, as the web UI names files.
     conn.create_scalar_function(
-        "file_name",
+        "name_key",
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
-            Ok(ctx
-                .get::<Option<String>>(0)?
-                .map(|s| s.rsplit('/').next().unwrap_or_default().to_string()))
-        },
+        |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| name_key(&s))),
     )?;
     Ok(())
+}
+
+/// What a source path sorts by as a name: the part after its last `/` (as the
+/// web UI names files), lowercase and without accents, so `Ärger` is with `a`.
+fn name_key(path: &str) -> String {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    let name = path.rsplit('/').next().unwrap_or_default();
+    name.nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase()
 }
 
 pub fn has_blob(conn: &Connection, hash: &str) -> Result<bool> {
@@ -654,14 +660,15 @@ mod tests {
     }
 
     #[test]
-    fn file_name_is_after_the_last_slash() {
+    fn name_key_is_the_folded_file_name() {
         let conn = memory().unwrap();
         let name = |p: &str| -> String {
-            conn.query_row("SELECT file_name(?1)", [p], |r| r.get(0))
+            conn.query_row("SELECT name_key(?1)", [p], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(name("/a/b/c.jpg"), "c.jpg");
+        assert_eq!(name("/a/b/C.jpg"), "c.jpg");
         assert_eq!(name("c.jpg"), "c.jpg");
         assert_eq!(name("/a/"), "");
+        assert_eq!(name("/x/Ärger Café.JPG"), "arger cafe.jpg");
     }
 }

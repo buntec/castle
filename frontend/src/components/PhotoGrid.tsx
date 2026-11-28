@@ -31,7 +31,7 @@ export function PhotoGrid({hits, onSelect}: Props) {
                   {name}
                 </Text>
                 <Text type="supporting" color="secondary" maxLines={1} hasTabularNumbers>
-                  {hit.taken_at != null ? takenAt(hit.taken_at) : (hit.mime ?? hit.kind)}
+                  {hit.taken_at != null ? takenAt(hit.taken_at) : (hit.mime ?? 'Unknown type')}
                 </Text>
               </VStack>
             </VStack>

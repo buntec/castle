@@ -35,7 +35,7 @@ pub enum SortKey {
     /// Capture time
     #[default]
     Taken,
-    /// File name of the first source path, case-insensitive
+    /// File name of the first source path, ignoring case and accents
     Name,
     Size,
     /// MIME type
@@ -49,8 +49,7 @@ impl SortKey {
         match self {
             SortKey::Taken => "m.taken_at",
             SortKey::Name => {
-                "(SELECT unicode_lower(file_name(min(p.path))) \
-                 FROM provenance p WHERE p.hash = b.hash)"
+                "(SELECT name_key(min(p.path)) FROM provenance p WHERE p.hash = b.hash)"
             }
             SortKey::Size => "b.size",
             SortKey::Type => "b.mime",
@@ -741,7 +740,7 @@ mod tests {
         let conn = index_with(&[
             ("/z/b.txt", "text/plain", None),
             ("/a/C.jpg", "image/jpeg", Some((0.0, 0.0))),
-            ("/m/a.pdf", "application/pdf", None),
+            ("/m/Ä.pdf", "application/pdf", None),
         ]);
         conn.execute_batch(
             "UPDATE blobs SET size = 30, first_seen = 3 WHERE mime = 'text/plain';
@@ -751,7 +750,7 @@ mod tests {
                SELECT hash, '2021-01-01T00:00:00' FROM blobs WHERE size = 30;",
         )
         .unwrap();
-        let (b, c, a) = ("/z/b.txt", "/a/C.jpg", "/m/a.pdf");
+        let (b, c, a) = ("/z/b.txt", "/a/C.jpg", "/m/Ä.pdf");
         assert_eq!(ordered(&conn, SortKey::Name, false), [a, b, c]);
         assert_eq!(ordered(&conn, SortKey::Name, true), [c, b, a]);
         assert_eq!(ordered(&conn, SortKey::Size, true), [b, a, c]);

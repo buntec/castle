@@ -355,7 +355,7 @@ export function SearchPage({
                     width={140}
                   />
                   <Button
-                    label={sort.isDescending ? 'Descending' : 'Ascending'}
+                    label={`Reverse sort order, now ${sort.isDescending ? 'descending' : 'ascending'}`}
                     tooltip={sort.isDescending ? 'Descending: reverse it' : 'Ascending: reverse it'}
                     isIconOnly
                     icon={
