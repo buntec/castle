@@ -20,8 +20,16 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use crate::extract::{self, Analysis, Media};
 use crate::store;
 
-/// Bump on any schema change; an index with another version is rebuilt.
-const SCHEMA_VERSION: i64 = 7;
+/// Bump on any change to the index: its tables, or what analysis puts in
+/// them. An index with another version is rebuilt (by any castle, older ones
+/// included, so none of them adds to an index it did not build).
+const SCHEMA_VERSION: i64 = 8;
+
+/// Older versions with the same tables, which this castle can still read: a
+/// read-only copy of the store is used as it is (`State::Stale`).
+///
+/// 7: before video metadata (ffprobe) and 3GP.
+const READABLE_OLDER: &[i64] = &[7];
 
 const SCHEMA: &str = r#"
 -- One row per stored content.
@@ -57,11 +65,11 @@ CREATE TABLE IF NOT EXISTS removed (
     removed_at  INTEGER NOT NULL
 );
 
--- Capture metadata for photos (videos: TODO via ffprobe).
+-- Capture metadata of photos (EXIF) and videos (container tags, via ffprobe).
 CREATE TABLE IF NOT EXISTS media (
     hash          TEXT PRIMARY KEY,
-    taken_at      TEXT,                -- ISO-8601, local time, offset appended if known
-    taken_source  TEXT,                -- 'exif' | 'filename'
+    taken_at      TEXT,                -- ISO-8601, local time, offset appended if known (Z: UTC)
+    taken_source  TEXT,                -- 'exif' | 'metadata' (videos) | 'filename'
     lat           REAL,
     lon           REAL,
     make          TEXT,
@@ -81,8 +89,11 @@ pub enum State {
     Current,
     /// No index file or no tables yet.
     Missing,
-    /// Written by another version of castle.
+    /// Written by another version of castle, with other tables.
     Outdated,
+    /// Written by an older castle with the same tables: readable, but
+    /// lacking what newer analysis finds.
+    Stale,
     /// A write was interrupted (a crash during a transaction): its rollback
     /// journal is still there, and a read-only connection cannot roll it back.
     /// `recover` does, under the exclusive lock.
@@ -121,11 +132,16 @@ pub fn state(path: &Path) -> Result<State> {
         [],
         |r| r.get(0),
     )?;
+    if !has_tables {
+        return Ok(State::Missing);
+    }
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    Ok(match (has_tables, version == SCHEMA_VERSION) {
-        (false, _) => State::Missing,
-        (true, true) => State::Current,
-        (true, false) => State::Outdated,
+    Ok(if version == SCHEMA_VERSION {
+        State::Current
+    } else if READABLE_OLDER.contains(&version) {
+        State::Stale
+    } else {
+        State::Outdated
     })
 }
 
@@ -144,7 +160,7 @@ pub fn open(path: &Path) -> Result<Connection> {
             }
             return create(path);
         }
-        State::Outdated | State::Interrupted => {
+        State::Outdated | State::Stale | State::Interrupted => {
             bail!("{} needs `castle reindex`", path.display())
         }
     }
@@ -167,7 +183,8 @@ pub fn recover(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Open a current index read-only: writes nothing, not even journal files.
+/// Open a current or stale index read-only: writes nothing, not even journal
+/// files.
 pub fn open_read_only(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening {}", path.display()))?;
@@ -309,13 +326,14 @@ pub fn add_provenance(conn: &Connection, s: &Source) -> Result<()> {
     Ok(())
 }
 
-/// Give an image without a capture time the date found in a source filename.
+/// Give a photo or video without a capture time the date found in a source
+/// filename.
 pub fn fill_date_from_name(conn: &Connection, hash: &str, path: &str) -> Result<()> {
     let kind: Option<String> = conn
         .prepare_cached("SELECT kind FROM blobs WHERE hash = ?1")?
         .query_row([hash], |r| r.get(0))
         .optional()?;
-    if kind.as_deref() != Some("image") {
+    if !matches!(kind.as_deref(), Some("image" | "video")) {
         return Ok(());
     }
     let mut media: Media = conn
