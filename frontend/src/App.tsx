@@ -8,6 +8,7 @@ import {NO_FILTERS, signIn} from './api';
 import type {Filters} from './api';
 import {DupsPage} from './pages/DupsPage';
 import {SearchPage} from './pages/SearchPage';
+import type {ResultView} from './pages/SearchPage';
 import {StatsPage} from './pages/StatsPage';
 
 type Page = 'search' | 'stats' | 'dups';
@@ -37,6 +38,13 @@ export function App() {
   const [page, setPage] = useState<Page>(() => pageOf(window.location.hash));
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const [selected, setSelected] = useState<string | null>(null);
+  const [view, setView] = useState<ResultView>(() =>
+    localStorage.getItem('castle-view') === 'grid' ? 'grid' : 'list',
+  );
+  const changeView = useCallback((v: ResultView) => {
+    localStorage.setItem('castle-view', v);
+    setView(v);
+  }, []);
 
   useEffect(() => {
     const token = tokenFromUrl();
@@ -113,6 +121,8 @@ export function App() {
         onFiltersChange={setFilters}
         selected={selected}
         onSelect={setSelected}
+        view={view}
+        onViewChange={changeView}
         onSignedOut={onSignedOut}
       />
     );

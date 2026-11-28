@@ -6,6 +6,7 @@ mod log;
 mod maintenance;
 mod query;
 mod store;
+mod thumb;
 mod tools;
 mod web;
 

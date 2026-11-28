@@ -33,7 +33,7 @@ use tower::ServiceExt;
 
 use crate::query::{self, FindArgs};
 use crate::store::{Busy, Store};
-use crate::{db, export, maintenance};
+use crate::{db, export, maintenance, thumb};
 
 #[derive(Embed)]
 #[folder = "frontend/dist"]
@@ -59,6 +59,20 @@ struct App {
     token: String,
     /// Includes the port: cookies are shared between ports of one host.
     cookie: String,
+    /// Previews are made one per core at a time; a page asks for many at once.
+    previews: tokio::sync::Semaphore,
+}
+
+impl App {
+    fn new(root: PathBuf, token: String, cookie: String) -> App {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        App {
+            root,
+            token,
+            cookie,
+            previews: tokio::sync::Semaphore::new(cores),
+        }
+    }
 }
 
 type Shared = Arc<App>;
@@ -88,11 +102,11 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
     runtime.block_on(async move {
         let listener = bind(opts.port).await?;
         let port = listener.local_addr()?.port();
-        let app = Arc::new(App {
-            root: root.clone(),
+        let app = Arc::new(App::new(
+            root.clone(),
             token,
-            cookie: format!("castle_session_{port}"),
-        });
+            format!("castle_session_{port}"),
+        ));
         let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
         eprintln!("serving {} at", root.display());
         println!("{url}");
@@ -127,6 +141,7 @@ fn router(app: Shared) -> Router {
         .route("/find", get(find))
         .route("/blobs/{hash}", get(blob))
         .route("/blobs/{hash}/content", get(content))
+        .route("/blobs/{hash}/thumbnail", get(thumbnail))
         .route("/stats", get(stats))
         .route("/dups", get(dups))
         .layer(middleware::from_fn_with_state(app.clone(), require_session))
@@ -480,6 +495,68 @@ async fn content(
     Ok(res)
 }
 
+/// A small JPEG preview of a photo; 404 for types without one. Blobs never
+/// change, so the ETag is the hash and revalidating costs no decoding.
+async fn thumbnail(
+    State(app): State<Shared>,
+    UrlPath(hash): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let (hash, path, mime) = with_index(&app, move |store, conn| {
+        let hash = db::resolve(conn, &hash).map_err(not_found)?;
+        let mime: Option<String> = conn
+            .query_row("SELECT mime FROM blobs WHERE hash = ?1", [&hash], |r| {
+                r.get(0)
+            })
+            .map_err(anyhow::Error::from)?;
+        let path = store.blob_path(&hash);
+        Ok((hash, path, mime))
+    })
+    .await?;
+    let mime = mime
+        .filter(|m| thumb::supports(m))
+        .ok_or_else(|| not_found("castle makes no previews of this type"))?;
+
+    let etag = format!("\"preview{}-{hash}\"", thumb::MAX_EDGE);
+    let cached = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|tag| tag.trim() == etag);
+    let common = [
+        (header::ETAG, header_value(&etag)),
+        (
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-cache"),
+        ),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+    ];
+    if cached && path.is_file() {
+        return Ok((StatusCode::NOT_MODIFIED, common).into_response());
+    }
+
+    let _permit = app
+        .previews
+        .acquire()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let jpeg = tokio::task::spawn_blocking(move || thumb::thumbnail(&path, &mime))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        // A broken file, or one removed meanwhile.
+        .map_err(|e| not_found(format!("no preview: {e:#}")))?;
+    Ok((
+        common,
+        [(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"))],
+        Body::from(jpeg),
+    )
+        .into_response())
+}
+
 /// Types a browser shows without running anything from the file. Everything
 /// else is a download, and SVG (which can hold scripts) is not an image here.
 fn is_viewable(mime: &str) -> bool {
@@ -620,11 +697,11 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        let app = router(Arc::new(App {
-            root: store.root().to_path_buf(),
-            token: "secret".into(),
-            cookie: "castle_session_1".into(),
-        }));
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
 
         // No session, wrong token, foreign host.
         assert_eq!(
@@ -695,6 +772,9 @@ mod tests {
                 .unwrap()
                 .starts_with("sandbox")
         );
+
+        let (status, _, _) = call(&app, get(&format!("/api/blobs/{hash}/thumbnail"), c)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "text has no preview");
 
         let (status, _, body) = call(&app, get("/api/dups", c)).await;
         assert_eq!(status, StatusCode::OK);

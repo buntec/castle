@@ -62,9 +62,11 @@ store has the content, and the index remembers where it came from.
 
 `castle serve` serves a web UI on 127.0.0.1 (port 8071, or a free port if that
 is taken; `--port` to choose) and opens it in the browser (`--no-open` to only
-print the link). It searches with the same filters as `find`, shows photos,
-videos, audio and PDFs, and downloads files under their original names; it
-never changes the store. The printed link carries a random token that signs a
+print the link). It searches with the same filters as `find`, as a list or a
+grid of photo previews, shows photos, videos, audio and PDFs, and downloads
+files under their original names; it never changes the store. Previews
+(JPEG, PNG, GIF, WebP, TIFF and BMP; not HEIC or RAW) are made when they are
+asked for and never written to disk, so none outlives a `castle remove`. The printed link carries a random token that signs a
 browser in until the server stops; the server answers only requests for
 `localhost`, `127.0.0.1` or `[::1]`, and only signed-in browsers get the API. A
 stored file is shown in the browser only if it is an image (not SVG), video,
@@ -214,7 +216,7 @@ The web UI lives in [`frontend/`](frontend) (React, TypeScript, Vite and the
 - [ ] Video metadata (creation time, GPS) via `ffprobe`
 - [ ] EXIF inside camera RAW files: untested (HEIC verified)
 - [ ] Non-UTF-8 paths are currently stored lossily
-- [ ] Web UI: thumbnails (photos load at full size), a photo grid
+- [ ] Web UI: previews of HEIC and RAW photos and of videos
 
 ## License
 

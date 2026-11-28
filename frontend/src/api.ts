@@ -167,6 +167,25 @@ export function dups(limit: number, signal?: AbortSignal): Promise<Dup[]> {
   return get(`/api/dups?limit=${limit}`, signal);
 }
 
+/** Types castle makes previews of; see `thumb::supports` in src/thumb.rs. */
+const PREVIEW_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+  'image/tiff',
+  'image/bmp',
+]);
+
+export function hasThumbnail(mime: string | null): boolean {
+  return mime != null && PREVIEW_TYPES.has(mime);
+}
+
+/** A JPEG at most 320 pixels on each side. */
+export function thumbnailUrl(hash: string): string {
+  return `/api/blobs/${hash}/thumbnail`;
+}
+
 export function contentUrl(hash: string, download = false): string {
   return `/api/blobs/${hash}/content${download ? '?download=1' : ''}`;
 }
