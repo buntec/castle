@@ -3,12 +3,16 @@
 //! so a complete result is kept in the store (`Store::write_ocr`) and later
 //! analyses of the same blob, with or without `--ocr`, read it from there. An
 //! incomplete one (a page failed) is indexed but not kept, so OCR runs again.
+//!
+//! Callers OCR a blob at most once per command (ingest: only the worker that
+//! stored it), and pages are read one at a time per worker: as many at once
+//! as there are cores, each bounded in size by `MAX_SIDE`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 
@@ -24,35 +28,25 @@ const DPI: u32 = 300;
 /// pages (posters, drawings) are rendered at a lower resolution, so a page
 /// never takes more than about 30 MB as an image.
 const MAX_SIDE: u32 = 6000;
-/// Pages rendered and read at once, whatever the number of workers: each
-/// takes up to a few hundred MB.
-const MAX_JOBS: usize = 4;
+/// Rendering or reading one page: generous, since a single-threaded
+/// tesseract with several languages on a slow machine takes minutes, and a
+/// page that times out is retried on every run.
+const PAGE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// PDFs whose OCR failed on some page since the last report.
+/// PDFs whose OCR failed, entirely or on some page, since the last report.
 static INCOMPLETE: AtomicU64 = AtomicU64::new(0);
 
-/// OCR settings and state for one command.
+/// OCR settings for one command.
 pub struct Options {
     /// Tesseract languages, e.g. `eng` or `deu+eng`.
     pub langs: String,
     tools: Tools,
-    /// One attempt per blob and command: workers that analyse the same new
-    /// content at once wait for the first one and share its result.
-    attempts: Mutex<HashMap<PathBuf, Arc<OnceLock<Attempt>>>>,
-    jobs: Slots,
 }
 
 struct Tools {
     pdfinfo: PathBuf,
     pdftoppm: PathBuf,
     tesseract: PathBuf,
-}
-
-enum Attempt {
-    /// Kept in the store: read it from there.
-    Kept,
-    /// Not kept (incomplete, or could not be written), for this command only.
-    Unkept(Option<String>),
 }
 
 /// Width and height in points, by page number.
@@ -108,12 +102,9 @@ impl Options {
                 unknown.join(", ")
             );
         }
-        let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
         Ok(Options {
             langs: langs.to_string(),
             tools,
-            attempts: Mutex::default(),
-            jobs: Slots::new(jobs.clamp(1, MAX_JOBS)),
         })
     }
 
@@ -121,28 +112,15 @@ impl Options {
     /// OCR text if there is some, else the result of OCR, kept if complete.
     /// None if no text was found or the PDF could not be read.
     pub fn text_of(&self, store: &Store, hash: &str, limit: u64) -> Option<String> {
-        let cell = self
-            .attempts
-            .lock()
-            .unwrap()
-            .entry(store.blob_path(hash))
-            .or_default()
-            .clone();
-        let attempt = cell.get_or_init(|| self.attempt(store, hash, limit));
-        let text = match attempt {
-            Attempt::Kept => store.read_ocr(hash)?,
-            Attempt::Unkept(text) => text.clone()?,
+        let text = match store.read_ocr(hash) {
+            Some(kept) => kept,
+            None => self.recognize(store, hash, limit),
         };
         (!text.trim().is_empty()).then_some(text)
     }
 
-    fn attempt(&self, store: &Store, hash: &str, limit: u64) -> Attempt {
-        if store.read_ocr(hash).is_some() {
-            return Attempt::Kept;
-        }
-        let Some(r) = self.pdf_text(store, &store.blob_path(hash), limit) else {
-            return Attempt::Unkept(None);
-        };
+    fn recognize(&self, store: &Store, hash: &str, limit: u64) -> String {
+        let r = self.pdf_text(store, &store.blob_path(hash), limit);
         let found = if r.text.trim().is_empty() {
             "no text"
         } else {
@@ -150,35 +128,38 @@ impl Options {
         };
         if !r.complete {
             INCOMPLETE.fetch_add(1, Ordering::Relaxed);
-            eprintln!("ocr: {}: {found}, but some pages failed", &hash[..12]);
-            return Attempt::Unkept(Some(r.text));
+            eprintln!("ocr: {}: {found}, but OCR failed in part", &hash[..12]);
+            return r.text;
         }
         eprintln!("ocr: {}: {found}", &hash[..12]);
-        match store.write_ocr(hash, &r.text) {
-            Ok(()) => Attempt::Kept,
-            Err(e) => {
-                eprintln!("warn: {e:#}; OCR will run again next time");
-                Attempt::Unkept(Some(r.text))
-            }
+        if let Err(e) = store.write_ocr(hash, &r.text) {
+            eprintln!("warn: {e:#}; OCR will run again next time");
         }
+        r.text
     }
 
     /// Text recognised in the PDF at `pdf`, at most `limit` bytes. Rendered
-    /// pages go to the store's private `tmp/`. None if the PDF could not be
-    /// read at all.
-    pub fn pdf_text(&self, store: &Store, pdf: &Path, limit: u64) -> Option<Recognized> {
-        let (pages, sizes) = self.page_info(pdf)?;
+    /// pages go to the store's private `tmp/`.
+    pub fn pdf_text(&self, store: &Store, pdf: &Path, limit: u64) -> Recognized {
+        let Some((pages, sizes)) = self.page_info(pdf) else {
+            eprintln!("warn: {}: pdfinfo cannot read it; not OCRed", pdf.display());
+            return Recognized {
+                text: String::new(),
+                complete: false,
+            };
+        };
         let mut text = String::new();
         let mut complete = true;
         for page in 1..=pages.min(MAX_PAGES) {
-            let remaining = limit.saturating_sub(text.len() as u64);
+            // A page after the first needs room for its separator.
+            let separator = u64::from(!text.is_empty());
+            let remaining = limit.saturating_sub(text.len() as u64 + separator);
             if remaining == 0 {
                 break;
             }
-            let _slot = self.jobs.take();
             match self.read_page(store, pdf, page, sizes.get(&page).copied(), remaining) {
                 Some(page_text) => {
-                    if !text.is_empty() {
+                    if separator == 1 {
                         text.push('\u{c}');
                     }
                     text.push_str(page_text.trim_end());
@@ -192,7 +173,7 @@ impl Options {
                 pdf.display()
             );
         }
-        Some(Recognized { text, complete })
+        Recognized { text, complete }
     }
 
     /// Render one page and read it. None (with a warning) if either failed.
@@ -218,7 +199,8 @@ impl Options {
             .args(["-f", &page_s, "-l", &page_s])
             .arg(pdf)
             .arg(&root);
-        let rendered = tools::capture(render, "pdftoppm", pdf, 0).is_some_and(|o| o.success);
+        let rendered =
+            tools::capture(render, "pdftoppm", pdf, 0, PAGE_TIMEOUT).is_some_and(|o| o.success);
         let result = if !rendered || !png.is_file() {
             eprintln!("warn: {}: could not render page {page}", pdf.display());
             None
@@ -228,9 +210,8 @@ impl Options {
             // Pages are read in parallel already; tesseract's own threads would
             // only compete with them.
             read.env("OMP_THREAD_LIMIT", "1");
-            match tools::capture(read, "tesseract", pdf, limit) {
-                // Output cut at the limit makes tesseract fail on a closed pipe.
-                Some(out) if out.success || out.stdout.len() as u64 >= limit => Some(out.stdout),
+            match tools::capture(read, "tesseract", pdf, limit, PAGE_TIMEOUT) {
+                Some(out) if out.success || out.truncated => Some(out.stdout),
                 _ => {
                     eprintln!("warn: {}: could not read page {page}", pdf.display());
                     None
@@ -246,7 +227,7 @@ impl Options {
     fn page_info(&self, pdf: &Path) -> Option<(u32, PageSizes)> {
         let mut cmd = Command::new(&self.tools.pdfinfo);
         cmd.args(["-f", "1", "-l", &MAX_PAGES.to_string()]).arg(pdf);
-        let out = tools::capture(cmd, "pdfinfo", pdf, 256 * 1024)?;
+        let out = tools::capture(cmd, "pdfinfo", pdf, 256 * 1024, tools::TIMEOUT)?;
         let pages = out
             .stdout
             .lines()
@@ -256,12 +237,12 @@ impl Options {
     }
 }
 
-/// Print a warning if OCR failed on some pages, and reset the count.
+/// Print a warning if OCR failed on some PDFs, and reset the count.
 pub fn report_incomplete(then: &str) {
     let n = INCOMPLETE.swap(0, Ordering::Relaxed);
     if n > 0 {
         eprintln!(
-            "warning: OCR failed on some pages of {n} PDFs (see above); \
+            "warning: OCR failed on {n} PDFs, entirely or on some pages (see above); \
              what was read is searchable but not kept; {then} to try again"
         );
     }
@@ -305,39 +286,6 @@ fn installed_langs(tesseract: &Path) -> Result<Vec<String>> {
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect())
-}
-
-/// A counting semaphore.
-struct Slots {
-    free: Mutex<usize>,
-    freed: Condvar,
-}
-
-struct Slot<'a>(&'a Slots);
-
-impl Slots {
-    fn new(n: usize) -> Slots {
-        Slots {
-            free: Mutex::new(n),
-            freed: Condvar::new(),
-        }
-    }
-
-    fn take(&self) -> Slot<'_> {
-        let mut free = self.free.lock().unwrap();
-        while *free == 0 {
-            free = self.freed.wait(free).unwrap();
-        }
-        *free -= 1;
-        Slot(self)
-    }
-}
-
-impl Drop for Slot<'_> {
-    fn drop(&mut self) {
-        *self.0.free.lock().unwrap() += 1;
-        self.0.freed.notify_one();
-    }
 }
 
 #[cfg(test)]
@@ -505,16 +453,13 @@ mod tests {
 
     #[test]
     fn kept_ocr_text_is_used_without_ocr_and_empty_means_none() {
-        let Some(pdf) = scanned_pdf(
-            &std::env::temp_dir().join(format!("castle-ocr-kept-{}", std::process::id())),
-            "x",
-        ) else {
-            return;
-        };
         if PDFTOTEXT.path().is_none() {
             return;
         }
         let (dir, store, _conn) = setup("ocr-kept");
+        let Some(pdf) = scanned_pdf(&dir.join("work"), "x") else {
+            return;
+        };
         let file = dir.join("scan.pdf");
         std::fs::write(&file, pdf).unwrap();
         let hash = crate::store::hash_file(&file).unwrap();
@@ -527,6 +472,36 @@ mod tests {
         // OCR that found nothing is kept too, so it does not run again.
         store.write_ocr(&hash, " \n").unwrap();
         assert_eq!(extract::analyze(&store, &hash, None).unwrap().text, None);
+    }
+
+    #[test]
+    fn duplicate_scans_are_counted_once() {
+        let Some((dir, store)) = store_with_scan("ocr-count", 2) else {
+            return;
+        };
+        let mut conn = crate::db::open(&store.index_path()).unwrap();
+        let s = crate::ingest::ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        assert_eq!(s.pdfs_without_text, 1);
+        assert_eq!(found(&conn, no_text()), 1);
+    }
+
+    #[test]
+    fn unreadable_pdfs_and_cut_output_are_handled() {
+        let Some(ocr) = real() else {
+            return;
+        };
+        let (dir, store, _conn) = setup("ocr-limits");
+        // Not a PDF pdfinfo can read: incomplete, so it is not kept.
+        let bad = dir.join("bad.pdf");
+        std::fs::write(&bad, "%PDF-1.4 garbage").unwrap();
+        assert!(!ocr.pdf_text(&store, &bad, 1024).complete);
+
+        // A page cut at the limit inside a character is still a page read.
+        let scan = dir.join("scan.pdf");
+        std::fs::write(&scan, scanned_pdf(&dir.join("work"), "Hofgut").unwrap()).unwrap();
+        let r = ocr.pdf_text(&store, &scan, 3);
+        assert!(r.complete, "cut output is not a failure");
+        assert!(r.text.len() <= 3, "{:?}", r.text);
     }
 
     #[test]

@@ -7,16 +7,11 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 
 use crate::store::Store;
 use crate::{ocr, tools};
-
-/// PDFs analysed since the last report that have no text: no text layer, and
-/// no text from OCR.
-static PDFS_WITHOUT_TEXT: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes read for type sniffing.
 const SNIFF_LEN: u64 = 8 * 1024;
@@ -48,14 +43,15 @@ pub struct Media {
 /// because one blob can have many names.
 pub fn analyze(store: &Store, hash: &str, ocr: Option<&ocr::Options>) -> Result<Analysis> {
     let path = store.blob_path(hash);
-    let a = analyze_file(&path, || scanned_text(store, hash, ocr))?;
-    if a.mime.as_deref() == Some("application/pdf")
+    analyze_file(&path, || scanned_text(store, hash, ocr))
+}
+
+/// A PDF that has no text although pdftotext could look for some: no text
+/// layer, and no text from OCR.
+pub fn is_pdf_without_text(a: &Analysis) -> bool {
+    a.mime.as_deref() == Some("application/pdf")
         && a.text.is_none()
         && tools::PDFTOTEXT.path().is_some()
-    {
-        PDFS_WITHOUT_TEXT.fetch_add(1, Ordering::Relaxed);
-    }
-    Ok(a)
 }
 
 /// Text of a PDF without a text layer: kept OCR text, else (with `ocr`) the
@@ -67,9 +63,8 @@ fn scanned_text(store: &Store, hash: &str, ocr: Option<&ocr::Options>) -> Option
     }
 }
 
-/// Print a note if PDFs without text were analysed, and reset the count.
-pub fn report_without_text(ocr: bool) {
-    let n = PDFS_WITHOUT_TEXT.swap(0, Ordering::Relaxed);
+/// Print a note if `n` PDFs without text were indexed.
+pub fn report_without_text(n: usize, ocr: bool) {
     if n == 0 {
         return;
     }

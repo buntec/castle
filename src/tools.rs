@@ -15,7 +15,7 @@ use std::time::Duration;
 use wait_timeout::ChildExt;
 
 /// A pathological file must not stall the whole run.
-const TIMEOUT: Duration = Duration::from_secs(60);
+pub const TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Tool {
     pub name: &'static str,
@@ -65,7 +65,7 @@ pub fn extract_text(tool: &Tool, file: &Path, limit: u64) -> Option<String> {
     if tool.name == "pdftotext" {
         cmd.arg("-"); // write to stdout
     }
-    let text = capture(cmd, tool.name, file, limit)?.stdout;
+    let text = capture(cmd, tool.name, file, limit, TIMEOUT)?.stdout;
     (!text.trim().is_empty()).then_some(text)
 }
 
@@ -73,12 +73,21 @@ pub fn extract_text(tool: &Tool, file: &Path, limit: u64) -> Option<String> {
 pub struct Output {
     pub stdout: String,
     pub success: bool,
+    /// Output reached `limit` and was cut there; a tool that then fails on
+    /// the closed pipe did not really fail.
+    pub truncated: bool,
 }
 
-/// Run `cmd` with the timeout and return at most `limit` bytes of its standard
-/// output, cut at a character boundary. `name` and `file` are for warnings.
-/// None if it could not be started.
-pub fn capture(mut cmd: Command, name: &str, file: &Path, limit: u64) -> Option<Output> {
+/// Run `cmd`, killing it after `timeout`, and return at most `limit` bytes of
+/// its standard output, cut at a character boundary. `name` and `file` are
+/// for warnings. None if it could not be started.
+pub fn capture(
+    mut cmd: Command,
+    name: &str,
+    file: &Path,
+    limit: u64,
+    timeout: Duration,
+) -> Option<Output> {
     let mut child = match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -101,13 +110,13 @@ pub fn capture(mut cmd: Command, name: &str, file: &Path, limit: u64) -> Option<
         buf
     });
 
-    let success = match child.wait_timeout(TIMEOUT) {
+    let success = match child.wait_timeout(timeout) {
         Ok(Some(status)) => status.success(),
         Ok(None) => {
             eprintln!(
                 "warn: {}: {name} timed out after {}s; keeping partial output",
                 file.display(),
-                TIMEOUT.as_secs()
+                timeout.as_secs()
             );
             let _ = child.kill();
             let _ = child.wait();
@@ -116,10 +125,12 @@ pub fn capture(mut cmd: Command, name: &str, file: &Path, limit: u64) -> Option<
         Err(_) => false,
     };
     let mut buf = reader.join().ok()?;
+    let truncated = limit > 0 && buf.len() as u64 >= limit;
     trim_partial_char(&mut buf);
     Some(Output {
         stdout: String::from_utf8_lossy(&buf).into_owned(),
         success,
+        truncated,
     })
 }
 
@@ -181,6 +192,19 @@ pub mod tests {
         let mut bad = vec![b'a', 0xff, b'b'];
         trim_partial_char(&mut bad);
         assert_eq!(bad.len(), 3);
+    }
+
+    #[test]
+    fn output_cut_inside_a_character_is_reported_as_cut() {
+        let mut cmd = Command::new("printf");
+        cmd.arg("Gr\u{fc}\u{df}e");
+        let out = capture(cmd, "printf", Path::new("-"), 3, TIMEOUT).unwrap();
+        assert_eq!(out.stdout, "Gr", "the partial ü is dropped");
+        assert!(out.truncated);
+        let mut cmd = Command::new("printf");
+        cmd.arg("ok");
+        let out = capture(cmd, "printf", Path::new("-"), 3, TIMEOUT).unwrap();
+        assert!(!out.truncated && out.success);
     }
 
     #[test]

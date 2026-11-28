@@ -54,6 +54,8 @@ pub struct Summary {
     pub removed: u64,
     /// Files or directories that could not be read or stored.
     pub errors: u64,
+    /// New PDFs indexed without text (see `extract::is_pdf_without_text`).
+    pub pdfs_without_text: usize,
 }
 
 /// What a worker reports for one source: the outcome, the size and mtime that
@@ -117,7 +119,7 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
         eprintln!("note: pass --allow-removed to ingest previously removed content again");
     }
     tools::report_skipped("run `castle reindex`");
-    extract::report_without_text(opts.ocr.is_some());
+    extract::report_without_text(s.pdfs_without_text, opts.ocr.is_some());
     ocr::report_incomplete("run `castle reindex --ocr`");
     if s.errors > 0 {
         bail!(
@@ -205,6 +207,7 @@ fn write_results(
     let dry_run = opts.dry_run;
     {
         let mut seen_this_run = HashSet::new();
+        let mut without_text = HashSet::new();
         let mut tx = conn.transaction()?;
         for (c, result) in receiver {
             summary.processed += 1;
@@ -253,15 +256,14 @@ fn write_results(
                     // reports back, so decide here, in arrival order. Analyse
                     // before logging: a blob that cannot be read is this file's
                     // error, not the run's, and must not leave a log record the
-                    // index lacks.
-                    let new = if db::has_blob(&tx, &hash)? {
-                        None
-                    } else {
-                        let analysed = match analysis {
-                            Some(a) => Ok(a),
-                            None => extract::analyze(store, &hash, opts.ocr.as_ref()),
-                        };
-                        match analysed {
+                    // index lacks. Only the worker that stored a blob OCRs it,
+                    // never this thread, which would stall every worker meanwhile:
+                    // its analysis replaces one made here for the same content.
+                    let indexed = db::has_blob(&tx, &hash)?;
+                    let new = match analysis {
+                        Some(a) => Some(a),
+                        None if indexed => None,
+                        None => match extract::analyze(store, &hash, None) {
                             Ok(a) => Some(a),
                             Err(e) => {
                                 eprintln!(
@@ -272,7 +274,7 @@ fn write_results(
                                 summary.errors += 1;
                                 break 'file;
                             }
-                        }
+                        },
                     };
                     let log = log.as_mut().expect("log is open unless dry run");
                     let mtime = stat.mtime_ns.map(|ns| ns.div_euclid(1_000_000_000));
@@ -289,13 +291,19 @@ fn write_results(
                     if opts.allow_removed {
                         db::unmark_removed(&tx, &hash)?;
                     }
-                    match new {
-                        None => summary.known += 1,
-                        Some(a) => {
-                            db::put_blob(&tx, &hash, stat.size, &a, now)?;
-                            summary.new_blobs += 1;
-                            summary.new_bytes += stat.size;
+                    if let Some(a) = &new {
+                        db::put_blob(&tx, &hash, stat.size, a, now)?;
+                        if extract::is_pdf_without_text(a) {
+                            without_text.insert(hash.clone());
+                        } else {
+                            without_text.remove(&hash);
                         }
+                    }
+                    if indexed {
+                        summary.known += 1;
+                    } else {
+                        summary.new_blobs += 1;
+                        summary.new_bytes += stat.size;
                     }
                     db::add_provenance(
                         &tx,
@@ -333,6 +341,7 @@ fn write_results(
             log.sync()?;
         }
         tx.commit()?;
+        summary.pdfs_without_text = without_text.len();
     }
     Ok(())
 }

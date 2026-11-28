@@ -166,6 +166,7 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
     for (h, at) in &replayed.removed {
         db::mark_removed(&tx, h, *at)?;
     }
+    let mut without_text = 0;
     let (sender, receiver) = mpsc::sync_channel(256);
     std::thread::scope(|scope| -> Result<()> {
         scope.spawn(move || {
@@ -188,6 +189,7 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
                 Ok(Some((a, size))) => {
                     let first = srcs.iter().map(|s| s.at).min().unwrap_or(0);
                     db::put_blob(&tx, &hash, size, &a, first)?;
+                    without_text += usize::from(extract::is_pdf_without_text(&a));
                     add_sources(&tx, &hash, srcs)?;
                     summary.blobs += 1;
                     summary.sources += srcs.len() as u64;
@@ -210,7 +212,7 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
     tx.commit()?;
     drop(conn);
     tools::report_skipped("run `castle reindex` again");
-    extract::report_without_text(ocr.is_some());
+    extract::report_without_text(without_text, ocr.is_some());
     ocr::report_incomplete("run `castle reindex --ocr` again");
 
     let index = store.index_path();
