@@ -172,7 +172,7 @@ pub fn show(conn: &Connection, prefix: &str) -> Result<()> {
 
     let media = conn
         .query_row(
-            "SELECT taken_at, lat, lon, make, model FROM media WHERE hash = ?1",
+            "SELECT taken_at, lat, lon, make, model, taken_source FROM media WHERE hash = ?1",
             [&hash],
             |r| {
                 Ok((
@@ -181,12 +181,14 @@ pub fn show(conn: &Connection, prefix: &str) -> Result<()> {
                     r.get::<_, Option<f64>>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .optional()?;
-    if let Some((taken, lat, lon, make, model)) = media {
-        println!("taken at    {}", taken.as_deref().unwrap_or("-"));
+    if let Some((taken, lat, lon, make, model, source)) = media {
+        let source = source.map(|s| format!(" (from {s})")).unwrap_or_default();
+        println!("taken at    {}{source}", taken.as_deref().unwrap_or("-"));
         if let (Some(lat), Some(lon)) = (lat, lon) {
             println!("location    {lat:.6},{lon:.6}");
         }
@@ -238,6 +240,7 @@ pub fn stats(conn: &Connection) -> Result<()> {
     let unique = one("SELECT coalesce(sum(size), 0) FROM blobs")?;
     let images = one("SELECT count(*) FROM blobs WHERE mime LIKE 'image/%'")?;
     let taken = one("SELECT count(*) FROM media WHERE taken_at IS NOT NULL")?;
+    let from_name = one("SELECT count(*) FROM media WHERE taken_source = 'filename'")?;
     let gps = one("SELECT count(*) FROM media WHERE lat IS NOT NULL")?;
     let text = one("SELECT count(*) FROM text_fts")?;
 
@@ -254,7 +257,7 @@ pub fn stats(conn: &Connection) -> Result<()> {
         }
     );
     println!("images          {images:>10}");
-    println!("  with time     {taken:>10}");
+    println!("  with time     {taken:>10}  ({from_name} from filename)");
     println!("  with GPS      {gps:>10}");
     println!("text indexed    {text:>10}");
 

@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 
@@ -22,13 +23,15 @@ pub struct Extracted {
     pub text: Option<String>,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Media {
     pub taken_at: Option<String>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub make: Option<String>,
     pub model: Option<String>,
+    /// Where `taken_at` came from: "exif" or "filename".
+    pub taken_source: Option<&'static str>,
 }
 
 pub fn extract(path: &Path, size: u64) -> Result<Extracted> {
@@ -46,14 +49,25 @@ pub fn extract(path: &Path, size: u64) -> Result<Extracted> {
     let mime = sniff(&head);
 
     let media = match mime.as_deref() {
-        Some(m) if m.starts_with("image/") => read_exif(path),
+        Some(m) if m.starts_with("image/") => {
+            let mut media = read_exif(path).unwrap_or_default();
+            if media.taken_at.is_none()
+                && let Some(date) = path
+                    .file_name()
+                    .and_then(|n| date_from_filename(&n.to_string_lossy()))
+            {
+                media.taken_at = Some(date);
+                media.taken_source = Some("filename");
+            }
+            (media != Media::default()).then_some(media)
+        }
         _ => None,
     };
 
     let text = if mime.as_deref().is_some_and(is_text_mime) {
         let mut buf = Vec::new();
         File::open(path)?.take(MAX_TEXT).read_to_end(&mut buf)?;
-        Some(String::from_utf8_lossy(&buf).into_owned())
+        Some(decode_text(&buf))
     } else {
         None
     };
@@ -73,6 +87,9 @@ fn sniff(head: &[u8]) -> Option<String> {
     if let Some(t) = infer::get(head) {
         return Some(t.mime_type().to_string());
     }
+    if is_mpeg_audio(head) {
+        return Some("audio/mpeg".to_string());
+    }
     looks_like_text(head).then(|| "text/plain".to_string())
 }
 
@@ -80,14 +97,112 @@ fn is_text_mime(m: &str) -> bool {
     m.starts_with("text/") || matches!(m, "application/json" | "application/xml")
 }
 
-/// No NUL bytes and valid UTF-8 (tolerating a code point cut off at the end).
+/// Text is UTF-8 or a legacy 8-bit encoding (Latin-1 / Windows-1252) with no
+/// control bytes other than common whitespace (and DOS end-of-file).
 fn looks_like_text(head: &[u8]) -> bool {
-    if head.contains(&0) {
+    // UTF-16 byte order marks: not handled yet.
+    if head.starts_with(&[0xff, 0xfe]) || head.starts_with(&[0xfe, 0xff]) {
         return false;
     }
-    match std::str::from_utf8(head) {
+    head.iter()
+        .all(|&b| (b >= 0x20 && b != 0x7f) || matches!(b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1a))
+}
+
+/// Valid UTF-8, tolerating a code point cut off at the end of the buffer.
+fn is_utf8(buf: &[u8]) -> bool {
+    match std::str::from_utf8(buf) {
         Ok(_) => true,
-        Err(e) => e.error_len().is_none() && head.len() - e.valid_up_to() < 4,
+        Err(e) => e.error_len().is_none() && buf.len() - e.valid_up_to() < 4,
+    }
+}
+
+fn decode_text(buf: &[u8]) -> String {
+    if is_utf8(buf) {
+        String::from_utf8_lossy(buf).into_owned()
+    } else {
+        // Windows-1252 is a superset of the printable range of Latin-1.
+        encoding_rs::WINDOWS_1252.decode(buf).0.into_owned()
+    }
+}
+
+/// MPEG audio (MP3) without an ID3 tag: two consecutive valid frame headers,
+/// possibly after zero padding (some encoders write a block of NULs first).
+fn is_mpeg_audio(head: &[u8]) -> bool {
+    let Some(start) = head.iter().position(|&b| b != 0) else {
+        return false;
+    };
+    let head = &head[start..];
+    match mpeg_frame_len(head) {
+        Some(len) => head.get(len..).and_then(mpeg_frame_len).is_some(),
+        None => false,
+    }
+}
+
+/// Length in bytes of the MPEG Layer III frame starting at `h`, if `h` starts with
+/// a valid header.
+fn mpeg_frame_len(h: &[u8]) -> Option<usize> {
+    const BITRATE_V1: [u32; 15] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    ];
+    const BITRATE_V2: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+
+    let &[b0, b1, b2, ..] = h else { return None };
+    if b0 != 0xff || b1 & 0xe0 != 0xe0 {
+        return None;
+    }
+    let version = (b1 >> 3) & 0b11; // 3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5, 1 = reserved
+    let layer = (b1 >> 1) & 0b11; // 1 = Layer III
+    let bitrate_idx = (b2 >> 4) as usize;
+    let rate_idx = ((b2 >> 2) & 0b11) as usize;
+    if version == 1 || layer != 1 || bitrate_idx == 0 || bitrate_idx == 15 || rate_idx == 3 {
+        return None;
+    }
+    let padding = ((b2 >> 1) & 1) as u32;
+    let base_rate = [44_100, 48_000, 32_000][rate_idx];
+    let (bitrate, rate, coeff) = match version {
+        3 => (BITRATE_V1[bitrate_idx], base_rate, 144),
+        2 => (BITRATE_V2[bitrate_idx], base_rate / 2, 72),
+        _ => (BITRATE_V2[bitrate_idx], base_rate / 4, 72),
+    };
+    Some((coeff * bitrate * 1000 / rate + padding) as usize)
+}
+
+/// Capture date from names like `2005-06-14 12.30.45.jpg`, `20050614123045_001.jpg`,
+/// `IMG_20150614_123045.jpg` or `IMG-20150614-WA0001.jpg` (date only).
+fn date_from_filename(name: &str) -> Option<String> {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:^|[^0-9])((?:19|20)\d{2})[-_.]?(\d{2})[-_.]?(\d{2})(?:[ T_-]?(\d{2})[.:_-]?(\d{2})[.:_-]?(\d{2}))?(?:[^0-9]|$)",
+        )
+        .unwrap()
+    });
+    for c in RE.captures_iter(name) {
+        let num = |i| c.get(i).map(|m| m.as_str().parse::<u32>().unwrap());
+        let (y, mo, d) = (num(1)?, num(2)?, num(3)?);
+        if !(1990..=2100).contains(&y)
+            || !(1..=12).contains(&mo)
+            || d == 0
+            || d > days_in_month(y, mo)
+        {
+            continue;
+        }
+        match (num(4), num(5), num(6)) {
+            (Some(h), Some(mi), Some(s)) if h < 24 && mi < 60 && s < 60 => {
+                return Some(format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}"));
+            }
+            (Some(_), _, _) => continue,
+            _ => return Some(format!("{y:04}-{mo:02}-{d:02}")),
+        }
+    }
+    None
+}
+
+fn days_in_month(y: u32, m: u32) -> u32 {
+    match m {
+        2 if (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
     }
 }
 
@@ -108,7 +223,7 @@ fn read_exif(path: &Path) -> Option<Media> {
         _ => None,
     };
 
-    let taken_at = ascii(Tag::DateTimeOriginal)
+    let taken_at: Option<String> = ascii(Tag::DateTimeOriginal)
         .or_else(|| ascii(Tag::DateTime))
         .and_then(|s| exif::DateTime::from_ascii(s.as_bytes()).ok())
         .map(|dt| {
@@ -138,9 +253,10 @@ fn read_exif(path: &Path) -> Option<Media> {
     let lon = coord(Tag::GPSLongitude, Tag::GPSLongitudeRef, "W");
 
     let media = Media {
-        taken_at,
         lat,
         lon,
+        taken_source: taken_at.is_some().then_some("exif"),
+        taken_at,
         make: ascii(Tag::Make).filter(|s| !s.is_empty()),
         model: ascii(Tag::Model).filter(|s| !s.is_empty()),
     };
@@ -179,5 +295,66 @@ mod tests {
         assert_eq!(sniff(b"plain notes").as_deref(), Some("text/plain"));
         assert_eq!(sniff(b"%PDF-1.7\n").as_deref(), Some("application/pdf"));
         assert_eq!(sniff(b""), None);
+    }
+
+    #[test]
+    fn legacy_8bit_text() {
+        let latin1 = b"\\section{Gr\xfc\xdfe aus M\xfcnchen}\r\n";
+        assert!(looks_like_text(latin1));
+        assert_eq!(sniff(latin1).as_deref(), Some("text/plain"));
+        assert_eq!(decode_text(latin1), "\\section{Grüße aus München}\r\n");
+        // Control bytes mean binary, even without NUL.
+        assert!(!looks_like_text(&[0x01, 0x02, 0x41, 0xe4, 0x9b]));
+        // UTF-8 truncated at the read limit is still decoded as UTF-8.
+        let utf8 = "Grüße".as_bytes();
+        assert_eq!(decode_text(&utf8[..3]), "Gr\u{fffd}");
+    }
+
+    #[test]
+    fn mpeg_audio_without_id3() {
+        // MPEG-1 Layer III, 128 kbit/s, 44.1 kHz, no padding: 417-byte frames.
+        let header = [0xff, 0xfb, 0x90, 0x64];
+        let mut buf = vec![0u8; 417 * 2];
+        buf[..4].copy_from_slice(&header);
+        buf[417..421].copy_from_slice(&header);
+        assert_eq!(mpeg_frame_len(&header), Some(417));
+        assert_eq!(sniff(&buf).as_deref(), Some("audio/mpeg"));
+        // Leading zero padding is skipped.
+        let padded = [vec![0u8; 626], buf.clone()].concat();
+        assert!(is_mpeg_audio(&padded));
+        // A lone header is not enough.
+        buf[417..421].fill(0);
+        assert!(!is_mpeg_audio(&buf));
+        assert!(!is_mpeg_audio(&[0u8; 64]));
+        assert!(!is_mpeg_audio(&[0xff, 0xfb, 0xf0, 0x64]));
+    }
+
+    #[test]
+    fn filename_dates() {
+        let d = date_from_filename;
+        assert_eq!(
+            d("2005-06-14 12.30.45.jpg").as_deref(),
+            Some("2005-06-14T12:30:45")
+        );
+        assert_eq!(
+            d("2005-06-14 12.30.45-1.jpg").as_deref(),
+            Some("2005-06-14T12:30:45")
+        );
+        assert_eq!(
+            d("20050614123045_001.jpg").as_deref(),
+            Some("2005-06-14T12:30:45")
+        );
+        assert_eq!(
+            d("IMG_20150614_123045.jpg").as_deref(),
+            Some("2015-06-14T12:30:45")
+        );
+        assert_eq!(d("IMG-20150614-WA0001.jpg").as_deref(), Some("2015-06-14"));
+        assert_eq!(d("scan 2012-02-29.png").as_deref(), Some("2012-02-29"));
+        // Invalid dates, times and digit runs that merely contain a date.
+        assert_eq!(d("2013-02-29.jpg"), None);
+        assert_eq!(d("20050614996045.jpg"), None);
+        assert_eq!(d("120050614.jpg"), None);
+        assert_eq!(d("DSC01234.jpg"), None);
+        assert_eq!(d("holiday.jpg"), None);
     }
 }

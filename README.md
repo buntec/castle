@@ -31,7 +31,8 @@ castle show 6d941b40                          # everything known about one blob
 ```
 
 The index lives at `~/.local/share/castle/index.sqlite`. Override it with
-`--db` or `CASTLE_DB`. It is derived data: delete it and re-index at any time.
+`--db` or `CASTLE_DB`. It is derived data: delete it and re-index at any time. After upgrading castle,
+`castle index --rehash` re-extracts metadata for files that haven't changed.
 
 ## Index model
 
@@ -39,8 +40,8 @@ The index lives at `~/.local/share/castle/index.sqlite`. Override it with
 |--------------|-----------------------------------------------------------------|
 | `blobs`      | one row per unique content: hash, size, sniffed MIME type       |
 | `provenance` | every (device, path) where a blob was seen, with mtime          |
-| `media`      | EXIF capture time (+ offset), GPS, camera make/model            |
-| `text_fts`   | FTS5 over text content (first 1 MiB of each text blob)          |
+| `media`      | capture time (EXIF, else parsed from the filename), GPS, camera |
+| `text_fts`   | FTS5 over text content (UTF-8 or Latin-1, first 1 MiB per blob) |
 
 Skipped by default: `.stfolder`, `.stversions`, `.stignore`, `.DS_Store` and
 Syncthing temp files. Add more with `--exclude NAME`.
