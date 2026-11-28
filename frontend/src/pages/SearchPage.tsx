@@ -164,7 +164,7 @@ export function SearchPage({
               <TextInput
                 label="Path contains"
                 size="sm"
-                placeholder="taxes/2021"
+                labelTooltip="Part of a path a file was ingested from, e.g. taxes/2021. Not case-sensitive."
                 value={filters.path}
                 onChange={v => set('path', v)}
                 hasClear
@@ -173,7 +173,7 @@ export function SearchPage({
               <TextInput
                 label="Type starts with"
                 size="sm"
-                placeholder="image/"
+                labelTooltip="Start of the MIME type, e.g. image/ or application/pdf"
                 value={filters.mime}
                 onChange={v => set('mime', v)}
                 hasClear
@@ -182,7 +182,7 @@ export function SearchPage({
               <TextInput
                 label="Taken from"
                 size="sm"
-                placeholder="2019-06"
+                labelTooltip="Capture time on or after this date: 2019, 2019-06 or 2019-06-01"
                 value={filters.after}
                 onChange={v => set('after', v)}
                 hasClear
@@ -191,7 +191,7 @@ export function SearchPage({
               <TextInput
                 label="Taken before"
                 size="sm"
-                placeholder="2019-07"
+                labelTooltip="Capture time before this date: 2019, 2019-07 or 2019-07-01"
                 value={filters.before}
                 onChange={v => set('before', v)}
                 hasClear
@@ -200,7 +200,7 @@ export function SearchPage({
               <TextInput
                 label="Near"
                 size="sm"
-                placeholder="38.72,-9.14"
+                labelTooltip="Where a photo was taken, as latitude,longitude in degrees, e.g. 38.72,-9.14"
                 value={filters.near}
                 onChange={v => set('near', v)}
                 hasClear
@@ -210,7 +210,7 @@ export function SearchPage({
                 label="Radius (km)"
                 size="sm"
                 inputMode="decimal"
-                placeholder="5"
+                labelTooltip="Distance from Near, in km. 5 when empty."
                 value={filters.radius}
                 onChange={v => set('radius', v)}
                 isDisabled={filters.near.trim() === ''}
