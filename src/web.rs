@@ -10,9 +10,10 @@
 //! files are served sandboxed and, unless they are media a browser shows
 //! without running anything, as downloads.
 //!
-//! Every request takes the shared store lock just long enough to read the
-//! index, without waiting for it: while an ingest or removal holds the store,
-//! the API answers 503 and the UI says so.
+//! Every request that reads the index takes the shared store lock just long
+//! enough to do so, without waiting for it: while an ingest or removal holds
+//! the store, the API answers 503 and the UI says so. Photo previews read
+//! only the blob, which needs no lock.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -492,24 +493,20 @@ async fn content(
     Ok(res)
 }
 
-/// A small JPEG preview of a photo; 404 for types without one.
+/// A small JPEG preview of a photo; 404 for types without one. Needs the
+/// full hash, and neither the index nor the store lock: the hash names the
+/// blob and its bytes say its type. So previews keep coming while an ingest
+/// holds the store, and a page of them opens no index.
 async fn thumbnail(
     State(app): State<Shared>,
     UrlPath(hash): UrlPath<String>,
 ) -> Result<Response, ApiError> {
-    let (path, mime) = with_index(&app, move |store, conn| {
-        let hash = db::resolve(conn, &hash).map_err(not_found)?;
-        let mime: Option<String> = conn
-            .query_row("SELECT mime FROM blobs WHERE hash = ?1", [&hash], |r| {
-                r.get(0)
-            })
-            .map_err(anyhow::Error::from)?;
-        Ok((store.blob_path(&hash), mime))
-    })
-    .await?;
-    let mime = mime
-        .filter(|m| thumb::supports(m))
-        .ok_or_else(|| not_found("castle makes no previews of this type"))?;
+    if !crate::store::is_hash(&hash) {
+        return Err(not_found("previews need the full hash"));
+    }
+    // Blobs are complete and read-only once they are in the store; one
+    // removed meanwhile is a 404 below.
+    let path = Store::at(&app.root).blob_path(&hash);
 
     // Owned and moved into the blocking task: a request cancelled while its
     // preview is made must not free a permit for another decode meanwhile.
@@ -521,7 +518,7 @@ async fn thumbnail(
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let jpeg = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        thumb::thumbnail(&path, &mime)
+        thumb::thumbnail(&path)
     })
     .await
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -763,14 +760,20 @@ mod tests {
                 .unwrap()
                 .starts_with("sandbox")
         );
-
-        let (status, _, _) = call(&app, get(&format!("/api/blobs/{hash}/thumbnail"), c)).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "text has no preview");
         assert_eq!(
             headers[header::CACHE_CONTROL],
             "no-store",
             "the browser keeps no copy of a stored file"
         );
+
+        let (status, _, _) = call(&app, get(&format!("/api/blobs/{hash}/thumbnail"), c)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "text has no preview");
+        let (status, _, _) = call(
+            &app,
+            get(&format!("/api/blobs/{}/thumbnail", &hash[..8]), c),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "previews need the full hash");
         let (status, _, body) = call(&app, get("/api/find?mime=image/png", c)).await;
         assert_eq!(status, StatusCode::OK);
         let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -798,6 +801,9 @@ mod tests {
         let _exclusive = store.lock_exclusive().unwrap();
         let (status, _, _) = call(&app, get("/api/stats", c)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        // Previews need no index, so they keep coming.
+        let (status, _, _) = call(&app, get(&format!("/api/blobs/{photo}/thumbnail"), c)).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[test]

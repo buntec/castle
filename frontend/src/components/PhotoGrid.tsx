@@ -24,7 +24,8 @@ export function PhotoGrid({hits, onSelect}: Props) {
             onClick={() => onSelect(hit.hash)}
             padding={2}>
             <VStack gap={2}>
-              <Preview hash={hit.hash} kind={hit.kind} mime={hit.mime} alt={name} />
+              {/* The card's label and caption name the file already. */}
+              <Preview hash={hit.hash} kind={hit.kind} mime={hit.mime} alt="" />
               <VStack gap={0}>
                 <Text maxLines={1} weight="medium">
                   {name}

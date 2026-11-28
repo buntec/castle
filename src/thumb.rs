@@ -28,7 +28,8 @@ const MAX_DECODE_BYTES: u64 = 256 << 20;
 const JPEG_EXIF_WINDOW: u64 = 256 << 10;
 
 /// Whether `thumbnail` can read this type. HEIC and RAW need other decoders.
-pub fn supports(mime: &str) -> bool {
+/// The web UI keeps the same list (`hasThumbnail` in frontend/src/api.ts).
+fn supports(mime: &str) -> bool {
     matches!(
         mime,
         "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/tiff" | "image/bmp"
@@ -36,7 +37,15 @@ pub fn supports(mime: &str) -> bool {
 }
 
 /// A preview of the image at `path`, as JPEG, at most `MAX_EDGE` on each side.
-pub fn thumbnail(path: &Path, mime: &str) -> Result<Vec<u8>> {
+/// The type is read from the file, as `castle ingest` does, so this needs no
+/// index.
+pub fn thumbnail(path: &Path) -> Result<Vec<u8>> {
+    let mut head = Vec::new();
+    File::open(path)
+        .with_context(|| format!("opening {}", path.display()))?
+        .take(8192)
+        .read_to_end(&mut head)?;
+    let mime = infer::get(&head).map_or("unknown", |t| t.mime_type());
     if !supports(mime) {
         bail!("no preview for {mime}");
     }
@@ -49,7 +58,8 @@ pub fn thumbnail(path: &Path, mime: &str) -> Result<Vec<u8>> {
     let (img, orientation) = match mime {
         "image/jpeg" => match decode_jpeg_scaled(path)? {
             Some(img) => (img, jpeg_orientation(path)),
-            // Rare pixel formats, which the full decoder knows better.
+            // Rare pixel formats and damaged files, which the full decoder
+            // knows better or forgives.
             None => decode_full(path)?,
         },
         _ => decode_full(path)?,
@@ -62,7 +72,9 @@ pub fn thumbnail(path: &Path, mime: &str) -> Result<Vec<u8>> {
 }
 
 /// Decode a JPEG at the smallest scale at least `MAX_EDGE` on each side.
-/// None for pixel formats other than RGB and 8-bit gray.
+/// Fails for a JPEG too large to decode within the memory limit; None for
+/// one the full decoder should try instead: pixel formats other than RGB and
+/// 8-bit gray, and data this decoder rejects.
 fn decode_jpeg_scaled(path: &Path) -> Result<Option<DynamicImage>> {
     use jpeg_decoder::{CodingProcess, PixelFormat};
 
@@ -92,15 +104,18 @@ fn decode_jpeg_scaled(path: &Path) -> Result<Option<DynamicImage>> {
     }
 
     let edge = MAX_EDGE as u16;
-    decoder.scale(edge, edge)?;
-    let pixels = decoder.decode()?;
-    let info = decoder.info().context("JPEG without a frame")?;
+    let pixels = match decoder.scale(edge, edge).and_then(|_| decoder.decode()) {
+        Ok(pixels) => pixels,
+        Err(_) => return Ok(None),
+    };
+    let Some(info) = decoder.info() else {
+        return Ok(None);
+    };
     let (w, h) = (u32::from(info.width), u32::from(info.height));
-    let img = match info.pixel_format {
+    Ok(match info.pixel_format {
         PixelFormat::RGB24 => RgbImage::from_raw(w, h, pixels).map(DynamicImage::from),
         _ => GrayImage::from_raw(w, h, pixels).map(DynamicImage::from),
-    };
-    img.context("JPEG pixels do not match its size").map(Some)
+    })
 }
 
 /// Decode in full, within the memory limit, and read the orientation with
@@ -240,18 +255,12 @@ mod tests {
         let dir = temp_dir("thumb-size");
         let path = dir.join("wide.jpg");
         std::fs::write(&path, jpeg(2000, 1000)).unwrap();
-        assert_eq!(
-            size_of(&thumbnail(&path, "image/jpeg").unwrap()),
-            (320, 160)
-        );
+        assert_eq!(size_of(&thumbnail(&path).unwrap()), (320, 160));
 
         // Already small: not enlarged.
         let small = dir.join("small.jpg");
         std::fs::write(&small, jpeg(100, 50)).unwrap();
-        assert_eq!(
-            size_of(&thumbnail(&small, "image/jpeg").unwrap()),
-            (100, 50)
-        );
+        assert_eq!(size_of(&thumbnail(&small).unwrap()), (100, 50));
     }
 
     /// A progressive JPEG header for a `w`×`h` color image, and no image data.
@@ -273,11 +282,21 @@ mod tests {
         let path = dir.join("huge.jpg");
         // 60000² × 3 samples × 2 bytes of coefficients: about 20 GiB.
         std::fs::write(&path, progressive_header(60000, 60000)).unwrap();
-        let err = thumbnail(&path, "image/jpeg").unwrap_err();
+        let err = thumbnail(&path).unwrap_err();
         assert!(
             err.to_string().contains("DctProgressive JPEG is too large"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn damaged_jpegs_fall_back_to_the_full_decoder() {
+        let dir = temp_dir("thumb-damaged");
+        let path = dir.join("cut.jpg");
+        let whole = jpeg(800, 400);
+        std::fs::write(&path, &whole[..whole.len() * 2 / 3]).unwrap();
+        assert_eq!(decode_jpeg_scaled(&path).unwrap().map(|_| ()), None);
+        assert_eq!(size_of(&thumbnail(&path).unwrap()), (320, 160));
     }
 
     #[test]
@@ -293,10 +312,7 @@ mod tests {
         let path = dir.join("rotated.jpg");
         std::fs::write(&path, with_orientation_6(&jpeg(1000, 500))).unwrap();
         assert_eq!(jpeg_orientation(&path), Some(Orientation::Rotate90));
-        assert_eq!(
-            size_of(&thumbnail(&path, "image/jpeg").unwrap()),
-            (160, 320)
-        );
+        assert_eq!(size_of(&thumbnail(&path).unwrap()), (160, 320));
     }
 
     #[test]
@@ -306,12 +322,19 @@ mod tests {
         image::RgbaImage::from_pixel(640, 640, image::Rgba([0, 0, 0, 0]))
             .save(&path)
             .unwrap();
-        let preview = thumbnail(&path, "image/png").unwrap();
+        let preview = thumbnail(&path).unwrap();
         let img = image::load_from_memory(&preview).unwrap().to_rgb8();
         assert_eq!(img.dimensions(), (320, 320));
         assert!(img.get_pixel(10, 10)[0] > 240, "flattened onto white");
 
-        assert!(thumbnail(&path, "image/heic").is_err());
+        let text = dir.join("note.txt");
+        std::fs::write(&text, "not an image").unwrap();
+        assert!(
+            thumbnail(&text)
+                .unwrap_err()
+                .to_string()
+                .contains("no preview")
+        );
 
         // White on transparent black: resizing must not darken the edge.
         let logo = dir.join("logo.png");
@@ -324,7 +347,7 @@ mod tests {
         })
         .save(&logo)
         .unwrap();
-        let preview = image::load_from_memory(&thumbnail(&logo, "image/png").unwrap())
+        let preview = image::load_from_memory(&thumbnail(&logo).unwrap())
             .unwrap()
             .to_rgb8();
         for x in [0, 100, 158, 159, 160, 161, 300] {
@@ -333,6 +356,6 @@ mod tests {
         }
         let broken = dir.join("broken.jpg");
         std::fs::write(&broken, b"\xFF\xD8 not really").unwrap();
-        assert!(thumbnail(&broken, "image/jpeg").is_err());
+        assert!(thumbnail(&broken).is_err());
     }
 }
