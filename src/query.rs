@@ -49,8 +49,11 @@ pub struct FindArgs {
     #[arg(long, default_value_t = 50)]
     pub limit: usize,
     /// Print the stored file of each result and nothing else (for piping)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "export")]
     pub paths: bool,
+    /// Export the results into this directory under their original names
+    #[arg(long, value_name = "DIR")]
+    pub export: Option<std::path::PathBuf>,
 }
 
 struct Hit {
@@ -119,6 +122,8 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
     let mut paths_stmt =
         conn.prepare("SELECT path FROM provenance WHERE hash = ?1 ORDER BY path")?;
     let mut shown = 0;
+    let mut truncated = false;
+    let mut to_export = Vec::new();
     for row in rows {
         let (hit, lat, lon) = row?;
         if let (Some(c), Some(lat), Some(lon)) = (a.near, lat, lon)
@@ -131,7 +136,13 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
             .collect::<rusqlite::Result<_>>()?;
         let first = paths.first().map(String::as_str).unwrap_or("");
 
-        if a.paths {
+        if shown >= a.limit {
+            truncated = true;
+            break;
+        }
+        if a.export.is_some() {
+            to_export.push(hit.hash.clone());
+        } else if a.paths {
             println!("{}", store.blob_path(&hit.hash).display());
         } else {
             let more = match paths.len() {
@@ -146,12 +157,19 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
             );
         }
         shown += 1;
-        if shown >= a.limit {
-            break;
-        }
     }
     if shown == 0 && !a.paths {
         eprintln!("no matches");
+    }
+    if truncated {
+        eprintln!(
+            "note: showing the first {} matches; use --limit for more",
+            a.limit
+        );
+    }
+    if let Some(dir) = &a.export {
+        let exported = crate::export::export_hashes(store, conn, &to_export, dir)?;
+        eprintln!("exported {} files to {}", exported.len(), dir.display());
     }
     Ok(())
 }

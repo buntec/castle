@@ -26,10 +26,21 @@ castle find --kind document 'Mietvertrag'     # kinds: image video audio documen
 castle find --kind document invoice --paths   # stored files, for piping
 castle show 6d941b40                          # everything known about one blob
 
+castle open 6d941b40                          # open with the default app
+castle export 6d941b40 0a1f2e -o ~/Desktop    # copy out under the original names
+castle find --after 2019-06 --before 2019-07 --limit 1000 --export ~/june-2019
+
 castle remove 6d941b40                        # delete for good (asks first)
 castle verify [--full]                        # store and index agree? --full re-hashes everything
 castle reindex                                # rebuild the index from the store
 ```
+
+Exported files get the name they were last ingested with (plus an extension
+detected from the content if the name had none) and the original modification
+time. Existing files are never overwritten: a different file with the same name
+gets a numbered name, an identical one is reused. `castle open` exports into a
+temporary folder and runs `open` (macOS) or `xdg-open`; set `CASTLE_OPENER` to
+use something else.
 
 Re-running `castle ingest` on the same folders skips files already ingested
 with the same size and modification time. Once ingested, originals can be
@@ -81,7 +92,6 @@ repo-local `.dev/store`, so experiments never touch your real store.
 
 ## Known gaps / next steps
 
-- [ ] Open or export a stored file under a readable name (blobs have no extension)
 - [ ] Tags and corrections as log records
 - [ ] Replication: copy missing blobs and log records to a second store
 - [ ] Video metadata (creation time, GPS) via `ffprobe`

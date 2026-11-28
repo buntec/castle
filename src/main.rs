@@ -1,4 +1,5 @@
 mod db;
+mod export;
 mod extract;
 mod ingest;
 mod log;
@@ -61,6 +62,19 @@ enum Cmd {
     Dups {
         #[arg(long, default_value_t = 20)]
         limit: usize,
+    },
+    /// Copy blobs out of the store under their original names (hash prefixes are enough)
+    Export {
+        #[arg(required = true)]
+        hashes: Vec<String>,
+        /// Destination directory
+        #[arg(long, short = 'o', default_value = ".")]
+        to: PathBuf,
+    },
+    /// Open blobs with the default application [env: CASTLE_OPENER]
+    Open {
+        #[arg(required = true)]
+        hashes: Vec<String>,
     },
     /// Permanently delete blobs from the store (hash prefixes are enough)
     Remove {
@@ -135,6 +149,8 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
         Cmd::Show { hash } => query::show(store, conn, &hash),
         Cmd::Stats => query::stats(conn),
         Cmd::Dups { limit } => query::dups(conn, limit),
+        Cmd::Export { hashes, to } => export::export(store, conn, &hashes, &to),
+        Cmd::Open { hashes } => export::open(store, conn, &hashes, &export::default_opener()),
         Cmd::Remove { hashes, yes } => maintenance::remove(store, conn, &hashes, hostname, yes),
         Cmd::Reindex => maintenance::reindex(store, conn).map(drop),
         Cmd::Verify { full } => {
