@@ -9,6 +9,7 @@ mod query;
 mod store;
 mod thumb;
 mod tools;
+mod video;
 mod web;
 
 use std::path::{Path, PathBuf};

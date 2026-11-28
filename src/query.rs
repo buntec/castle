@@ -288,7 +288,7 @@ pub struct BlobInfo {
     /// Unix seconds of the first ingest.
     pub first_seen: i64,
     pub taken_at: Option<String>,
-    /// Where `taken_at` came from: `exif` or `filename`.
+    /// Where `taken_at` came from: `exif`, `metadata` (videos) or `filename`.
     pub taken_source: Option<String>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
@@ -430,17 +430,24 @@ pub struct Stats {
     pub blobs: i64,
     pub blob_bytes: i64,
     pub by_kind: Vec<Group>,
-    pub images: i64,
-    pub with_time: i64,
-    /// Of `with_time`, how many got it from the file name.
-    pub time_from_name: i64,
-    pub with_gps: i64,
+    pub images: Coverage,
+    pub videos: Coverage,
     pub documents: i64,
     pub documents_with_text: i64,
     pub texts: i64,
     pub texts_indexed: i64,
     /// The 12 largest MIME types by total size; `unknown` for none.
     pub top_types: Vec<Group>,
+}
+
+/// How many photos or videos have a capture time and a location.
+#[derive(Serialize)]
+pub struct Coverage {
+    pub count: i64,
+    pub with_time: i64,
+    /// Of `with_time`, how many got it from the file name.
+    pub time_from_name: i64,
+    pub with_gps: i64,
 }
 
 pub fn stats_of(conn: &Connection) -> Result<Stats> {
@@ -450,6 +457,24 @@ pub fn stats_of(conn: &Connection) -> Result<Stats> {
             "SELECT count(*) FROM blobs b JOIN text_fts t ON t.rowid = b.id WHERE b.kind = ?1",
             [kind],
             |r| r.get(0),
+        )
+    };
+    let coverage = |kind: &str| -> rusqlite::Result<Coverage> {
+        conn.query_row(
+            "SELECT count(*),
+                    count(m.taken_at),
+                    count(CASE WHEN m.taken_source = 'filename' THEN 1 END),
+                    count(m.lat)
+             FROM blobs b LEFT JOIN media m ON m.hash = b.hash WHERE b.kind = ?1",
+            [kind],
+            |r| {
+                Ok(Coverage {
+                    count: r.get(0)?,
+                    with_time: r.get(1)?,
+                    time_from_name: r.get(2)?,
+                    with_gps: r.get(3)?,
+                })
+            },
         )
     };
     let groups = |sql: &str| -> Result<Vec<Group>> {
@@ -469,10 +494,8 @@ pub fn stats_of(conn: &Connection) -> Result<Stats> {
         blobs: one("SELECT count(*) FROM blobs")?,
         blob_bytes: one("SELECT coalesce(sum(size), 0) FROM blobs")?,
         by_kind: groups("SELECT kind, count(*), sum(size) FROM blobs GROUP BY 1 ORDER BY 3 DESC")?,
-        images: one("SELECT count(*) FROM blobs WHERE kind = 'image'")?,
-        with_time: one("SELECT count(*) FROM media WHERE taken_at IS NOT NULL")?,
-        time_from_name: one("SELECT count(*) FROM media WHERE taken_source = 'filename'")?,
-        with_gps: one("SELECT count(*) FROM media WHERE lat IS NOT NULL")?,
+        images: coverage("image")?,
+        videos: coverage("video")?,
         documents: one("SELECT count(*) FROM blobs WHERE kind = 'document'")?,
         documents_with_text: with_text("document")?,
         texts: one("SELECT count(*) FROM blobs WHERE kind = 'text'")?,
@@ -510,12 +533,15 @@ pub fn stats(conn: &Connection) -> Result<()> {
         );
     }
 
-    println!("\nimages          {:>10}", s.images);
-    println!(
-        "  with time     {:>10}  ({} from filename)",
-        s.with_time, s.time_from_name
-    );
-    println!("  with GPS      {:>10}", s.with_gps);
+    println!();
+    for (name, c) in [("images", &s.images), ("videos", &s.videos)] {
+        println!("{name:<16}{:>10}", c.count);
+        println!(
+            "  with time     {:>10}  ({} from filename)",
+            c.with_time, c.time_from_name
+        );
+        println!("  with GPS      {:>10}", c.with_gps);
+    }
     println!("documents       {:>10}", s.documents);
     println!("  with text     {:>10}", s.documents_with_text);
     println!("text files      {:>10}", s.texts);

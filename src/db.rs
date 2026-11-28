@@ -21,7 +21,7 @@ use crate::extract::{self, Analysis, Media};
 use crate::store;
 
 /// Bump on any schema change; an index with another version is rebuilt.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 const SCHEMA: &str = r#"
 -- One row per stored content.
@@ -57,11 +57,11 @@ CREATE TABLE IF NOT EXISTS removed (
     removed_at  INTEGER NOT NULL
 );
 
--- Capture metadata for photos (videos: TODO via ffprobe).
+-- Capture metadata of photos (EXIF) and videos (container tags, via ffprobe).
 CREATE TABLE IF NOT EXISTS media (
     hash          TEXT PRIMARY KEY,
-    taken_at      TEXT,                -- ISO-8601, local time, offset appended if known
-    taken_source  TEXT,                -- 'exif' | 'filename'
+    taken_at      TEXT,                -- ISO-8601, local time, offset appended if known (Z: UTC)
+    taken_source  TEXT,                -- 'exif' | 'metadata' (videos) | 'filename'
     lat           REAL,
     lon           REAL,
     make          TEXT,
@@ -309,13 +309,14 @@ pub fn add_provenance(conn: &Connection, s: &Source) -> Result<()> {
     Ok(())
 }
 
-/// Give an image without a capture time the date found in a source filename.
+/// Give a photo or video without a capture time the date found in a source
+/// filename.
 pub fn fill_date_from_name(conn: &Connection, hash: &str, path: &str) -> Result<()> {
     let kind: Option<String> = conn
         .prepare_cached("SELECT kind FROM blobs WHERE hash = ?1")?
         .query_row([hash], |r| r.get(0))
         .optional()?;
-    if kind.as_deref() != Some("image") {
+    if !matches!(kind.as_deref(), Some("image" | "video")) {
         return Ok(());
     }
     let mut media: Media = conn

@@ -671,6 +671,55 @@ mod tests {
     }
 
     #[test]
+    fn videos_get_capture_metadata_and_dates_from_names() {
+        use crate::video::tests::{have_ffmpeg, video_with};
+        if !have_ffmpeg() {
+            return;
+        }
+        let (dir, store, mut conn) = setup("videos");
+        let src = dir.join("src");
+        let tagged = [
+            ("creation_time", "2019-06-14T10:30:45Z"),
+            ("location", "+38.7223-009.1393/"),
+        ];
+        video_with(&src, "clip.mp4", &tagged);
+        // No tags (ffmpeg writes no creation_time unless asked), so the name
+        // dates it.
+        video_with(&src, "VID_20150614_123045.mp4", &[]);
+        ingest(&store, &mut conn, &[src], &opts()).unwrap();
+
+        let media = |suffix: &str| -> (Option<String>, Option<String>, Option<f64>) {
+            conn.query_row(
+                "SELECT taken_at, taken_source, lat FROM media WHERE hash = ?1",
+                [hash_of(&conn, suffix)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        let (at, source, lat) = media("clip.mp4");
+        assert_eq!(at.as_deref(), Some("2019-06-14T10:30:45Z"));
+        assert_eq!(source.as_deref(), Some("metadata"));
+        assert!((lat.unwrap() - 38.7223).abs() < 1e-9);
+        let (at, source, _) = media("VID_20150614_123045.mp4");
+        assert_eq!(at.as_deref(), Some("2015-06-14T12:30:45"));
+        assert_eq!(source.as_deref(), Some("filename"));
+
+        let s = crate::query::stats_of(&conn).unwrap();
+        let v = &s.videos;
+        assert_eq!(
+            (v.count, v.with_time, v.time_from_name, v.with_gps),
+            (2, 2, 1, 1)
+        );
+        assert_eq!(s.images.with_time, 0, "videos are not counted as photos");
+
+        // A rebuild reproduces both.
+        let before = snapshot(&conn);
+        let (conn, _) = rebuild(&store, conn);
+        assert_eq!(snapshot(&conn), before);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn failed_replay_keeps_the_old_index() {
         let (dir, store, mut conn) = setup("reindex-bad-log");
         ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();

@@ -111,11 +111,18 @@ export function StatsPage({onSignedOut, onShowKind, onShowMime, onShowWithoutTex
             <Heading level={2}>Metadata</Heading>
             <MetadataList>
               <MetadataListItem label="Photos with a capture time">
-                {count(s.with_time)} of {count(s.images)} ({count(s.time_from_name)} from the
-                file name)
+                {count(s.images.with_time)} of {count(s.images.count)} (
+                {count(s.images.time_from_name)} from the file name)
               </MetadataListItem>
               <MetadataListItem label="Photos with a location">
-                {count(s.with_gps)} of {count(s.images)}
+                {count(s.images.with_gps)} of {count(s.images.count)}
+              </MetadataListItem>
+              <MetadataListItem label="Videos with a capture time">
+                {count(s.videos.with_time)} of {count(s.videos.count)} (
+                {count(s.videos.time_from_name)} from the file name)
+              </MetadataListItem>
+              <MetadataListItem label="Videos with a location">
+                {count(s.videos.with_gps)} of {count(s.videos.count)}
               </MetadataListItem>
               <MetadataListItem label="Documents with text">
                 {count(s.documents_with_text)} of {count(s.documents)}
