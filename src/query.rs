@@ -4,22 +4,53 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 
 use crate::db;
+use crate::places::{self, Place};
 use crate::store::Store;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LatLon {
     lat: f64,
     lon: f64,
+    /// The place these are the coordinates of, if given by name.
+    pub place: Option<&'static Place>,
 }
 
-pub fn parse_latlon(s: &str) -> Result<LatLon, String> {
+impl std::fmt::Display for LatLon {
+    /// `Paris, Île-de-France, France (48.8534, 2.3488)` or `(38.72, -9.14)`
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(p) = self.place {
+            write!(f, "{p} ")?;
+        }
+        write!(f, "({}, {})", self.lat, self.lon)
+    }
+}
+
+/// `LAT,LON` in decimal degrees, or a place name (see `places::lookup`).
+pub fn parse_near(s: &str) -> Result<LatLon, String> {
+    // A value that starts with a number is coordinates, so a typo in them
+    // gets a coordinate error, not a place search. Only finite numbers count:
+    // Rust parses `nan` and `inf`, and Nan is a city in Thailand.
+    let number = |t: &str| t.trim().parse::<f64>().ok().filter(|x| x.is_finite());
+    let first = s.split(',').next().unwrap_or_default();
+    if number(first).is_none() {
+        let place = places::lookup(s)?;
+        return Ok(LatLon {
+            lat: place.lat,
+            lon: place.lon,
+            place: Some(place),
+        });
+    }
     let (a, b) = s.split_once(',').ok_or("expected LAT,LON")?;
-    let lat: f64 = a.trim().parse().map_err(|_| "invalid latitude")?;
-    let lon: f64 = b.trim().parse().map_err(|_| "invalid longitude")?;
+    let lat = number(a).ok_or("invalid latitude")?;
+    let lon = number(b).ok_or("invalid longitude")?;
     if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
         return Err("coordinates out of range".into());
     }
-    Ok(LatLon { lat, lon })
+    Ok(LatLon {
+        lat,
+        lon,
+        place: None,
+    })
 }
 
 pub fn parse_radius(s: &str) -> Result<f64, String> {
@@ -80,8 +111,8 @@ pub struct FindArgs {
     /// Captured before this ISO prefix (exclusive)
     #[arg(long)]
     pub before: Option<String>,
-    /// Captured near LAT,LON (decimal degrees)
-    #[arg(long, value_parser = parse_latlon, allow_hyphen_values = true)]
+    /// Captured near a city or town (`Paris`, `Paris, Texas`) or LAT,LON (decimal degrees)
+    #[arg(long, value_parser = parse_near, allow_hyphen_values = true)]
     pub near: Option<LatLon>,
     /// Radius for --near, in km
     #[arg(long, default_value_t = 5.0, value_parser = parse_radius)]
@@ -230,6 +261,10 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
 }
 
 pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
+    // A name can mean several places: say which one was searched.
+    if let Some(at) = a.near.filter(|at| at.place.is_some()) {
+        eprintln!("near {at}, within {} km", a.radius);
+    }
     let (hits, truncated) = search(conn, a)?;
     if let Some(dir) = &a.export
         && !hits.is_empty()
@@ -837,7 +872,11 @@ mod tests {
             found(
                 &conn,
                 FindArgs {
-                    near: Some(LatLon { lat, lon }),
+                    near: Some(LatLon {
+                        lat,
+                        lon,
+                        place: None,
+                    }),
                     radius,
                     ..Default::default()
                 },
@@ -864,6 +903,7 @@ mod tests {
             near: Some(LatLon {
                 lat: 89.99,
                 lon: 0.0,
+                place: None,
             }),
             radius: 50.0,
             ..Default::default()
@@ -929,10 +969,32 @@ mod tests {
     }
 
     #[test]
-    fn latlon() {
-        assert!(parse_latlon("38.72,-9.14").is_ok());
-        assert!(parse_latlon("91,0").is_err());
-        assert!(parse_latlon("nope").is_err());
+    fn near_takes_coordinates_or_a_place() {
+        let at = parse_near("38.72,-9.14").unwrap();
+        assert_eq!((at.lat, at.lon), (38.72, -9.14));
+        assert!(at.place.is_none());
+        assert_eq!(parse_near("91,0").unwrap_err(), "coordinates out of range");
+        assert!(parse_near("nope").is_err());
+        // Mistyped coordinates get coordinate errors.
+        assert_eq!(parse_near("38.72,-9.14x").unwrap_err(), "invalid longitude");
+        assert_eq!(
+            parse_near("38.72, -9.14, 5").unwrap_err(),
+            "invalid longitude"
+        );
+        assert_eq!(parse_near("38.72").unwrap_err(), "expected LAT,LON");
+        assert_eq!(parse_near("38.72,").unwrap_err(), "invalid longitude");
+        // `nan` and `inf` are not numbers here.
+        assert_eq!(parse_near("Nan, Nan").unwrap().place.unwrap().country, "TH");
+        assert!(
+            parse_near("inf,0")
+                .unwrap_err()
+                .starts_with("unknown place")
+        );
+        assert_eq!(parse_near("0,inf").unwrap_err(), "invalid longitude");
+        // Places are looked up only when it isn't two numbers.
+        let at = parse_near("Lisbon").unwrap();
+        assert!((at.lat - 38.72).abs() < 0.1 && (at.lon + 9.14).abs() < 0.1);
+        assert_eq!(at.place.unwrap().country, "PT");
     }
 
     #[test]

@@ -279,7 +279,7 @@ export function SearchPage({
               <TextInput
                 label="Near"
                 size="sm"
-                labelTooltip="Where a photo was taken, as latitude,longitude in degrees, e.g. 38.72,-9.14"
+                labelTooltip="Where a photo was taken: a city or town (Paris, or Paris, Texas) or latitude,longitude in degrees, e.g. 38.72,-9.14"
                 value={filters.near}
                 onChange={v => set('near', v)}
                 hasClear
@@ -331,7 +331,10 @@ export function SearchPage({
             title={hasFilters ? 'No files match' : 'The store is empty'}
             description={
               hasFilters
-                ? 'Try fewer words or clear a filter.'
+                ? reply.near_place != null && error == null
+                  ? // A name can mean several places: say which one was searched.
+                    `Searched near ${reply.near_place}. Try a larger radius, fewer words or clear a filter.`
+                  : 'Try fewer words or clear a filter.'
                 : 'Add files with `castle ingest <folder>`, then reload this page.'
             }
             actions={
@@ -396,6 +399,13 @@ export function SearchPage({
                   />
                 </SegmentedControl>
               </HStack>
+              {/* A name can mean several places: say which one was searched,
+                  unless the search shown is not the one in the filters. */}
+              {reply.near_place != null && error == null && (
+                <Text type="supporting" color="secondary">
+                  Near {reply.near_place}
+                </Text>
+              )}
               {view === 'grid' ? (
                 <PhotoGrid hits={hits} onSelect={onSelect} />
               ) : (

@@ -734,7 +734,7 @@ mod tests {
                 kind: Some("video".into()),
                 after: Some("2021-03".into()),
                 before: Some("2021-04".into()),
-                near: Some(crate::query::parse_latlon("-33.87,151.21").unwrap()),
+                near: Some(crate::query::parse_near("-33.87,151.21").unwrap()),
                 radius: 5.0,
                 ..Default::default()
             },

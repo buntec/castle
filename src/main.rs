@@ -5,6 +5,7 @@ mod ingest;
 mod log;
 mod maintenance;
 mod ocr;
+mod places;
 mod query;
 mod store;
 mod thumb;
