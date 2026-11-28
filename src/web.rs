@@ -748,11 +748,9 @@ mod tests {
         let (status, _, body) = call(&app, get("/api/find?no_text=true", c)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(
-            reply["hits"].as_array().unwrap().len(),
-            0,
-            "every blob has text"
-        );
+        let hits = reply["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "only the photo has no text: {body}");
+        assert_eq!(hits[0]["mime"], "image/png");
 
         let (status, _, body) = call(&app, get(&format!("/api/blobs/{}", &hash[..8]), c)).await;
         assert_eq!(status, StatusCode::OK);
