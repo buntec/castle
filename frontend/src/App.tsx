@@ -4,8 +4,8 @@ import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Center} from '@astryxdesign/core/Center';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {TopNav, TopNavHeading, TopNavItem} from '@astryxdesign/core/TopNav';
-import {NO_FILTERS, signIn} from './api';
-import type {Filters} from './api';
+import {DEFAULT_SORT, NO_FILTERS, SORT_KEYS, signIn} from './api';
+import type {Filters, Sort} from './api';
 import {DupsPage} from './pages/DupsPage';
 import {SearchPage} from './pages/SearchPage';
 import type {ResultView} from './pages/SearchPage';
@@ -14,6 +14,7 @@ import {StatsPage} from './pages/StatsPage';
 type Page = 'search' | 'stats' | 'dups';
 
 const VIEW_KEY = 'castle-view';
+const SORT_KEY = 'castle-sort';
 
 // Storage is a convenience: a browser may refuse it (privacy settings,
 // policies), and then the app works without remembering.
@@ -31,6 +32,15 @@ function writeStored(key: string, value: string) {
   } catch {
     // Not remembered; nothing else depends on it.
   }
+}
+
+/** Stored as `name` or `name-desc`; anything else is the default. */
+function readSort(): Sort {
+  const [key, order] = (readStored(SORT_KEY) ?? '').split('-');
+  const known = SORT_KEYS.find(k => k.value === key);
+  return known == null
+    ? DEFAULT_SORT
+    : {key: known.value, isDescending: order === 'desc'};
 }
 
 function pageOf(hash: string): Page {
@@ -64,6 +74,11 @@ export function App() {
   const changeView = useCallback((v: ResultView) => {
     setView(v);
     writeStored(VIEW_KEY, v);
+  }, []);
+  const [sort, setSort] = useState<Sort>(readSort);
+  const changeSort = useCallback((s: Sort) => {
+    setSort(s);
+    writeStored(SORT_KEY, s.isDescending ? `${s.key}-desc` : s.key);
   }, []);
 
   useEffect(() => {
@@ -143,6 +158,8 @@ export function App() {
         onSelect={setSelected}
         view={view}
         onViewChange={changeView}
+        sort={sort}
+        onSortChange={changeSort}
         onSignedOut={onSignedOut}
       />
     );
