@@ -21,7 +21,7 @@ use walkdir::{DirEntry, WalkDir};
 use crate::extract::{self, Analysis};
 use crate::log::{LogWriter, Record};
 use crate::store::{self, Put, Store};
-use crate::{db, tools};
+use crate::{db, ocr, tools};
 
 /// Skipped by default: Syncthing internals and OS litter.
 const DEFAULT_EXCLUDES: &[&str] = &[".stfolder", ".stversions", ".stignore", ".DS_Store"];
@@ -34,6 +34,8 @@ pub struct Options {
     pub exclude: Vec<String>,
     pub dry_run: bool,
     pub allow_removed: bool,
+    /// OCR new PDFs that have no text layer.
+    pub ocr: Option<ocr::Options>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -115,6 +117,7 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
         eprintln!("note: pass --allow-removed to ingest previously removed content again");
     }
     tools::report_skipped("run `castle reindex`");
+    extract::report_without_text(opts.ocr.is_some());
     if s.errors > 0 {
         bail!(
             "{} files or directories could not be ingested (see errors above); \
@@ -164,7 +167,7 @@ pub fn ingest(
                 if cancelled.load(Ordering::Relaxed) {
                     return;
                 }
-                let r = process(store, &c.path, removed, dry_run);
+                let r = process(store, &c.path, removed, dry_run, opts.ocr.as_ref());
                 let _ = s.send((c, r));
             });
         });
@@ -255,7 +258,7 @@ fn write_results(
                     } else {
                         let analysed = match analysis {
                             Some(a) => Ok(a),
-                            None => extract::analyze(&store.blob_path(&hash)),
+                            None => extract::analyze(store, &hash, opts.ocr.as_ref()),
                         };
                         match analysed {
                             Ok(a) => Some(a),
@@ -343,6 +346,7 @@ fn process(
     src: &Path,
     removed: &HashSet<String>,
     dry_run: bool,
+    ocr: Option<&ocr::Options>,
 ) -> Result<Processed> {
     let before = Stat::of(src)?;
     let hash = store::hash_file(src)?;
@@ -356,7 +360,7 @@ fn process(
         match store.put(src, &hash)? {
             // Analyse the stored copy: it is what the index describes from now on.
             Put::New => {
-                let analysis = extract::analyze(&store.blob_path(&hash))?;
+                let analysis = extract::analyze(store, &hash, ocr)?;
                 Outcome::Stored(hash, analysis)
             }
             // Another worker stored the same content a moment ago.
@@ -536,6 +540,7 @@ pub mod tests {
             exclude: vec![],
             dry_run: false,
             allow_removed: false,
+            ocr: None,
         }
     }
 

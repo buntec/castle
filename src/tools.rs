@@ -1,4 +1,5 @@
-//! Text extraction through external command-line tools (pdftotext, djvutxt).
+//! Text extraction through external command-line tools (pdftotext, djvutxt;
+//! pdfinfo, pdftoppm and tesseract for OCR).
 //!
 //! Tools are optional: when one is missing, the file is still indexed, just
 //! without text, and `castle ingest` / `castle reindex` report how many files
@@ -44,6 +45,10 @@ impl Tool {
 
 pub static PDFTOTEXT: Tool = Tool::new("pdftotext", "poppler", &["-q", "-enc", "UTF-8"]);
 pub static DJVUTXT: Tool = Tool::new("djvutxt", "djvulibre", &[]);
+// For OCR (`--ocr`), which checks for them up front instead of counting.
+pub static PDFINFO: Tool = Tool::new("pdfinfo", "poppler", &[]);
+pub static PDFTOPPM: Tool = Tool::new("pdftoppm", "poppler", &[]);
+pub static TESSERACT: Tool = Tool::new("tesseract", "tesseract", &[]);
 
 pub const ALL: [&Tool; 2] = [&PDFTOTEXT, &DJVUTXT];
 
@@ -60,6 +65,20 @@ pub fn extract_text(tool: &Tool, file: &Path, limit: u64) -> Option<String> {
     if tool.name == "pdftotext" {
         cmd.arg("-"); // write to stdout
     }
+    let text = capture(cmd, tool.name, file, limit)?.stdout;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// What a command printed, and whether it finished successfully.
+pub struct Output {
+    pub stdout: String,
+    pub success: bool,
+}
+
+/// Run `cmd` with the timeout and return at most `limit` bytes of its standard
+/// output, cut at a character boundary. `name` and `file` are for warnings.
+/// None if it could not be started.
+pub fn capture(mut cmd: Command, name: &str, file: &Path, limit: u64) -> Option<Output> {
     let mut child = match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -68,7 +87,7 @@ pub fn extract_text(tool: &Tool, file: &Path, limit: u64) -> Option<String> {
     {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("warn: {}: running {}: {e}", file.display(), tool.name);
+            eprintln!("warn: {}: running {name}: {e}", file.display());
             return None;
         }
     };
@@ -82,20 +101,26 @@ pub fn extract_text(tool: &Tool, file: &Path, limit: u64) -> Option<String> {
         buf
     });
 
-    if let Ok(None) = child.wait_timeout(TIMEOUT) {
-        eprintln!(
-            "warn: {}: {} timed out after {}s; keeping partial text",
-            file.display(),
-            tool.name,
-            TIMEOUT.as_secs()
-        );
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    let success = match child.wait_timeout(TIMEOUT) {
+        Ok(Some(status)) => status.success(),
+        Ok(None) => {
+            eprintln!(
+                "warn: {}: {name} timed out after {}s; keeping partial output",
+                file.display(),
+                TIMEOUT.as_secs()
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        }
+        Err(_) => false,
+    };
     let mut buf = reader.join().ok()?;
     trim_partial_char(&mut buf);
-    let text = String::from_utf8_lossy(&buf);
-    (!text.trim().is_empty()).then(|| text.into_owned())
+    Some(Output {
+        stdout: String::from_utf8_lossy(&buf).into_owned(),
+        success,
+    })
 }
 
 /// Output cut at a byte limit can end inside a multi-byte character: drop that
@@ -219,24 +244,89 @@ pub mod tests {
 
     /// A one-page PDF showing `text` in Helvetica, with a correct xref table.
     pub fn minimal_pdf(text: &str) -> Vec<u8> {
-        let stream = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
-        let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+        text_pdf(text, 12)
+    }
+
+    fn text_pdf(text: &str, size: u32) -> Vec<u8> {
+        let stream = format!("BT /F1 {size} Tf 72 720 Td ({text}) Tj ET");
+        pdf_of(vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
              /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
-                .to_string(),
+                .to_vec(),
             format!(
                 "<< /Length {} >>\nstream\n{stream}\nendstream",
                 stream.len()
-            ),
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
-        ];
+            )
+            .into_bytes(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ])
+    }
+
+    /// A one-page PDF with `text` only in an image, like a scan: a large-type
+    /// PDF rendered by pdftoppm. None when pdftoppm is missing.
+    pub fn scanned_pdf(dir: &Path, text: &str) -> Option<Vec<u8>> {
+        let pdftoppm = PDFTOPPM.path()?;
+        std::fs::create_dir_all(dir).unwrap();
+        let (src, page) = (dir.join("typed.pdf"), dir.join("page"));
+        std::fs::write(&src, text_pdf(text, 36)).unwrap();
+        let ok = Command::new(pdftoppm)
+            .args(["-r", "150", "-gray", "-singlefile"])
+            .arg(&src)
+            .arg(&page)
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "pdftoppm failed");
+        // Binary PGM: `P5 <width> <height> 255`, one whitespace byte, pixels.
+        let pgm = std::fs::read(page.with_extension("pgm")).unwrap();
+        let mut fields = Vec::new();
+        let mut at = 0;
+        while fields.len() < 4 {
+            let start = at
+                + pgm[at..]
+                    .iter()
+                    .position(|b| !b.is_ascii_whitespace())
+                    .unwrap();
+            let len = pgm[start..]
+                .iter()
+                .position(|b| b.is_ascii_whitespace())
+                .unwrap();
+            fields.push(String::from_utf8(pgm[start..start + len].to_vec()).unwrap());
+            at = start + len;
+        }
+        let (w, h) = (&fields[1], &fields[2]);
+        let pixels = &pgm[at + 1..];
+        let draw = "q 612 0 0 792 0 0 cm /Im1 Do Q";
+        let mut image = format!(
+            "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray \
+             /BitsPerComponent 8 /Length {} >>\nstream\n",
+            pixels.len()
+        )
+        .into_bytes();
+        image.extend_from_slice(pixels);
+        image.extend_from_slice(b"\nendstream");
+        Some(pdf_of(vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>"
+                .to_vec(),
+            format!("<< /Length {} >>\nstream\n{draw}\nendstream", draw.len()).into_bytes(),
+            image,
+        ]))
+    }
+
+    /// A PDF of numbered objects (1 is the catalog), with a correct xref table.
+    fn pdf_of(objects: Vec<Vec<u8>>) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::new();
         for (i, obj) in objects.iter().enumerate() {
             offsets.push(out.len());
-            out.extend(format!("{} 0 obj\n{obj}\nendobj\n", i + 1).bytes());
+            out.extend(format!("{} 0 obj\n", i + 1).bytes());
+            out.extend(obj);
+            out.extend(b"\nendobj\n");
         }
         let xref = out.len();
         out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());

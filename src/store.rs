@@ -5,6 +5,8 @@
 //! <store>/lock                   advisory lock: exclusive for changes, shared for reads
 //! <store>/blobs/ab/cd/<blake3>   immutable, read-only files named by their content hash
 //! <store>/log/<device>.jsonl     append-only records (see `log`)
+//! <store>/ocr/ab/cd/<blake3>     text recognised in a scanned PDF (`--ocr`); kept
+//!                                because it is slow to redo; empty if none was found
 //! <store>/tmp/                   copies in progress
 //! <store>/index.sqlite           derived from blobs + log; `castle reindex` rebuilds it
 //! ```
@@ -201,6 +203,55 @@ impl Store {
         self.blob_path(hash).is_file()
     }
 
+    /// Where OCR text of a blob is kept.
+    pub fn ocr_path(&self, hash: &str) -> PathBuf {
+        assert!(is_hash(hash), "not a blob hash: {hash:?}");
+        self.root
+            .join("ocr")
+            .join(&hash[0..2])
+            .join(&hash[2..4])
+            .join(hash)
+    }
+
+    /// OCR text kept for a blob; Some("") if OCR found none, None if it never
+    /// ran (or the file cannot be read, which is reported).
+    pub fn read_ocr(&self, hash: &str) -> Option<String> {
+        let path = self.ocr_path(hash);
+        match fs::read(&path) {
+            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                eprintln!("warn: {}: {e}; ignoring it", path.display());
+                None
+            }
+        }
+    }
+
+    /// Keep OCR text for a blob: written to `tmp/`, synced, then renamed into
+    /// place, so a reader never sees a partial file. Call only under the
+    /// exclusive lock.
+    pub fn write_ocr(&self, hash: &str, text: &str) -> Result<()> {
+        let dest = self.ocr_path(hash);
+        let tmp = self.tmp_path();
+        let result = (|| -> Result<()> {
+            write_private(&tmp, text.as_bytes())?;
+            let dir = dest.parent().expect("OCR path has a parent");
+            create_dirs_synced(dir)?;
+            fs::rename(&tmp, &dest)?;
+            sync_dir(dir)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result.with_context(|| format!("writing {}", dest.display()))
+    }
+
+    /// A new, unused path in `tmp/`, which only the owner can enter. Files
+    /// left there by a crash are deleted by the next ingest.
+    pub fn tmp_path(&self) -> PathBuf {
+        self.root.join("tmp").join(tmp_name())
+    }
+
     /// Delete leftovers of interrupted copies. Call only under the exclusive lock.
     pub fn clean_tmp(&self) -> Result<()> {
         let tmp = self.root.join("tmp");
@@ -226,7 +277,7 @@ impl Store {
         if dest.is_file() {
             return Ok(Put::Existing);
         }
-        let tmp = self.root.join("tmp").join(tmp_name());
+        let tmp = self.tmp_path();
         let result = (|| -> Result<Put> {
             // tmp/ is 0700, so the source's mode on the copy exposes nothing
             // before it is tightened here.
@@ -256,8 +307,16 @@ impl Store {
         result
     }
 
-    /// Delete a blob. Returns false if it was not there.
+    /// Delete a blob and its OCR text. Returns false if the blob was not there.
     pub fn delete(&self, hash: &str) -> Result<bool> {
+        // First, so that an interruption leaves the blob, which `remove`
+        // cleans up, rather than OCR text of content that is gone.
+        let ocr = self.ocr_path(hash);
+        match fs::remove_file(&ocr) {
+            Ok(()) => sync_dir(ocr.parent().expect("OCR path has a parent"))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("deleting {}", ocr.display())),
+        }
         let path = self.blob_path(hash);
         match fs::remove_file(&path) {
             Ok(()) => {

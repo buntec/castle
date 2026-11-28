@@ -27,6 +27,7 @@ castle find --near 38.72,-9.14 --radius 10    # photos taken within 10 km of Lis
 castle find --path taxes                      # paths the content was ingested from
 castle find --kind document 'Mietvertrag'     # kinds: image video audio document text archive other
 castle find --kind document invoice --paths   # stored files, for piping
+castle find --mime application/pdf --no-text  # PDFs without text: usually scans
 castle show 6d941b40                          # everything known about one blob
 
 castle open 6d941b40                          # open with the default app
@@ -152,6 +153,15 @@ Text from PDFs and DjVu comes from `pdftotext` (poppler) and `djvutxt`
 (djvulibre) when they are on `PATH`. Without them those files are stored and
 indexed without text; install the tool and run `castle reindex`.
 
+Scanned PDFs have no text layer. `ingest` and `reindex` say how many they
+found, and `find --no-text` lists them. `castle reindex --ocr` OCRs them with
+`pdftoppm` (poppler) and `tesseract` (first 100 pages each); `ingest --ocr`
+does the same for new content as it arrives. Pick languages with
+`--ocr-lang deu+eng` (default `eng`). OCR takes seconds per page, so its
+result is kept in the store under `ocr/`, and later rebuilds, with or without
+`--ocr`, reuse it; to OCR a file again, delete its file there and run
+`castle reindex --ocr`. DjVu scans are not OCRed yet.
+
 Skipped by default: `.stfolder`, `.stversions`, `.stignore`, `.DS_Store` and
 Syncthing temp files. Add more with `--exclude NAME`.
 
@@ -166,7 +176,8 @@ STORE=~/.local/share/castle/store
 
 # Back up. `castle locked` holds off ingests and removals while the command
 # runs (searches keep working), so the snapshot is consistent. The index and
-# tmp/ are derived or transient, so they are left out.
+# tmp/ are derived or transient, so they are left out. ocr/ is derived too,
+# but slow to redo, so it is kept.
 castle locked -- restic backup \
     --exclude "$STORE/tmp" --exclude "$STORE/index.sqlite*" \
     --exclude "$STORE/index.rebuilding" "$STORE"

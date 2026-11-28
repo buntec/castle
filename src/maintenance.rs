@@ -18,7 +18,7 @@ use crate::ingest::unix_secs;
 use crate::log::{self, LogWriter, Record};
 use crate::query::human_bytes;
 use crate::store::{self, Store};
-use crate::tools;
+use crate::{ocr, tools};
 
 /// Present while an index is being swapped in; an index next to it is not trusted.
 const REBUILDING: &str = "index.rebuilding";
@@ -143,10 +143,11 @@ impl ReindexSummary {
     }
 }
 
-/// Rebuild the index from the store: replay the log, analyse every blob again,
+/// Rebuild the index from the store: replay the log, analyse every blob again
+/// (with `ocr`, OCRing PDFs that have neither a text layer nor kept OCR text),
 /// then swap the new index in. Call with the exclusive lock held and no open
 /// connection to the index. If the log cannot be replayed, the old index stays.
-pub fn reindex(store: &Store) -> Result<ReindexSummary> {
+pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSummary> {
     let replayed = replay(store)?;
     let root = store.root();
     let new_path = root.join("index.sqlite.new");
@@ -172,7 +173,7 @@ pub fn reindex(store: &Store) -> Result<ReindexSummary> {
                     // The stored file's own size, not what a source reported.
                     fs::metadata(&path)
                         .map_err(anyhow::Error::from)
-                        .and_then(|md| Ok(Some((extract::analyze(&path)?, md.len()))))
+                        .and_then(|md| Ok(Some((extract::analyze(store, &h, ocr)?, md.len()))))
                 } else {
                     Ok(None)
                 };
@@ -207,6 +208,7 @@ pub fn reindex(store: &Store) -> Result<ReindexSummary> {
     tx.commit()?;
     drop(conn);
     tools::report_skipped("run `castle reindex` again");
+    extract::report_without_text(ocr.is_some());
 
     let index = store.index_path();
     // Read errors may be transient: keep a working index rather than replace
@@ -569,7 +571,7 @@ mod tests {
 
     fn rebuild(store: &Store, conn: Connection) -> (Connection, ReindexSummary) {
         drop(conn);
-        let s = reindex(store).unwrap();
+        let s = reindex(store, None).unwrap();
         (db::open(&store.index_path()).unwrap(), s)
     }
 
@@ -622,7 +624,7 @@ mod tests {
 
         // A store with history and no index must be rebuilt, not started afresh.
         assert!(needs_rebuild(&store).unwrap());
-        let s = reindex(&store).unwrap();
+        let s = reindex(&store, None).unwrap();
         assert!(s.complete());
         let mut conn = db::open(&store.index_path()).unwrap();
         let again = Options {
@@ -656,7 +658,7 @@ mod tests {
         for f in with_companions(&store.index_path()) {
             let _ = fs::remove_file(f);
         }
-        let s = reindex(&store).unwrap();
+        let s = reindex(&store, None).unwrap();
         assert_eq!((s.blobs, s.missing, s.errors), (2, 0, 0));
         let conn = db::open(&store.index_path()).unwrap();
         assert_eq!(snapshot(&conn), before);
@@ -674,7 +676,7 @@ mod tests {
         text.push_str("{\"op\":\"remove\",\"hash\":\"abc\",\"at\":1}\n");
         fs::write(&log, text).unwrap();
 
-        assert!(reindex(&store).is_err());
+        assert!(reindex(&store, None).is_err());
         let conn = db::open(&store.index_path()).unwrap();
         assert_eq!(snapshot(&conn), before);
         assert!(!store.root().join(REBUILDING).exists());
@@ -693,7 +695,7 @@ mod tests {
         if fs::read(store.blob_path(&fox)).is_ok() {
             return; // running as root
         }
-        let s = reindex(&store).unwrap();
+        let s = reindex(&store, None).unwrap();
         assert!(s.kept_old && s.errors == 1);
         let conn = db::open(&store.index_path()).unwrap();
         assert_eq!(snapshot(&conn), before);

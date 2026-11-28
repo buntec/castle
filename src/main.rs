@@ -4,6 +4,7 @@ mod extract;
 mod ingest;
 mod log;
 mod maintenance;
+mod ocr;
 mod query;
 mod store;
 mod thumb;
@@ -53,6 +54,8 @@ enum Cmd {
         /// Ingest content that was removed from the store before
         #[arg(long)]
         allow_removed: bool,
+        #[command(flatten)]
+        ocr: OcrArgs,
     },
     /// Search by text, source path, kind, type, capture time and location
     Find(query::FindArgs),
@@ -87,7 +90,10 @@ enum Cmd {
         yes: bool,
     },
     /// Rebuild the index from the store's blobs and log
-    Reindex,
+    Reindex {
+        #[command(flatten)]
+        ocr: OcrArgs,
+    },
     /// Check that log, store and index agree
     Verify {
         /// Also re-hash every blob to detect corruption (reads the whole store)
@@ -112,6 +118,25 @@ enum Cmd {
     },
 }
 
+#[derive(clap::Args)]
+struct OcrArgs {
+    /// OCR PDFs that have no text layer (scans), with pdftoppm and tesseract.
+    /// Slow; the text is kept in the store, so each PDF is OCRed only once
+    #[arg(long)]
+    ocr: bool,
+    /// Tesseract languages for --ocr, e.g. `deu+eng`
+    #[arg(long, default_value = "eng", requires = "ocr")]
+    ocr_lang: String,
+}
+
+impl OcrArgs {
+    fn options(&self) -> Result<Option<ocr::Options>> {
+        self.ocr
+            .then(|| ocr::Options::new(&self.ocr_lang))
+            .transpose()
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let root = cli
@@ -133,6 +158,17 @@ fn main() -> Result<()> {
         && d.trim().is_empty()
     {
         anyhow::bail!("--device must not be empty");
+    }
+
+    // Missing OCR tools must not leave a new, empty store behind.
+    if let Cmd::Ingest {
+        ocr,
+        dry_run: false,
+        ..
+    }
+    | Cmd::Reindex { ocr } = &cli.cmd
+    {
+        ocr.options()?;
     }
 
     // A dry run must not create or change anything, not even an empty store.
@@ -175,7 +211,7 @@ fn main() -> Result<()> {
 
     let changes_store = matches!(
         cli.cmd,
-        Cmd::Ingest { .. } | Cmd::Remove { .. } | Cmd::Reindex
+        Cmd::Ingest { .. } | Cmd::Remove { .. } | Cmd::Reindex { .. }
     );
     if changes_store {
         let store = match cli.cmd {
@@ -183,8 +219,9 @@ fn main() -> Result<()> {
             _ => Store::open_writable(&root)?,
         };
         let _lock = store.lock_exclusive()?;
-        if let Cmd::Reindex = cli.cmd {
-            return finish_reindex(maintenance::reindex(&store)?);
+        if let Cmd::Reindex { ocr } = &cli.cmd {
+            let ocr = ocr.options()?;
+            return finish_reindex(maintenance::reindex(&store, ocr.as_ref())?);
         }
         rebuild_if_needed(&store)?;
         let mut conn = db::open(&store.index_path())?;
@@ -237,7 +274,7 @@ fn rebuild_if_needed(store: &Store) -> Result<()> {
     db::recover(&store.index_path())?;
     if maintenance::needs_rebuild(store)? {
         eprintln!("the index is missing or outdated; rebuilding it from the store first");
-        let summary = maintenance::reindex(store)?;
+        let summary = maintenance::reindex(store, None)?;
         if !summary.complete() {
             eprintln!("warning: the rebuilt index is incomplete; run `castle verify`");
         }
@@ -273,6 +310,7 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
             rehash,
             exclude,
             allow_removed,
+            ocr,
         } => {
             let opts = ingest::Options {
                 device: device.unwrap_or_else(|| hostname.to_string()),
@@ -280,6 +318,7 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
                 exclude,
                 dry_run,
                 allow_removed,
+                ocr: if dry_run { None } else { ocr.options()? },
             };
             ingest::run(store, conn, &paths, &opts)
         }
@@ -290,7 +329,7 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
         Cmd::Export { hashes, to } => export::export(store, conn, &hashes, &to),
         Cmd::Open { .. } => unreachable!("handled before running other commands"),
         Cmd::Remove { hashes, yes } => maintenance::remove(store, conn, &hashes, hostname, yes),
-        Cmd::Reindex | Cmd::Locked { .. } | Cmd::Serve { .. } => {
+        Cmd::Reindex { .. } | Cmd::Locked { .. } | Cmd::Serve { .. } => {
             unreachable!("handled before running other commands")
         }
         Cmd::Verify { full } => {
