@@ -4,9 +4,10 @@
 //! A name resolves to the most populous place called that, preferring places
 //! whose main name matches over places that only have it as an alternate
 //! name. Qualifiers after commas narrow the choice by country or region:
-//! `Paris, Texas`, `Paris, US`, `Portland, Maine, USA`.
+//! `Paris, Texas`, `Paris, US`, `Portland, Maine, USA`. A qualifier that is
+//! the country of some of those places and the region of others is an error.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::OnceLock;
 
@@ -48,6 +49,8 @@ struct Gazetteer {
     by_name: HashMap<String, Vec<(u32, bool)>>,
     /// Folded country code, ISO3 code, name or alias to the alpha-2 code.
     countries: HashMap<String, &'static str>,
+    /// Every folded country and region name and code.
+    qualifiers: HashSet<String>,
     country_names: HashMap<&'static str, &'static str>,
 }
 
@@ -64,17 +67,20 @@ fn gazetteer() -> &'static Gazetteer {
             places: Vec::new(),
             by_name: HashMap::new(),
             countries: HashMap::new(),
+            qualifiers: HashSet::new(),
             country_names: HashMap::new(),
         };
         for c in rows(COUNTRIES) {
-            let [code, iso3, name, aliases] = c[..] else {
+            // The aliases column is left out when there are none.
+            let [code, iso3, name, ref aliases @ ..] = c[..] else {
                 panic!("malformed countries.tsv row: {c:?}");
             };
+            assert!(aliases.len() <= 1, "malformed countries.tsv row: {c:?}");
             g.country_names.insert(code, name);
-            for n in [code, iso3, name].into_iter().chain(aliases.split(',')) {
-                if !n.is_empty() {
-                    g.countries.insert(fold(n), code);
-                }
+            let aliases = aliases.iter().flat_map(|a| a.split(','));
+            for n in [code, iso3, name].into_iter().chain(aliases) {
+                g.countries.insert(fold(n), code);
+                g.qualifiers.insert(fold(n));
             }
         }
         for c in rows(PLACES) {
@@ -91,6 +97,12 @@ fn gazetteer() -> &'static Gazetteer {
             else {
                 panic!("malformed places.tsv row: {c:?}");
             };
+            g.qualifiers.extend(
+                [region, region_code]
+                    .into_iter()
+                    .filter(|r| !r.is_empty())
+                    .map(fold),
+            );
             let i = g.places.len() as u32;
             let names = std::iter::once((name, true))
                 .chain(alternates.split(',').map(|a| (a, false)))
@@ -127,41 +139,135 @@ fn fold(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whether `qualifier` (already folded) names the place's country or region.
-fn qualifies(g: &Gazetteer, place: &Place, qualifier: &str) -> bool {
-    g.countries.get(qualifier) == Some(&place.country)
-        || (!place.region.is_empty() && fold(place.region) == qualifier)
-        || (!place.region_code.is_empty() && fold(place.region_code) == qualifier)
+/// How a qualifier (already folded) names a place: as its country, its
+/// region, both (`Singapore`) or neither.
+fn qualifies(g: &Gazetteer, place: &Place, qualifier: &str) -> (bool, bool) {
+    let country = g.countries.get(qualifier) == Some(&place.country);
+    let region = (!place.region.is_empty() && fold(place.region) == qualifier)
+        || (!place.region_code.is_empty() && fold(place.region_code) == qualifier);
+    (country, region)
+}
+
+/// A comma-separated part of a query: as typed (trimmed) and folded.
+struct Part<'a> {
+    typed: &'a str,
+    folded: String,
+}
+
+impl Part<'_> {
+    /// The parts as one folded name, and as typed.
+    fn folded(parts: &[Part]) -> String {
+        parts
+            .iter()
+            .map(|p| p.folded.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    fn typed(parts: &[Part]) -> String {
+        parts.iter().map(|p| p.typed).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// A known country or region in a query, folded and as typed.
+struct Qualifier {
+    folded: String,
+    typed: String,
+}
+
+/// `parts` split into known qualifiers, each one or more parts long, since
+/// a name can contain commas (`Bonaire, Saint Eustatius and Saba`). Longer
+/// qualifiers are tried first.
+fn qualifiers(g: &Gazetteer, parts: &[Part]) -> Option<Vec<Qualifier>> {
+    if parts.is_empty() {
+        return Some(Vec::new());
+    }
+    (1..=parts.len()).rev().find_map(|n| {
+        let folded = Part::folded(&parts[..n]);
+        if !g.qualifiers.contains(&folded) {
+            return None;
+        }
+        let mut rest = qualifiers(g, &parts[n..])?;
+        let typed = Part::typed(&parts[..n]);
+        rest.insert(0, Qualifier { folded, typed });
+        Some(rest)
+    })
 }
 
 /// The place `query` names: `NAME[, REGION or COUNTRY]...`.
 pub fn lookup(query: &str) -> Result<&'static Place, String> {
-    let mut parts = query.split(',').map(fold);
-    let name = parts.next().unwrap_or_default();
-    let qualifiers: Vec<String> = parts.collect();
-    if name.is_empty() || qualifiers.iter().any(String::is_empty) {
+    let parts: Vec<Part> = query
+        .split(',')
+        .map(|p| Part {
+            typed: p.trim(),
+            folded: fold(p),
+        })
+        .collect();
+    if parts.iter().any(|p| p.folded.is_empty()) {
         return Err("expected a place name, e.g. `Paris` or `Paris, Texas`".into());
     }
     let g = gazetteer();
-    let unknown = || format!("unknown place {:?}", query.trim());
-    let candidates = g.by_name.get(&name).ok_or_else(unknown)?;
-    let matching = candidates.iter().filter(|(i, _)| {
-        let p = &g.places[*i as usize];
-        qualifiers.iter().all(|q| qualifies(g, p, q))
-    });
-    // Indexes ascend and places are most populous first, so the first match
-    // of each kind is the most populous one.
-    let (mut main, mut other) = (None, None);
-    for &(i, is_main) in matching {
-        let slot = if is_main { &mut main } else { &mut other };
-        slot.get_or_insert(i);
-        if main.is_some() {
-            break;
+    // Names can contain commas too (`Mianzhu, Deyang, Sichuan`): the longest
+    // name that the rest qualifies wins.
+    for n in (1..=parts.len()).rev() {
+        let Some(candidates) = g.by_name.get(&Part::folded(&parts[..n])) else {
+            continue;
+        };
+        let Some(qualifiers) = qualifiers(g, &parts[n..]) else {
+            continue;
+        };
+        let matching: Vec<(&Place, bool)> = candidates
+            .iter()
+            .map(|&(i, is_main)| (&g.places[i as usize], is_main))
+            .filter(|(p, _)| {
+                qualifiers.iter().all(|q| {
+                    let (country, region) = qualifies(g, p, &q.folded);
+                    country || region
+                })
+            })
+            .collect();
+        // A place whose main name it is beats one with it as an alternate.
+        let has_main = matching.iter().any(|(_, is_main)| *is_main);
+        let eligible: Vec<&Place> = matching
+            .into_iter()
+            .filter(|(_, is_main)| *is_main || !has_main)
+            .map(|(p, _)| p)
+            .collect();
+        let Some(&first) = eligible.first() else {
+            continue;
+        };
+        check_unambiguous(g, query, &eligible, &qualifiers)?;
+        // Places are most populous first.
+        return Ok(first);
+    }
+    Err(format!("unknown place {:?}", query.trim()))
+}
+
+/// Fails if a qualifier is the country of some of the places and the region
+/// of others, as `CA` in `Richmond, CA`: population would pick between
+/// Canada and California, so ask instead. `places` are most populous first.
+fn check_unambiguous(
+    g: &Gazetteer,
+    query: &str,
+    places: &[&Place],
+    qualifiers: &[Qualifier],
+) -> Result<(), String> {
+    for q in qualifiers {
+        let only = |want_country: bool| {
+            places.iter().find(|p| {
+                let (country, region) = qualifies(g, p, &q.folded);
+                country != region && country == want_country
+            })
+        };
+        if let (Some(as_country), Some(as_region)) = (only(true), only(false)) {
+            return Err(format!(
+                "{:?} is ambiguous: {:?} is the country of {as_country} and the region of \
+                 {as_region}; write the region or country out in full, or give both",
+                query.trim(),
+                q.typed,
+            ));
         }
     }
-    main.or(other)
-        .map(|i| &g.places[i as usize])
-        .ok_or_else(unknown)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -208,6 +314,61 @@ mod tests {
         assert_eq!(place("Islamabad"), "Islamabad, Pakistan");
         // An alternate name still finds a place when no main name matches.
         assert_eq!(place("Lisboa"), "Lisbon, Portugal");
+    }
+
+    #[test]
+    fn names_in_scripts_without_letter_case_are_kept() {
+        assert_eq!(place("東京"), place("Tokyo"));
+        assert_eq!(place("القاهرة"), place("Cairo"));
+    }
+
+    #[test]
+    fn spellings_that_fold_differently_both_resolve() {
+        // Python's case folding equates these; castle's lookup doesn't.
+        assert_eq!(place("Giessen"), place("Gießen"));
+        assert_eq!(place("Weisswasser"), place("Weißwasser"));
+    }
+
+    #[test]
+    fn a_qualifier_that_is_a_country_for_some_and_a_region_for_others_is_an_error() {
+        let e = place("Richmond, CA");
+        assert!(e.starts_with("\"Richmond, CA\" is ambiguous: \"CA\" is the country of Richmond, British Columbia, Canada and the region of Richmond, California, United States"), "{e}");
+        let california = "Richmond, California, United States";
+        assert_eq!(place("Richmond, CA, US"), california);
+        assert_eq!(place("Richmond, California"), california);
+        let canada = "Richmond, British Columbia, Canada";
+        assert_eq!(place("Richmond, Canada"), canada);
+        assert_eq!(place("Richmond, CA, Canada"), canada);
+        // Only Canada has a Vancouver: CA is not ambiguous there.
+        assert_eq!(
+            place("Vancouver, CA"),
+            "Vancouver, British Columbia, Canada"
+        );
+        // A qualifier that is both for the same place is fine.
+        assert_eq!(place("Singapore, Singapore"), "Singapore, Singapore");
+    }
+
+    #[test]
+    fn names_and_qualifiers_can_contain_commas() {
+        let mianzhu = place("Mianzhu, Deyang, Sichuan");
+        assert!(
+            mianzhu.starts_with("Mianzhu, Deyang, Sichuan, "),
+            "{mianzhu}"
+        );
+        assert_eq!(place("Mianzhu, Deyang, Sichuan, China"), mianzhu);
+        let kralendijk = place("Kralendijk, BQ");
+        assert!(
+            kralendijk.ends_with("Bonaire, Saint Eustatius and Saba"),
+            "{kralendijk}"
+        );
+        assert_eq!(
+            place("Kralendijk, Bonaire, Saint Eustatius and Saba"),
+            kralendijk
+        );
+        assert_eq!(
+            place("Kralendijk,bonaire,saint eustatius and saba"),
+            kralendijk
+        );
     }
 
     #[test]

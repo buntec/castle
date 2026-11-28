@@ -14,7 +14,6 @@ import io
 import os
 import sys
 import tempfile
-import unicodedata
 import urllib.request
 import zipfile
 
@@ -56,17 +55,13 @@ def lines(path):
             yield line.rstrip("\n").split("\t")
 
 
-def fold(s):
-    """Roughly how castle compares names, to drop duplicate alternates."""
-    s = unicodedata.normalize("NFKD", s)
-    return "".join(c for c in s if not unicodedata.combining(c)).casefold()
-
-
 def useful_alternate(name):
     # Lowercase entries are mostly machine romanizations ("an dao er cheng"),
     # short all-caps ones airport and other codes ("ALV"); neither is a name
-    # people type. Digits mark postcodes and similar.
-    if any(c.isdigit() for c in name) or name == name.lower():
+    # people type. Digits mark postcodes and similar. Scripts without letter
+    # case (東京, القاهرة) have no lowercase form to tell them apart by.
+    cased = name.lower() != name.upper()
+    if any(c.isdigit() for c in name) or (cased and name == name.lower()):
         return False
     return not (name.isupper() and len(name) <= 3)
 
@@ -78,8 +73,9 @@ def main():
         admin1_path = fetch("admin1CodesASCII.txt", tmp)
         countries_path = fetch("countryInfo.txt", tmp)
 
-        admin1 = {c[0]: c[1] for c in lines(admin1_path)}
-        countries = sorted((c[0], c[1], c[4]) for c in lines(countries_path))
+        # Some names have stray spaces at the end ("…and Saba ").
+        admin1 = {c[0]: c[1].strip() for c in lines(admin1_path)}
+        countries = sorted((c[0], c[1], c[4].strip()) for c in lines(countries_path))
 
     rows = []
     for line in io.StringIO(cities_txt):
@@ -87,11 +83,13 @@ def main():
         if c[7] in SKIP_FEATURES:
             continue
         name, ascii_name, country, region_code = c[1], c[2], c[8], c[10]
-        seen = {fold(name)}
+        # Only exact duplicates go: which spellings are the same name is up to
+        # castle's lookup, which folds them itself (Gießen, Giessen).
+        seen = {name}
         alternates = []
         for a in [ascii_name, *c[3].split(",")]:
-            if a and useful_alternate(a) and fold(a) not in seen:
-                seen.add(fold(a))
+            if a and useful_alternate(a) and a not in seen:
+                seen.add(a)
                 alternates.append(a)
         region = admin1.get(f"{country}.{region_code}", "")
         # Only letter codes are written as qualifiers: "TX", not "11".
@@ -111,9 +109,13 @@ def main():
             f.write(f"{name}\t{alts}\t{country}\t{region}\t{code}\t{lat}\t{lon}\t{-neg_pop}\n")
     with open(os.path.join(OUT, "countries.tsv"), "w", encoding="utf-8", newline="\n") as f:
         f.write(HEADER)
-        f.write("# code\tISO3 code\tname\tother names\n")
+        f.write("# code\tISO3 code\tname[\tother names]\n")
         for code, iso3, name in countries:
-            f.write(f"{code}\t{iso3}\t{name}\t{','.join(COUNTRY_ALIASES.get(code, []))}\n")
+            row = [code, iso3, name]
+            # No empty last column: trailing tabs are whitespace errors in git.
+            if code in COUNTRY_ALIASES:
+                row.append(",".join(COUNTRY_ALIASES[code]))
+            f.write("\t".join(row) + "\n")
     print(f"wrote {len(rows)} places and {len(countries)} countries", file=sys.stderr)
 
 

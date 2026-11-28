@@ -331,7 +331,10 @@ export function SearchPage({
             title={hasFilters ? 'No files match' : 'The store is empty'}
             description={
               hasFilters
-                ? 'Try fewer words or clear a filter.'
+                ? reply.near_place != null
+                  ? // A name can mean several places: say which one was searched.
+                    `Searched near ${reply.near_place}. Try a larger radius, fewer words or clear a filter.`
+                  : 'Try fewer words or clear a filter.'
                 : 'Add files with `castle ingest <folder>`, then reload this page.'
             }
             actions={
