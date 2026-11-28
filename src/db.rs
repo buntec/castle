@@ -206,6 +206,17 @@ fn prepare(conn: &Connection) -> Result<()> {
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase())),
     )?;
+    // The part of a source path after its last `/`, as the web UI names files.
+    conn.create_scalar_function(
+        "file_name",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(ctx
+                .get::<Option<String>>(0)?
+                .map(|s| s.rsplit('/').next().unwrap_or_default().to_string()))
+        },
+    )?;
     Ok(())
 }
 
@@ -640,5 +651,17 @@ mod tests {
             .query_row("SELECT unicode_lower('Ümlaut ÅSA')", [], |r| r.get(0))
             .unwrap();
         assert_eq!(s, "ümlaut åsa");
+    }
+
+    #[test]
+    fn file_name_is_after_the_last_slash() {
+        let conn = memory().unwrap();
+        let name = |p: &str| -> String {
+            conn.query_row("SELECT file_name(?1)", [p], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(name("/a/b/c.jpg"), "c.jpg");
+        assert_eq!(name("c.jpg"), "c.jpg");
+        assert_eq!(name("/a/"), "");
     }
 }

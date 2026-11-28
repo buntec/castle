@@ -32,9 +32,10 @@ use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 
-use crate::query::{self, FindArgs};
+use crate::query::{self, FindArgs, SortKey};
 use crate::store::{Busy, Store};
 use crate::{db, export, maintenance, thumb};
+use clap::ValueEnum;
 
 #[derive(Embed)]
 #[folder = "frontend/dist"]
@@ -355,6 +356,10 @@ struct FindQuery {
     near: Option<String>,
     /// km
     radius: Option<String>,
+    /// taken (the default), name, size, type or added
+    sort: Option<String>,
+    /// asc (the default) or desc
+    order: Option<String>,
     limit: Option<usize>,
 }
 
@@ -375,6 +380,16 @@ impl FindQuery {
             Some(r) => query::parse_radius(&r).map_err(bad_request)?,
             None => 5.0,
         };
+        let sort = match given(self.sort) {
+            Some(s) => SortKey::from_str(&s, false)
+                .map_err(|_| bad_request(format!("unknown sort {s}")))?,
+            None => SortKey::default(),
+        };
+        let desc = match given(self.order).as_deref() {
+            None | Some("asc") => false,
+            Some("desc") => true,
+            Some(o) => return Err(bad_request(format!("unknown order {o}"))),
+        };
         Ok(FindArgs {
             text: given(self.text),
             path: given(self.path),
@@ -384,6 +399,8 @@ impl FindQuery {
             before: given(self.before),
             near,
             radius,
+            sort,
+            desc,
             limit: Some(self.limit.unwrap_or(50).min(MAX_LIMIT)),
             ..Default::default()
         })
@@ -735,6 +752,23 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let (status, _, _) = call(&app, get("/api/find?kind=nonsense", c)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, body) = call(&app, get("/api/find?sort=size&order=desc", c)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let sizes: Vec<i64> = reply["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["size"].as_i64().unwrap())
+            .collect();
+        assert!(
+            sizes.len() > 1 && sizes.is_sorted_by(|a, b| a >= b),
+            "{sizes:?}"
+        );
+        for bad in ["sort=nonsense", "order=sideways"] {
+            let (status, _, _) = call(&app, get(&format!("/api/find?{bad}"), c)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
 
         let (status, _, body) = call(&app, get(&format!("/api/blobs/{}", &hash[..8]), c)).await;
         assert_eq!(status, StatusCode::OK);
