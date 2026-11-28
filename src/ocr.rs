@@ -1,0 +1,524 @@
+//! OCR of PDFs without a text layer (scans), for `--ocr`: each page is
+//! rendered with `pdftoppm` and read with `tesseract`. Slow (seconds per page),
+//! so a complete result is kept in the store (`Store::write_ocr`) and later
+//! analyses of the same blob, with or without `--ocr`, read it from there. An
+//! incomplete one (a page failed) is indexed but not kept, so OCR runs again.
+//!
+//! Callers OCR a blob at most once per command (ingest: only the worker that
+//! stored it), and pages are read one at a time per worker: as many at once
+//! as there are cores, each bounded in size by `MAX_SIDE`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+
+use crate::store::Store;
+use crate::tools::{self, PDFINFO, PDFTOPPM, PDFTOTEXT, TESSERACT, Tool};
+
+/// Pages beyond this are not read: a long scan is usually a book, and the
+/// first pages are enough to find it.
+pub const MAX_PAGES: u32 = 100;
+/// Rendering resolution; tesseract works best on text 20–30 pixels high.
+const DPI: u32 = 300;
+/// Longest side of a rendered page, in pixels: A4 at 300 DPI is 3508. Larger
+/// pages (posters, drawings) are rendered at a lower resolution, so a page
+/// never takes more than about 30 MB as an image.
+const MAX_SIDE: u32 = 6000;
+/// Rendering or reading one page: generous, since a single-threaded
+/// tesseract with several languages on a slow machine takes minutes, and a
+/// page that times out is retried on every run.
+const PAGE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// PDFs whose OCR failed, entirely or on some page, since the last report.
+static INCOMPLETE: AtomicU64 = AtomicU64::new(0);
+
+/// OCR settings for one command.
+pub struct Options {
+    /// Tesseract languages, e.g. `eng` or `deu+eng`.
+    pub langs: String,
+    tools: Tools,
+}
+
+struct Tools {
+    pdfinfo: PathBuf,
+    pdftoppm: PathBuf,
+    tesseract: PathBuf,
+}
+
+/// Width and height in points, by page number.
+type PageSizes = HashMap<u32, (f64, f64)>;
+
+/// The result of reading one PDF.
+pub struct Recognized {
+    /// Pages separated by form feeds.
+    pub text: String,
+    /// Every page read was rendered and recognised, so the text is worth keeping.
+    pub complete: bool,
+}
+
+impl Options {
+    /// Fails unless every tool OCR needs is installed, with the language data.
+    pub fn new(langs: &str) -> Result<Options> {
+        let missing: Vec<&Tool> = [&PDFTOTEXT, &PDFINFO, &PDFTOPPM, &TESSERACT]
+            .into_iter()
+            .filter(|t| t.path().is_none())
+            .collect();
+        if !missing.is_empty() {
+            let names: Vec<String> = missing
+                .iter()
+                .map(|t| format!("`{}` ({})", t.name, t.package))
+                .collect();
+            bail!("--ocr needs {}; install it and try again", names.join(", "));
+        }
+        let path = |t: &Tool| t.path().expect("checked above").to_path_buf();
+        Options::with_tools(
+            langs,
+            Tools {
+                pdfinfo: path(&PDFINFO),
+                pdftoppm: path(&PDFTOPPM),
+                tesseract: path(&TESSERACT),
+            },
+        )
+    }
+
+    fn with_tools(langs: &str, tools: Tools) -> Result<Options> {
+        let langs = langs.trim();
+        if langs.is_empty() {
+            bail!("--ocr-lang must not be empty");
+        }
+        let installed = installed_langs(&tools.tesseract)?;
+        let unknown: Vec<&str> = langs
+            .split('+')
+            .filter(|l| !installed.iter().any(|i| i == l))
+            .collect();
+        if !unknown.is_empty() {
+            bail!(
+                "tesseract has no language data for {}; `tesseract --list-langs` lists \
+                 what is installed",
+                unknown.join(", ")
+            );
+        }
+        Ok(Options {
+            langs: langs.to_string(),
+            tools,
+        })
+    }
+
+    /// Text of a stored PDF without a text layer, at most `limit` bytes: kept
+    /// OCR text if there is some, else the result of OCR, kept if complete.
+    /// None if no text was found or the PDF could not be read.
+    pub fn text_of(&self, store: &Store, hash: &str, limit: u64) -> Option<String> {
+        let text = match store.read_ocr(hash) {
+            Some(kept) => kept,
+            None => self.recognize(store, hash, limit),
+        };
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    fn recognize(&self, store: &Store, hash: &str, limit: u64) -> String {
+        let r = self.pdf_text(store, &store.blob_path(hash), limit);
+        let found = if r.text.trim().is_empty() {
+            "no text"
+        } else {
+            "text"
+        };
+        if !r.complete {
+            INCOMPLETE.fetch_add(1, Ordering::Relaxed);
+            eprintln!("ocr: {}: {found}, but OCR failed in part", &hash[..12]);
+            return r.text;
+        }
+        eprintln!("ocr: {}: {found}", &hash[..12]);
+        if let Err(e) = store.write_ocr(hash, &r.text) {
+            eprintln!("warn: {e:#}; OCR will run again next time");
+        }
+        r.text
+    }
+
+    /// Text recognised in the PDF at `pdf`, at most `limit` bytes. Rendered
+    /// pages go to the store's private `tmp/`.
+    pub fn pdf_text(&self, store: &Store, pdf: &Path, limit: u64) -> Recognized {
+        let Some((pages, sizes)) = self.page_info(pdf) else {
+            eprintln!("warn: {}: pdfinfo cannot read it; not OCRed", pdf.display());
+            return Recognized {
+                text: String::new(),
+                complete: false,
+            };
+        };
+        let mut text = String::new();
+        let mut complete = true;
+        for page in 1..=pages.min(MAX_PAGES) {
+            // A page after the first needs room for its separator.
+            let separator = u64::from(!text.is_empty());
+            let remaining = limit.saturating_sub(text.len() as u64 + separator);
+            if remaining == 0 {
+                break;
+            }
+            match self.read_page(store, pdf, page, sizes.get(&page).copied(), remaining) {
+                Some(page_text) => {
+                    if separator == 1 {
+                        text.push('\u{c}');
+                    }
+                    text.push_str(page_text.trim_end());
+                }
+                None => complete = false,
+            }
+        }
+        if pages > MAX_PAGES {
+            eprintln!(
+                "note: {}: OCR read the first {MAX_PAGES} of {pages} pages",
+                pdf.display()
+            );
+        }
+        Recognized { text, complete }
+    }
+
+    /// Render one page and read it. None (with a warning) if either failed.
+    fn read_page(
+        &self,
+        store: &Store,
+        pdf: &Path,
+        page: u32,
+        size: Option<(f64, f64)>,
+        limit: u64,
+    ) -> Option<String> {
+        let root = store.tmp_path();
+        let png = root.with_extension("png");
+        let page_s = page.to_string();
+        let mut render = Command::new(&self.tools.pdftoppm);
+        render.args(["-gray", "-png", "-singlefile"]);
+        match size {
+            Some((w, h)) => render.args(["-r", &dpi_for(w, h).to_string()]),
+            // Size unknown: fit the page into the pixel limit instead.
+            None => render.args(["-scale-to", &MAX_SIDE.to_string()]),
+        };
+        render
+            .args(["-f", &page_s, "-l", &page_s])
+            .arg(pdf)
+            .arg(&root);
+        let rendered =
+            tools::capture(render, "pdftoppm", pdf, 0, PAGE_TIMEOUT).is_some_and(|o| o.success);
+        let result = if !rendered || !png.is_file() {
+            eprintln!("warn: {}: could not render page {page}", pdf.display());
+            None
+        } else {
+            let mut read = Command::new(&self.tools.tesseract);
+            read.arg(&png).arg("-").args(["-l", &self.langs]);
+            // Pages are read in parallel already; tesseract's own threads would
+            // only compete with them.
+            read.env("OMP_THREAD_LIMIT", "1");
+            match tools::capture(read, "tesseract", pdf, limit, PAGE_TIMEOUT) {
+                Some(out) if out.success || out.truncated => Some(out.stdout),
+                _ => {
+                    eprintln!("warn: {}: could not read page {page}", pdf.display());
+                    None
+                }
+            }
+        };
+        let _ = std::fs::remove_file(&png);
+        result
+    }
+
+    /// The number of pages, and the size in points of each of the first
+    /// `MAX_PAGES`.
+    fn page_info(&self, pdf: &Path) -> Option<(u32, PageSizes)> {
+        let mut cmd = Command::new(&self.tools.pdfinfo);
+        cmd.args(["-f", "1", "-l", &MAX_PAGES.to_string()]).arg(pdf);
+        let out = tools::capture(cmd, "pdfinfo", pdf, 256 * 1024, tools::TIMEOUT)?;
+        let pages = out
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("Pages:"))
+            .and_then(|n| n.trim().parse().ok())?;
+        Some((pages, page_sizes(&out.stdout)))
+    }
+}
+
+/// Print a warning if OCR failed on some PDFs, and reset the count.
+pub fn report_incomplete(then: &str) {
+    let n = INCOMPLETE.swap(0, Ordering::Relaxed);
+    if n > 0 {
+        eprintln!(
+            "warning: OCR failed on {n} PDFs, entirely or on some pages (see above); \
+             what was read is searchable but not kept; {then} to try again"
+        );
+    }
+}
+
+/// Resolution for a page of `w` × `h` points: `DPI`, or less if the page would
+/// be larger than `MAX_SIDE` pixels.
+fn dpi_for(w: f64, h: f64) -> u32 {
+    let side = w.max(h);
+    if !side.is_finite() || side <= 0.0 {
+        return DPI;
+    }
+    let fit = (f64::from(MAX_SIDE) * 72.0 / side).floor() as u32;
+    fit.clamp(1, DPI)
+}
+
+/// `Page    3 size:  612 x 792 pts (letter)` lines of `pdfinfo -f -l`.
+fn page_sizes(info: &str) -> PageSizes {
+    info.lines()
+        .filter_map(|l| {
+            let rest = l.strip_prefix("Page")?;
+            let (n, size) = rest.split_once("size:")?;
+            let mut dims = size.split_whitespace();
+            let w = dims.next()?.parse().ok()?;
+            (dims.next()? == "x").then_some(())?;
+            let h = dims.next()?.parse().ok()?;
+            Some((n.trim().parse().ok()?, (w, h)))
+        })
+        .collect()
+}
+
+fn installed_langs(tesseract: &Path) -> Result<Vec<String>> {
+    let out = Command::new(tesseract).arg("--list-langs").output()?;
+    if !out.status.success() {
+        bail!("`tesseract --list-langs` failed");
+    }
+    // The first line is a header: `List of available languages in "…" (3):`.
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1)
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract;
+    use crate::ingest::tests::{count, opts, setup};
+    use crate::maintenance;
+    use crate::query::{FindArgs, search};
+    use crate::store::tests::mode;
+    use crate::tools::tests::scanned_pdf;
+
+    /// Real OCR options, or None (the test is skipped) where the tools are
+    /// missing. CI installs them on Linux, so there they must be present.
+    fn real() -> Option<Options> {
+        match Options::new("eng") {
+            Ok(o) => Some(o),
+            Err(e) if std::env::var_os("CI").is_some() && cfg!(target_os = "linux") => {
+                panic!("OCR tools must be installed in CI: {e:#}")
+            }
+            Err(_) => {
+                eprintln!("OCR tools not installed; skipping");
+                None
+            }
+        }
+    }
+
+    /// OCR options with `tesseract` replaced by a shell script; `$REAL` in it
+    /// is the real tesseract.
+    fn with_script(dir: &Path, script: &str) -> Options {
+        use std::os::unix::fs::PermissionsExt;
+        let real = TESSERACT.path().unwrap();
+        let fake = dir.join("fake-tesseract");
+        let body = format!(
+            "#!/bin/sh\nREAL='{}'\ncase \"$1\" in --list-langs) exec \"$REAL\" \"$@\";; esac\n{script}\n",
+            real.display()
+        );
+        std::fs::write(&fake, body).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Options::with_tools(
+            "eng",
+            Tools {
+                pdfinfo: PDFINFO.path().unwrap().to_path_buf(),
+                pdftoppm: PDFTOPPM.path().unwrap().to_path_buf(),
+                tesseract: fake,
+            },
+        )
+        .unwrap()
+    }
+
+    fn found(conn: &rusqlite::Connection, a: FindArgs) -> usize {
+        search(conn, &a).unwrap().0.len()
+    }
+
+    fn hofgut() -> FindArgs {
+        FindArgs {
+            text: Some("Hofgut".into()),
+            ..Default::default()
+        }
+    }
+
+    fn no_text() -> FindArgs {
+        FindArgs {
+            no_text: true,
+            ..Default::default()
+        }
+    }
+
+    fn pdf_hash(conn: &rusqlite::Connection) -> String {
+        conn.query_row(
+            "SELECT hash FROM blobs WHERE mime = 'application/pdf'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// A test store with one scan among the setup's text files.
+    fn store_with_scan(name: &str, copies: usize) -> Option<(crate::store::tests::TestDir, Store)> {
+        real()?;
+        let (dir, store, conn) = setup(name);
+        drop(conn);
+        let pdf = scanned_pdf(&dir.join("work"), "Mietvertrag Hofgut").unwrap();
+        for i in 0..copies {
+            std::fs::write(dir.join(format!("src/scan{i}.pdf")), &pdf).unwrap();
+        }
+        Some((dir, store))
+    }
+
+    #[test]
+    fn scans_are_listed_ocred_and_the_text_is_kept() {
+        let Some((dir, store)) = store_with_scan("ocr", 1) else {
+            return;
+        };
+        let mut conn = crate::db::open(&store.index_path()).unwrap();
+
+        // Without OCR: stored without text, and listed as such.
+        crate::ingest::ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let hash = pdf_hash(&conn);
+        assert_eq!(found(&conn, no_text()), 1);
+        assert!(store.read_ocr(&hash).is_none());
+        drop(conn);
+
+        // With OCR, in a store restored without tmp/: the text is found, and
+        // kept privately in the store.
+        std::fs::remove_dir(store.root().join("tmp")).unwrap();
+        maintenance::reindex(&store, Some(&real().unwrap())).unwrap();
+        let text = store.read_ocr(&hash).unwrap();
+        assert!(text.contains("Hofgut"), "{text:?}");
+        assert_eq!(mode(&store.ocr_path(&hash)), 0o600);
+        assert_eq!(mode(store.ocr_path(&hash).parent().unwrap()), 0o700);
+        let leftovers = std::fs::read_dir(store.root().join("tmp")).unwrap().count();
+        assert_eq!(leftovers, 0, "rendered pages are deleted");
+
+        // A rebuild without OCR keeps the text.
+        maintenance::reindex(&store, None).unwrap();
+        let conn = crate::db::open(&store.index_path()).unwrap();
+        assert_eq!(found(&conn, hofgut()), 1);
+        assert_eq!(found(&conn, no_text()), 0);
+        assert_eq!(count(&conn, "SELECT count(*) FROM blobs"), 3);
+
+        // Removing the blob removes its OCR text.
+        assert!(store.delete(&hash).unwrap());
+        assert!(!store.ocr_path(&hash).exists());
+    }
+
+    #[test]
+    fn failed_ocr_is_not_kept_and_runs_again() {
+        let Some((dir, store)) = store_with_scan("ocr-fail", 1) else {
+            return;
+        };
+        let mut conn = crate::db::open(&store.index_path()).unwrap();
+        crate::ingest::ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let hash = pdf_hash(&conn);
+        drop(conn);
+
+        let broken = with_script(&dir, "exit 1");
+        maintenance::reindex(&store, Some(&broken)).unwrap();
+        assert!(store.read_ocr(&hash).is_none(), "a failure is not kept");
+
+        maintenance::reindex(&store, Some(&real().unwrap())).unwrap();
+        let conn = crate::db::open(&store.index_path()).unwrap();
+        assert_eq!(found(&conn, hofgut()), 1, "the next run tries again");
+    }
+
+    #[test]
+    fn the_same_new_scan_twice_is_ocred_once() {
+        let Some((dir, store)) = store_with_scan("ocr-twice", 2) else {
+            return;
+        };
+        let calls = dir.join("calls");
+        let counting = with_script(
+            &dir,
+            &format!("echo x >> '{}'\nexec \"$REAL\" \"$@\"", calls.display()),
+        );
+        let mut conn = crate::db::open(&store.index_path()).unwrap();
+        let o = crate::ingest::Options {
+            ocr: Some(counting),
+            ..opts()
+        };
+        crate::ingest::ingest(&store, &mut conn, &[dir.join("src")], &o).unwrap();
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+        assert_eq!(found(&conn, hofgut()), 1);
+    }
+
+    #[test]
+    fn kept_ocr_text_is_used_without_ocr_and_empty_means_none() {
+        if PDFTOTEXT.path().is_none() {
+            return;
+        }
+        let (dir, store, _conn) = setup("ocr-kept");
+        let Some(pdf) = scanned_pdf(&dir.join("work"), "x") else {
+            return;
+        };
+        let file = dir.join("scan.pdf");
+        std::fs::write(&file, pdf).unwrap();
+        let hash = crate::store::hash_file(&file).unwrap();
+        store.put(&file, &hash).unwrap();
+
+        assert_eq!(extract::analyze(&store, &hash, None).unwrap().text, None);
+        store.write_ocr(&hash, "Pachtvertrag").unwrap();
+        let a = extract::analyze(&store, &hash, None).unwrap();
+        assert_eq!(a.text.as_deref(), Some("Pachtvertrag"));
+        // OCR that found nothing is kept too, so it does not run again.
+        store.write_ocr(&hash, " \n").unwrap();
+        assert_eq!(extract::analyze(&store, &hash, None).unwrap().text, None);
+    }
+
+    #[test]
+    fn duplicate_scans_are_counted_once() {
+        let Some((dir, store)) = store_with_scan("ocr-count", 2) else {
+            return;
+        };
+        let mut conn = crate::db::open(&store.index_path()).unwrap();
+        let s = crate::ingest::ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        assert_eq!(s.pdfs_without_text, 1);
+        assert_eq!(found(&conn, no_text()), 1);
+    }
+
+    #[test]
+    fn unreadable_pdfs_and_cut_output_are_handled() {
+        let Some(ocr) = real() else {
+            return;
+        };
+        let (dir, store, _conn) = setup("ocr-limits");
+        // Not a PDF pdfinfo can read: incomplete, so it is not kept.
+        let bad = dir.join("bad.pdf");
+        std::fs::write(&bad, "%PDF-1.4 garbage").unwrap();
+        assert!(!ocr.pdf_text(&store, &bad, 1024).complete);
+
+        // A page cut at the limit inside a character is still a page read.
+        let scan = dir.join("scan.pdf");
+        std::fs::write(&scan, scanned_pdf(&dir.join("work"), "Hofgut").unwrap()).unwrap();
+        let r = ocr.pdf_text(&store, &scan, 3);
+        assert!(r.complete, "cut output is not a failure");
+        assert!(r.text.len() <= 3, "{:?}", r.text);
+    }
+
+    #[test]
+    fn large_pages_are_rendered_within_the_pixel_limit() {
+        assert_eq!(dpi_for(612.0, 792.0), DPI, "letter at full resolution");
+        // A 36 × 48 inch drawing: 125 DPI keeps the long side at 6000 pixels.
+        let dpi = dpi_for(36.0 * 72.0, 48.0 * 72.0);
+        assert_eq!(dpi, 125);
+        assert!(48 * dpi <= MAX_SIDE);
+        assert_eq!(dpi_for(0.0, 0.0), DPI);
+        assert_eq!(dpi_for(1e9, 1.0), 1);
+
+        let info = "Pages:          2\nPage    1 size:  612 x 792 pts (letter)\n\
+                    Page    2 size:  2592 x 3456 pts\nFile size: 10 bytes\n";
+        let sizes = page_sizes(info);
+        assert_eq!(sizes[&1], (612.0, 792.0));
+        assert_eq!(sizes[&2], (2592.0, 3456.0));
+        assert_eq!(sizes.len(), 2);
+    }
+}

@@ -41,7 +41,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: oven-sh/setup-bun@v2
-      # Optional text extractors; their tests are skipped where missing (macOS).
+      # Optional text extractors and OCR; their tests are skipped where missing
+      # (macOS). On Linux the OCR tests fail without them, so they really run.
       - if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends poppler-utils djvulibre-bin
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends poppler-utils djvulibre-bin tesseract-ocr tesseract-ocr-eng
       - run: cargo test --locked

@@ -80,6 +80,8 @@ export type Filters = {
   path: string;
   mime: string;
   kind: Kind | null;
+  /** Only files without indexed text, such as scanned PDFs. */
+  noText: boolean;
   after: string;
   before: string;
   near: string;
@@ -91,6 +93,7 @@ export const NO_FILTERS: Filters = {
   path: '',
   mime: '',
   kind: null,
+  noText: false,
   after: '',
   before: '',
   near: '',
@@ -161,11 +164,15 @@ export function find(
   limit: number,
   signal?: AbortSignal,
 ): Promise<FindReply> {
+  const {noText, ...rest} = filters;
   const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(filters)) {
+  for (const [key, value] of Object.entries(rest)) {
     if (value != null && value.trim() !== '') {
       params.set(key, value.trim());
     }
+  }
+  if (noText) {
+    params.set('no_text', 'true');
   }
   params.set('sort', sort.key);
   params.set('order', sort.isDescending ? 'desc' : 'asc');

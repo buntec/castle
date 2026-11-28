@@ -1,6 +1,7 @@
 import {useCallback, useEffect, useMemo, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
+import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {
@@ -136,7 +137,7 @@ export function SearchPage({
     };
   }, [filters, sort, limit, retry, onSignedOut]);
 
-  const hasFilters = Object.values(filters).some(v => v != null && v !== '');
+  const hasFilters = Object.values(filters).some(v => v != null && v !== '' && v !== false);
   const hits = reply?.hits ?? [];
 
   const columns = useMemo<TableColumn<Hit>[]>(
@@ -214,10 +215,19 @@ export function SearchPage({
                   startIcon={SearchIcon}
                   value={filters.text}
                   onChange={v => set('text', v)}
+                  isDisabled={filters.noText}
                   hasClear
                   hasAutoFocus
                 />
               </StackItem>
+              <CheckboxInput
+                label="Without text"
+                description="Files with no searchable text, such as scans"
+                value={filters.noText}
+                onChange={v => set('noText', v)}
+                isDisabled={filters.text.trim() !== ''}
+                disabledMessage="Clear the text search to list files without text"
+              />
               <Selector
                 label="Kind"
                 isLabelHidden

@@ -68,6 +68,9 @@ pub struct FindArgs {
     /// MIME type prefix, e.g. `image/`, `application/pdf`
     #[arg(long)]
     pub mime: Option<String>,
+    /// Only content without indexed text, e.g. scans: `--mime application/pdf --no-text`
+    #[arg(long, conflicts_with = "text")]
+    pub no_text: bool,
     /// Kind of content
     #[arg(long, value_parser = ["image", "video", "audio", "document", "text", "archive", "other"])]
     pub kind: Option<String>,
@@ -129,6 +132,9 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
          FROM blobs b LEFT JOIN media m ON m.hash = b.hash WHERE 1",
         sort = a.sort.sql(),
     );
+    if a.no_text {
+        sql.push_str(" AND NOT EXISTS (SELECT 1 FROM text_fts t WHERE t.rowid = b.id)");
+    }
     let mut args: Vec<Value> = Vec::new();
     let mut push = |clause: &str, v: String| {
         sql.push_str(clause);

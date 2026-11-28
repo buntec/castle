@@ -20,9 +20,11 @@ type Props = {
   /** Search for one kind, or one MIME type. */
   onShowKind: (kind: Kind) => void;
   onShowMime: (mime: string) => void;
+  /** Search for documents without text. */
+  onShowWithoutText: () => void;
 };
 
-export function StatsPage({onSignedOut, onShowKind, onShowMime}: Props) {
+export function StatsPage({onSignedOut, onShowKind, onShowMime, onShowWithoutText}: Props) {
   const {data: s, error, reload, isLoading} = useLoad(fetchStats, onSignedOut);
 
   const groupColumns = (onOpen: (name: string) => void, header: string) =>
@@ -117,6 +119,15 @@ export function StatsPage({onSignedOut, onShowKind, onShowMime}: Props) {
               </MetadataListItem>
               <MetadataListItem label="Documents with text">
                 {count(s.documents_with_text)} of {count(s.documents)}
+                {s.documents > s.documents_with_text && (
+                  <>
+                    {' '}
+                    (<Link onClick={onShowWithoutText}>
+                      {count(s.documents - s.documents_with_text)} without
+                    </Link>
+                    )
+                  </>
+                )}
               </MetadataListItem>
               <MetadataListItem label="Text files indexed">
                 {count(s.texts_indexed)} of {count(s.texts)}

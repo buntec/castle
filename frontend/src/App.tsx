@@ -107,6 +107,10 @@ export function App() {
   }, []);
   const onShowKind = useCallback((kind: Filters['kind']) => showSearch({kind}), [showSearch]);
   const onShowMime = useCallback((mime: string) => showSearch({mime}), [showSearch]);
+  const onShowWithoutText = useCallback(
+    () => showSearch({kind: 'document', noText: true}),
+    [showSearch],
+  );
 
   const nav = (
     <TopNav
@@ -145,7 +149,12 @@ export function App() {
     );
   } else if (page === 'stats') {
     body = (
-      <StatsPage onSignedOut={onSignedOut} onShowKind={onShowKind} onShowMime={onShowMime} />
+      <StatsPage
+        onSignedOut={onSignedOut}
+        onShowKind={onShowKind}
+        onShowMime={onShowMime}
+        onShowWithoutText={onShowWithoutText}
+      />
     );
   } else if (page === 'dups') {
     body = <DupsPage selected={selected} onSelect={setSelected} onSignedOut={onSignedOut} />;

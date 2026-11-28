@@ -1,5 +1,6 @@
 //! Content analysis of a stored blob: type sniffing, metadata and text.
-//! A pure function of the bytes, so `castle reindex` reproduces it exactly.
+//! A pure function of the bytes (and of OCR text kept in the store, which
+//! depends on nothing else), so `castle reindex` reproduces it exactly.
 //! Runs in parallel; must not touch the database.
 
 use std::fs::File;
@@ -9,7 +10,8 @@ use std::sync::LazyLock;
 
 use anyhow::Result;
 
-use crate::tools;
+use crate::store::Store;
+use crate::{ocr, tools};
 
 /// Bytes read for type sniffing.
 const SNIFF_LEN: u64 = 8 * 1024;
@@ -35,9 +37,51 @@ pub struct Media {
     pub taken_source: Option<&'static str>,
 }
 
-/// Analyse the file at `path`. Dates from source filenames are applied separately
-/// (`db::fill_date_from_name`), because one blob can have many names.
-pub fn analyze(path: &Path) -> Result<Analysis> {
+/// Analyse a stored blob. A PDF without a text layer gets the OCR text kept
+/// for it, if any; with `ocr`, it is OCRed if it has none yet. Dates from
+/// source filenames are applied separately (`db::fill_date_from_name`),
+/// because one blob can have many names.
+pub fn analyze(store: &Store, hash: &str, ocr: Option<&ocr::Options>) -> Result<Analysis> {
+    let path = store.blob_path(hash);
+    analyze_file(&path, || scanned_text(store, hash, ocr))
+}
+
+/// A PDF that has no text although pdftotext could look for some: no text
+/// layer, and no text from OCR.
+pub fn is_pdf_without_text(a: &Analysis) -> bool {
+    a.mime.as_deref() == Some("application/pdf")
+        && a.text.is_none()
+        && tools::PDFTOTEXT.path().is_some()
+}
+
+/// Text of a PDF without a text layer: kept OCR text, else (with `ocr`) the
+/// result of OCR.
+fn scanned_text(store: &Store, hash: &str, ocr: Option<&ocr::Options>) -> Option<String> {
+    match ocr {
+        Some(o) => o.text_of(store, hash, MAX_TEXT),
+        None => store.read_ocr(hash).filter(|t| !t.trim().is_empty()),
+    }
+}
+
+/// Print a note if `n` PDFs without text were indexed.
+pub fn report_without_text(n: usize, ocr: bool) {
+    if n == 0 {
+        return;
+    }
+    let list = "list them with `castle find --mime application/pdf --no-text`";
+    if ocr {
+        eprintln!("note: {n} PDFs have no text, even after OCR; {list}");
+    } else {
+        eprintln!(
+            "note: {n} PDFs have no text layer, probably scans; {list}, \
+             or OCR them with `castle reindex --ocr`"
+        );
+    }
+}
+
+/// Analyse the file at `path`; `scanned` gives the text of a PDF without a
+/// text layer.
+fn analyze_file(path: &Path, scanned: impl FnOnce() -> Option<String>) -> Result<Analysis> {
     let mut head = Vec::new();
     File::open(path)?.take(SNIFF_LEN).read_to_end(&mut head)?;
     let mime = sniff(&head);
@@ -54,7 +98,9 @@ pub fn analyze(path: &Path) -> Result<Analysis> {
             File::open(path)?.take(MAX_TEXT).read_to_end(&mut buf)?;
             Some(decode_text(&buf))
         }
-        Some("application/pdf") => tools::extract_text(&tools::PDFTOTEXT, path, MAX_TEXT),
+        Some("application/pdf") => {
+            tools::extract_text(&tools::PDFTOTEXT, path, MAX_TEXT).or_else(scanned)
+        }
         Some("image/vnd.djvu") => tools::extract_text(&tools::DJVUTXT, path, MAX_TEXT),
         _ => None,
     };
@@ -420,7 +466,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let pdf = dir.join("lease.pdf");
         std::fs::write(&pdf, tools::tests::minimal_pdf("Mietvertrag")).unwrap();
-        let x = analyze(&pdf).unwrap();
+        let x = analyze_file(&pdf, || None).unwrap();
         assert_eq!(
             (x.mime.as_deref(), x.kind),
             (Some("application/pdf"), "document")
@@ -436,7 +482,7 @@ mod tests {
         let Some(djvu) = tools::tests::minimal_djvu(&dir, "Pachtvertrag") else {
             return;
         };
-        let x = analyze(&djvu).unwrap();
+        let x = analyze_file(&djvu, || None).unwrap();
         assert_eq!(
             (x.mime.as_deref(), x.kind),
             (Some("image/vnd.djvu"), "document")

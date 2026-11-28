@@ -350,6 +350,9 @@ struct FindQuery {
     path: Option<String>,
     mime: Option<String>,
     kind: Option<String>,
+    /// Only blobs without indexed text.
+    #[serde(default)]
+    no_text: bool,
     after: Option<String>,
     before: Option<String>,
     /// `LAT,LON`
@@ -376,6 +379,10 @@ impl FindQuery {
             .map(|s| query::parse_latlon(&s))
             .transpose()
             .map_err(bad_request)?;
+        let text = given(self.text);
+        if self.no_text && text.is_some() {
+            return Err(bad_request("text and no_text exclude each other"));
+        }
         let radius = match given(self.radius) {
             Some(r) => query::parse_radius(&r).map_err(bad_request)?,
             None => 5.0,
@@ -391,7 +398,8 @@ impl FindQuery {
             Some(o) => return Err(bad_request(format!("unknown order {o}"))),
         };
         Ok(FindArgs {
-            text: given(self.text),
+            text,
+            no_text: self.no_text,
             path: given(self.path),
             mime: given(self.mime),
             kind,
@@ -752,6 +760,14 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let (status, _, _) = call(&app, get("/api/find?kind=nonsense", c)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(&app, get("/api/find?text=fox&no_text=true", c)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, body) = call(&app, get("/api/find?no_text=true", c)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let hits = reply["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "only the photo has no text: {body}");
+        assert_eq!(hits[0]["mime"], "image/png");
         let (status, _, body) = call(&app, get("/api/find?sort=size&order=desc", c)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
