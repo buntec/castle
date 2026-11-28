@@ -45,6 +45,12 @@ The index lives at `~/.local/share/castle/index.sqlite`. Override it with
 Skipped by default: `.stfolder`, `.stversions`, `.stignore`, `.DS_Store` and
 Syncthing temp files. Add more with `--exclude NAME`.
 
+## Development
+
+Common tasks are in the [`justfile`](justfile). Run `just` to list them.
+`just ci` runs the same checks as CI. `just try <dirs>` indexes into a
+repo-local `.dev/` database, so experiments never touch your real index.
+
 ## Known gaps / next steps
 
 - [ ] Video metadata (creation time, GPS) via `ffprobe`
