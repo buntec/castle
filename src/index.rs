@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use walkdir::{DirEntry, WalkDir};
 
-use crate::{db, extract};
+use crate::{db, extract, tools};
 
 /// Skipped by default: Syncthing internals and OS litter.
 const DEFAULT_EXCLUDES: &[&str] = &[".stfolder", ".stversions", ".stignore", ".DS_Store"];
@@ -43,6 +43,16 @@ pub fn run(conn: &mut Connection, roots: &[PathBuf], opts: &Options) -> Result<(
         s.unchanged,
         s.errors
     );
+    for tool in tools::ALL {
+        let n = tool.skipped.load(std::sync::atomic::Ordering::Relaxed);
+        if n > 0 {
+            eprintln!(
+                "note: {n} files indexed without text: `{}` not found (install {}), \
+                 then re-run with --rehash",
+                tool.name, tool.package
+            );
+        }
+    }
     Ok(())
 }
 

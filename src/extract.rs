@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 
+use crate::tools;
+
 /// Bytes read for type sniffing.
 const SNIFF_LEN: u64 = 8 * 1024;
 /// Text beyond this is not indexed (the file is still hashed in full).
@@ -19,6 +21,7 @@ const PARALLEL_HASH_MIN: u64 = 16 * 1024 * 1024;
 pub struct Extracted {
     pub hash: String,
     pub mime: Option<String>,
+    pub kind: &'static str,
     pub media: Option<Media>,
     pub text: Option<String>,
 }
@@ -47,9 +50,10 @@ pub fn extract(path: &Path, size: u64) -> Result<Extracted> {
     let mut head = Vec::new();
     File::open(path)?.take(SNIFF_LEN).read_to_end(&mut head)?;
     let mime = sniff(&head);
+    let kind = kind_of(mime.as_deref());
 
-    let media = match mime.as_deref() {
-        Some(m) if m.starts_with("image/") => {
+    let media = match kind {
+        "image" => {
             let mut media = read_exif(path).unwrap_or_default();
             if media.taken_at.is_none()
                 && let Some(date) = path
@@ -64,17 +68,21 @@ pub fn extract(path: &Path, size: u64) -> Result<Extracted> {
         _ => None,
     };
 
-    let text = if mime.as_deref().is_some_and(is_text_mime) {
-        let mut buf = Vec::new();
-        File::open(path)?.take(MAX_TEXT).read_to_end(&mut buf)?;
-        Some(decode_text(&buf))
-    } else {
-        None
+    let text = match mime.as_deref() {
+        _ if kind == "text" => {
+            let mut buf = Vec::new();
+            File::open(path)?.take(MAX_TEXT).read_to_end(&mut buf)?;
+            Some(decode_text(&buf))
+        }
+        Some("application/pdf") => tools::extract_text(&tools::PDFTOTEXT, path, MAX_TEXT),
+        Some("image/vnd.djvu") => tools::extract_text(&tools::DJVUTXT, path, MAX_TEXT),
+        _ => None,
     };
 
     Ok(Extracted {
         hash,
         mime,
+        kind,
         media,
         text,
     })
@@ -93,8 +101,41 @@ fn sniff(head: &[u8]) -> Option<String> {
     looks_like_text(head).then(|| "text/plain".to_string())
 }
 
-fn is_text_mime(m: &str) -> bool {
-    m.starts_with("text/") || matches!(m, "application/json" | "application/xml")
+/// Coarse category used for filtering and statistics.
+pub fn kind_of(mime: Option<&str>) -> &'static str {
+    let Some(m) = mime else { return "other" };
+    match m {
+        // Scanned documents, despite the image/ prefix.
+        "image/vnd.djvu" => "document",
+        "application/pdf"
+        | "application/epub+zip"
+        | "application/rtf"
+        | "application/msword"
+        | "application/vnd.ms-excel"
+        | "application/vnd.ms-powerpoint" => "document",
+        _ if m.starts_with("application/vnd.openxmlformats-officedocument.")
+            || m.starts_with("application/vnd.oasis.opendocument.") =>
+        {
+            "document"
+        }
+        "application/json" | "application/xml" => "text",
+        "application/zip"
+        | "application/gzip"
+        | "application/x-tar"
+        | "application/x-bzip2"
+        | "application/x-xz"
+        | "application/x-7z-compressed"
+        | "application/vnd.rar"
+        | "application/x-rar-compressed"
+        | "application/zstd" => "archive",
+        _ => match m.split('/').next() {
+            Some("image") => "image",
+            Some("video") => "video",
+            Some("audio") => "audio",
+            Some("text") => "text",
+            _ => "other",
+        },
+    }
 }
 
 /// Text is UTF-8 or a legacy 8-bit encoding (Latin-1 / Windows-1252) with no
@@ -295,6 +336,43 @@ mod tests {
         assert_eq!(sniff(b"plain notes").as_deref(), Some("text/plain"));
         assert_eq!(sniff(b"%PDF-1.7\n").as_deref(), Some("application/pdf"));
         assert_eq!(sniff(b""), None);
+    }
+
+    #[test]
+    fn kinds() {
+        assert_eq!(kind_of(Some("image/jpeg")), "image");
+        assert_eq!(kind_of(Some("image/vnd.djvu")), "document");
+        assert_eq!(kind_of(Some("application/pdf")), "document");
+        assert_eq!(
+            kind_of(Some(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            )),
+            "document"
+        );
+        assert_eq!(kind_of(Some("application/gzip")), "archive");
+        assert_eq!(kind_of(Some("text/plain")), "text");
+        assert_eq!(kind_of(Some("audio/x-aiff")), "audio");
+        assert_eq!(kind_of(Some("application/x-executable")), "other");
+        assert_eq!(kind_of(None), "other");
+    }
+
+    #[test]
+    fn pdf_is_a_document_with_text() {
+        if tools::PDFTOTEXT.path().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("castle-extract-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("lease.pdf");
+        std::fs::write(&pdf, tools::tests::minimal_pdf("Mietvertrag")).unwrap();
+        let x = extract(&pdf, std::fs::metadata(&pdf).unwrap().len()).unwrap();
+        assert_eq!(
+            (x.mime.as_deref(), x.kind),
+            (Some("application/pdf"), "document")
+        );
+        assert!(x.text.unwrap().contains("Mietvertrag"));
+        assert!(x.media.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

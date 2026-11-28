@@ -2,6 +2,7 @@ mod db;
 mod extract;
 mod index;
 mod query;
+mod tools;
 
 use std::path::PathBuf;
 

@@ -1,0 +1,171 @@
+//! Text extraction through external command-line tools (pdftotext, djvutxt).
+//!
+//! Tools are optional: when one is missing, the file is still indexed, just
+//! without text, and `castle index` reports how many files were affected.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use wait_timeout::ChildExt;
+
+/// A pathological file must not stall the whole run.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+pub struct Tool {
+    pub name: &'static str,
+    pub package: &'static str,
+    args: &'static [&'static str],
+    path: OnceLock<Option<PathBuf>>,
+    /// Files that needed this tool while it was missing.
+    pub skipped: AtomicU64,
+}
+
+impl Tool {
+    const fn new(name: &'static str, package: &'static str, args: &'static [&'static str]) -> Self {
+        Tool {
+            name,
+            package,
+            args,
+            path: OnceLock::new(),
+            skipped: AtomicU64::new(0),
+        }
+    }
+
+    /// The executable, looked up on PATH once.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.get_or_init(|| find_in_path(self.name)).as_deref()
+    }
+}
+
+pub static PDFTOTEXT: Tool = Tool::new("pdftotext", "poppler", &["-q", "-enc", "UTF-8"]);
+pub static DJVUTXT: Tool = Tool::new("djvutxt", "djvulibre", &[]);
+
+pub const ALL: [&Tool; 2] = [&PDFTOTEXT, &DJVUTXT];
+
+/// Run `tool <args> <file> [-]` and return at most `limit` bytes of its output
+/// as text. Returns None when the tool is missing, fails without output, times
+/// out without output, or produces only whitespace.
+pub fn extract_text(tool: &Tool, file: &Path, limit: u64) -> Option<String> {
+    let Some(exe) = tool.path() else {
+        tool.skipped.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(tool.args).arg(file);
+    if tool.name == "pdftotext" {
+        cmd.arg("-"); // write to stdout
+    }
+    let mut child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("warn: {}: running {}: {e}", file.display(), tool.name);
+            return None;
+        }
+    };
+
+    // Read in a thread so the timeout below applies. Dropping the pipe after
+    // `limit` bytes makes the tool exit instead of blocking on a full pipe.
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(limit).read_to_end(&mut buf);
+        buf
+    });
+
+    if let Ok(None) = child.wait_timeout(TIMEOUT) {
+        eprintln!(
+            "warn: {}: {} timed out after {}s; keeping partial text",
+            file.display(),
+            tool.name,
+            TIMEOUT.as_secs()
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let buf = reader.join().ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    (!text.trim().is_empty()).then(|| text.into_owned())
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file())
+    })
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_tool_is_counted_not_fatal() {
+        static NOPE: Tool = Tool::new("castle-no-such-tool", "none", &[]);
+        assert_eq!(extract_text(&NOPE, Path::new("/dev/null"), 10), None);
+        assert_eq!(NOPE.skipped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn pdf_text_when_pdftotext_is_installed() {
+        if PDFTOTEXT.path().is_none() {
+            eprintln!("pdftotext not installed; skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("castle-pdf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("t.pdf");
+        std::fs::write(&pdf, minimal_pdf("Mietvertrag 2019")).unwrap();
+        let text = extract_text(&PDFTOTEXT, &pdf, 1024).unwrap();
+        assert!(text.contains("Mietvertrag 2019"), "{text:?}");
+        // Output is capped at the limit.
+        let short = extract_text(&PDFTOTEXT, &pdf, 4).unwrap();
+        assert_eq!(short.len(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A one-page PDF showing `text` in Helvetica, with a correct xref table.
+    pub fn minimal_pdf(text: &str) -> Vec<u8> {
+        let stream = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                .to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{stream}\nendstream",
+                stream.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{obj}\nendobj\n", i + 1).bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for o in offsets {
+            out.extend(format!("{o:010} 00000 n \n").bytes());
+        }
+        out.extend(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .bytes(),
+        );
+        out
+    }
+}

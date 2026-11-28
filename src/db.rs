@@ -10,7 +10,7 @@ use crate::extract::{Extracted, Media};
 
 /// Bump on any schema change. An index with a different version is dropped and
 /// rebuilt on open, which is safe because the index is derived.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 
@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS blobs (
     hash        TEXT PRIMARY KEY,      -- BLAKE3, hex
     size        INTEGER NOT NULL,
     mime        TEXT,
+    kind        TEXT NOT NULL,         -- image | video | audio | document | text | archive | other
     first_seen  INTEGER NOT NULL       -- unix seconds
 );
 
@@ -33,6 +34,7 @@ CREATE TABLE IF NOT EXISTS provenance (
     PRIMARY KEY (device, path)
 );
 CREATE INDEX IF NOT EXISTS provenance_hash ON provenance(hash);
+CREATE INDEX IF NOT EXISTS blobs_kind ON blobs(kind);
 
 -- Capture metadata for photos (videos: TODO via ffprobe).
 CREATE TABLE IF NOT EXISTS media (
@@ -105,10 +107,10 @@ pub fn insert(
         .exists([&x.hash])?;
 
     conn.prepare_cached(
-        "INSERT INTO blobs (hash, size, mime, first_seen) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (hash) DO UPDATE SET mime = excluded.mime",
+        "INSERT INTO blobs (hash, size, mime, kind, first_seen) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (hash) DO UPDATE SET mime = excluded.mime, kind = excluded.kind",
     )?
-    .execute(params![x.hash, size as i64, x.mime, now])?;
+    .execute(params![x.hash, size as i64, x.mime, x.kind, now])?;
 
     // Media is per blob, but a filename date comes from one particular path.
     // Keep a date found via another path when this one has none.
@@ -169,6 +171,7 @@ mod tests {
         Extracted {
             hash: "ab".repeat(32),
             mime: Some(mime.into()),
+            kind: crate::extract::kind_of(Some(mime)),
             media: taken_at.map(|t| Media {
                 taken_at: Some(t.into()),
                 taken_source: Some("filename"),
@@ -250,7 +253,7 @@ mod tests {
         // Reopening a current index keeps its data.
         let conn = open(&path).unwrap();
         conn.execute(
-            "INSERT INTO blobs (hash, size, first_seen) VALUES ('y', 1, 1)",
+            "INSERT INTO blobs (hash, size, kind, first_seen) VALUES ('y', 1, 'other', 1)",
             [],
         )
         .unwrap();

@@ -28,6 +28,9 @@ pub struct FindArgs {
     /// MIME type prefix, e.g. `image/`, `application/pdf`
     #[arg(long)]
     pub mime: Option<String>,
+    /// Kind of content
+    #[arg(long, value_parser = ["image", "video", "audio", "document", "text", "archive", "other"])]
+    pub kind: Option<String>,
     /// Captured at or after this ISO prefix: 2019, 2019-06, 2019-06-01
     #[arg(long)]
     pub after: Option<String>,
@@ -78,6 +81,9 @@ pub fn find(conn: &Connection, a: &FindArgs) -> Result<()> {
     }
     if let Some(m) = &a.mime {
         push(" AND b.mime LIKE ?", format!("{m}%"));
+    }
+    if let Some(k) = &a.kind {
+        push(" AND b.kind = ?", k.clone());
     }
     if let Some(t) = &a.after {
         push(" AND m.taken_at >= ?", t.clone());
@@ -238,11 +244,21 @@ pub fn stats(conn: &Connection) -> Result<()> {
     let disk = one("SELECT coalesce(sum(size), 0) FROM provenance")?;
     let blobs = one("SELECT count(*) FROM blobs")?;
     let unique = one("SELECT coalesce(sum(size), 0) FROM blobs")?;
-    let images = one("SELECT count(*) FROM blobs WHERE mime LIKE 'image/%'")?;
+    let images = one("SELECT count(*) FROM blobs WHERE kind = 'image'")?;
     let taken = one("SELECT count(*) FROM media WHERE taken_at IS NOT NULL")?;
     let from_name = one("SELECT count(*) FROM media WHERE taken_source = 'filename'")?;
     let gps = one("SELECT count(*) FROM media WHERE lat IS NOT NULL")?;
-    let text = one("SELECT count(*) FROM text_fts")?;
+    let with_text = |kind: &str| -> rusqlite::Result<i64> {
+        conn.query_row(
+            "SELECT count(*) FROM blobs b JOIN text_fts t ON t.hash = b.hash WHERE b.kind = ?1",
+            [kind],
+            |r| r.get(0),
+        )
+    };
+    let docs = one("SELECT count(*) FROM blobs WHERE kind = 'document'")?;
+    let docs_text = with_text("document")?;
+    let texts = one("SELECT count(*) FROM blobs WHERE kind = 'text'")?;
+    let texts_indexed = with_text("text")?;
 
     println!("files seen      {files:>10}  {:>10}", human_bytes(disk));
     println!("unique blobs    {blobs:>10}  {:>10}", human_bytes(unique));
@@ -256,10 +272,28 @@ pub fn stats(conn: &Connection) -> Result<()> {
             0.0
         }
     );
-    println!("images          {images:>10}");
+
+    println!("\nby kind:");
+    let mut stmt =
+        conn.prepare("SELECT kind, count(*), sum(size) FROM blobs GROUP BY 1 ORDER BY 3 DESC")?;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })? {
+        let (kind, n, bytes) = row?;
+        println!("  {kind:<12}  {n:>10}  {:>10}", human_bytes(bytes));
+    }
+
+    println!("\nimages          {images:>10}");
     println!("  with time     {taken:>10}  ({from_name} from filename)");
     println!("  with GPS      {gps:>10}");
-    println!("text indexed    {text:>10}");
+    println!("documents       {docs:>10}");
+    println!("  with text     {docs_text:>10}");
+    println!("text files      {texts:>10}");
+    println!("  indexed       {texts_indexed:>10}");
 
     println!("\ntop types by size:");
     let mut stmt = conn.prepare(
