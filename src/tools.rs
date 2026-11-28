@@ -133,6 +133,39 @@ pub mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn djvu_text_when_djvulibre_is_installed() {
+        let dir = std::env::temp_dir().join(format!("castle-djvu-{}", std::process::id()));
+        let Some(djvu) = minimal_djvu(&dir, "Pachtvertrag Hofgut") else {
+            eprintln!("djvulibre not installed; skipping");
+            return;
+        };
+        let text = extract_text(&DJVUTXT, &djvu, 1024).unwrap();
+        assert!(text.contains("Pachtvertrag Hofgut"), "{text:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A one-page bitonal DjVu with a hidden text layer, built with djvulibre's
+    /// cjb2 and djvused. None when those tools are missing.
+    pub fn minimal_djvu(dir: &Path, text: &str) -> Option<PathBuf> {
+        let cjb2 = find_in_path("cjb2")?;
+        let djvused = find_in_path("djvused")?;
+        DJVUTXT.path()?;
+        std::fs::create_dir_all(dir).unwrap();
+        let (pbm, djvu, txt) = (dir.join("p.pbm"), dir.join("doc.djvu"), dir.join("p.txt"));
+        let mut image = "P1\n8 8\n".to_string();
+        image.push_str(&"1 0 1 0 1 0 1 0\n".repeat(8));
+        std::fs::write(&pbm, image).unwrap();
+        std::fs::write(&txt, format!("(page 0 0 8 8 (word 0 0 8 8 \"{text}\"))\n")).unwrap();
+        let ok = |c: &mut Command| c.status().is_ok_and(|s| s.success());
+        assert!(ok(Command::new(cjb2).arg(&pbm).arg(&djvu)));
+        let script = format!("select 1; set-txt {}", txt.display());
+        assert!(ok(Command::new(djvused)
+            .arg(&djvu)
+            .args(["-e", &script, "-s"])));
+        Some(djvu)
+    }
+
     /// A one-page PDF showing `text` in Helvetica, with a correct xref table.
     pub fn minimal_pdf(text: &str) -> Vec<u8> {
         let stream = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");

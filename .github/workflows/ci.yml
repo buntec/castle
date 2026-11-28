@@ -39,5 +39,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Optional text extractors; their tests are skipped where missing (macOS).
       - if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends poppler-utils
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends poppler-utils djvulibre-bin
       - run: cargo test --locked

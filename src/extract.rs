@@ -376,6 +376,22 @@ mod tests {
     }
 
     #[test]
+    fn djvu_is_a_document_with_text() {
+        let dir = std::env::temp_dir().join(format!("castle-extract-djvu-{}", std::process::id()));
+        let Some(djvu) = tools::tests::minimal_djvu(&dir, "Pachtvertrag") else {
+            return;
+        };
+        let x = extract(&djvu, std::fs::metadata(&djvu).unwrap().len()).unwrap();
+        assert_eq!(
+            (x.mime.as_deref(), x.kind),
+            (Some("image/vnd.djvu"), "document")
+        );
+        assert!(x.text.unwrap().contains("Pachtvertrag"));
+        assert!(x.media.is_none(), "no EXIF or filename date for documents");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn legacy_8bit_text() {
         let latin1 = b"\\section{Gr\xfc\xdfe aus M\xfcnchen}\r\n";
         assert!(looks_like_text(latin1));
