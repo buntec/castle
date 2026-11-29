@@ -143,15 +143,17 @@ fn export_one(store: &Store, conn: &Connection, hash: &str, dir: &Path) -> Resul
     let staging = staging_dir(dir)?;
     let result = stage(&blob, &staging, mtime_ns).and_then(|staged| {
         let raw = source_path::raw(Path::new(&name));
-        publish(&staged, dir, &raw, hash).or_else(|e| {
+        let text = name.to_string_lossy();
+        match publish(&staged, dir, &raw, hash) {
+            Ok(path) => Ok(path),
             // A name that is not valid UTF-8 is refused by some filesystems
-            // (APFS, most network shares): fall back to it as text.
-            let text = name.to_string_lossy();
-            if text.as_bytes() == raw {
-                return Err(e);
+            // (APFS, many network shares): fall back to it as text.
+            Err(Unpublished::Name(e)) if text.as_bytes() != raw => {
+                publish(&staged, dir, text.as_bytes(), hash)
+                    .map_err(|again| e.context(format!("and as text: {:#}", again.error())))
             }
-            publish(&staged, dir, text.as_bytes(), hash)
-        })
+            Err(e) => Err(e.error()),
+        }
     });
     let _ = fs::remove_dir_all(&staging);
     result
@@ -204,12 +206,29 @@ fn finish_copy(path: &Path, perms: fs::Permissions, mtime_ns: Option<i64>) {
     }
 }
 
+/// Why `publish` failed.
+enum Unpublished {
+    /// No file could be created under the name: the filesystem may refuse it.
+    Name(anyhow::Error),
+    /// Anything else, such as writing the copy.
+    Other(anyhow::Error),
+}
+
+impl Unpublished {
+    fn error(self) -> anyhow::Error {
+        match self {
+            Unpublished::Name(e) | Unpublished::Other(e) => e,
+        }
+    }
+}
+
 /// Give the staged file its final name without ever replacing a file: try
 /// `name`, then `stem (1).ext`, ...; an identical existing file is reused.
-fn publish(staged: &Path, dir: &Path, name: &[u8], hash: &str) -> Result<PathBuf> {
+fn publish(staged: &Path, dir: &Path, name: &[u8], hash: &str) -> Result<PathBuf, Unpublished> {
     let identical = |p: &Path| p.is_file() && store::hash_file(p).ok().as_deref() == Some(hash);
     for n in 0.. {
         let candidate = dir.join(source_path::os_string(&numbered(name, n)));
+        let writing = || format!("writing {}", candidate.display());
         match fs::hard_link(staged, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -218,38 +237,49 @@ fn publish(staged: &Path, dir: &Path, name: &[u8], hash: &str) -> Result<PathBuf
                 }
             }
             // No hard links here (e.g. FAT/exFAT): fall back to an exclusive create.
-            Err(_) => match copy_exclusive(staged, &candidate) {
-                Ok(()) => return Ok(candidate),
+            Err(_) => match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(out) => {
+                    return copy_into(staged, out, &candidate)
+                        .map(|()| candidate.clone())
+                        .with_context(writing)
+                        .map_err(Unpublished::Other);
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     if identical(&candidate) {
                         return Ok(candidate);
                     }
                 }
-                Err(e) => {
-                    return Err(e).with_context(|| format!("writing {}", candidate.display()));
-                }
+                Err(e) => return Err(Unpublished::Name(anyhow::Error::from(e).context(writing()))),
             },
         }
     }
     unreachable!()
 }
 
-/// Copy without replacing anything, keeping the staged file's permissions and
-/// mtime.
-fn copy_exclusive(from: &Path, to: &Path) -> io::Result<()> {
-    let mut out = OpenOptions::new().write(true).create_new(true).open(to)?;
-    let md = fs::metadata(from)?;
-    let result = io::copy(&mut File::open(from)?, &mut out)
-        .and_then(|_| out.sync_all())
-        .map(|()| {
-            drop(out);
+/// Copy into `out`, newly created at `to`, keeping the staged file's
+/// permissions and mtime; on failure, `to` is deleted again.
+fn copy_into(from: &Path, mut out: File, to: &Path) -> io::Result<()> {
+    let result = fs::metadata(from).and_then(|md| {
+        io::copy(&mut File::open(from)?, &mut out)?;
+        out.sync_all()?;
+        Ok(md)
+    });
+    drop(out);
+    match result {
+        Ok(md) => {
             let mtime = md.modified().ok().and_then(crate::ingest::unix_nanos);
             finish_copy(to, md.permissions(), mtime);
-        });
-    if result.is_err() {
-        let _ = fs::remove_file(to);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(to);
+            Err(e)
+        }
     }
-    result
 }
 
 /// Most filesystems limit a name to 255 bytes.
@@ -266,12 +296,32 @@ fn numbered(name: &[u8], n: u32) -> Vec<u8> {
         format!(" ({n})")
     };
     let room = MAX_NAME.saturating_sub(suffix.len() + ext.len());
-    let mut end = stem.len().min(room);
-    // Not before a continuation byte: that would cut a character in two.
-    while end > 0 && end < stem.len() && stem[end] & 0xC0 == 0x80 {
-        end -= 1;
-    }
+    let end = cut(stem, room);
     [&stem[..end], suffix.as_bytes(), ext].concat()
+}
+
+/// Where to shorten `name` to at most `room` bytes: not inside a valid UTF-8
+/// character, but anywhere in bytes that are not valid UTF-8.
+fn cut(name: &[u8], room: usize) -> usize {
+    if name.len() <= room {
+        return name.len();
+    }
+    let mut at = 0;
+    for chunk in name.utf8_chunks() {
+        let valid = chunk.valid();
+        if at + valid.len() > room {
+            let mut take = room - at;
+            while !valid.is_char_boundary(take) {
+                take -= 1;
+            }
+            return at + take;
+        }
+        at += valid.len() + chunk.invalid().len();
+        if at >= room {
+            return room;
+        }
+    }
+    room
 }
 
 /// The file name the blob was most recently ingested with (exactly, even if it
@@ -529,6 +579,18 @@ mod tests {
         let name = numbered(&long, 2);
         assert_eq!(name.len(), MAX_NAME);
         assert!(name.ends_with(b" (2).jpg"));
+        // Bytes that only look like the middle of a character are not dropped.
+        for ext in [&b".jpg"[..], b""] {
+            let long = [&[0xa9; 260][..], ext].concat();
+            let name = numbered(&long, 0);
+            assert_eq!(name, [&[0xa9; 255][..MAX_NAME - ext.len()], ext].concat());
+        }
+        // Valid characters after invalid bytes are still cut whole.
+        let mixed = [&[0xff; 250][..], "ääää".as_bytes()].concat();
+        assert_eq!(
+            numbered(&mixed, 0),
+            [&[0xff; 250][..], "ää".as_bytes()].concat()
+        );
     }
 
     #[test]
