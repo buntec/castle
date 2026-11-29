@@ -19,12 +19,15 @@ import {Download, ExternalLink, X as CloseIcon} from 'lucide-react';
 import {blob as fetchBlob, contentUrl, SignedOut} from '../api';
 import type {Blob} from '../api';
 import {bytes, splitPath, takenAt, unixDate} from '../format';
+import {CorrectionForm, TagEditor} from './Annotations';
 
 type Props = {
   hash: string;
   onClose: () => void;
   /** Search for photos taken near this one. */
   onFindNearby?: (latlon: string) => void;
+  /** Its tags or corrections changed. */
+  onChanged?: () => void;
   onSignedOut: () => void;
   /** In a bottom sheet, which brings its own top inset. */
   isCompact?: boolean;
@@ -44,10 +47,12 @@ export function BlobDetail({
   hash,
   onClose,
   onFindNearby,
+  onChanged,
   onSignedOut,
   isCompact = false,
 }: Props) {
   const [blob, setBlob] = useState<Blob | null>(null);
+  const [isCorrecting, setIsCorrecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
   const [hasPreviewFailed, setHasPreviewFailed] = useState(false);
@@ -57,6 +62,7 @@ export function BlobDetail({
     setBlob(null);
     setError(null);
     setHasPreviewFailed(false);
+    setIsCorrecting(false);
     fetchBlob(hash, abort.signal)
       .then(setBlob)
       .catch((e: unknown) => {
@@ -114,6 +120,15 @@ export function BlobDetail({
 
   const preview = hasPreviewFailed ? null : previewOf(blob);
   const src = contentUrl(blob.hash);
+  const changed = (b: Blob) => {
+    setBlob(b);
+    onChanged?.();
+  };
+  const found = blob.found;
+  const foundLatlon =
+    found?.lat != null && found.lon != null
+      ? `${found.lat.toFixed(6)},${found.lon.toFixed(6)}`
+      : null;
   const latlon =
     blob.lat != null && blob.lon != null
       ? `${blob.lat.toFixed(6)},${blob.lon.toFixed(6)}`
@@ -189,42 +204,74 @@ export function BlobDetail({
       </Section>
 
       <Section variant="transparent" padding={4} dividers={['top']}>
-        <MetadataList>
-          <MetadataListItem label="Size">
-            {bytes(blob.size)} ({blob.size.toLocaleString()} bytes)
-          </MetadataListItem>
-          <MetadataListItem label="Type">{blob.mime ?? blob.kind}</MetadataListItem>
-          {blob.taken_at != null && (
-            <MetadataListItem label="Taken">
-              {takenAt(blob.taken_at)}
-              {blob.taken_source === 'filename' ? ' (from the file name)' : ''}
+        <VStack gap={2}>
+          <Heading level={3}>Tags</Heading>
+          <TagEditor blob={blob} onBlobChange={changed} onSignedOut={onSignedOut} />
+        </VStack>
+      </Section>
+
+      <Section variant="transparent" padding={4} dividers={['top']}>
+        <VStack gap={4}>
+          {isCorrecting && (
+            <CorrectionForm
+              blob={blob}
+              onBlobChange={changed}
+              onSignedOut={onSignedOut}
+              onDone={() => setIsCorrecting(false)}
+            />
+          )}
+          <MetadataList>
+            <MetadataListItem label="Size">
+              {bytes(blob.size)} ({blob.size.toLocaleString()} bytes)
             </MetadataListItem>
-          )}
-          {blob.camera != null && (
-            <MetadataListItem label="Camera">{blob.camera}</MetadataListItem>
-          )}
-          {latlon != null && (
-            <MetadataListItem label="Location">
-              <VStack gap={1}>
-                <Text hasTabularNumbers>{latlon}</Text>
-                <HStack gap={3} wrap="wrap">
-                  {onFindNearby != null && (
-                    <Link onClick={() => onFindNearby(latlon)}>Find nearby</Link>
+            <MetadataListItem label="Type">{blob.mime ?? blob.kind}</MetadataListItem>
+            {blob.taken_at != null && (
+              <MetadataListItem label="Taken">
+                {takenAt(blob.taken_at)}
+                {blob.taken_source === 'filename' ? ' (from the file name)' : ''}
+                {blob.taken_source === 'corrected'
+                  ? found?.taken_at != null
+                    ? ` (set by hand; the file says ${takenAt(found.taken_at)})`
+                    : ' (set by hand)'
+                  : ''}
+              </MetadataListItem>
+            )}
+            {blob.camera != null && (
+              <MetadataListItem label="Camera">{blob.camera}</MetadataListItem>
+            )}
+            {latlon != null && (
+              <MetadataListItem label="Location">
+                <VStack gap={1}>
+                  <Text hasTabularNumbers>{latlon}</Text>
+                  {blob.location_corrected && (
+                    <Text type="supporting" color="secondary">
+                      {foundLatlon != null
+                        ? `Set by hand; the file says ${foundLatlon}`
+                        : 'Set by hand'}
+                    </Text>
                   )}
-                  <Link
-                    href={`https://www.openstreetmap.org/?mlat=${blob.lat}&mlon=${blob.lon}#map=15/${blob.lat}/${blob.lon}`}
-                    isExternalLink>
-                    Map
-                  </Link>
-                </HStack>
-              </VStack>
+                  <HStack gap={3} wrap="wrap">
+                    {onFindNearby != null && (
+                      <Link onClick={() => onFindNearby(latlon)}>Find nearby</Link>
+                    )}
+                    <Link
+                      href={`https://www.openstreetmap.org/?mlat=${blob.lat}&mlon=${blob.lon}#map=15/${blob.lat}/${blob.lon}`}
+                      isExternalLink>
+                      Map
+                    </Link>
+                  </HStack>
+                </VStack>
+              </MetadataListItem>
+            )}
+            <MetadataListItem label="Ingested">{unixDate(blob.first_seen)}</MetadataListItem>
+            <MetadataListItem label="Hash">
+              <Code>{blob.hash}</Code>
             </MetadataListItem>
+          </MetadataList>
+          {!isCorrecting && (
+            <Link onClick={() => setIsCorrecting(true)}>Correct date or location</Link>
           )}
-          <MetadataListItem label="Ingested">{unixDate(blob.first_seen)}</MetadataListItem>
-          <MetadataListItem label="Hash">
-            <Code>{blob.hash}</Code>
-          </MetadataListItem>
-        </MetadataList>
+        </VStack>
       </Section>
 
       <Section variant="transparent" padding={4} dividers={['top']}>

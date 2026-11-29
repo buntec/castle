@@ -331,6 +331,7 @@ fn write_results(
             if summary.processed.is_multiple_of(BATCH) {
                 if let Some(log) = log.as_mut() {
                     log.sync()?;
+                    db::set_applied(&tx, log.last_seq())?;
                 }
                 tx.commit()?;
                 tx = conn.transaction()?;
@@ -339,6 +340,7 @@ fn write_results(
         }
         if let Some(log) = log.as_mut() {
             log.sync()?;
+            db::set_applied(&tx, log.last_seq())?;
         }
         tx.commit()?;
         summary.pdfs_without_text = without_text.len();

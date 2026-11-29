@@ -20,6 +20,8 @@ import {Table, pixel, proportional, useTableSortable} from '@astryxdesign/core/T
 import type {TableColumn, TableSortState} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
+import {Token} from '@astryxdesign/core/Token';
+import {Tokenizer} from '@astryxdesign/core/Tokenizer';
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
@@ -27,12 +29,22 @@ import {
   List as ListIcon,
   Search as SearchIcon,
 } from 'lucide-react';
-import {ApiError, DEFAULT_SORT, find, KINDS, NO_FILTERS, SignedOut, SORT_KEYS} from '../api';
+import {
+  ApiError,
+  DEFAULT_SORT,
+  find,
+  hasAnyFilter,
+  KINDS,
+  NO_FILTERS,
+  SignedOut,
+  SORT_KEYS,
+} from '../api';
 import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
 import {DetailFrame} from '../components/DetailFrame';
 import {PhotoGrid} from '../components/PhotoGrid';
 import {Preview} from '../components/Preview';
 import {bytes, count, splitPath, takenAt} from '../format';
+import {tagItem, tagSource} from '../tagSource';
 
 const PAGE = 100;
 /** Typing pauses this long before a search runs. */
@@ -76,6 +88,16 @@ export function SearchPage({
     setLimit(PAGE);
     onFiltersChange({...filters, [key]: value});
   };
+
+  // A tag in the results adds itself to the filter.
+  const filterByTag = useCallback(
+    (tag: string) => {
+      if (filters.tags.includes(tag)) return;
+      setLimit(PAGE);
+      onFiltersChange({...filters, tags: [...filters.tags, tag]});
+    },
+    [filters, onFiltersChange],
+  );
 
   const changeSort = useCallback(
     (next: Sort) => {
@@ -137,7 +159,7 @@ export function SearchPage({
     };
   }, [filters, sort, limit, retry, onSignedOut]);
 
-  const hasFilters = Object.values(filters).some(v => v != null && v !== '' && v !== false);
+  const hasFilters = hasAnyFilter(filters);
   const hits = reply?.hits ?? [];
 
   const columns = useMemo<TableColumn<Hit>[]>(
@@ -165,6 +187,19 @@ export function SearchPage({
               <Text type="supporting" color="secondary" maxLines={1}>
                 {dir + more}
               </Text>
+              {hit.tags.length > 0 && (
+                <HStack gap={1} wrap="wrap" paddingBlockStart={1}>
+                  {hit.tags.map(t => (
+                    <Token
+                      key={t}
+                      label={t}
+                      size="sm"
+                      description="Show only files with this tag"
+                      onClick={() => filterByTag(t)}
+                    />
+                  ))}
+                </HStack>
+              )}
             </VStack>
           );
         },
@@ -196,7 +231,7 @@ export function SearchPage({
         renderCell: hit => <Text hasTabularNumbers>{bytes(hit.size)}</Text>,
       },
     ],
-    [onSelect],
+    [onSelect, filterByTag],
   );
 
   const header = (
@@ -257,6 +292,18 @@ export function SearchPage({
                 onChange={v => set('mime', v)}
                 hasClear
                 width={160}
+              />
+              <Tokenizer
+                label="Tags"
+                size="sm"
+                labelTooltip="Files that have all of these tags. Not case-sensitive."
+                placeholder="Any"
+                searchSource={tagSource}
+                value={filters.tags.map(t => tagItem(t))}
+                onChange={items => set('tags', items.map(i => i.label))}
+                hasEntriesOnFocus
+                emptySearchText="No such tag"
+                width={220}
               />
               <TextInput
                 label="Taken from"
@@ -446,6 +493,7 @@ export function SearchPage({
         onSelect(null);
         set('near', latlon);
       }}
+      onChanged={() => setRetry(r => r + 1)}
       onSignedOut={onSignedOut}
     />
   );

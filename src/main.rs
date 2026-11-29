@@ -1,3 +1,4 @@
+mod annotate;
 mod db;
 mod export;
 mod extract;
@@ -91,6 +92,34 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Give blobs a tag (hash prefixes are enough; `-` reads hashes from stdin)
+    Tag {
+        tag: String,
+        #[arg(required = true)]
+        hashes: Vec<String>,
+    },
+    /// Take a tag from blobs (hash prefixes are enough; `-` reads hashes from stdin)
+    Untag {
+        tag: String,
+        #[arg(required = true)]
+        hashes: Vec<String>,
+    },
+    /// List every tag with the number of blobs that have it
+    Tags,
+    /// Set a blob's capture time or location by hand, or undo that
+    Correct {
+        hash: String,
+        /// Capture time: 2019-06-14 12:30, 2019-06-14, 2019-06 or 2019
+        /// (local time; append Z or an offset like +02:00 if known)
+        #[arg(long, value_parser = annotate::parse_taken_arg)]
+        taken: Option<String>,
+        /// Location: a city or town (`Lisbon`, `Paris, Texas`) or LAT,LON
+        #[arg(long, value_parser = query::parse_near, allow_hyphen_values = true)]
+        location: Option<query::LatLon>,
+        /// Go back to what the file's own metadata says (repeatable)
+        #[arg(long, value_enum)]
+        reset: Vec<annotate::Field>,
+    },
     /// Rebuild the index from the store's blobs and log
     Reindex {
         #[command(flatten)]
@@ -140,7 +169,11 @@ impl OcrArgs {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // Before any lock is taken: see `annotate::read_stdin_hashes`.
+    if let Cmd::Tag { hashes, .. } | Cmd::Untag { hashes, .. } = &mut cli.cmd {
+        *hashes = annotate::read_stdin_hashes(std::mem::take(hashes))?;
+    }
     let root = cli
         .store
         .or_else(|| std::env::var_os("CASTLE_STORE").map(PathBuf::from))
@@ -207,13 +240,19 @@ fn main() -> Result<()> {
             web::Options {
                 port,
                 open: !no_open,
+                device: hostname,
             },
         );
     }
 
     let changes_store = matches!(
         cli.cmd,
-        Cmd::Ingest { .. } | Cmd::Remove { .. } | Cmd::Reindex { .. }
+        Cmd::Ingest { .. }
+            | Cmd::Remove { .. }
+            | Cmd::Reindex { .. }
+            | Cmd::Tag { .. }
+            | Cmd::Untag { .. }
+            | Cmd::Correct { .. }
     );
     if changes_store {
         let store = match cli.cmd {
@@ -275,8 +314,9 @@ pub fn rebuild_for_reading(root: &Path, wait: bool) -> Result<()> {
     let fall_back = |e: anyhow::Error| -> Result<()> {
         if maintenance::is_stale(&Store::open(root)?)? {
             eprintln!(
-                "note: the index was built by an older castle and lacks newer metadata \
-                 (such as that of videos), but could not be rebuilt ({e:#}); using it as it is"
+                "note: the index lacks newer metadata (it was built by an older castle) \
+                 or the latest changes in the log, but could not be rebuilt ({e:#}); \
+                 using it as it is"
             );
             Ok(())
         } else {
@@ -298,11 +338,13 @@ pub fn rebuild_for_reading(root: &Path, wait: bool) -> Result<()> {
 
 /// Rebuild the index if it is missing, outdated or half-swapped. Call with
 /// the exclusive lock held.
-fn rebuild_if_needed(store: &Store) -> Result<()> {
+pub fn rebuild_if_needed(store: &Store) -> Result<()> {
     // A crash during a write leaves a journal that only a writer can roll back.
     db::recover(&store.index_path())?;
     if maintenance::needs_rebuild(store)? {
-        eprintln!("the index is missing or outdated; rebuilding it from the store first");
+        eprintln!(
+            "the index is missing, outdated or behind the log; rebuilding it from the store first"
+        );
         let summary = maintenance::reindex(store, None)?;
         if !summary.complete() {
             eprintln!("warning: the rebuilt index is incomplete; run `castle verify`");
@@ -358,6 +400,37 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
         Cmd::Export { hashes, to } => export::export(store, conn, &hashes, &to),
         Cmd::Open { .. } => unreachable!("handled before running other commands"),
         Cmd::Remove { hashes, yes } => maintenance::remove(store, conn, &hashes, hostname, yes),
+        Cmd::Tag { tag, hashes } => annotate::tag_cmd(store, conn, hostname, &tag, &hashes, true),
+        Cmd::Untag { tag, hashes } => {
+            annotate::tag_cmd(store, conn, hostname, &tag, &hashes, false)
+        }
+        Cmd::Tags => annotate::tags_cmd(conn),
+        Cmd::Correct {
+            hash,
+            taken,
+            location,
+            reset,
+        } => {
+            let mut changes = Vec::new();
+            for field in &reset {
+                if (*field == annotate::Field::Taken && taken.is_some())
+                    || (*field == annotate::Field::Location && location.is_some())
+                {
+                    anyhow::bail!("--reset {} contradicts setting it", field.name());
+                }
+                changes.push(field.reset());
+            }
+            if let Some(t) = taken {
+                changes.push(log::Correction::TakenAt(Some(t)));
+            }
+            if let Some(at) = location {
+                if at.place.is_some() {
+                    eprintln!("location: {at}");
+                }
+                changes.push(log::Correction::Location(Some(at.location())));
+            }
+            annotate::correct_cmd(store, conn, hostname, &hash, &changes)
+        }
         Cmd::Reindex { .. } | Cmd::Locked { .. } | Cmd::Serve { .. } => {
             unreachable!("handled before running other commands")
         }

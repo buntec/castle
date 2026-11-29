@@ -12,6 +12,7 @@ use anyhow::{Result, bail};
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension};
 
+use crate::annotate::{self, Annotations};
 use crate::db;
 use crate::extract;
 use crate::ingest::unix_secs;
@@ -40,11 +41,16 @@ pub struct Replayed {
     pub sources: HashMap<String, Vec<LoggedSource>>,
     /// Removed content and when.
     pub removed: HashMap<String, i64>,
+    /// Tags and corrections of live content that has any.
+    pub annotations: HashMap<String, Annotations>,
+    /// The highest sequence number in the log.
+    pub max_seq: u64,
 }
 
 pub fn replay(store: &Store) -> Result<Replayed> {
     let mut r = Replayed::default();
     for record in log::read_all(store)? {
+        r.max_seq = r.max_seq.max(record.seq());
         match record {
             Record::Ingest {
                 seq,
@@ -69,7 +75,20 @@ pub fn replay(store: &Store) -> Result<Replayed> {
             }
             Record::Remove { hash, at, .. } => {
                 r.sources.remove(&hash);
+                r.annotations.remove(&hash);
                 r.removed.insert(hash, at);
+            }
+            // Only live content has tags and corrections: a removal takes
+            // them away, and a record about content not in the store (which
+            // castle does not write) is ignored.
+            Record::Tag { .. } | Record::Untag { .. } | Record::Correct { .. } => {
+                if r.sources.contains_key(record.hash()) {
+                    let a = r.annotations.entry(record.hash().to_string()).or_default();
+                    a.apply(&record);
+                    if a.is_empty() {
+                        r.annotations.remove(record.hash());
+                    }
+                }
             }
         }
     }
@@ -95,26 +114,40 @@ fn add_sources(conn: &Connection, hash: &str, sources: &[LoggedSource]) -> Resul
     Ok(())
 }
 
-/// True if the index should be rebuilt before use: it is outdated or stale,
-/// an earlier rebuild was interrupted, or it is missing although the store has
-/// history.
+/// True if the index should be rebuilt before use: it is outdated, stale or
+/// behind the log, an earlier rebuild was interrupted, or it is missing
+/// although the store has history.
 pub fn needs_rebuild(store: &Store) -> Result<bool> {
     if store.root().join(REBUILDING).exists() {
         return Ok(true);
     }
     Ok(match db::state(&store.index_path())? {
-        db::State::Current => false,
+        db::State::Current => is_behind(store)?,
         // Usually just a rollback: `rebuild_if_needed` tries `db::recover` first.
         db::State::Outdated | db::State::Stale | db::State::Interrupted => true,
         db::State::Missing => log::has_records(store)?,
     })
 }
 
+/// True if a current index lacks log records: a write was logged, but its
+/// index update failed or was interrupted.
+fn is_behind(store: &Store) -> Result<bool> {
+    let conn = db::open_read_only(&store.index_path())?;
+    Ok(db::applied_seq(&conn)? < log::max_seq(store)?)
+}
+
 /// True if the index is readable as it is, but was analysed by another
-/// version of castle (`db::State::Stale`), and no rebuild was interrupted.
+/// version of castle (`db::State::Stale`) or lacks the latest log records,
+/// and no rebuild was interrupted.
 pub fn is_stale(store: &Store) -> Result<bool> {
-    Ok(!store.root().join(REBUILDING).exists()
-        && db::state(&store.index_path())? == db::State::Stale)
+    if store.root().join(REBUILDING).exists() {
+        return Ok(false);
+    }
+    Ok(match db::state(&store.index_path())? {
+        db::State::Stale => true,
+        db::State::Current => is_behind(store)?,
+        _ => false,
+    })
 }
 
 /// For a command that only reads: whether to rebuild the index first, under
@@ -132,9 +165,9 @@ pub fn rebuild_before_reading(store: &Store) -> Result<bool> {
 pub fn note_stale(store: &Store) -> Result<()> {
     if is_stale(store)? {
         eprintln!(
-            "note: the index was built by an older castle and lacks newer metadata \
-             (such as that of videos); the store is read-only, so it is used as it is. \
-             Run `castle reindex` where the store can be written to update it"
+            "note: the index lacks newer metadata (it was built by an older castle) \
+             or the latest changes in the log; the store is read-only, so it is used \
+             as it is. Run `castle reindex` where the store can be written to update it"
         );
     }
     Ok(())
@@ -194,6 +227,7 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
     eprintln!("reindexing {} blobs", hashes.len());
 
     let tx = conn.transaction()?;
+    db::set_applied(&tx, replayed.max_seq)?;
     for (h, at) in &replayed.removed {
         db::mark_removed(&tx, h, *at)?;
     }
@@ -222,6 +256,9 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
                     db::put_blob(&tx, &hash, size, &a, first)?;
                     without_text += usize::from(extract::is_pdf_without_text(&a));
                     add_sources(&tx, &hash, srcs)?;
+                    if let Some(a) = replayed.annotations.get(&hash) {
+                        db::put_annotations(&tx, &hash, a)?;
+                    }
                     summary.blobs += 1;
                     summary.sources += srcs.len() as u64;
                 }
@@ -378,6 +415,7 @@ pub fn remove(
     }
     log.sync()?;
     let tx = conn.transaction()?;
+    db::set_applied(&tx, log.last_seq())?;
     for h in &hashes {
         if indexed.contains(h) {
             db::remove_blob(&tx, h, now)?;
@@ -460,6 +498,35 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
             .symmetric_difference(&db::source_set(conn)?)
             .map(|(d, p, h)| format!("{h} (source {d}:{p})")),
     );
+    // Tags as stored, key included: search goes by the stored key.
+    let logged_tags: HashSet<(String, String, String)> = replayed
+        .annotations
+        .iter()
+        .flat_map(|(h, a)| {
+            a.tags
+                .iter()
+                .map(|t| (h.clone(), t.clone(), annotate::tag_key(t)))
+        })
+        .collect();
+    index_mismatch.extend(
+        logged_tags
+            .symmetric_difference(&db::tag_rows(conn)?)
+            .map(|(h, t, _)| format!("{h} (tag {t:?})")),
+    );
+    let indexed_annotations = db::all_annotations(conn)?;
+    let none = Annotations::default();
+    let annotated: HashSet<&String> = replayed
+        .annotations
+        .keys()
+        .chain(indexed_annotations.keys())
+        .collect();
+    for h in annotated {
+        let logged = replayed.annotations.get(h).unwrap_or(&none);
+        let index = indexed_annotations.get(h).unwrap_or(&none);
+        if (&logged.taken_at, logged.location) != (&index.taken_at, index.location) {
+            index_mismatch.push(format!("{h} (corrections)"));
+        }
+    }
     index_mismatch.sort();
 
     let sorted = |set: Vec<&String>| {
@@ -573,13 +640,13 @@ fn with_companions(db: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::ingest::tests::{count, opts, setup};
     use crate::ingest::{Options, ingest};
     use std::fs;
 
-    fn snapshot(conn: &Connection) -> Vec<String> {
+    pub fn snapshot(conn: &Connection) -> Vec<String> {
         let mut out = Vec::new();
         for sql in [
             "SELECT hash || ' ' || size || ' ' || coalesce(mime, '') || ' ' || kind || ' ' || first_seen FROM blobs ORDER BY hash",
@@ -587,6 +654,8 @@ mod tests {
             "SELECT hash FROM removed ORDER BY hash",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(taken_source, '') FROM media ORDER BY 1",
             "SELECT b.hash || ' ' || t.body FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
+            "SELECT hash || ' ' || tag || ' ' || tag_key FROM tags ORDER BY 1",
+            "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(lat, '') || ' ' || coalesce(lon, '') FROM corrections ORDER BY 1",
         ] {
             let mut stmt = conn.prepare(sql).unwrap();
             out.extend(
@@ -598,7 +667,7 @@ mod tests {
         out
     }
 
-    fn hash_of(conn: &Connection, path_suffix: &str) -> String {
+    pub fn hash_of(conn: &Connection, path_suffix: &str) -> String {
         conn.query_row(
             "SELECT hash FROM provenance WHERE path LIKE '%' || ?1",
             [path_suffix],

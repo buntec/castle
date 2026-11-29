@@ -16,6 +16,8 @@ type Props = {
   selected: string | null;
   onSelect: (hash: string | null) => void;
   onFindNearby?: (latlon: string) => void;
+  /** The selected blob's tags or corrections changed. */
+  onChanged?: () => void;
   onSignedOut: () => void;
 };
 
@@ -29,6 +31,7 @@ export function DetailFrame({
   selected,
   onSelect,
   onFindNearby,
+  onChanged,
   onSignedOut,
 }: Props) {
   const isCompact = useMediaQuery(COMPACT_QUERY);
@@ -41,10 +44,13 @@ export function DetailFrame({
 
   const detail = (compact: boolean) =>
     selected == null ? null : (
+      // Keyed by the file: replies to edits of another file never land here.
       <BlobDetail
+        key={selected}
         hash={selected}
         onClose={() => onSelect(null)}
         onFindNearby={onFindNearby}
+        onChanged={onChanged}
         onSignedOut={onSignedOut}
         isCompact={compact}
       />

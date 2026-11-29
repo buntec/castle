@@ -6,6 +6,12 @@
 //! exclusive lock and increasing across all log files of the store. Replay
 //! follows `seq`. Records written before sequence numbers existed have none
 //! (read as 0) and are replayed first, ordered by their `at` timestamp.
+//!
+//! Besides ingests and removals, the log holds what people say about content:
+//! tags (`tag`, `untag`) and corrections of its capture time or location
+//! (`correct`). Records of these need store format 2 (`store::FORMAT_ANNOTATIONS`),
+//! to which the store is upgraded before the first one is written, so that an
+//! older castle refuses the store instead of failing on a record it cannot read.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -36,37 +42,145 @@ pub enum Record {
     },
     /// The blob was deliberately deleted. Later ingests of the same content are
     /// refused unless explicitly allowed, which then appends a new `Ingest`.
+    /// Its tags and corrections go with it.
     Remove {
         #[serde(default)]
         seq: u64,
         hash: String,
         at: i64,
     },
+    /// The blob was given a tag (normalized, see `annotate::normalize_tag`).
+    /// Tags are compared ignoring case.
+    Tag {
+        #[serde(default)]
+        seq: u64,
+        hash: String,
+        tag: String,
+        at: i64,
+    },
+    /// The blob's tag was taken away.
+    Untag {
+        #[serde(default)]
+        seq: u64,
+        hash: String,
+        tag: String,
+        at: i64,
+    },
+    /// A field of the blob's metadata was set by hand, or (`value: null`) given
+    /// back to what the file itself says.
+    Correct {
+        #[serde(default)]
+        seq: u64,
+        hash: String,
+        #[serde(flatten)]
+        correction: Correction,
+        at: i64,
+    },
+}
+
+/// A correction: `{"field": "taken_at", "value": "2019-06-14T12:30:45"}` or
+/// `{"field": "location", "value": {"lat": 38.72, "lon": -9.14}}`. A null value
+/// undoes the correction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "field", content = "value", rename_all = "snake_case")]
+pub enum Correction {
+    /// In the form `annotate::parse_taken` produces.
+    TakenAt(Option<String>),
+    Location(Option<Location>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Location {
+    pub lat: f64,
+    pub lon: f64,
+}
+
+impl Location {
+    pub fn is_valid(&self) -> bool {
+        (-90.0..=90.0).contains(&self.lat) && (-180.0..=180.0).contains(&self.lon)
+    }
 }
 
 impl Record {
     pub fn at(&self) -> i64 {
         match self {
-            Record::Ingest { at, .. } | Record::Remove { at, .. } => *at,
+            Record::Ingest { at, .. }
+            | Record::Remove { at, .. }
+            | Record::Tag { at, .. }
+            | Record::Untag { at, .. }
+            | Record::Correct { at, .. } => *at,
         }
     }
 
     pub fn seq(&self) -> u64 {
         match self {
-            Record::Ingest { seq, .. } | Record::Remove { seq, .. } => *seq,
+            Record::Ingest { seq, .. }
+            | Record::Remove { seq, .. }
+            | Record::Tag { seq, .. }
+            | Record::Untag { seq, .. }
+            | Record::Correct { seq, .. } => *seq,
         }
     }
 
     fn set_seq(&mut self, n: u64) {
         match self {
-            Record::Ingest { seq, .. } | Record::Remove { seq, .. } => *seq = n,
+            Record::Ingest { seq, .. }
+            | Record::Remove { seq, .. }
+            | Record::Tag { seq, .. }
+            | Record::Untag { seq, .. }
+            | Record::Correct { seq, .. } => *seq = n,
         }
     }
 
     pub fn hash(&self) -> &str {
         match self {
-            Record::Ingest { hash, .. } | Record::Remove { hash, .. } => hash,
+            Record::Ingest { hash, .. }
+            | Record::Remove { hash, .. }
+            | Record::Tag { hash, .. }
+            | Record::Untag { hash, .. }
+            | Record::Correct { hash, .. } => hash,
         }
+    }
+
+    /// The store format a log holding this record needs.
+    fn format(&self) -> u64 {
+        match self {
+            Record::Ingest { .. } | Record::Remove { .. } => 1,
+            Record::Tag { .. } | Record::Untag { .. } | Record::Correct { .. } => {
+                store::FORMAT_ANNOTATIONS
+            }
+        }
+    }
+
+    /// Whether the record's own values are well-formed: they were checked
+    /// before it was written, so anything else is damage. Only invariants
+    /// that cannot drift: re-normalizing a tag with a later castle (or newer
+    /// Unicode tables) need not give the same string, and a record that was
+    /// valid when written must stay readable.
+    fn check(&self) -> Result<()> {
+        if !store::is_hash(self.hash()) {
+            bail!("invalid blob hash {:?}", self.hash());
+        }
+        match self {
+            Record::Tag { tag, .. } | Record::Untag { tag, .. } => {
+                if !crate::annotate::is_plausible_tag(tag) {
+                    bail!("invalid tag {tag:?}");
+                }
+            }
+            Record::Correct { correction, .. } => match correction {
+                Correction::TakenAt(Some(t)) => {
+                    if crate::annotate::parse_taken(t).is_err() {
+                        bail!("invalid capture time {t:?}");
+                    }
+                }
+                Correction::Location(Some(l)) if !l.is_valid() => {
+                    bail!("invalid location {},{}", l.lat, l.lon);
+                }
+                _ => {}
+            },
+            Record::Ingest { .. } | Record::Remove { .. } => {}
+        }
+        Ok(())
     }
 }
 
@@ -75,6 +189,9 @@ pub struct LogWriter {
     out: BufWriter<File>,
     path: PathBuf,
     next_seq: u64,
+    store_root: PathBuf,
+    /// The store's format, raised before a record that needs more is written.
+    format: u64,
 }
 
 impl LogWriter {
@@ -101,11 +218,18 @@ impl LogWriter {
             out: BufWriter::new(file),
             path,
             next_seq,
+            store_root: store.root().to_path_buf(),
+            format: store.format()?,
         })
     }
 
     /// Append a record, assigning it the next sequence number, which is returned.
+    /// A record that needs a newer store format first upgrades the store.
     pub fn append(&mut self, mut record: Record) -> Result<u64> {
+        if record.format() > self.format {
+            store::upgrade_format(&self.store_root, record.format())?;
+            self.format = record.format();
+        }
         let seq = self.next_seq;
         record.set_seq(seq);
         // One write per record, newline included.
@@ -114,6 +238,12 @@ impl LogWriter {
         self.out.write_all(&line)?;
         self.next_seq += 1;
         Ok(seq)
+    }
+
+    /// The sequence number of the last record appended (or, if none was, the
+    /// highest in the store when this writer was opened).
+    pub fn last_seq(&self) -> u64 {
+        self.next_seq - 1
     }
 
     /// Flush and fsync everything appended so far.
@@ -188,7 +318,7 @@ fn repair_tail(path: &Path) -> Result<()> {
 }
 
 /// The highest sequence number in any log file, read from each file's tail.
-fn max_seq(store: &Store) -> Result<u64> {
+pub fn max_seq(store: &Store) -> Result<u64> {
     let mut max = 0;
     for path in log_files(store)? {
         let mut file = File::open(&path)?;
@@ -250,9 +380,7 @@ pub fn has_records(store: &Store) -> Result<bool> {
 
 fn parse_line(line: &[u8]) -> Result<Record> {
     let record: Record = serde_json::from_slice(line)?;
-    if !store::is_hash(record.hash()) {
-        bail!("invalid blob hash {:?}", record.hash());
-    }
+    record.check()?;
     Ok(record)
 }
 
@@ -373,6 +501,91 @@ pub mod tests {
         assert!(file_name_for("  ").is_err());
         assert!(LogWriter::open(&store, "").is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn annotation_records_round_trip_and_are_checked() {
+        let dir = temp_dir("log-annotations");
+        let store = Store::open_or_create(&dir.join("store")).unwrap();
+        let records = [
+            Record::Tag {
+                seq: 0,
+                hash: h('a'),
+                tag: "Lisbon 2019".into(),
+                at: 1,
+            },
+            Record::Untag {
+                seq: 0,
+                hash: h('a'),
+                tag: "Lisbon 2019".into(),
+                at: 2,
+            },
+            Record::Correct {
+                seq: 0,
+                hash: h('a'),
+                correction: Correction::TakenAt(Some("2019-06-14T12:30:00".into())),
+                at: 3,
+            },
+            Record::Correct {
+                seq: 0,
+                hash: h('a'),
+                correction: Correction::Location(Some(Location {
+                    lat: 38.72,
+                    lon: -9.14,
+                })),
+                at: 4,
+            },
+            Record::Correct {
+                seq: 0,
+                hash: h('a'),
+                correction: Correction::Location(None),
+                at: 5,
+            },
+        ];
+        {
+            let mut w = LogWriter::open(&store, "d").unwrap();
+            for r in &records {
+                w.append(r.clone()).unwrap();
+            }
+        }
+        let read = read_all(&store).unwrap();
+        assert_eq!(read.len(), records.len());
+        for (i, (got, want)) in read.iter().zip(&records).enumerate() {
+            let mut want = want.clone();
+            want.set_seq(i as u64 + 1);
+            assert_eq!(*got, want);
+        }
+        let text = fs::read_to_string(store.log_dir().join("d.jsonl")).unwrap();
+        assert!(
+            text.contains(r#""op":"correct","seq":4,"hash":"#)
+                && text.contains(r#""field":"location","value":{"lat":38.72,"lon":-9.14}"#)
+                && text.contains(r#""field":"location","value":null"#),
+            "{text}"
+        );
+        // Writing them upgraded the store, so older castles refuse it.
+        assert_eq!(store.format().unwrap(), store::FORMAT_ANNOTATIONS);
+
+        for bad in [
+            format!(
+                r#"{{"op":"tag","hash":"{}","tag":" untrimmed","at":1}}"#,
+                h('a')
+            ),
+            format!(r#"{{"op":"tag","hash":"{}","tag":"a,b","at":1}}"#, h('a')),
+            format!(
+                r#"{{"op":"correct","hash":"{}","field":"taken_at","value":"2019-02-30","at":1}}"#,
+                h('a')
+            ),
+            format!(
+                r#"{{"op":"correct","hash":"{}","field":"location","value":{{"lat":91,"lon":0}},"at":1}}"#,
+                h('a')
+            ),
+            format!(
+                r#"{{"op":"correct","hash":"{}","field":"camera","value":"x","at":1}}"#,
+                h('a')
+            ),
+        ] {
+            assert!(parse_line(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 
     #[test]

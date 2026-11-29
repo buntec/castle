@@ -15,6 +15,15 @@ pub struct LatLon {
     pub place: Option<&'static Place>,
 }
 
+impl LatLon {
+    pub fn location(&self) -> crate::log::Location {
+        crate::log::Location {
+            lat: self.lat,
+            lon: self.lon,
+        }
+    }
+}
+
 impl std::fmt::Display for LatLon {
     /// `Paris, Île-de-France, France (48.8534, 2.3488)` or `(38.72, -9.14)`
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -60,6 +69,28 @@ pub fn parse_radius(s: &str) -> Result<f64, String> {
     }
 }
 
+/// The metadata of blob `b` as search and display use it: what the file says
+/// (`media mf`), unless corrected by hand (`corrections c`).
+const MEDIA_JOIN: &str =
+    "LEFT JOIN media mf ON mf.hash = b.hash LEFT JOIN corrections c ON c.hash = b.hash";
+const TAKEN: &str = "coalesce(c.taken_at, mf.taken_at)";
+const LAT: &str = "iif(c.lat IS NULL, mf.lat, c.lat)";
+const LON: &str = "iif(c.lat IS NULL, mf.lon, c.lon)";
+
+/// ` AND b.hash IN (…)`: blobs whose effective metadata matches: what
+/// `media` has matches `media_cond`, unless a correction of `column`
+/// overrides it, which must match `corrections_cond`. Takes the values of
+/// `media_cond`, then those of `corrections_cond`.
+fn candidates(media_cond: &str, corrections_cond: &str, column: &str) -> String {
+    format!(
+        " AND b.hash IN (
+            SELECT hash FROM media WHERE {media_cond}
+                AND hash NOT IN (SELECT hash FROM corrections WHERE {column} IS NOT NULL)
+            UNION ALL
+            SELECT hash FROM corrections WHERE {corrections_cond})"
+    )
+}
+
 /// What search results are ordered by. Results without the value come last.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum SortKey {
@@ -78,7 +109,7 @@ pub enum SortKey {
 impl SortKey {
     fn sql(self) -> &'static str {
         match self {
-            SortKey::Taken => "m.taken_at",
+            SortKey::Taken => TAKEN,
             SortKey::Name => {
                 "(SELECT name_key(min(p.path)) FROM provenance p WHERE p.hash = b.hash)"
             }
@@ -111,6 +142,9 @@ pub struct FindArgs {
     /// Captured before this ISO prefix (exclusive)
     #[arg(long)]
     pub before: Option<String>,
+    /// Has this tag (ignoring case); repeat for content that has all of them
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
     /// Captured near a city or town (`Paris`, `Paris, Texas`) or LAT,LON (decimal degrees)
     #[arg(long, value_parser = parse_near, allow_hyphen_values = true)]
     pub near: Option<LatLon>,
@@ -123,12 +157,16 @@ pub struct FindArgs {
     /// Reverse the order: latest, largest or Z first
     #[arg(long)]
     pub desc: bool,
-    /// Maximum number of results [default: 50, or all with --export]
+    /// Maximum number of results [default: 50, or all with --export, --paths or --hashes]
     #[arg(long)]
     pub limit: Option<usize>,
     /// Print the stored file of each result and nothing else (for piping)
     #[arg(long, conflicts_with = "export")]
     pub paths: bool,
+    /// Print the full hash of each result and nothing else, e.g. for
+    /// `castle tag NAME -`
+    #[arg(long, conflicts_with_all = ["export", "paths"])]
+    pub hashes: bool,
     /// Export the results into this directory under their original names
     #[arg(long, value_name = "DIR")]
     pub export: Option<std::path::PathBuf>,
@@ -143,24 +181,29 @@ pub struct Hit {
     pub taken_at: Option<String>,
     /// Source paths, sorted.
     pub paths: Vec<String>,
+    /// Sorted, ignoring case.
+    pub tags: Vec<String>,
 }
 
 impl FindArgs {
-    /// Results to return: `--limit`, else all when exporting, else 50.
+    /// Results to return: `--limit`, else all when exporting or printing
+    /// for a pipe (`--paths`, `--hashes`), else 50.
     pub fn limit(&self) -> usize {
-        self.limit.unwrap_or(if self.export.is_some() {
-            usize::MAX
-        } else {
-            50
-        })
+        self.limit
+            .unwrap_or(if self.export.is_some() || self.paths || self.hashes {
+                usize::MAX
+            } else {
+                50
+            })
     }
 }
 
-/// Run a search. Returns at most `a.limit()` hits and whether more matched.
-pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
+/// The SQL of a search and its parameters.
+fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
     let mut sql = format!(
-        "SELECT b.hash, b.size, b.kind, b.mime, m.taken_at, m.lat, m.lon, {sort} AS sort_key
-         FROM blobs b LEFT JOIN media m ON m.hash = b.hash WHERE 1",
+        "SELECT b.hash, b.size, b.kind, b.mime, {TAKEN}, {LAT}, {LON},
+                {sort} AS sort_key
+         FROM blobs b {MEDIA_JOIN} WHERE 1",
         sort = a.sort.sql(),
     );
     if a.no_text {
@@ -194,34 +237,74 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
     if let Some(k) = &a.kind {
         push(" AND b.kind = ?", k.clone());
     }
-    if let Some(t) = &a.after {
-        push(" AND m.taken_at >= ?", t.clone());
+    for t in &a.tags {
+        push(
+            " AND EXISTS (SELECT 1 FROM tags t WHERE t.hash = b.hash AND t.tag_key = ?)",
+            crate::annotate::search_key(t),
+        );
     }
-    if let Some(t) = &a.before {
-        push(" AND m.taken_at < ?", t.clone());
+    // Capture time and place: the candidates come from range lookups in the
+    // indexes of `media` (what files say, unless corrected) and `corrections`,
+    // so a narrow search does not look at every blob.
+    //
+    // A corrected time can be just a year or a month (`2019`): it stands for
+    // that whole period, which matches if it overlaps the one searched. It
+    // starts before `--before`, and it ends after `--after` if it starts
+    // after it or contains it (`--after 2019-03` is within `2019`).
+    if a.after.is_some() || a.before.is_some() {
+        let (mut media, mut corrected) = (Vec::new(), Vec::new());
+        let (mut media_values, mut corrected_values) = (Vec::new(), Vec::new());
+        if let Some(t) = &a.after {
+            media.push("taken_at >= ?");
+            media_values.push(Value::Text(t.clone()));
+            corrected.push("(taken_at >= ? OR substr(?, 1, length(taken_at)) = taken_at)");
+            corrected_values.extend([Value::Text(t.clone()), Value::Text(t.clone())]);
+        }
+        if let Some(t) = &a.before {
+            media.push("taken_at < ?");
+            media_values.push(Value::Text(t.clone()));
+            corrected.push("taken_at < ?");
+            corrected_values.push(Value::Text(t.clone()));
+        }
+        sql.push_str(&candidates(
+            &media.join(" AND "),
+            &corrected.join(" AND "),
+            "taken_at",
+        ));
+        args.extend(media_values);
+        args.extend(corrected_values);
     }
     if let Some(c) = a.near {
         // Conservative bounding box in SQL, exact distance below.
         let b = bounding_box(c.lat, c.lon, a.radius);
-        sql.push_str(" AND m.lat BETWEEN ? AND ?");
-        args.extend([b.lat.0, b.lat.1].map(Value::Real));
+        let mut cond = "lat BETWEEN ? AND ?".to_string();
+        let mut values = vec![Value::Real(b.lat.0), Value::Real(b.lat.1)];
         match b.lon {
             Some(ranges) => {
-                let clauses = vec!["m.lon BETWEEN ? AND ?"; ranges.len()].join(" OR ");
-                sql.push_str(&format!(" AND ({clauses})"));
+                let clauses = vec!["lon BETWEEN ? AND ?"; ranges.len()].join(" OR ");
+                cond.push_str(&format!(" AND ({clauses})"));
                 for (lo, hi) in ranges {
-                    args.extend([lo, hi].map(Value::Real));
+                    values.extend([lo, hi].map(Value::Real));
                 }
             }
             // Any longitude qualifies, but there must be one.
-            None => sql.push_str(" AND m.lon IS NOT NULL"),
+            None => cond.push_str(" AND lon IS NOT NULL"),
         }
+        sql.push_str(&candidates(&cond, &cond, "lat"));
+        args.extend(values.iter().cloned());
+        args.extend(values);
     }
     // The hash breaks ties, so a longer page of the same search starts the same.
     let dir = if a.desc { "DESC" } else { "ASC" };
     sql.push_str(&format!(
         " ORDER BY sort_key IS NULL, sort_key {dir}, b.hash {dir}"
     ));
+    (sql, args)
+}
+
+/// Run a search. Returns at most `a.limit()` hits and whether more matched.
+pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
+    let (sql, args) = search_sql(a);
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |r| {
@@ -233,6 +316,7 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
                 mime: r.get(3)?,
                 taken_at: r.get(4)?,
                 paths: Vec::new(),
+                tags: Vec::new(),
             },
             r.get::<_, Option<f64>>(5)?,
             r.get::<_, Option<f64>>(6)?,
@@ -255,6 +339,7 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
         hit.paths = paths_stmt
             .query_map([&hit.hash], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        hit.tags = db::tags_of(conn, &hit.hash)?;
         hits.push(hit);
     }
     Ok((hits, false))
@@ -278,6 +363,10 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
             println!("{}", store.blob_path(&hit.hash).display());
             continue;
         }
+        if a.hashes {
+            println!("{}", hit.hash);
+            continue;
+        }
         let first = hit.paths.first().map(String::as_str).unwrap_or("");
         let more = match hit.paths.len() {
             0 | 1 => String::new(),
@@ -290,7 +379,7 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
             hit.mime.as_deref().unwrap_or("-"),
         );
     }
-    if hits.is_empty() && !a.paths {
+    if hits.is_empty() && !a.paths && !a.hashes {
         eprintln!("no matches");
     }
     if truncated {
@@ -323,18 +412,35 @@ pub struct BlobInfo {
     /// Unix seconds of the first ingest.
     pub first_seen: i64,
     pub taken_at: Option<String>,
-    /// Where `taken_at` came from: `exif`, `metadata` (videos) or `filename`.
+    /// Where `taken_at` came from: `exif`, `metadata` (videos), `filename` or
+    /// `corrected` (set by hand).
     pub taken_source: Option<String>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
+    /// Whether `lat` and `lon` were set by hand.
+    pub location_corrected: bool,
+    /// What the file's metadata says, where it was corrected.
+    pub found: Option<Found>,
     /// Camera make and model, joined.
     pub camera: Option<String>,
+    /// Sorted, ignoring case.
+    pub tags: Vec<String>,
     /// Sorted by device, then path.
     pub sources: Vec<SourceRef>,
     /// The start of the extracted text, at most the requested length.
     pub text: Option<String>,
     /// Whether the extracted text goes on after `text`.
     pub text_truncated: bool,
+}
+
+/// The capture time and location a file's metadata gives, for a blob whose
+/// metadata was corrected.
+#[derive(Serialize, Default)]
+pub struct Found {
+    pub taken_at: Option<String>,
+    pub taken_source: Option<String>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
 }
 
 /// Look up one blob by hash prefix, with up to `text_chars` characters of its
@@ -362,7 +468,24 @@ pub fn blob_info(conn: &Connection, prefix: &str, text_chars: usize) -> Result<B
             },
         )
         .optional()?;
-    let (taken_at, taken_source, lat, lon, make, model) = media.unwrap_or_default();
+    let (found_taken_at, found_source, found_lat, found_lon, make, model) =
+        media.unwrap_or_default();
+    let ann = db::annotations_of(conn, &hash)?;
+    let corrected = ann.taken_at.is_some() || ann.location.is_some();
+    let found = corrected.then(|| Found {
+        taken_at: found_taken_at.clone(),
+        taken_source: found_source.clone(),
+        lat: found_lat,
+        lon: found_lon,
+    });
+    let (taken_at, taken_source) = match ann.taken_at {
+        Some(t) => (Some(t), Some("corrected".to_string())),
+        None => (found_taken_at, found_source),
+    };
+    let (lat, lon) = match ann.location {
+        Some(l) => (Some(l.lat), Some(l.lon)),
+        None => (found_lat, found_lon),
+    };
     let camera = [make, model]
         .into_iter()
         .flatten()
@@ -406,7 +529,10 @@ pub fn blob_info(conn: &Connection, prefix: &str, text_chars: usize) -> Result<B
         taken_source,
         lat,
         lon,
+        location_corrected: ann.location.is_some(),
+        found,
         camera: (!camera.is_empty()).then_some(camera),
+        tags: ann.tags,
         sources,
         text,
         text_truncated,
@@ -421,17 +547,38 @@ pub fn show(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
     println!("mime        {}", b.mime.as_deref().unwrap_or("-"));
     println!("ingested    {} (unix)", b.first_seen);
 
+    if !b.tags.is_empty() {
+        println!("tags        {}", b.tags.join(", "));
+    }
     if b.taken_at.is_some() || b.lat.is_some() || b.camera.is_some() {
-        let source = b
-            .taken_source
-            .map(|s| format!(" (from {s})"))
-            .unwrap_or_default();
+        let found = b.found.as_ref();
+        let source = match b.taken_source.as_deref() {
+            Some("corrected") => {
+                let from = found.and_then(|f| f.taken_source.as_deref());
+                let from = from.map(|s| format!(" from {s}")).unwrap_or_default();
+                let was = match found.and_then(|f| f.taken_at.as_deref()) {
+                    Some(t) => format!("the file says {t}{from}"),
+                    None => "the file has none".to_string(),
+                };
+                format!(" (set by hand; {was})")
+            }
+            Some(s) => format!(" (from {s})"),
+            None => String::new(),
+        };
         println!(
             "taken at    {}{source}",
             b.taken_at.as_deref().unwrap_or("-")
         );
         if let (Some(lat), Some(lon)) = (b.lat, b.lon) {
-            println!("location    {lat:.6},{lon:.6}");
+            let note = if b.location_corrected {
+                match found.and_then(|f| Some((f.lat?, f.lon?))) {
+                    Some((lat, lon)) => format!(" (set by hand; the file says {lat:.6},{lon:.6})"),
+                    None => " (set by hand; the file has none)".to_string(),
+                }
+            } else {
+                String::new()
+            };
+            println!("location    {lat:.6},{lon:.6}{note}");
         }
         if let Some(camera) = &b.camera {
             println!("camera      {camera}");
@@ -496,11 +643,14 @@ pub fn stats_of(conn: &Connection) -> Result<Stats> {
     };
     let coverage = |kind: &str| -> rusqlite::Result<Coverage> {
         conn.query_row(
-            "SELECT count(*),
-                    count(m.taken_at),
-                    count(CASE WHEN m.taken_source = 'filename' THEN 1 END),
-                    count(m.lat)
-             FROM blobs b LEFT JOIN media m ON m.hash = b.hash WHERE b.kind = ?1",
+            &format!(
+                "SELECT count(*),
+                        count({TAKEN}),
+                        count(CASE WHEN c.taken_at IS NULL AND mf.taken_source = 'filename'
+                              THEN 1 END),
+                        count({LAT})
+                 FROM blobs b {MEDIA_JOIN} WHERE b.kind = ?1"
+            ),
             [kind],
             |r| {
                 Ok(Coverage {
@@ -995,6 +1145,59 @@ mod tests {
         let at = parse_near("Lisbon").unwrap();
         assert!((at.lat - 38.72).abs() < 0.1 && (at.lon + 9.14).abs() < 0.1);
         assert_eq!(at.place.unwrap().country, "PT");
+    }
+
+    /// The query plan of a search.
+    fn plan(conn: &Connection, a: &FindArgs) -> String {
+        let (sql, args) = search_sql(a);
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn output_for_pipes_has_every_match() {
+        let pipe = |paths: bool, hashes: bool| FindArgs {
+            paths,
+            hashes,
+            ..Default::default()
+        };
+        assert_eq!(pipe(false, false).limit(), 50);
+        assert_eq!(pipe(true, false).limit(), usize::MAX);
+        assert_eq!(pipe(false, true).limit(), usize::MAX);
+        let limited = FindArgs {
+            hashes: true,
+            limit: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(limited.limit(), 3);
+    }
+
+    #[test]
+    fn date_and_place_searches_use_indexes() {
+        let conn = index_with(&[]);
+        let by_date = FindArgs {
+            after: Some("2019".into()),
+            before: Some("2020".into()),
+            ..Default::default()
+        };
+        let near = FindArgs {
+            near: Some(parse_near("38.72,-9.14").unwrap()),
+            ..Default::default()
+        };
+        for (a, indexes) in [
+            (&by_date, ["media_taken", "corrections_taken"]),
+            (&near, ["media_geo", "corrections_geo"]),
+        ] {
+            let p = plan(&conn, a);
+            for index in indexes {
+                assert!(p.contains(index), "{index}: {p}");
+            }
+            assert!(!p.contains("SCAN b"), "no scan of all blobs: {p}");
+        }
     }
 
     #[test]

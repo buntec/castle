@@ -26,6 +26,8 @@ export type Hit = {
   mime: string | null;
   taken_at: string | null;
   paths: string[];
+  /** Sorted, ignoring case. */
+  tags: string[];
 };
 
 export type FindReply = {
@@ -44,14 +46,43 @@ export type Blob = {
   mime: string | null;
   first_seen: number;
   taken_at: string | null;
+  /** exif, metadata (videos), filename or corrected (set by hand). */
   taken_source: string | null;
   lat: number | null;
   lon: number | null;
+  /** Whether lat and lon were set by hand. */
+  location_corrected: boolean;
+  /** What the file's metadata says, where it was corrected. */
+  found: Found | null;
   camera: string | null;
+  /** Sorted, ignoring case. */
+  tags: string[];
   sources: SourceRef[];
   text: string | null;
   text_truncated: boolean;
   name: string;
+};
+
+export type Found = {
+  taken_at: string | null;
+  taken_source: string | null;
+  lat: number | null;
+  lon: number | null;
+};
+
+export type TagCount = {tag: string; count: number};
+
+/** For each field: undefined leaves it, null undoes its correction. */
+export type CorrectionChange = {
+  /** 2019-06-14 12:30, 2019-06-14, 2019-06 or 2019. */
+  taken_at?: string | null;
+  /** A city or town, or LAT,LON. */
+  location?: string | null;
+};
+
+export type CorrectionReply = Blob & {
+  /** The place a location name was taken to be, with its coordinates. */
+  place: string | null;
 };
 
 export type Group = {name: string; count: number; bytes: number};
@@ -98,6 +129,8 @@ export type Filters = {
   before: string;
   near: string;
   radius: string;
+  /** Files that have all of these tags. */
+  tags: string[];
 };
 
 export const NO_FILTERS: Filters = {
@@ -110,7 +143,14 @@ export const NO_FILTERS: Filters = {
   before: '',
   near: '',
   radius: '',
+  tags: [],
 };
+
+export function hasAnyFilter(f: Filters): boolean {
+  return Object.values(f).some(v =>
+    Array.isArray(v) ? v.length > 0 : v != null && v !== '' && v !== false,
+  );
+}
 
 /** What results are ordered by; results without the value come last. */
 export type SortKey = 'taken' | 'name' | 'size' | 'type' | 'added';
@@ -150,6 +190,23 @@ async function get<T>(url: string, signal?: AbortSignal): Promise<T> {
   return (await res.json()) as T;
 }
 
+/** A request that changes something, with a JSON body; replies with JSON. */
+async function send<T>(method: 'POST' | 'PUT', url: string, body: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method,
+    credentials: 'same-origin',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body),
+  });
+  if (res.status === 401) {
+    throw new SignedOut();
+  }
+  if (!res.ok) {
+    throw new ApiError(res.status, await errorMessage(res));
+  }
+  return (await res.json()) as T;
+}
+
 async function errorMessage(res: Response): Promise<string> {
   try {
     const body = (await res.json()) as {error?: string};
@@ -176,8 +233,12 @@ export function find(
   limit: number,
   signal?: AbortSignal,
 ): Promise<FindReply> {
-  const {noText, ...rest} = filters;
+  const {noText, tags, ...rest} = filters;
   const params = new URLSearchParams();
+  if (tags.length > 0) {
+    // Tags cannot contain commas.
+    params.set('tags', tags.join(','));
+  }
   for (const [key, value] of Object.entries(rest)) {
     if (value != null && value.trim() !== '') {
       params.set(key, value.trim());
@@ -194,6 +255,20 @@ export function find(
 
 export function blob(hash: string, signal?: AbortSignal): Promise<Blob> {
   return get(`/api/blobs/${hash}`, signal);
+}
+
+/** Give a file exactly these tags: all of them, not one change. */
+export function setTags(hash: string, tags: string[]): Promise<Blob> {
+  return send('PUT', `/api/blobs/${hash}/tags`, {tags});
+}
+
+export function correct(hash: string, change: CorrectionChange): Promise<CorrectionReply> {
+  return send('POST', `/api/blobs/${hash}/corrections`, change);
+}
+
+/** Every tag in the store, by name, with how many files have it. */
+export function tags(signal?: AbortSignal): Promise<TagCount[]> {
+  return get('/api/tags', signal);
 }
 
 export function stats(signal?: AbortSignal): Promise<Stats> {

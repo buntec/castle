@@ -27,7 +27,14 @@ use anyhow::{Context, Result, bail};
 
 const MARKER: &str = "castle-store.json";
 const LOCK: &str = "lock";
+/// The format new stores get. Each format is a superset of the one before;
+/// a store is upgraded when it first needs more (see `upgrade_format`), so
+/// a store that does not need more keeps working with older castles.
 const FORMAT: u64 = 1;
+/// Tags and corrections in the log (`log::Record::Tag` and the like).
+pub const FORMAT_ANNOTATIONS: u64 = 2;
+/// The newest format this castle reads and writes.
+const FORMAT_MAX: u64 = FORMAT_ANNOTATIONS;
 
 pub struct Store {
     root: PathBuf,
@@ -133,15 +140,21 @@ impl Store {
     }
 
     fn check_marker(&self) -> Result<()> {
+        self.format().map(|_| ())
+    }
+
+    /// The store's format, from its marker.
+    pub fn format(&self) -> Result<u64> {
         let path = self.root.join(MARKER);
         let text = fs::read_to_string(&path)?;
         let version = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
             .and_then(|v| v.get("castle_store")?.as_u64());
         match version {
-            Some(FORMAT) => Ok(()),
-            Some(v) if v > FORMAT => bail!(
-                "{} uses store format {v}; this castle supports format {FORMAT}. Upgrade castle.",
+            Some(v @ 1..=FORMAT_MAX) => Ok(v),
+            Some(v) if v > FORMAT_MAX => bail!(
+                "{} uses store format {v}; this castle supports formats up to {FORMAT_MAX}. \
+                 Upgrade castle.",
                 self.root.display()
             ),
             _ => bail!(
@@ -396,6 +409,27 @@ impl Store {
         found.sort();
         Ok(found)
     }
+}
+
+/// Raise the store's format to `format`, if it is lower: replaces the marker
+/// atomically and durably, so an older castle refuses the store from then on.
+/// Call under the exclusive lock, before writing anything that needs it.
+pub fn upgrade_format(root: &Path, format: u64) -> Result<()> {
+    let store = Store::at(root);
+    if store.format()? >= format {
+        return Ok(());
+    }
+    let tmp = root.join(format!("{MARKER}.new"));
+    let _ = fs::remove_file(&tmp);
+    write_private(&tmp, format!("{{\"castle_store\": {format}}}\n").as_bytes())?;
+    fs::rename(&tmp, root.join(MARKER))
+        .with_context(|| format!("upgrading the store format of {}", root.display()))?;
+    sync_dir(root)?;
+    eprintln!(
+        "note: upgraded the store to format {format}; castle versions before tags and \
+         corrections can no longer open it"
+    );
+    Ok(())
 }
 
 /// Fails unless a new store may be created at `root`: it must be missing or an
@@ -678,7 +712,7 @@ pub mod tests {
         let err = Store::open(&dir).err().unwrap().to_string();
         assert!(err.contains("not a valid castle store marker"), "{err}");
         // A store from a newer castle is not silently used.
-        fs::write(dir.join(MARKER), "{\"castle_store\": 2}").unwrap();
+        fs::write(dir.join(MARKER), "{\"castle_store\": 3}").unwrap();
         let err = Store::open(&dir).err().unwrap().to_string();
         assert!(err.contains("Upgrade castle"), "{err}");
         assert!(!dir.join("index.sqlite").exists());
