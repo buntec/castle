@@ -85,7 +85,7 @@ Good to know:
 - [x] Tags and corrections as log records
 - [ ] Replication: copy missing blobs and log records to a second store
 - [x] `castle remove` leaves no source paths in the log
-- [ ] EXIF inside camera RAW files: untested (HEIC verified)
+- [x] EXIF inside camera RAW files (CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, …)
 - [ ] Non-UTF-8 paths are currently stored lossily
 - [ ] Web UI: previews of HEIC and RAW photos and of videos
 
