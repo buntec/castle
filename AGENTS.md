@@ -51,7 +51,8 @@ Guidance for AI coding agents working on castle. Human docs are in
 - Extraction must be deterministic from the bytes (plus kept OCR text), so
   `reindex` reproduces it exactly.
 - Nothing derived from file content is cached on disk outside the store
-  (previews, browser caches), so `remove` leaves no copies.
+  (previews, browser caches), so `remove` leaves no copies. Files the user
+  exports or opens are the only exception.
 - Writes follow: copy, make read-only, sync, hash, link, then log + sync, then index.
   Read [docs/store.md](docs/store.md) before changing this.
 - A new store format must be refused by older castle versions, not misread.

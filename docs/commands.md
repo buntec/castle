@@ -11,13 +11,13 @@ See the [README](../README.md#usage) for a quick tour.
 
 - Copies files into the store; originals are never touched. On APFS, Btrfs and
   XFS, copies on the same volume are copy-on-write clones.
-- Skips a file only if the same path was ingested before with the same size and
-  the same mtime (to the nanosecond), and its content is still in the store.
+- Skips a file only if the same device and path were ingested before with the
+  same size and the same mtime (to the nanosecond), and its content is still in the store.
   Anything else is hashed again. `--rehash` hashes everything.
 - Exits with an error if any file failed. Stored files stay stored, so a script
   can gate deleting originals on the exit status.
 - Once ingested, originals can be deleted: the store has the content and the
-  index remembers where it came from.
+  log remembers where it came from.
 - Skipped by default: `.stfolder`, `.stversions`, `.stignore`, `.DS_Store` and
   Syncthing temp files. Add more with `--exclude NAME`.
 - `--ocr` OCRs new scans as they arrive (see [metadata](metadata.md#ocr)).
@@ -49,14 +49,15 @@ Takes `LAT,LON` or a city or town name.
   `Paris, US`.
 - An ambiguous qualifier is an error (`Richmond, CA`: Canada or California?).
   Write it out or give both: `Richmond, CA, US`.
-- A country or region on its own is not a place.
+- A country or region on its own is not a place (unless a city has that name,
+  like `Singapore`).
 - `find` prints which place it chose; the web UI shows it with the results.
 
 ## tag, untag, tags
 
 - A tag is any label up to 100 characters, without commas.
-- Not case-sensitive, by Unicode's rules (`Straße` = `STRASSE`). A tag keeps
-  the spelling it was first written with.
+- Not case-sensitive, by Unicode's rules (`Straße` = `STRASSE`). A new use of
+  a tag takes the spelling it already has in the store.
 - `-` reads hashes from stdin.
 
 ## correct
@@ -72,7 +73,8 @@ Overrides a file's capture time or location (any file, not just photos).
 
 Tags and corrections:
 
-- Are log records, so they survive `reindex` and reach every copy of the store.
+- Are log records, so they survive `reindex` and travel with every copy or backup of
+  the store.
 - Are dropped when a file is removed.
 - The first one upgrades the store to format 2. Castle versions without tags
   refuse to open it rather than misread it.
@@ -85,7 +87,8 @@ Tags and corrections:
 
 ## remove
 
-- Asks before deleting; `--yes` skips the question.
+- Asks before deleting; `--yes` skips the question. Without a terminal it
+  refuses unless you pass `--yes`.
 - Details in [store](store.md#remove).
 
 ## export, open
@@ -108,8 +111,8 @@ Tags and corrections:
 - A second castle process waits until the store is free.
 - `castle locked -- <cmd>` holds a shared lock while `<cmd>` runs, holding off
   changes (see [backups](backups.md)). It needs a writable store.
-- `castle serve` never waits: a request that finds the store busy gets an
-  error. Saving tags or corrections takes the exclusive lock.
+- `castle serve` waits for the store at startup. Once running, a request that
+  finds the store busy gets an error. Saving tags or corrections takes the exclusive lock.
 - Exception: an index that is stale (from an older castle, or behind the log)
   is rebuilt first if the store is writable. On a read-only copy, or if the
   rebuild fails, an index that only lacks newer metadata or log records is

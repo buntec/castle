@@ -13,8 +13,8 @@ castle serve --no-open     # only print the link
 - Its only changes to the store are tags and corrections, made in a file's
   details. It never changes or deletes files.
 - Tags and corrections are logged under the device name of the machine running `serve`.
-- While another castle command changes the store, the UI says so instead of
-  waiting. Photo previews keep coming.
+- Once running, while another castle command changes the store, the UI says so
+  instead of waiting. Photo previews keep coming.
 
 ## Previews
 
@@ -30,6 +30,6 @@ castle serve --no-open     # only print the link
 - Changes must also come from the UI's own page.
 - Files are shown inline only if they are images (not SVG), video, audio or
   PDF. Everything else is a download.
-- Inline images, video and audio are served with a `sandbox` CSP. PDFs are not,
+- Every file except PDFs is served with a `sandbox` CSP. PDFs are not,
   because Chrome refuses to show sandboxed PDFs; its viewer runs PDF scripts
   apart from the page.

@@ -14,10 +14,11 @@ hash and found by their metadata, not by folder.
 Needs Rust and [Bun](https://bun.sh) (builds the embedded web UI).
 
 ```sh
-cargo install --path .
+cargo install --path . --locked
 ```
 
-Optional tools, used when on `PATH` (run `castle reindex` after installing one):
+Optional tools, used when on `PATH` (run `castle reindex` after installing one,
+`--ocr` for OCR):
 
 | tool                     | for                             |
 |--------------------------|---------------------------------|
@@ -35,7 +36,7 @@ castle stats                                  # sources, blobs, duplication, met
 
 castle find 'lease AND 2019'                  # full-text (SQLite FTS5 syntax)
 castle find --mime image/ --after 2019-06 --before 2019-07
-castle find --near 38.72,-9.14 --radius 10    # photos and videos within 10 km
+castle find --near 38.72,-9.14 --radius 10    # files located within 10 km
 castle find --near 'Paris, Texas'             # or near a city or town (5 km default)
 castle find --path taxes                      # by source path
 castle find --kind document 'Mietvertrag'     # image video audio document text archive other
@@ -79,11 +80,11 @@ Good to know:
 - [Backups](docs/backups.md): backing up and restoring with restic
 - [Development](docs/development.md): building, testing, the frontend
 
-## Roadmap
+## Known gaps / next steps
 
 - [x] Tags and corrections as log records
 - [ ] Replication: copy missing blobs and log records to a second store
-- [ ] `castle remove` keeps the removed content's source paths in the log
+- [ ] `castle remove` leaves the removed content's source paths in the log
 - [ ] EXIF inside camera RAW files: untested (HEIC verified)
 - [ ] Non-UTF-8 paths are currently stored lossily
 - [ ] Web UI: previews of HEIC and RAW photos and of videos

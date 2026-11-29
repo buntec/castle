@@ -1,7 +1,8 @@
 # Metadata and OCR
 
 What the index knows about each file, and where it comes from. Install a
-missing tool, then run `castle reindex` to pick it up.
+missing tool, then run `castle reindex` to pick it up (`castle reindex --ocr`
+for OCR).
 
 ## Text
 
@@ -17,7 +18,8 @@ missing tool, then run `castle reindex` to pick it up.
 ## Videos
 
 - Capture time, GPS and camera come from container tags (MP4, QuickTime, 3GP
-  and other formats ffmpeg reads), via `ffprobe`. Without it, videos have none.
+  and other formats ffmpeg reads), via `ffprobe`. Without it,
+  videos get no container metadata (filename dates still apply).
 - Apple's local creation date is preferred. Otherwise the container's
   `creation_time` is used: UTC (shown with a `Z`), though some cameras write
   local time there.
