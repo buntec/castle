@@ -8,6 +8,7 @@
 //! replacing an existing file, so a competing writer is never overwritten and a
 //! failed copy never leaves a partial file under the final name.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -17,8 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::db;
 use crate::store::{self, Store};
+use crate::{db, source_path};
 
 /// Export blobs (hash prefixes) into `dir` and print the exported paths.
 pub fn export(store: &Store, conn: &Connection, prefixes: &[String], dir: &Path) -> Result<()> {
@@ -140,8 +141,18 @@ fn export_one(store: &Store, conn: &Connection, hash: &str, dir: &Path) -> Resul
     }
     let (name, mtime_ns) = export_name(store, conn, hash)?;
     let staging = staging_dir(dir)?;
-    let result =
-        stage(&blob, &staging, mtime_ns).and_then(|staged| publish(&staged, dir, &name, hash));
+    let result = stage(&blob, &staging, mtime_ns).and_then(|staged| {
+        let raw = source_path::raw(Path::new(&name));
+        publish(&staged, dir, &raw, hash).or_else(|e| {
+            // A name that is not valid UTF-8 is refused by some filesystems
+            // (APFS, most network shares): fall back to it as text.
+            let text = name.to_string_lossy();
+            if text.as_bytes() == raw {
+                return Err(e);
+            }
+            publish(&staged, dir, text.as_bytes(), hash)
+        })
+    });
     let _ = fs::remove_dir_all(&staging);
     result
 }
@@ -195,10 +206,10 @@ fn finish_copy(path: &Path, perms: fs::Permissions, mtime_ns: Option<i64>) {
 
 /// Give the staged file its final name without ever replacing a file: try
 /// `name`, then `stem (1).ext`, ...; an identical existing file is reused.
-fn publish(staged: &Path, dir: &Path, name: &str, hash: &str) -> Result<PathBuf> {
+fn publish(staged: &Path, dir: &Path, name: &[u8], hash: &str) -> Result<PathBuf> {
     let identical = |p: &Path| p.is_file() && store::hash_file(p).ok().as_deref() == Some(hash);
     for n in 0.. {
-        let candidate = dir.join(numbered(name, n));
+        let candidate = dir.join(source_path::os_string(&numbered(name, n)));
         match fs::hard_link(staged, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -244,9 +255,10 @@ fn copy_exclusive(from: &Path, to: &Path) -> io::Result<()> {
 /// Most filesystems limit a name to 255 bytes.
 const MAX_NAME: usize = 255;
 
-/// `name`, or `stem (n).ext` for n > 0, shortened (at a character boundary) to
-/// fit `MAX_NAME` bytes; the extension and number are kept.
-fn numbered(name: &str, n: u32) -> String {
+/// `name` (bytes, not necessarily UTF-8), or `stem (n).ext` for n > 0,
+/// shortened (not inside a UTF-8 sequence) to fit `MAX_NAME` bytes; the
+/// extension and number are kept.
+fn numbered(name: &[u8], n: u32) -> Vec<u8> {
     let (stem, ext) = split_name(name);
     let suffix = if n == 0 {
         String::new()
@@ -255,40 +267,43 @@ fn numbered(name: &str, n: u32) -> String {
     };
     let room = MAX_NAME.saturating_sub(suffix.len() + ext.len());
     let mut end = stem.len().min(room);
-    while !stem.is_char_boundary(end) {
+    // Not before a continuation byte: that would cut a character in two.
+    while end > 0 && end < stem.len() && stem[end] & 0xC0 == 0x80 {
         end -= 1;
     }
-    format!("{}{suffix}{ext}", &stem[..end])
+    [&stem[..end], suffix.as_bytes(), ext].concat()
 }
 
-/// The file name the blob was most recently ingested with, with an extension
-/// added from the detected type if it has none, and that source's mtime (ns).
+/// The file name the blob was most recently ingested with (exactly, even if it
+/// is not valid UTF-8), with an extension added from the detected type if it
+/// has none, and that source's mtime (ns).
 pub(crate) fn export_name(
     store: &Store,
     conn: &Connection,
     hash: &str,
-) -> Result<(String, Option<i64>)> {
-    let latest: Option<(String, Option<i64>, Option<i64>)> = conn
+) -> Result<(OsString, Option<i64>)> {
+    let latest: Option<(Vec<u8>, Option<i64>, Option<i64>)> = conn
         .query_row(
-            "SELECT path, mtime_ns, mtime FROM provenance WHERE hash = ?1
-             ORDER BY last_seq DESC, last_at DESC, path LIMIT 1",
+            "SELECT raw, mtime_ns, mtime FROM provenance WHERE hash = ?1
+             ORDER BY last_seq DESC, last_at DESC, raw LIMIT 1",
             [hash],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let (path, mtime_ns) = match latest {
+    let (raw, mtime_ns) = match latest {
         Some((p, ns, secs)) => (p, ns.or(secs.map(|s| s * 1_000_000_000))),
-        None => (String::new(), None),
+        None => (Vec::new(), None),
     };
-    let mut name = Path::new(&path)
+    let path = PathBuf::from(source_path::os_string(&raw));
+    let mut name = path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+        .map(|n| n.to_os_string())
         .filter(|n| !n.is_empty() && n != "." && n != "..")
-        .unwrap_or_else(|| hash[..12].to_string());
+        .unwrap_or_else(|| hash[..12].into());
     if Path::new(&name).extension().is_none()
         && let Some(ext) = sniff_extension(&store.blob_path(hash))
     {
-        name = format!("{name}.{ext}");
+        name.push(format!(".{ext}"));
     }
     Ok((name, mtime_ns))
 }
@@ -304,10 +319,10 @@ fn sniff_extension(path: &Path) -> Option<&'static str> {
 }
 
 /// `photo.tar.gz` → ("photo.tar", ".gz"); `notes` → ("notes", "").
-fn split_name(name: &str) -> (&str, &str) {
-    match name.rfind('.') {
+fn split_name(name: &[u8]) -> (&[u8], &[u8]) {
+    match name.iter().rposition(|&b| b == b'.') {
         Some(i) if i > 0 => name.split_at(i),
-        _ => (name, ""),
+        _ => (name, b""),
     }
 }
 
@@ -372,8 +387,8 @@ mod tests {
         // A different file with the same name is never overwritten.
         fs::write(&first[0], "mine").unwrap();
         let third = export_hashes(&store, &conn, std::slice::from_ref(&fox), &out).unwrap();
-        let (stem, ext) = split_name(&name);
-        assert_eq!(third, vec![out.join(format!("{stem} (1){ext}"))]);
+        let (stem, ext) = name.split_once('.').unwrap();
+        assert_eq!(third, vec![out.join(format!("{stem} (1).{ext}"))]);
         assert_eq!(fs::read_to_string(&first[0]).unwrap(), "mine");
         assert_eq!(leftovers(&out), 0, "no staging files left behind");
         fs::remove_dir_all(&dir).unwrap();
@@ -500,13 +515,20 @@ mod tests {
     fn long_names_are_shortened_to_fit() {
         let long = format!("{}.jpg", "ä".repeat(200));
         for n in [0, 1, 12] {
-            let name = numbered(&long, n);
+            let name = numbered(long.as_bytes(), n);
             assert!(name.len() <= MAX_NAME, "{}", name.len());
+            let name = String::from_utf8(name).expect("not cut inside a character");
             assert!(name.ends_with(".jpg"));
         }
-        assert!(numbered(&long, 3).contains(" (3).jpg"));
-        assert_eq!(numbered("a.txt", 0), "a.txt");
-        assert_eq!(numbered("a.txt", 2), "a (2).txt");
+        assert!(numbered(long.as_bytes(), 3).ends_with(b" (3).jpg"));
+        assert_eq!(numbered(b"a.txt", 0), b"a.txt");
+        assert_eq!(numbered(b"a.txt", 2), b"a (2).txt");
+        // Bytes that are not UTF-8 are kept as they are.
+        assert_eq!(numbered(b"caf\xe9.txt", 1), b"caf\xe9 (1).txt");
+        let long = [vec![0xff; 300], b".jpg".to_vec()].concat();
+        let name = numbered(&long, 2);
+        assert_eq!(name.len(), MAX_NAME);
+        assert!(name.ends_with(b" (2).jpg"));
     }
 
     #[test]
@@ -519,8 +541,11 @@ mod tests {
 
     #[test]
     fn name_splitting() {
-        assert_eq!(split_name("photo.tar.gz"), ("photo.tar", ".gz"));
-        assert_eq!(split_name("notes"), ("notes", ""));
-        assert_eq!(split_name(".bashrc"), (".bashrc", ""));
+        assert_eq!(
+            split_name(b"photo.tar.gz"),
+            (&b"photo.tar"[..], &b".gz"[..])
+        );
+        assert_eq!(split_name(b"notes"), (&b"notes"[..], &b""[..]));
+        assert_eq!(split_name(b".bashrc"), (&b".bashrc"[..], &b""[..]));
     }
 }

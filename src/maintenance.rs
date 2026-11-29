@@ -30,7 +30,10 @@ const NEW_INDEX: &str = "index.sqlite.new";
 
 pub struct LoggedSource {
     pub device: String,
+    /// As text, see `source_path::text`.
     pub path: String,
+    /// Exactly.
+    pub raw: Vec<u8>,
     pub size: u64,
     pub mtime: Option<i64>,
     pub mtime_ns: Option<i64>,
@@ -65,6 +68,7 @@ pub fn replay(store: &Store) -> Result<Replayed> {
                 size,
                 device,
                 path,
+                path_hex,
                 mtime,
                 mtime_ns,
                 at,
@@ -72,6 +76,7 @@ pub fn replay(store: &Store) -> Result<Replayed> {
                 r.removed.remove(&hash);
                 r.sources.entry(hash).or_default().push(LoggedSource {
                     device,
+                    raw: crate::source_path::logged(&path, path_hex.as_deref()),
                     path,
                     size,
                     mtime,
@@ -114,6 +119,7 @@ fn add_sources(conn: &Connection, hash: &str, sources: &[LoggedSource]) -> Resul
             &db::Source {
                 device: &s.device,
                 path: &s.path,
+                raw: &s.raw,
                 hash,
                 size: s.size,
                 mtime: s.mtime,
@@ -564,18 +570,18 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
             .symmetric_difference(&db::removed_set(conn)?)
             .map(|h| format!("{h} (tombstone)")),
     );
-    let logged_sources: HashSet<(String, String, String)> = replayed
+    let logged_sources: HashSet<db::SourceKey> = replayed
         .sources
         .iter()
         .flat_map(|(h, srcs)| {
             srcs.iter()
-                .map(|s| (s.device.clone(), s.path.clone(), h.clone()))
+                .map(|s| (s.device.clone(), s.path.clone(), s.raw.clone(), h.clone()))
         })
         .collect();
     index_mismatch.extend(
         logged_sources
             .symmetric_difference(&db::source_set(conn)?)
-            .map(|(d, p, h)| format!("{h} (source {d}:{p})")),
+            .map(|(d, p, _, h)| format!("{h} (source {d}:{p})")),
     );
     // Tags as stored, key included: search goes by the stored key.
     let logged_tags: HashSet<(String, String, String)> = replayed
@@ -747,7 +753,7 @@ pub mod tests {
         let mut out = Vec::new();
         for sql in [
             "SELECT hash || ' ' || size || ' ' || coalesce(mime, '') || ' ' || kind || ' ' || first_seen FROM blobs ORDER BY hash",
-            "SELECT device || ' ' || path || ' ' || hash || ' ' || size || ' ' || first_at || ' ' || last_at || ' ' || last_seq || ' ' || coalesce(mtime_ns, '') FROM provenance ORDER BY 1",
+            "SELECT device || ' ' || path || ' ' || hex(raw) || ' ' || hash || ' ' || size || ' ' || first_at || ' ' || last_at || ' ' || last_seq || ' ' || coalesce(mtime_ns, '') FROM provenance ORDER BY 1",
             "SELECT hash FROM removed ORDER BY hash",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(taken_source, '') FROM media ORDER BY 1",
             "SELECT b.hash || ' ' || t.body FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
@@ -997,6 +1003,116 @@ pub mod tests {
         assert_eq!((s.blobs, s.missing, s.errors), (2, 0, 0));
         let conn = db::open(&store.index_path()).unwrap();
         assert_eq!(snapshot(&conn), before);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file named by bytes that are not UTF-8, in `dir`; `None` where the
+    /// filesystem refuses such names (APFS).
+    #[cfg(unix)]
+    fn non_utf8_file(dir: &Path, name: &[u8], content: &str) -> Option<PathBuf> {
+        let path = dir.join(crate::source_path::os_string(name));
+        fs::write(&path, content).ok().map(|()| path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_are_kept_exactly() {
+        let (dir, store, mut conn) = setup("non-utf8");
+        let src = dir.join("src");
+        // Lossily, both names would be "\u{fffd}.txt".
+        let Some(ff) = non_utf8_file(&src, b"\xff.txt", "first") else {
+            return;
+        };
+        non_utf8_file(&src, b"\xfe.txt", "second").unwrap();
+        let s = ingest(&store, &mut conn, std::slice::from_ref(&src), &opts()).unwrap();
+        assert_eq!((s.processed, s.errors), (5, 0));
+
+        let raw = crate::source_path::raw(&ff);
+        let (path, hash): (String, String) = conn
+            .query_row(
+                "SELECT path, hash FROM provenance WHERE raw = ?1",
+                [&raw],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(path.ends_with("/\\xFF.txt"), "{path}");
+        assert_eq!(fs::read_to_string(store.blob_path(&hash)).unwrap(), "first");
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM provenance WHERE path LIKE '%.txt' AND raw != CAST(path AS BLOB)"
+            ),
+            2
+        );
+        let logged = crate::log::read_all(&store).unwrap();
+        let hexes: Vec<_> = logged
+            .iter()
+            .filter_map(|r| match r {
+                Record::Ingest { path_hex, .. } => path_hex.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hexes.len(), 2);
+        assert!(hexes.contains(&crate::source_path::to_hex(&raw)));
+
+        // Each is recognized as unchanged by its exact path.
+        let s = ingest(&store, &mut conn, std::slice::from_ref(&src), &opts()).unwrap();
+        assert_eq!((s.processed, s.unchanged), (0, 5));
+
+        // Exported under its exact name.
+        let out = crate::export::export_hashes(&store, &conn, &[hash], &dir.join("out")).unwrap();
+        assert_eq!(out, vec![dir.join("out").join(ff.file_name().unwrap())]);
+
+        let before = snapshot(&conn);
+        let (conn, _) = rebuild(&store, conn);
+        assert_eq!(snapshot(&conn), before);
+        assert_eq!(verify(&store, &conn, false).unwrap().problems(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A non-UTF-8 path logged elsewhere (another device's log) is indexed and
+    /// exported exactly, or under its text where the filesystem refuses it.
+    #[test]
+    fn non_utf8_paths_from_another_device() {
+        let (dir, store, mut conn) = setup("non-utf8-log");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let raw = b"/elsewhere/r\xe9sum\xe9.txt";
+        let text = crate::source_path::text(raw);
+        assert_eq!(text, "/elsewhere/r\\xE9sum\\xE9.txt");
+        {
+            let mut log = crate::log::LogWriter::open(&store, "other").unwrap();
+            log.append(Record::Ingest {
+                seq: 0,
+                hash: fox.clone(),
+                size: 19,
+                device: "other".into(),
+                path_hex: crate::source_path::hex_if_needed(&text, raw),
+                path: text.clone(),
+                mtime: None,
+                mtime_ns: None,
+                at: 2,
+            })
+            .unwrap();
+        }
+        let (conn, s) = rebuild(&store, conn);
+        assert_eq!(s.errors, 0);
+        let indexed: Vec<u8> = conn
+            .query_row(
+                "SELECT raw FROM provenance WHERE device = 'other' AND path = ?1",
+                [&text],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, raw);
+        assert_eq!(verify(&store, &conn, false).unwrap().problems(), 0);
+
+        let out = crate::export::export_hashes(&store, &conn, &[fox], &dir.join("out")).unwrap();
+        let name = crate::source_path::raw(Path::new(out[0].file_name().unwrap()));
+        assert!(
+            name == b"r\xe9sum\xe9.txt" || name == "r\u{fffd}sum\u{fffd}.txt".as_bytes(),
+            "{name:?}"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 

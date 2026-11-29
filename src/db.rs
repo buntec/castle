@@ -31,7 +31,7 @@ use crate::store;
 /// 11: written with `secure_delete`. An older index may keep deleted rows of
 /// removed content in its free space, so it is rebuilt into a fresh file
 /// (and the rebuild has the log forget removed content's history).
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -66,7 +66,8 @@ CREATE INDEX IF NOT EXISTS blobs_kind ON blobs(kind);
 -- different content, and the source may no longer exist.
 CREATE TABLE IF NOT EXISTS provenance (
     device    TEXT NOT NULL,
-    path      TEXT NOT NULL,
+    path      TEXT NOT NULL,           -- as text: invalid UTF-8 bytes as \xNN
+    raw       BLOB NOT NULL,           -- the path's exact bytes
     hash      TEXT NOT NULL,
     size      INTEGER NOT NULL,
     mtime     INTEGER,                 -- unix seconds, of the source file
@@ -74,7 +75,7 @@ CREATE TABLE IF NOT EXISTS provenance (
     first_at  INTEGER NOT NULL,        -- first and latest ingest of this (path, content)
     last_at   INTEGER NOT NULL,
     last_seq  INTEGER NOT NULL,        -- log sequence number of the latest ingest
-    PRIMARY KEY (device, path, hash)
+    PRIMARY KEY (device, raw, hash)
 );
 CREATE INDEX IF NOT EXISTS provenance_hash ON provenance(hash);
 
@@ -372,7 +373,10 @@ fn write_media(conn: &Connection, hash: &str, m: &Media) -> Result<()> {
 /// One ingest of a source path, as logged.
 pub struct Source<'a> {
     pub device: &'a str,
+    /// As text, see `source_path::text`.
     pub path: &'a str,
+    /// Exactly.
+    pub raw: &'a [u8],
     pub hash: &'a str,
     pub size: u64,
     pub mtime: Option<i64>,
@@ -384,15 +388,16 @@ pub struct Source<'a> {
 pub fn add_provenance(conn: &Connection, s: &Source) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO provenance
-             (device, path, hash, size, mtime, mtime_ns, first_at, last_at, last_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)
-         ON CONFLICT (device, path, hash) DO UPDATE SET
+             (device, path, raw, hash, size, mtime, mtime_ns, first_at, last_at, last_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)
+         ON CONFLICT (device, raw, hash) DO UPDATE SET
              size = excluded.size, mtime = excluded.mtime, mtime_ns = excluded.mtime_ns,
              last_at = excluded.last_at, last_seq = excluded.last_seq",
     )?
     .execute(params![
         s.device,
         s.path,
+        s.raw,
         s.hash,
         s.size as i64,
         s.mtime,
@@ -443,18 +448,21 @@ pub fn fill_date_from_name(conn: &Connection, hash: &str, path: &str) -> Result<
     Ok(())
 }
 
-/// The most recent ingest of a source path: (size, mtime in ns, hash).
+/// The most recent ingest of a source path (its exact bytes): (size, mtime
+/// in ns, hash).
 pub fn last_ingest(
     conn: &Connection,
     device: &str,
-    path: &str,
+    raw: &[u8],
 ) -> Result<Option<(i64, Option<i64>, String)>> {
     Ok(conn
         .prepare_cached(
-            "SELECT size, mtime_ns, hash FROM provenance WHERE device = ?1 AND path = ?2
+            "SELECT size, mtime_ns, hash FROM provenance WHERE device = ?1 AND raw = ?2
              ORDER BY last_seq DESC, last_at DESC LIMIT 1",
         )?
-        .query_row([device, path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row(params![device, raw], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?)
 }
 
@@ -464,10 +472,13 @@ pub fn removed_set(conn: &Connection) -> Result<HashSet<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Every (device, path, hash) source in the index.
-pub fn source_set(conn: &Connection) -> Result<HashSet<(String, String, String)>> {
-    let mut stmt = conn.prepare("SELECT device, path, hash FROM provenance")?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+/// A source: (device, path as text, its exact bytes, hash).
+pub type SourceKey = (String, String, Vec<u8>, String);
+
+/// Every source in the index.
+pub fn source_set(conn: &Connection) -> Result<HashSet<SourceKey>> {
+    let mut stmt = conn.prepare("SELECT device, path, raw, hash FROM provenance")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -707,6 +718,7 @@ mod tests {
         Source {
             device: "d",
             path,
+            raw: path.as_bytes(),
             hash,
             size,
             mtime: None,
@@ -748,13 +760,13 @@ mod tests {
         let other = "cd".repeat(32);
         add_provenance(&conn, &src("/a/copy.jpg", &other, 4, 5, 4)).unwrap();
         assert_eq!(
-            last_ingest(&conn, "d", "/a/copy.jpg").unwrap(),
+            last_ingest(&conn, "d", b"/a/copy.jpg").unwrap(),
             Some((4, Some(5_000_000_000), other.clone()))
         );
         // The path returns to its earlier content: that is the latest again.
         add_provenance(&conn, &src("/a/copy.jpg", H, 3, 6, 5)).unwrap();
         assert_eq!(
-            last_ingest(&conn, "d", "/a/copy.jpg").unwrap().unwrap().2,
+            last_ingest(&conn, "d", b"/a/copy.jpg").unwrap().unwrap().2,
             H
         );
         assert_eq!(

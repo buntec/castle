@@ -32,6 +32,8 @@ See the [README](../README.md#usage) for a quick tour.
 - Content that was removed is refused unless you pass `--allow-removed`.
 - `--device NAME` records sources under that device name instead of the
   hostname. Must not be empty. Other commands always log under the hostname.
+- Paths that are not valid UTF-8 are kept exactly (see
+  [store](store.md#source-paths)). They show with each invalid byte as `\xNN`.
 
 ## find
 
@@ -103,6 +105,8 @@ Tags and corrections:
 
 - Files get the name they were last ingested with, plus an extension detected
   from the content if the name had none, and their original mtime.
+- A name that is not valid UTF-8 is recreated byte for byte. Where the
+  filesystem refuses it (APFS), invalid bytes become `�`.
 - Never overwrites. A different file with the same name gets a numbered name
   (shortened to fit the 255-byte limit); an identical one is reused.
 - Permissions are those of new files in the destination (your umask applies).

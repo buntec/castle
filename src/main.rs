@@ -10,6 +10,7 @@ mod maintenance;
 mod ocr;
 mod places;
 mod query;
+mod source_path;
 mod store;
 mod thumb;
 mod tools;

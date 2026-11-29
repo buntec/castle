@@ -86,7 +86,7 @@ Good to know:
 - [ ] Replication: copy missing blobs and log records to a second store
 - [x] `castle remove` leaves no source paths in the log
 - [ ] EXIF inside camera RAW files: untested (HEIC verified)
-- [ ] Non-UTF-8 paths are currently stored lossily
+- [x] Non-UTF-8 paths are kept exactly
 - [ ] Web UI: previews of HEIC and RAW photos and of videos
 
 ## License
