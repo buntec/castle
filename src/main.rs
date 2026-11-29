@@ -337,25 +337,29 @@ fn replicate_cmd(root: &Path, to: &Path, dry_run: bool) -> Result<()> {
             vec![d, source.lock_shared()?]
         })
     };
-    if dry_run {
-        let dest = Store::at(to);
-        let _locks;
-        let plan = if dest.exists() {
-            let dest = Store::open(to)?;
-            _locks = lock_both(&dest, false)?;
-            replicate::plan(&source, Some(&dest))?
-        } else {
-            // Refuse what a real run would refuse.
-            store::check_creatable(to)?;
-            _locks = vec![source.lock_shared()?];
+    if !Store::at(to).exists() {
+        // Check the source before creating anything.
+        store::check_creatable(to)?;
+        let plan = {
+            let _lock = source.lock_shared()?;
             replicate::plan(&source, None)?
         };
-        replicate::report(&plan, &dest);
+        if dry_run {
+            replicate::report(&plan, &Store::at(to));
+            return Ok(());
+        }
+    }
+    if dry_run {
+        let dest = Store::open(to)?;
+        let _locks = lock_both(&dest, false)?;
+        replicate::report(&replicate::plan(&source, Some(&dest))?, &dest);
         return Ok(());
     }
     let dest = Store::open_or_create(to)?;
     same(&dest)?;
     let _locks = lock_both(&dest, true)?;
+    // Before a rebuild there changes anything.
+    replicate::plan(&source, Some(&dest))?;
     rebuild_if_needed(&dest)?;
     let mut conn = db::open(&dest.index_path())?;
     replicate::run(&source, &dest, &mut conn)?;
@@ -519,4 +523,47 @@ fn default_store() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("castle/store")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::tests::{opts, setup};
+
+    #[test]
+    fn replicate_checks_before_writing_anything() {
+        let (dir, a, mut conn) = setup("main-replicate");
+        crate::ingest::ingest(&a, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let to = dir.join("b");
+
+        // A dry run creates nothing.
+        replicate_cmd(a.root(), &to, true).unwrap();
+        assert!(!to.exists());
+        // Neither the store itself (also through a symlink) nor a directory
+        // that is not a store.
+        assert!(replicate_cmd(a.root(), a.root(), false).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(a.root(), dir.join("link")).unwrap();
+            assert!(replicate_cmd(a.root(), &dir.join("link"), false).is_err());
+        }
+        std::fs::create_dir(dir.join("other")).unwrap();
+        std::fs::write(dir.join("other/file"), "x").unwrap();
+        assert!(replicate_cmd(a.root(), &dir.join("other"), true).is_err());
+        assert!(replicate_cmd(a.root(), &dir.join("other"), false).is_err());
+
+        // A source that lacks a logged blob: nothing is created.
+        let blob = a.list_blobs().unwrap().blobs[0].clone();
+        let aside = dir.join("aside");
+        std::fs::rename(a.blob_path(&blob), &aside).unwrap();
+        assert!(replicate_cmd(a.root(), &to, false).is_err());
+        assert!(!to.exists());
+        std::fs::rename(&aside, a.blob_path(&blob)).unwrap();
+
+        replicate_cmd(a.root(), &to, false).unwrap();
+        assert_eq!(
+            Store::open(&to).unwrap().list_blobs().unwrap().blobs,
+            a.list_blobs().unwrap().blobs
+        );
+    }
 }

@@ -6,20 +6,27 @@
 //!   content (`Record::identity`; sequence numbers differ between stores).
 //!   Copies keep their log file name (the device) and are numbered after the
 //!   destination's own records, in the source's replay order.
+//! - History the source has not forgotten yet (records of content from before
+//!   its last removal, kept by an older castle) is never copied.
 //! - Removals win: records of content the destination removed are not copied,
-//!   unless the source has that removal too and they come after it (content
-//!   ingested again with `--allow-removed`). So replicating never brings back
-//!   removed content, and a removal copied over deletes the blob there and
-//!   makes its log forget the content's history, as `remove` does.
+//!   unless they come after a removal of it that the destination will have:
+//!   its own last one, if the source has that too, or one copied now. So
+//!   replicating never brings back removed content, only content ingested
+//!   again with `--allow-removed` after a removal. Removals themselves are
+//!   always copied, so two stores that removed the same content converge.
+//! - A removal copied over deletes the blob there and makes its log forget the
+//!   content's history, as `remove` does.
 //! - Blobs are copied (and hashed again) before the records that name them,
-//!   kept OCR text with them; the index is updated last, as for `ingest`.
+//!   with their kept OCR text; the index is updated last, as for `ingest`.
+//!   OCR text for blobs the destination already has goes into the index
+//!   first, then into `ocr/`, so an interrupted run copies it again.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::db;
 use crate::extract::{self, Analysis};
@@ -42,9 +49,15 @@ pub struct Plan {
     pub bytes: u64,
     /// Blobs whose kept OCR text to copy.
     pub ocr: Vec<String>,
+    /// Blobs the destination has that a copied removal deletes.
+    pub deletes: usize,
     /// Content live after replicating, with the time of its first ingest
     /// since its last removal (`first_seen` in the index, as `reindex` sets it).
     live: HashMap<String, i64>,
+    /// Blobs the destination's own log names but its disk lacks, copied from
+    /// the source: its own records of each since its last removal, which the
+    /// index lacks (a rebuild leaves out missing blobs).
+    lost: HashMap<String, Vec<Record>>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -54,12 +67,13 @@ pub struct Summary {
     pub blobs: usize,
     pub bytes: u64,
     pub ocr: usize,
-    /// Blobs deleted from the destination because the source removed them.
+    /// Removed blobs deleted from the destination.
     pub deleted: usize,
 }
 
 /// Work out what `dest` lacks of `source`. `None` stands for a destination
-/// that does not exist yet. Reads both logs; writes nothing.
+/// that does not exist yet. Reads both logs; writes nothing. Fails if the
+/// source lacks a blob that would have to be copied.
 pub fn plan(source: &Store, dest: Option<&Store>) -> Result<Plan> {
     let ours = match dest {
         Some(d) => log::read_all(d)?,
@@ -76,20 +90,35 @@ pub fn plan(source: &Store, dest: Option<&Store>) -> Result<Plan> {
         *have.entry(id).or_default() += 1;
     }
 
+    let theirs = log::read_all_with_files(source)?;
+    let mut their_last_remove: HashMap<String, usize> = HashMap::new();
+    for (i, (_, r)) in theirs.iter().enumerate() {
+        if let Record::Remove { hash, .. } = r {
+            their_last_remove.insert(hash.clone(), i);
+        }
+    }
+
     let mut plan = Plan::default();
-    // Removed content whose last removal the source has: what follows it in
-    // the source came after it, so it is copied.
+    // Removed content whose records from here on follow a removal the
+    // destination will have.
     let mut after_removal: HashSet<String> = HashSet::new();
-    for (file, r) in log::read_all_with_files(source)? {
+    for (i, (file, r)) in theirs.into_iter().enumerate() {
+        let hash = r.hash().to_string();
+        if their_last_remove.get(&hash).is_some_and(|&last| i < last) {
+            continue;
+        }
         let id = r.identity();
         if let Some(n) = have.get_mut(&id).filter(|n| **n > 0) {
             *n -= 1;
-            if last_remove.get(r.hash()) == Some(&id) {
-                after_removal.insert(r.hash().to_string());
+            if last_remove.get(&hash) == Some(&id) {
+                after_removal.insert(hash);
             }
             continue;
         }
-        if last_remove.contains_key(r.hash()) && !after_removal.contains(r.hash()) {
+        if matches!(r, Record::Remove { .. }) {
+            // Copied after everything the destination has.
+            after_removal.insert(hash);
+        } else if last_remove.contains_key(&hash) && !after_removal.contains(&hash) {
             plan.skipped += 1;
             continue;
         }
@@ -115,35 +144,55 @@ pub fn plan(source: &Store, dest: Option<&Store>) -> Result<Plan> {
         step(&mut plan.live, r);
     }
 
-    let copied: HashSet<&str> = plan
-        .records
-        .iter()
-        .filter(|(_, r)| matches!(r, Record::Ingest { .. }))
-        .map(|(_, r)| r.hash())
-        .collect();
+    let hashes_of = |pick: fn(&Record) -> bool| -> HashSet<String> {
+        plan.records
+            .iter()
+            .filter(|(_, r)| pick(r))
+            .map(|(_, r)| r.hash().to_string())
+            .collect()
+    };
+    let ingested = hashes_of(|r| matches!(r, Record::Ingest { .. }));
+    let removed = hashes_of(|r| matches!(r, Record::Remove { .. }));
     let mut live: Vec<&String> = plan.live.keys().collect();
     live.sort();
     for h in live {
         let there = dest.is_some_and(|d| d.has(h));
         if !there {
-            // Content the destination's own log names but its disk lacks
-            // is its own problem (`castle verify` there), not copied here.
-            if was_live.contains(h) || !copied.contains(h.as_str()) {
-                continue;
-            }
-            if !source.has(h) {
+            // The destination's own records of it still count.
+            let lost = was_live.contains(h) && !removed.contains(h);
+            if source.has(h) {
+                plan.bytes += fs::metadata(source.blob_path(h))?.len();
+                plan.blobs.push(h.clone());
+                if lost {
+                    plan.lost.insert(h.clone(), Vec::new());
+                }
+            } else if ingested.contains(h) && !lost {
                 bail!(
                     "blob {} is in the log of {} but missing from it; run `castle verify` there",
                     &h[..12],
                     source.root().display()
                 );
+            } else {
+                // Missing from both: `castle verify` reports it there.
+                continue;
             }
-            plan.bytes += fs::metadata(source.blob_path(h))?.len();
-            plan.blobs.push(h.clone());
         }
         let has_ocr = dest.is_some_and(|d| d.ocr_path(h).is_file());
-        if (there || plan.blobs.last() == Some(h)) && !has_ocr && source.ocr_path(h).is_file() {
+        if !has_ocr && source.ocr_path(h).is_file() {
             plan.ocr.push(h.clone());
+        }
+    }
+    for h in &removed {
+        if !plan.live.contains_key(h) && dest.is_some_and(|d| d.has(h)) {
+            plan.deletes += 1;
+        }
+    }
+    for r in &ours {
+        if let Some(own) = plan.lost.get_mut(r.hash()) {
+            match r {
+                Record::Remove { .. } => own.clear(),
+                _ => own.push(r.clone()),
+            }
         }
     }
     Ok(plan)
@@ -161,6 +210,12 @@ pub fn report(plan: &Plan, dest: &Store) {
             human_bytes(plan.bytes as i64),
             plan.ocr.len(),
             dest.root().display()
+        );
+    }
+    if plan.deletes > 0 {
+        say!(
+            "dry run: would delete {} blobs there that the source removed",
+            plan.deletes
         );
     }
     report_skipped(plan.skipped);
@@ -182,11 +237,10 @@ pub fn run(source: &Store, dest: &Store, conn: &mut Connection) -> Result<Summar
         skipped: plan.skipped,
         blobs: plan.blobs.len(),
         bytes: plan.bytes,
-        ocr: plan.ocr.len(),
-        deleted: 0,
+        ..Summary::default()
     };
 
-    // Blobs first, then their OCR text: a record never names a blob the
+    // Blobs first, with their OCR text: a record never names a blob the
     // destination lacks.
     dest.clean_tmp()?;
     let bar = Progress::bar(plan.blobs.len() as u64, "copying");
@@ -196,27 +250,43 @@ pub fn run(source: &Store, dest: &Store, conn: &mut Connection) -> Result<Summar
         bar.inc(1);
     }
     drop(bar);
+    let copying: HashSet<&String> = plan.blobs.iter().collect();
+    // OCR text of blobs the destination had: written once it is indexed.
+    let mut later = Vec::new();
     for h in &plan.ocr {
-        if let Some(text) = source.read_ocr(h) {
+        let Some(text) = source.read_ocr(h) else {
+            continue;
+        };
+        if copying.contains(h) {
             dest.write_ocr(h, &text)?;
+            summary.ocr += 1;
+        } else {
+            later.push((h.clone(), text));
         }
     }
 
-    let removes: Vec<String> = plan
+    let removes = plan
         .records
         .iter()
-        .filter(|(_, r)| matches!(r, Record::Remove { .. }))
-        .map(|(_, r)| r.hash().to_string())
-        .collect();
+        .any(|(_, r)| matches!(r, Record::Remove { .. }));
     let records = log::append_copied(dest, plan.records)?;
-    apply(dest, conn, &records, &plan.live, &plan.ocr)?;
+    apply(dest, conn, &records, &plan.live, &plan.lost, &later)?;
+    for (h, text) in &later {
+        dest.write_ocr(h, text)?;
+        summary.ocr += 1;
+    }
 
-    // As `remove` does: the log forgets, then the files go.
-    if !removes.is_empty() {
+    // As `remove` does: the log forgets, then the files go. Also finishes
+    // what an interrupted run left: removed blobs still on disk.
+    let leftover: Vec<String> = db::removed_set(conn)?
+        .into_iter()
+        .filter(|h| dest.has(h))
+        .collect();
+    if removes || !leftover.is_empty() {
         let forgotten = log::forget_removed(dest, &HashSet::new());
         maintenance::discard_abandoned_rebuild(dest)?;
-        for h in &removes {
-            if !plan.live.contains_key(h) && dest.delete(h)? {
+        for h in &leftover {
+            if dest.delete(h)? {
                 summary.deleted += 1;
             }
         }
@@ -244,10 +314,7 @@ pub fn run(source: &Store, dest: &Store, conn: &mut Connection) -> Result<Summar
     }
     report_skipped(summary.skipped);
     if summary.deleted > 0 {
-        say!(
-            "deleted {} blobs there that the source removed",
-            summary.deleted
-        );
+        say!("deleted {} removed blobs there", summary.deleted);
     }
     Ok(summary)
 }
@@ -255,24 +322,34 @@ pub fn run(source: &Store, dest: &Store, conn: &mut Connection) -> Result<Summar
 /// Blobs analysed at a time, in parallel, before their records are applied.
 const CHUNK: usize = 256;
 
-/// Put copied `records` (numbered, in replay order) into the destination's
-/// index, as a rebuild would: blobs not indexed yet are analysed, tags and
-/// corrections count only for live content. Blobs that got OCR text (`ocr`)
-/// are analysed again.
+/// Update the destination's index in one transaction, as a rebuild would
+/// build it: blobs it `lost` and got back are indexed with its own records of
+/// them, then copied `records` (numbered, in replay order) are applied, then
+/// PDFs that get OCR text (`ocr`: hash and text) are analysed again.
 fn apply(
     dest: &Store,
     conn: &mut Connection,
     records: &[Record],
     live: &HashMap<String, i64>,
-    ocr: &[String],
+    lost: &HashMap<String, Vec<Record>>,
+    ocr: &[(String, String)],
 ) -> Result<()> {
-    let Some(last) = records.iter().map(Record::seq).max() else {
-        if ocr.is_empty() {
-            return Ok(());
-        }
-        return reanalyze(dest, conn, ocr);
-    };
+    if records.is_empty() && lost.is_empty() && ocr.is_empty() {
+        return Ok(());
+    }
     let tx = conn.transaction()?;
+    let mut lost: Vec<(&String, &Vec<Record>)> = lost.iter().collect();
+    lost.sort_by_key(|(h, _)| *h);
+    for (hash, own) in lost {
+        if db::has_blob(&tx, hash)? {
+            continue;
+        }
+        let mut analysed = HashMap::new();
+        for r in own {
+            apply_record(&tx, dest, r, live, &mut analysed)?;
+        }
+    }
+
     let bar = Progress::bar(records.len() as u64, "indexing");
     for chunk in records.chunks(CHUNK) {
         // Analysed ahead, in parallel: the content this chunk ingests that
@@ -287,71 +364,12 @@ fn apply(
                 wanted.push(hash);
             }
         }
-        let mut analysed: HashMap<&str, Result<Analysis>> = wanted
+        let mut analysed: HashMap<String, Result<Analysis>> = wanted
             .into_par_iter()
-            .map(|h| (h, extract::analyze(dest, h, None)))
+            .map(|h| (h.to_string(), extract::analyze(dest, h, None)))
             .collect();
         for r in chunk {
-            match r {
-                Record::Ingest {
-                    seq,
-                    hash,
-                    size,
-                    device,
-                    path,
-                    mtime,
-                    mtime_ns,
-                    at,
-                } => {
-                    db::unmark_removed(&tx, hash)?;
-                    if !db::has_blob(&tx, hash)? {
-                        // Like `reindex`: content missing from disk is not indexed.
-                        if !dest.has(hash) {
-                            continue;
-                        }
-                        let a = match analysed.remove(hash.as_str()) {
-                            Some(a) => a,
-                            None => extract::analyze(dest, hash, None),
-                        }
-                        .with_context(|| format!("analysing blob {}", &hash[..12]))?;
-                        let stored = fs::metadata(dest.blob_path(hash))?.len();
-                        db::put_blob(
-                            &tx,
-                            hash,
-                            stored,
-                            &a,
-                            live.get(hash).copied().unwrap_or(*at),
-                        )?;
-                    }
-                    db::add_provenance(
-                        &tx,
-                        &db::Source {
-                            device,
-                            path,
-                            hash,
-                            size: *size,
-                            mtime: *mtime,
-                            mtime_ns: *mtime_ns,
-                            at: *at,
-                            seq: *seq,
-                        },
-                    )?;
-                }
-                Record::Remove { hash, at, .. } => {
-                    if db::has_blob(&tx, hash)? {
-                        db::remove_blob(&tx, hash, *at)?;
-                    } else {
-                        db::mark_removed(&tx, hash, *at)?;
-                    }
-                }
-                Record::Tag { hash, .. }
-                | Record::Untag { hash, .. }
-                | Record::Correct { hash, .. } => {
-                    if db::has_blob(&tx, hash)? {
-                        db::apply_annotation(&tx, r)?;
-                    }
-                }
-            }
+            apply_record(&tx, dest, r, live, &mut analysed)?;
             bar.inc(1);
         }
     }
@@ -367,25 +385,99 @@ fn apply(
             db::set_first_seen(&tx, hash, *first)?;
         }
     }
-    db::set_applied(&tx, last)?;
-    tx.commit()?;
-    reanalyze(dest, conn, ocr)
-}
+    if let Some(last) = records.iter().map(Record::seq).max() {
+        db::set_applied(&tx, last)?;
+    }
 
-/// Analyse blobs again (they got OCR text) and update the index.
-fn reanalyze(dest: &Store, conn: &mut Connection, hashes: &[String]) -> Result<()> {
-    let tx = conn.transaction()?;
-    for h in hashes {
-        if !db::has_blob(&tx, h)? {
-            continue;
+    // Kept OCR text counts only for PDFs without a text layer.
+    let mut pdfs = Vec::new();
+    for (h, text) in ocr {
+        let mime: Option<Option<String>> = tx
+            .prepare_cached("SELECT mime FROM blobs WHERE hash = ?1")?
+            .query_row([h], |r| r.get(0))
+            .optional()?;
+        if mime.flatten().as_deref() == Some("application/pdf") {
+            pdfs.push((h, text));
         }
-        let a = extract::analyze(dest, h, None)
-            .with_context(|| format!("analysing blob {}", &h[..12]))?;
-        let stored = fs::metadata(dest.blob_path(h))?.len();
-        db::put_blob(&tx, h, stored, &a, 0)?;
-        db::refill_dates_from_names(&tx, h)?;
+    }
+    for chunk in pdfs.chunks(CHUNK) {
+        let analysed: Vec<(&String, Result<Analysis>)> = chunk
+            .par_iter()
+            .map(|(h, text)| (*h, extract::analyze_with_scanned(dest, h, text)))
+            .collect();
+        for (h, a) in analysed {
+            let a = a.with_context(|| format!("analysing blob {}", &h[..12]))?;
+            let stored = fs::metadata(dest.blob_path(h))?.len();
+            // `first_seen` is kept: the blob is indexed.
+            db::put_blob(&tx, h, stored, &a, 0)?;
+        }
     }
     tx.commit()?;
+    Ok(())
+}
+
+/// Put one record into the index, as replaying it would. `analysed` holds
+/// analyses made ahead of blobs it may need.
+fn apply_record(
+    tx: &Connection,
+    dest: &Store,
+    r: &Record,
+    live: &HashMap<String, i64>,
+    analysed: &mut HashMap<String, Result<Analysis>>,
+) -> Result<()> {
+    match r {
+        Record::Ingest {
+            seq,
+            hash,
+            size,
+            device,
+            path,
+            mtime,
+            mtime_ns,
+            at,
+        } => {
+            db::unmark_removed(tx, hash)?;
+            if !db::has_blob(tx, hash)? {
+                // Like `reindex`: content missing from disk is not indexed.
+                if !dest.has(hash) {
+                    return Ok(());
+                }
+                let a = match analysed.remove(hash) {
+                    Some(a) => a,
+                    None => extract::analyze(dest, hash, None),
+                }
+                .with_context(|| format!("analysing blob {}", &hash[..12]))?;
+                let stored = fs::metadata(dest.blob_path(hash))?.len();
+                let first = live.get(hash).copied().unwrap_or(*at);
+                db::put_blob(tx, hash, stored, &a, first)?;
+            }
+            db::add_provenance(
+                tx,
+                &db::Source {
+                    device,
+                    path,
+                    hash,
+                    size: *size,
+                    mtime: *mtime,
+                    mtime_ns: *mtime_ns,
+                    at: *at,
+                    seq: *seq,
+                },
+            )?;
+        }
+        Record::Remove { hash, at, .. } => {
+            if db::has_blob(tx, hash)? {
+                db::remove_blob(tx, hash, *at)?;
+            } else {
+                db::mark_removed(tx, hash, *at)?;
+            }
+        }
+        Record::Tag { hash, .. } | Record::Untag { hash, .. } | Record::Correct { hash, .. } => {
+            if db::has_blob(tx, hash)? {
+                db::apply_annotation(tx, r)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -515,6 +607,7 @@ mod tests {
         // b tags it meanwhile, unaware of the removal.
         tag(&b, &mut cb, "later", &fox);
         remove(&a, &mut ca, &[fox[..8].to_string()], "test", true).unwrap();
+        assert_eq!(plan(&a, Some(&b)).unwrap().deletes, 1);
 
         // b still has the history a forgot: it does not bring it back.
         let s = run(&b, &a, &mut ca).unwrap();
@@ -564,18 +657,216 @@ mod tests {
     }
 
     #[test]
-    fn kept_ocr_text_is_copied() {
+    fn kept_ocr_text_is_copied_and_indexed() {
+        if tools::PDFTOTEXT.path().is_none() {
+            return;
+        }
         let (dir, a, mut ca) = setup("replicate-ocr");
+        // A PDF without a text layer, as a scan is.
+        fs::write(
+            dir.join("src/a/scan.pdf"),
+            crate::tools::tests::minimal_pdf(""),
+        )
+        .unwrap();
+        ingest(&a, &mut ca, &[dir.join("src")], &opts()).unwrap();
+        let scan = hash_of(&ca, "scan.pdf");
+        let found = |conn: &Connection| {
+            count(
+                conn,
+                "SELECT count(*) FROM text_fts WHERE text_fts MATCH 'recognised'",
+            )
+        };
+        let b = Store::open_or_create(&dir.join("b")).unwrap();
+        let mut cb = open(&b);
+        run(&a, &b, &mut cb).unwrap();
+        assert_eq!(found(&cb), 0);
+
+        // OCR text kept after b got the blob is copied on its own...
+        a.write_ocr(&scan, "recognised words").unwrap();
+        drop(ca);
+        reindex(&a, None).unwrap();
+        assert_eq!(found(&open(&a)), 1);
+        let s = run(&a, &b, &mut cb).unwrap();
+        assert_eq!((s.records, s.ocr), (0, 1));
+        assert_eq!(b.read_ocr(&scan).as_deref(), Some("recognised words"));
+        assert_eq!(found(&cb), 1);
+        rebuilt(&b, cb);
+
+        // ...and with the blob into a new store.
+        let c = Store::open_or_create(&dir.join("c")).unwrap();
+        let mut cc = open(&c);
+        let s = run(&a, &c, &mut cc).unwrap();
+        assert_eq!((s.blobs, s.ocr), (3, 1));
+        assert_eq!(found(&cc), 1);
+        rebuilt(&c, cc);
+    }
+
+    #[test]
+    fn a_corrupt_source_blob_is_not_copied() {
+        let (dir, a, mut ca) = setup("replicate-corrupt");
+        ingest(&a, &mut ca, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&ca, "note.txt");
+        let path = a.blob_path(&fox);
+        crate::store::make_private(&path, 0o600).unwrap();
+        fs::write(&path, "the quick brown cat").unwrap();
+        let b = Store::open_or_create(&dir.join("b")).unwrap();
+        let mut cb = open(&b);
+        assert!(run(&a, &b, &mut cb).is_err());
+        assert!(!b.has(&fox));
+        assert!(log::read_all(&b).unwrap().is_empty());
+    }
+
+    #[test]
+    fn earlier_ingests_from_elsewhere_set_first_seen() {
+        let (dir, a, mut ca) = setup("replicate-first-seen");
+        ingest(&a, &mut ca, &[dir.join("src/a")], &opts()).unwrap();
+        let fox = hash_of(&ca, "note.txt");
+        let b = Store::open_or_create(&dir.join("b")).unwrap();
+        let mut cb = open(&b);
+        run(&a, &b, &mut cb).unwrap();
+        // a learns of an older ingest of the same content.
+        drop(ca);
+        log::LogWriter::open(&a, "old")
+            .unwrap()
+            .append(crate::log::tests::ingest_record(
+                &fox,
+                "old",
+                "/old/fox.txt",
+                1,
+            ))
+            .unwrap();
+        reindex(&a, None).unwrap();
+        run(&a, &b, &mut cb).unwrap();
+        let first = |conn: &Connection| {
+            count(
+                conn,
+                &format!("SELECT first_seen FROM blobs WHERE hash = '{fox}'"),
+            )
+        };
+        assert_eq!(first(&cb), 1);
+        rebuilt(&b, cb);
+    }
+
+    #[test]
+    fn blobs_the_destination_lost_are_copied_back() {
+        let (dir, a, mut ca) = setup("replicate-lost");
+        ingest(&a, &mut ca, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&ca, "note.txt");
+        tag(&a, &mut ca, "trip", &fox);
+        let b = Store::open_or_create(&dir.join("b")).unwrap();
+        let mut cb = open(&b);
+        run(&a, &b, &mut cb).unwrap();
+        // b loses the file; its rebuilt index then lacks it.
+        b.delete(&fox).unwrap();
+        drop(cb);
+        reindex(&b, None).unwrap();
+        let mut cb = open(&b);
+        let s = run(&a, &b, &mut cb).unwrap();
+        assert_eq!((s.records, s.blobs), (0, 1));
+        let (cb, _) = rebuilt(&b, cb);
+        assert_eq!(verify(&b, &cb, false).unwrap().problems(), 0);
+        assert_eq!(count(&cb, "SELECT count(*) FROM tags"), 1);
+
+        // Lost again, while a removed it and ingested it again.
+        b.delete(&fox).unwrap();
+        remove(&a, &mut ca, &[fox[..8].to_string()], "test", true).unwrap();
+        let allow = Options {
+            allow_removed: true,
+            rehash: true,
+            ..opts()
+        };
+        ingest(&a, &mut ca, &[dir.join("src/a")], &allow).unwrap();
+        let mut cb = cb;
+        let s = run(&a, &b, &mut cb).unwrap();
+        assert_eq!((s.records, s.blobs), (2, 1));
+        assert!(b.has(&fox));
+        let (cb, _) = rebuilt(&b, cb);
+        assert_eq!(verify(&b, &cb, false).unwrap().problems(), 0);
+    }
+
+    /// Log a removal of `hash` in `store` at `at` and index it, without
+    /// deleting the blob (as an interrupted removal leaves it).
+    fn log_removal(store: &Store, conn: &mut Connection, hash: &str, at: i64) {
+        let mut w = log::LogWriter::open(store, "elsewhere").unwrap();
+        w.append(Record::Remove {
+            seq: 0,
+            hash: hash.into(),
+            at,
+        })
+        .unwrap();
+        w.sync().unwrap();
+        db::remove_blob(conn, hash, at).unwrap();
+        db::set_applied(conn, w.last_seq()).unwrap();
+    }
+
+    #[test]
+    fn independent_removals_converge() {
+        let (dir, a, mut ca) = setup("replicate-two-removals");
         ingest(&a, &mut ca, &[dir.join("src")], &opts()).unwrap();
         let fox = hash_of(&ca, "note.txt");
         let b = Store::open_or_create(&dir.join("b")).unwrap();
         let mut cb = open(&b);
         run(&a, &b, &mut cb).unwrap();
-        // OCR text kept after b got the blob is copied on its own.
-        a.write_ocr(&fox, "recognised words").unwrap();
+        // Removed in both, at different times.
+        remove(&a, &mut ca, &[fox[..8].to_string()], "test", true).unwrap();
+        log_removal(&b, &mut cb, &fox, 7);
+        let s = run(&b, &a, &mut ca).unwrap();
+        assert_eq!(s.records, 1);
         let s = run(&a, &b, &mut cb).unwrap();
-        assert_eq!((s.records, s.ocr), (0, 1));
-        assert_eq!(b.read_ocr(&fox).as_deref(), Some("recognised words"));
+        assert_eq!((s.records, s.deleted), (0, 1));
+        assert_eq!(run(&a, &b, &mut cb).unwrap(), Summary::default());
+        assert_eq!(run(&b, &a, &mut ca).unwrap(), Summary::default());
+
+        // Ingested again in one: it reaches the other in one run.
+        let allow = Options {
+            allow_removed: true,
+            rehash: true,
+            ..opts()
+        };
+        ingest(&a, &mut ca, &[dir.join("src/a")], &allow).unwrap();
+        let s = run(&a, &b, &mut cb).unwrap();
+        assert_eq!((s.records, s.blobs, s.skipped), (1, 1, 0));
+        for (store, conn) in [(&a, ca), (&b, cb)] {
+            let (conn, _) = rebuilt(store, conn);
+            assert_eq!(verify(store, &conn, false).unwrap().problems(), 0);
+            assert!(store.has(&fox));
+        }
+    }
+
+    #[test]
+    fn an_interrupted_removal_is_finished() {
+        let (dir, a, mut ca) = setup("replicate-interrupted");
+        ingest(&a, &mut ca, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&ca, "note.txt");
+        let b = Store::open_or_create(&dir.join("b")).unwrap();
+        let mut cb = open(&b);
+        run(&a, &b, &mut cb).unwrap();
+        // As if a copied removal was logged and indexed, then interrupted.
+        log_removal(&b, &mut cb, &fox, 7);
+        let s = run(&a, &b, &mut cb).unwrap();
+        assert_eq!((s.records, s.deleted), (0, 1));
+        assert!(!b.has(&fox));
+        let text = fs::read_to_string(b.log_dir().join("test.jsonl")).unwrap();
+        assert!(!text.contains("note.txt"), "{text}");
+        let (cb, _) = rebuilt(&b, cb);
+        assert_eq!(verify(&b, &cb, false).unwrap().problems(), 0);
+    }
+
+    #[test]
+    fn history_the_source_has_not_forgotten_is_not_copied() {
+        let (dir, a, mut ca) = setup("replicate-history");
+        ingest(&a, &mut ca, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&ca, "note.txt");
+        // A removal as an older castle logged it, keeping the history.
+        log_removal(&a, &mut ca, &fox, 7);
+        let b = Store::open_or_create(&dir.join("b")).unwrap();
+        let mut cb = open(&b);
+        let s = run(&a, &b, &mut cb).unwrap();
+        assert_eq!((s.records, s.blobs), (2, 1));
+        for entry in fs::read_dir(b.log_dir()).unwrap() {
+            let text = fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(!text.contains("note.txt"), "{text}");
+        }
         rebuilt(&b, cb);
     }
 
@@ -599,9 +890,42 @@ mod tests {
         let store = Store::open_or_create(&dir.join("s")).unwrap();
         let record = crate::log::tests::ingest_record(&"a".repeat(64), "d", "/x", 1);
         for name in ["../escape.jsonl", "d.txt", "a/b.jsonl"] {
-            let copy = vec![(name.to_string(), record.clone())];
+            // Checked before anything is written.
+            let copy = vec![
+                ("d.jsonl".to_string(), record.clone()),
+                (name.to_string(), record.clone()),
+            ];
             assert!(log::append_copied(&store, copy).is_err(), "{name}");
         }
         assert!(log::read_all(&store).unwrap().is_empty());
+
+        // Names differing in case, as on a case-sensitive source: one writer
+        // per file wherever they are one, so numbers rise within each file.
+        let copy: Vec<(String, Record)> = (0..6)
+            .map(|i| {
+                let name = if i % 2 == 0 {
+                    "Laptop.jsonl"
+                } else {
+                    "laptop.jsonl"
+                };
+                (name.to_string(), record.clone())
+            })
+            .collect();
+        log::append_copied(&store, copy).unwrap();
+        let seqs: Vec<u64> = log::read_all(&store)
+            .unwrap()
+            .iter()
+            .map(Record::seq)
+            .collect();
+        assert_eq!(seqs, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(log::max_seq(&store).unwrap(), 6);
+        for entry in fs::read_dir(store.log_dir()).unwrap() {
+            let text = fs::read_to_string(entry.unwrap().path()).unwrap();
+            let in_file: Vec<u64> = text
+                .lines()
+                .map(|l| serde_json::from_str::<Record>(l).unwrap().seq())
+                .collect();
+            assert!(in_file.is_sorted(), "{in_file:?}");
+        }
     }
 }

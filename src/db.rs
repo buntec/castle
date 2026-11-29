@@ -450,19 +450,6 @@ pub fn set_first_seen(conn: &Connection, hash: &str, at: i64) -> Result<()> {
     Ok(())
 }
 
-/// After a blob was analysed again: give it the date in a source filename
-/// again, if it has no capture time, trying sources in the order they came.
-pub fn refill_dates_from_names(conn: &Connection, hash: &str) -> Result<()> {
-    let paths: Vec<String> = conn
-        .prepare_cached("SELECT path FROM provenance WHERE hash = ?1 ORDER BY first_at, last_seq")?
-        .query_map([hash], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for p in paths {
-        fill_date_from_name(conn, hash, &p)?;
-    }
-    Ok(())
-}
-
 /// The most recent ingest of a source path: (size, mtime in ns, hash).
 pub fn last_ingest(
     conn: &Connection,

@@ -289,19 +289,24 @@ impl Drop for LogWriter {
 /// in this store, and sync them. Returns the records with their new numbers.
 /// Call under the exclusive lock.
 pub fn append_copied(store: &Store, records: Vec<(String, Record)>) -> Result<Vec<Record>> {
+    if let Some((name, _)) = records.iter().find(|(name, _)| !is_log_name(name)) {
+        bail!("{name:?} is not the name of a log file");
+    }
+    // One writer per file, also where names differing only in case are one
+    // file (the macOS default): log names are ASCII. On other filesystems
+    // such records share the file whose name came first, which is harmless
+    // (see `file_name_for`).
     let mut writers: HashMap<String, LogWriter> = HashMap::new();
     let mut next = max_seq(store)? + 1;
     let mut out = Vec::with_capacity(records.len());
-    for (name, record) in records {
-        let writer = match writers.entry(name) {
+    for (name, mut record) in records {
+        let writer = match writers.entry(name.to_ascii_lowercase()) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let w = LogWriter::open_file(store, e.key())?;
-                e.insert(w)
+                e.insert(LogWriter::open_file(store, &name)?)
             }
         };
         writer.next_seq = next;
-        let mut record = record;
         let seq = writer.append(record.clone())?;
         record.set_seq(seq);
         next = seq + 1;
