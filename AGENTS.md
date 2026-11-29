@@ -12,6 +12,13 @@ Guidance for AI coding agents working on castle. Human docs are in
 - Never run castle against the real store (`~/.local/share/castle/store`).
   Use `just run`, `just try` or `--store` with a temp directory.
 
+## Privacy
+
+- Never commit the user's personal files (photos, documents, store contents,
+  test data taken from them) to the repo.
+- Never mention them in commits, PRs, issues, code comments, docs or test
+  names: no file names, folder names, paths or contents. Use made-up examples.
+
 ## Source map
 
 | file                | role                                                    |
