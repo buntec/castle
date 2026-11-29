@@ -14,6 +14,8 @@ for OCR).
 
 - Capture time, GPS and camera come from EXIF.
 - HEIC is verified; EXIF inside camera RAW files is untested.
+- Camera RAW files are photos: CR2, CR3, RAF, ORF and RW2 by their own
+  type; NEF, ARW, DNG, PEF and other TIFF-based ones as `image/tiff`.
 
 ## Videos
 

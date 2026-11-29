@@ -15,7 +15,7 @@
 //! enough to do so, without waiting for it: while an ingest or removal holds
 //! the store, the API answers 503 and the UI says so. A tag or correction
 //! takes the exclusive lock the same way, waiting a moment for readers to
-//! finish. Photo previews read only the blob, which needs no lock. Requests
+//! finish. Previews read only the blob, which needs no lock. Requests
 //! that change something must come from the UI's own origin.
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -724,7 +724,7 @@ async fn content(
     Ok(res)
 }
 
-/// A small JPEG preview of a photo; 404 for types without one. Needs the
+/// A small JPEG preview of a photo or video; 404 for types without one. Needs the
 /// full hash, and neither the index nor the store lock: the hash names the
 /// blob and its bytes say its type. So previews keep coming while an ingest
 /// holds the store, and a page of them opens no index.

@@ -14,7 +14,7 @@ use crate::store::Store;
 use crate::{ocr, tools, video};
 
 /// Bytes read for type sniffing.
-const SNIFF_LEN: u64 = 8 * 1024;
+pub const SNIFF_LEN: u64 = 8 * 1024;
 /// Text beyond this is not indexed.
 const MAX_TEXT: u64 = 1024 * 1024;
 
@@ -114,20 +114,37 @@ fn analyze_file(path: &Path, scanned: impl FnOnce() -> Option<String>) -> Result
     })
 }
 
-fn sniff(head: &[u8]) -> Option<String> {
+/// The type of a file from its first `SNIFF_LEN` bytes.
+pub fn sniff(head: &[u8]) -> Option<String> {
     if head.is_empty() {
         return None;
     }
     if let Some(t) = infer::get(head) {
         return Some(t.mime_type().to_string());
     }
-    if let Some(mime) = iso_media_3gpp(head) {
+    if let Some(mime) = camera_raw(head).or_else(|| iso_media_3gpp(head)) {
         return Some(mime.to_string());
     }
     if is_mpeg_audio(head) {
         return Some("audio/mpeg".to_string());
     }
     looks_like_text(head).then(|| "text/plain".to_string())
+}
+
+/// Camera RAW formats that `infer` does not know. CR2 it knows; NEF, ARW,
+/// DNG, PEF and most others are TIFF files to it (`image/tiff`).
+fn camera_raw(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"FUJIFILMCCD-RAW") {
+        return Some("image/x-fuji-raf");
+    }
+    if head.get(4..12)? == b"ftypcrx " {
+        return Some("image/x-canon-cr3");
+    }
+    match head.get(..4)? {
+        b"IIRO" | b"IIRS" | b"MMOR" => Some("image/x-olympus-orf"),
+        b"IIU\0" => Some("image/x-panasonic-rw2"),
+        _ => None,
+    }
 }
 
 /// 3GPP and 3GPP2 files (old phones; Android's camera and recorder still
@@ -431,6 +448,27 @@ mod tests {
         assert_eq!(kind_of(Some("video/3gpp")), "video");
         assert_eq!(iso_media_3gpp(b"\0\0\0\x1cftyp3g"), None, "cut short");
         assert_eq!(iso_media_3gpp(b"\0\0\0\x1cmoov3gp4"), None);
+    }
+
+    #[test]
+    fn sniffs_camera_raw() {
+        let pad = |start: &[u8]| [start, &[0; 32]].concat();
+        let cases: [(&[u8], &str); 5] = [
+            (b"FUJIFILMCCD-RAW 0201", "image/x-fuji-raf"),
+            (b"\0\0\0\x18ftypcrx \0\0\0\x01", "image/x-canon-cr3"),
+            (b"IIRO\x08\0\0\0", "image/x-olympus-orf"),
+            (b"IIU\0\x18\0\0\0", "image/x-panasonic-rw2"),
+            (b"II*\0\x10\0\0\0CR\x02\0", "image/x-canon-cr2"),
+        ];
+        for (start, mime) in cases {
+            assert_eq!(sniff(&pad(start)).as_deref(), Some(mime));
+            assert_eq!(kind_of(Some(mime)), "image");
+        }
+        // NEF, ARW, DNG: TIFF files.
+        assert_eq!(
+            sniff(&pad(b"II*\0\x08\0\0\0")).as_deref(),
+            Some("image/tiff")
+        );
     }
 
     #[test]
