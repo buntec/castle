@@ -14,7 +14,7 @@ use crate::store::Store;
 use crate::{ocr, raw, tools, video};
 
 /// Bytes read for type sniffing.
-const SNIFF_LEN: u64 = 8 * 1024;
+pub const SNIFF_LEN: u64 = 8 * 1024;
 /// Text beyond this is not indexed.
 const MAX_TEXT: u64 = 1024 * 1024;
 
@@ -114,7 +114,8 @@ fn analyze_file(path: &Path, scanned: impl FnOnce() -> Option<String>) -> Result
     })
 }
 
-fn sniff(head: &[u8]) -> Option<String> {
+/// The type of a file from its first `SNIFF_LEN` bytes.
+pub fn sniff(head: &[u8]) -> Option<String> {
     if head.is_empty() {
         return None;
     }
@@ -554,6 +555,27 @@ mod tests {
         assert_eq!(m.taken_at.as_deref(), Some("2019-06-14T12:30:45"));
         assert_eq!(m.make.as_deref(), Some("NIKON CORPORATION"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sniffs_camera_raw() {
+        let pad = |start: &[u8]| [start, &[0; 32]].concat();
+        let cases: [(&[u8], &str); 5] = [
+            (b"FUJIFILMCCD-RAW 0201", "image/x-fuji-raf"),
+            (b"\0\0\0\x18ftypcrx \0\0\0\x01", "image/x-canon-cr3"),
+            (b"IIRO\x08\0\0\0", "image/x-olympus-orf"),
+            (b"IIU\0\x18\0\0\0", "image/x-panasonic-rw2"),
+            (b"II*\0\x10\0\0\0CR\x02\0", "image/x-canon-cr2"),
+        ];
+        for (start, mime) in cases {
+            assert_eq!(sniff(&pad(start)).as_deref(), Some(mime));
+            assert_eq!(kind_of(Some(mime)), "image");
+        }
+        // NEF, ARW, DNG: TIFF files.
+        assert_eq!(
+            sniff(&pad(b"II*\0\x08\0\0\0")).as_deref(),
+            Some("image/tiff")
+        );
     }
 
     #[test]

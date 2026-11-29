@@ -184,21 +184,23 @@ fn tiff_prefix(file: File) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// The RAW types `sniff` gives, with their usual file extension.
+pub const TYPES: &[(&str, &str)] = &[
+    ("image/x-canon-cr2", "cr2"),
+    ("image/x-canon-cr3", "cr3"),
+    ("image/x-nikon-nef", "nef"),
+    ("image/x-sony-arw", "arw"),
+    ("image/x-pentax-pef", "pef"),
+    ("image/x-samsung-srw", "srw"),
+    ("image/x-adobe-dng", "dng"),
+    ("image/x-olympus-orf", "orf"),
+    ("image/x-panasonic-rw2", "rw2"),
+    ("image/x-fuji-raf", "raf"),
+];
+
 /// The usual file extension of a RAW type from `sniff`.
 pub fn extension(mime: &str) -> Option<&'static str> {
-    Some(match mime {
-        "image/x-canon-cr2" => "cr2",
-        "image/x-canon-cr3" => "cr3",
-        "image/x-nikon-nef" => "nef",
-        "image/x-sony-arw" => "arw",
-        "image/x-pentax-pef" => "pef",
-        "image/x-samsung-srw" => "srw",
-        "image/x-adobe-dng" => "dng",
-        "image/x-olympus-orf" => "orf",
-        "image/x-panasonic-rw2" => "rw2",
-        "image/x-fuji-raf" => "raf",
-        _ => return None,
-    })
+    TYPES.iter().find(|(m, _)| *m == mime).map(|(_, e)| *e)
 }
 
 /// Keeps what could be read of damaged EXIF: RAW files in particular carry

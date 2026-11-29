@@ -31,8 +31,9 @@ use crate::store;
 /// 11: written with `secure_delete`. An older index may keep deleted rows of
 /// removed content in its free space, so it is rebuilt into a fresh file
 /// (and the rebuild has the log forget removed content's history).
-/// 12: camera RAW types (CR3, NEF, ARW, DNG, ORF, RW2, RAF, …) and their EXIF.
-const SCHEMA_VERSION: i64 = 12;
+/// 12: CR3, RAF, ORF and RW2 files are typed as photos.
+/// 13: NEF, ARW, DNG, PEF and SRW typed as RAW, and EXIF read from RAW files.
+const SCHEMA_VERSION: i64 = 13;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -42,8 +43,8 @@ const SCHEMA_VERSION: i64 = 12;
 /// 8: before tags and corrections (and before `log_state`, which only a
 ///    current index is checked against).
 /// 10: the same tables, written without `secure_delete`.
-/// 11: the same tables, without RAW types and their EXIF.
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11];
+/// 11, 12: the same tables, with fewer RAW types and no EXIF of RAW files.
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).

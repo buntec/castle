@@ -16,7 +16,7 @@ import {Section} from '@astryxdesign/core/Section';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Download, ExternalLink, X as CloseIcon} from 'lucide-react';
-import {blob as fetchBlob, contentUrl, SignedOut} from '../api';
+import {blob as fetchBlob, contentUrl, hasThumbnail, SignedOut, thumbnailUrl} from '../api';
 import type {Blob} from '../api';
 import {bytes, splitPath, takenAt, unixDate} from '../format';
 import {CorrectionForm, TagEditor} from './Annotations';
@@ -33,13 +33,45 @@ type Props = {
   isCompact?: boolean;
 };
 
-/** What the browser can show of a blob; see `is_viewable` in src/web.rs. */
-function previewOf(b: Blob): 'image' | 'video' | 'audio' | 'pdf' | null {
+/** Photos every browser shows. Others (HEIC, TIFF, RAW) show their preview. */
+const BROWSER_IMAGES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'image/bmp',
+]);
+
+/** What did not load: the file itself, then its preview too. */
+type Failed = 'content' | 'preview' | null;
+
+type View = {
+  as: 'image' | 'video' | 'audio' | 'pdf';
+  src: string;
+  /** A video's first look before it plays. */
+  poster?: string;
+  /** Shows castle's preview, not the file. */
+  isPreview?: boolean;
+};
+
+/**
+ * What the browser can show of a blob (see `is_viewable` in src/web.rs), or
+ * castle's preview of a photo it cannot show or a video it cannot play.
+ */
+function viewOf(b: Blob, failed: Failed): View | null {
   const mime = b.mime ?? '';
-  if (mime.startsWith('image/') && mime !== 'image/svg+xml') return 'image';
-  if (mime.startsWith('video/')) return 'video';
-  if (mime.startsWith('audio/')) return 'audio';
-  if (mime === 'application/pdf') return 'pdf';
+  const thumb = hasThumbnail(b.mime) ? thumbnailUrl(b.hash) : null;
+  const preview: View | null =
+    thumb != null && failed !== 'preview' ? {as: 'image', src: thumb, isPreview: true} : null;
+  if (failed != null) return preview;
+  const src = contentUrl(b.hash);
+  if (mime.startsWith('image/') && mime !== 'image/svg+xml') {
+    return BROWSER_IMAGES.has(mime) || preview == null ? {as: 'image', src} : preview;
+  }
+  if (mime.startsWith('video/')) return {as: 'video', src, poster: thumb ?? undefined};
+  if (mime.startsWith('audio/')) return {as: 'audio', src};
+  if (mime === 'application/pdf') return {as: 'pdf', src};
   return null;
 }
 
@@ -55,13 +87,13 @@ export function BlobDetail({
   const [isCorrecting, setIsCorrecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
-  const [hasPreviewFailed, setHasPreviewFailed] = useState(false);
+  const [failed, setFailed] = useState<Failed>(null);
 
   useEffect(() => {
     const abort = new AbortController();
     setBlob(null);
     setError(null);
-    setHasPreviewFailed(false);
+    setFailed(null);
     setIsCorrecting(false);
     fetchBlob(hash, abort.signal)
       .then(setBlob)
@@ -118,8 +150,9 @@ export function BlobDetail({
     );
   }
 
-  const preview = hasPreviewFailed ? null : previewOf(blob);
+  const view = viewOf(blob, failed);
   const src = contentUrl(blob.hash);
+  const onViewError = () => setFailed(view?.isPreview === true ? 'preview' : 'content');
   const changed = (b: Blob) => {
     setBlob(b);
     onChanged?.();
@@ -150,7 +183,7 @@ export function BlobDetail({
               icon={<Icon icon={Download} size="sm" />}
               href={contentUrl(blob.hash, true)}
             />
-            {preview != null && (
+            {view != null && !view.isPreview && (
               <Button
                 label="Open in new tab"
                 size="sm"
@@ -163,41 +196,42 @@ export function BlobDetail({
             )}
           </HStack>
 
-          {preview === 'image' && (
+          {view?.as === 'image' && (
             <>
               <AspectRatio ratio={4 / 3} fit="contain">
                 <img
-                  src={src}
+                  src={view.src}
                   alt={blob.name}
                   onClick={() => setIsLightboxOpen(true)}
-                  onError={() => setHasPreviewFailed(true)}
+                  onError={onViewError}
                 />
               </AspectRatio>
               <Lightbox
                 isOpen={isLightboxOpen}
                 onOpenChange={setIsLightboxOpen}
-                media={{src, alt: blob.name}}
+                media={{src: view.src, alt: blob.name}}
                 hasZoom
               />
             </>
           )}
-          {preview === 'video' && (
+          {view?.as === 'video' && (
             <AspectRatio ratio={16 / 9} fit="contain">
               <video
-                src={src}
+                src={view.src}
+                poster={view.poster}
                 controls
                 preload="metadata"
                 aria-label={blob.name}
-                onError={() => setHasPreviewFailed(true)}
+                onError={onViewError}
               />
             </AspectRatio>
           )}
-          {preview === 'audio' && (
-            <audio src={src} controls preload="metadata" aria-label={blob.name} />
+          {view?.as === 'audio' && (
+            <audio src={view.src} controls preload="metadata" aria-label={blob.name} />
           )}
-          {preview === 'pdf' && (
+          {view?.as === 'pdf' && (
             <AspectRatio ratio={3 / 4} fit="contain">
-              <iframe src={src} title={blob.name} />
+              <iframe src={view.src} title={blob.name} />
             </AspectRatio>
           )}
         </VStack>
