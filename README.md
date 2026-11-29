@@ -58,6 +58,7 @@ castle find --after 2019-06 --before 2019-07 --export ~/june-2019
 
 castle serve                                  # web UI on localhost
 
+castle replicate /Volumes/Backup/castle       # copy what a second store lacks into it
 castle remove 6d941b40                        # delete for good (asks first)
 castle verify [--full]                        # check log, store and index; --full re-hashes
 castle reindex [--ocr]                        # rebuild the index from the store
@@ -73,7 +74,7 @@ Good to know:
 
 ## Docs
 
-- [Commands](docs/commands.md): ingest, find, `--near`, tags, corrections, export
+- [Commands](docs/commands.md): ingest, find, `--near`, tags, corrections, export, replicate
 - [Metadata and OCR](docs/metadata.md): what gets indexed and how
 - [Web UI](docs/web-ui.md): `castle serve` and its security model
 - [Store](docs/store.md): layout, crash safety, log, index, verify, remove
@@ -83,7 +84,7 @@ Good to know:
 ## Known gaps / next steps
 
 - [x] Tags and corrections as log records
-- [ ] Replication: copy missing blobs and log records to a second store
+- [x] Replication: copy missing blobs and log records to a second store
 - [x] `castle remove` leaves no source paths in the log
 - [ ] EXIF inside camera RAW files: untested (HEIC verified)
 - [ ] Non-UTF-8 paths are currently stored lossily

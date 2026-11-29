@@ -91,6 +91,27 @@ Checks the store against the log, not just the index:
 - Cannot reach what the filesystem, an SSD or a backup still has of old files.
 - To purge it from backups too, see [backups](backups.md#removing-content-from-backups).
 
+## Replication
+
+`castle replicate TO` (see [commands](commands.md#replicate)):
+
+- A record is missing from `TO` if no record there says the same (sequence
+  numbers aside). Each store numbers records itself.
+- Copies go into the log file of the same name (the device), numbered after
+  all of `TO`'s records, in the source's replay order.
+- Records of content `TO` removed are left out, unless the source has that
+  removal too and they come after it (content ingested again).
+- A removal that is copied deletes the blob in `TO`, and its log forgets the
+  content's history, as `remove` does.
+- Order, as for ingest: blobs (copied, synced, hashed, linked), then OCR text,
+  then log records (synced), then the index. The index is updated from the
+  copied records, not rebuilt; it ends up as `reindex` would build it.
+- A crash leaves at worst blobs without records; running it again finishes.
+- Fails before writing anything if the source lacks a blob its log names
+  (`castle verify` there).
+- Locks are taken in the order of the stores' paths, so replicating both ways
+  at once cannot deadlock.
+
 ## Index tables
 
 | table         | contents                                                         |

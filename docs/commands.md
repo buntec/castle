@@ -99,6 +99,22 @@ Tags and corrections:
   refuses unless you pass `--yes`.
 - Details in [store](store.md#remove).
 
+## replicate
+
+`castle replicate TO` copies to the store at `TO` what it lacks of this one
+(`--store`): log records, the blobs they name, kept OCR text.
+
+- Creates `TO` if it is missing or an empty directory.
+- Run it both ways to merge two stores, e.g. a laptop's and a backup drive's.
+  Running it again copies nothing new.
+- Blobs are hashed again as they are copied, so a corrupt source blob is an
+  error, not a corrupt copy.
+- Removals win: content removed in either store is removed in both, and is
+  never brought back by replicating. Content ingested again with
+  `--allow-removed` after a removal is copied.
+- `--dry-run` reports what would be copied and writes nothing.
+- The source is only read. Details in [store](store.md#replication).
+
 ## export, open
 
 - Files get the name they were last ingested with, plus an extension detected
@@ -113,7 +129,8 @@ Tags and corrections:
 ## Locking and read-only stores
 
 - Commands that change the store (`ingest`, `remove`, `reindex`, `tag`, `untag`,
-  `correct`) take an exclusive lock.
+  `correct`) take an exclusive lock. `replicate` takes a shared lock on the
+  source and an exclusive one on the destination.
 - Other CLI commands take a shared lock, open the index read-only and write
   nothing (`ingest --dry-run` included). So they work on a read-only copy.
 - A second castle process waits until the store is free.

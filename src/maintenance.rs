@@ -492,7 +492,7 @@ pub fn remove(
 /// Delete a new index that a rebuild left behind before swapping it in (it
 /// would keep removed content). Once the swap has begun (`REBUILDING`
 /// exists), the next command finishes the rebuild instead.
-fn discard_abandoned_rebuild(store: &Store) -> Result<()> {
+pub fn discard_abandoned_rebuild(store: &Store) -> Result<()> {
     if store.root().join(REBUILDING).exists() {
         return Ok(());
     }

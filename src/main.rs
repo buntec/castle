@@ -10,6 +10,7 @@ mod maintenance;
 mod ocr;
 mod places;
 mod query;
+mod replicate;
 mod store;
 mod thumb;
 mod tools;
@@ -121,6 +122,15 @@ enum Cmd {
         /// Go back to what the file's own metadata says (repeatable)
         #[arg(long, value_enum)]
         reset: Vec<annotate::Field>,
+    },
+    /// Copy the log records and blobs that another store lacks into it,
+    /// creating it if needed. Run it both ways to merge two stores
+    Replicate {
+        /// The store to copy to
+        to: PathBuf,
+        /// Only report what would be copied; write nothing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Rebuild the index from the store's blobs and log
     Reindex {
@@ -236,6 +246,10 @@ fn main() -> Result<()> {
         std::process::exit(status.code().unwrap_or(1));
     }
 
+    if let Cmd::Replicate { to, dry_run } = &cli.cmd {
+        return replicate_cmd(&root, to, *dry_run);
+    }
+
     if let Cmd::Serve { port, no_open } = cli.cmd {
         return web::serve(
             root,
@@ -293,6 +307,59 @@ fn main() -> Result<()> {
     let result = run(cli.cmd, &store, &mut conn, &hostname);
     drop(lock);
     result
+}
+
+/// `castle replicate`: the source is only read (shared lock), the destination
+/// changed (exclusive lock). The locks are taken in the order of the stores'
+/// paths, so that replicating both ways at once cannot deadlock.
+fn replicate_cmd(root: &Path, to: &Path, dry_run: bool) -> Result<()> {
+    let source = Store::open(root)?;
+    let same = |dest: &Store| {
+        if dest.root() == source.root() {
+            anyhow::bail!("{} is the store being replicated", to.display());
+        }
+        Ok(())
+    };
+    same(&Store::at(to))?;
+    let lock_both = |dest: &Store, exclusive: bool| -> Result<Vec<Option<store::StoreLock>>> {
+        let lock_dest = || -> Result<Option<store::StoreLock>> {
+            if exclusive {
+                dest.lock_exclusive().map(Some)
+            } else {
+                dest.lock_shared()
+            }
+        };
+        Ok(if source.root() < dest.root() {
+            let s = source.lock_shared()?;
+            vec![s, lock_dest()?]
+        } else {
+            let d = lock_dest()?;
+            vec![d, source.lock_shared()?]
+        })
+    };
+    if dry_run {
+        let dest = Store::at(to);
+        let _locks;
+        let plan = if dest.exists() {
+            let dest = Store::open(to)?;
+            _locks = lock_both(&dest, false)?;
+            replicate::plan(&source, Some(&dest))?
+        } else {
+            // Refuse what a real run would refuse.
+            store::check_creatable(to)?;
+            _locks = vec![source.lock_shared()?];
+            replicate::plan(&source, None)?
+        };
+        replicate::report(&plan, &dest);
+        return Ok(());
+    }
+    let dest = Store::open_or_create(to)?;
+    same(&dest)?;
+    let _locks = lock_both(&dest, true)?;
+    rebuild_if_needed(&dest)?;
+    let mut conn = db::open(&dest.index_path())?;
+    replicate::run(&source, &dest, &mut conn)?;
+    Ok(())
 }
 
 /// The index for reading: read-only if current or stale, empty for a store
@@ -433,7 +500,7 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
             }
             annotate::correct_cmd(store, conn, hostname, &hash, &changes)
         }
-        Cmd::Reindex { .. } | Cmd::Locked { .. } | Cmd::Serve { .. } => {
+        Cmd::Reindex { .. } | Cmd::Locked { .. } | Cmd::Serve { .. } | Cmd::Replicate { .. } => {
             unreachable!("handled before running other commands")
         }
         Cmd::Verify { full } => {
