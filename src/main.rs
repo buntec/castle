@@ -1,3 +1,5 @@
+#[macro_use]
+mod progress;
 mod annotate;
 mod db;
 mod export;
@@ -313,7 +315,7 @@ fn read_index(store: &Store) -> Result<rusqlite::Connection> {
 pub fn rebuild_for_reading(root: &Path, wait: bool) -> Result<()> {
     let fall_back = |e: anyhow::Error| -> Result<()> {
         if maintenance::is_stale(&Store::open(root)?)? {
-            eprintln!(
+            say!(
                 "note: the index lacks newer metadata (it was built by an older castle) \
                  or the latest changes in the log, but could not be rebuilt ({e:#}); \
                  using it as it is"
@@ -342,12 +344,12 @@ pub fn rebuild_if_needed(store: &Store) -> Result<()> {
     // A crash during a write leaves a journal that only a writer can roll back.
     db::recover(&store.index_path())?;
     if maintenance::needs_rebuild(store)? {
-        eprintln!(
+        say!(
             "the index is missing, outdated or behind the log; rebuilding it from the store first"
         );
         let summary = maintenance::reindex(store, None)?;
         if !summary.complete() {
-            eprintln!("warning: the rebuilt index is incomplete; run `castle verify`");
+            say!("warning: the rebuilt index is incomplete; run `castle verify`");
         }
     }
     Ok(())
@@ -425,7 +427,7 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
             }
             if let Some(at) = location {
                 if at.place.is_some() {
-                    eprintln!("location: {at}");
+                    say!("location: {at}");
                 }
                 changes.push(log::Correction::Location(Some(at.location())));
             }

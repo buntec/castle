@@ -119,13 +119,13 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
             format!("castle_session_{port}"),
         ));
         let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
-        eprintln!("serving {} at", root.display());
+        say!("serving {} at", root.display());
         println!("{url}");
-        eprintln!("(the link signs this browser in; press Ctrl-C to stop)");
+        say!("(the link signs this browser in; press Ctrl-C to stop)");
         if opts.open
             && let Err(e) = open_browser(&url)
         {
-            eprintln!("warning: could not open a browser: {e:#}");
+            say!("warning: could not open a browser: {e:#}");
         }
         axum::serve(listener, router(app))
             .with_graceful_shutdown(async {

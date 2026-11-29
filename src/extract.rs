@@ -70,9 +70,9 @@ pub fn report_without_text(n: usize, ocr: bool) {
     }
     let list = "list them with `castle find --mime application/pdf --no-text`";
     if ocr {
-        eprintln!("note: {n} PDFs have no text, even after OCR; {list}");
+        say!("note: {n} PDFs have no text, even after OCR; {list}");
     } else {
-        eprintln!(
+        say!(
             "note: {n} PDFs have no text layer, probably scans; {list}, \
              or OCR them with `castle reindex --ocr`"
         );

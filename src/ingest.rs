@@ -20,6 +20,7 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::extract::{self, Analysis};
 use crate::log::{LogWriter, Record};
+use crate::progress::Progress;
 use crate::store::{self, Put, Store};
 use crate::{db, ocr, tools};
 
@@ -66,6 +67,20 @@ struct Candidate {
     path: PathBuf,
 }
 
+/// The running tally shown next to the progress bar.
+fn progress_message(s: &Summary, dry_run: bool) -> String {
+    let verb = if dry_run { "new" } else { "stored" };
+    let mut msg = format!(
+        "{verb} {} ({})",
+        s.new_blobs,
+        crate::query::human_bytes(s.new_bytes as i64)
+    );
+    if s.errors > 0 {
+        msg.push_str(&format!(", {} errors", s.errors));
+    }
+    msg
+}
+
 /// Size and mtime of a source, as observed while ingesting it.
 #[derive(Clone, Copy, PartialEq)]
 struct Stat {
@@ -103,7 +118,7 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
     } else {
         "stored"
     };
-    eprintln!(
+    say!(
         "{}: {} files processed: {verb} {} new ({}), {} already in store; \
          {} unchanged since last ingest; {} previously removed; {} errors",
         if opts.dry_run { "dry run" } else { "done" },
@@ -116,7 +131,7 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
         s.errors
     );
     if s.removed > 0 && !opts.allow_removed {
-        eprintln!("note: pass --allow-removed to ingest previously removed content again");
+        say!("note: pass --allow-removed to ingest previously removed content again");
     }
     tools::report_skipped("run `castle reindex`");
     extract::report_without_text(s.pdfs_without_text, opts.ocr.is_some());
@@ -144,7 +159,7 @@ pub fn ingest(
     }
     let candidates = walk(store, conn, roots, opts, &mut summary)?;
     let total = candidates.len();
-    eprintln!("{total} files to process, {} unchanged", summary.unchanged);
+    say!("{total} files to process, {} unchanged", summary.unchanged);
 
     let removed = if opts.allow_removed {
         HashSet::new()
@@ -209,6 +224,7 @@ fn write_results(
         let mut seen_this_run = HashSet::new();
         let mut without_text = HashSet::new();
         let mut tx = conn.transaction()?;
+        let bar = Progress::bar(total as u64, if dry_run { "checking" } else { "ingesting" });
         for (c, result) in receiver {
             summary.processed += 1;
             let path = c.path.to_string_lossy();
@@ -225,11 +241,11 @@ fn write_results(
             };
             match result {
                 Err(e) => {
-                    eprintln!("error: {}: {e:#}", c.path.display());
+                    say!("error: {}: {e:#}", c.path.display());
                     summary.errors += 1;
                 }
                 Ok(Outcome::Removed(hash)) => {
-                    eprintln!(
+                    say!(
                         "skip: {} (content {} was removed from the store)",
                         c.path.display(),
                         &hash[..12]
@@ -266,7 +282,7 @@ fn write_results(
                         None => match extract::analyze(store, &hash, None) {
                             Ok(a) => Some(a),
                             Err(e) => {
-                                eprintln!(
+                                say!(
                                     "error: {}: reading stored blob {}: {e:#}",
                                     c.path.display(),
                                     &hash[..12]
@@ -319,7 +335,7 @@ fn write_results(
                         },
                     )?;
                     if changed {
-                        eprintln!(
+                        say!(
                             "error: {} changed while being ingested; the version read \
                              was stored, ingest it again to store the current one",
                             c.path.display()
@@ -335,9 +351,14 @@ fn write_results(
                 }
                 tx.commit()?;
                 tx = conn.transaction()?;
-                eprintln!("  {}/{total}", summary.processed);
+                if bar.is_hidden() {
+                    say!("  {}/{total}", summary.processed);
+                }
             }
+            bar.inc(1);
+            bar.set_message(progress_message(summary, dry_run));
         }
+        drop(bar);
         if let Some(log) = log.as_mut() {
             log.sync()?;
             db::set_applied(&tx, log.last_seq())?;
@@ -436,16 +457,17 @@ fn walk(
     let mut candidates = Vec::new();
     // Overlapping roots (`~/Photos ~/Photos/2020`) reach the same files twice.
     let mut seen = HashSet::new();
+    let scan = Progress::spinner("scanning");
     for root in roots {
         let root = root
             .canonicalize()
             .with_context(|| format!("resolving {}", root.display()))?;
         if root.starts_with(&store_root) {
-            eprintln!("note: skipping {}: it is inside the store", root.display());
+            say!("note: skipping {}: it is inside the store", root.display());
             continue;
         }
         if store_root.starts_with(&root) {
-            eprintln!(
+            say!(
                 "note: skipping the store itself ({}) inside {}",
                 store_root.display(),
                 root.display()
@@ -458,7 +480,7 @@ fn walk(
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) => {
-                    eprintln!("error: {e}");
+                    say!("error: {e}");
                     summary.errors += 1;
                     continue;
                 }
@@ -466,10 +488,11 @@ fn walk(
             if !entry.file_type().is_file() {
                 continue;
             }
+            scan.inc(1);
             let md = match entry.metadata() {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln!("error: {}: {e}", entry.path().display());
+                    say!("error: {}: {e}", entry.path().display());
                     summary.errors += 1;
                     continue;
                 }
@@ -486,6 +509,7 @@ fn walk(
                 continue;
             }
             candidates.push(Candidate { path });
+            scan.set_message(format!("({} to ingest)", candidates.len()));
         }
     }
     Ok(candidates)
