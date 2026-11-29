@@ -31,7 +31,8 @@ use crate::store;
 /// 11: written with `secure_delete`. An older index may keep deleted rows of
 /// removed content in its free space, so it is rebuilt into a fresh file
 /// (and the rebuild has the log forget removed content's history).
-const SCHEMA_VERSION: i64 = 11;
+/// 12: CR3, RAF, ORF and RW2 files are typed as photos.
+const SCHEMA_VERSION: i64 = 12;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is

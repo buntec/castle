@@ -8,18 +8,30 @@ castle serve --no-open     # only print the link
 
 ## What it does
 
-- Searches with the same filters as `find`, as a list or a grid of photo previews.
+- Searches with the same filters as `find`, as a list or a grid of photo and video previews.
 - Shows photos, videos, audio and PDFs; downloads files under their original names.
 - Its only changes to the store are tags and corrections, made in a file's
   details. It never changes or deletes files.
 - Tags and corrections are logged under the device name of the machine running `serve`.
 - Once running, while another castle command changes the store, the UI says so
-  instead of waiting. Photo previews keep coming.
+  instead of waiting. Previews keep coming.
 
 ## Previews
 
-- JPEG, PNG, GIF, WebP, TIFF and BMP up to 256 MiB. Not HEIC, RAW or video yet.
-- Made on request, never written to disk.
+| type                            | preview                               | needs         |
+|---------------------------------|---------------------------------------|---------------|
+| JPEG, PNG, GIF, WebP, TIFF, BMP | the photo                             |               |
+| camera RAW                      | the largest JPEG embedded in the file |               |
+| HEIC, AVIF                      | the photo                             | `ffmpeg` 7.1+ |
+| videos                          | the frame at 1 s (or the first)       | `ffmpeg`      |
+
+- Photos and RAW files up to 256 MiB.
+- RAW: CR2, CR3, NEF, ARW, DNG, PEF, RAF, ORF, RW2 and other TIFF-based ones.
+- Videos: MP4, MOV, 3GP, MKV, WebM, AVI, WMV, MPEG, FLV.
+- Made on request, never written to disk. ffmpeg pipes its frame to castle.
+- ffmpeg reads a file only as the type castle found, and no network.
+- Photos a browser cannot show (HEIC, TIFF, RAW) show their preview in a
+  file's details. So does a video the browser cannot play.
 - The browser is told not to cache previews or files, so no copy outlives a `castle remove`.
 
 ## Security

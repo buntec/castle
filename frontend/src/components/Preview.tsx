@@ -14,9 +14,9 @@ type Props = {
 };
 
 /**
- * A square preview filling its container's width: the photo, loaded only
- * when it scrolls into view (each one is decoded on the server), or the
- * kind's icon for anything castle makes no preview of.
+ * A square preview filling its container's width: the photo or a frame of
+ * the video, loaded only when it scrolls into view (each one is decoded on
+ * the server), or the kind's icon for anything castle makes no preview of.
  */
 export function Preview({hash, kind, mime, alt}: Props) {
   const [failedHash, setFailedHash] = useState<string | null>(null);

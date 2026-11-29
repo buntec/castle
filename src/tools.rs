@@ -1,5 +1,6 @@
 //! External command-line tools: pdftotext and djvutxt for text (pdfinfo,
-//! pdftoppm and tesseract for OCR), ffprobe for video metadata.
+//! pdftoppm and tesseract for OCR), ffprobe for video metadata, ffmpeg for
+//! previews of videos and HEIC photos in the web UI.
 //!
 //! Tools are optional: when one is missing, the file is still indexed, just
 //! without what the tool would have found, and `castle ingest` / `castle reindex` report how many files
@@ -55,6 +56,8 @@ const TEXT: &str = "text";
 pub static PDFTOTEXT: Tool = Tool::new("pdftotext", "poppler", TEXT, &["-q", "-enc", "UTF-8"]);
 pub static DJVUTXT: Tool = Tool::new("djvutxt", "djvulibre", TEXT, &[]);
 pub static FFPROBE: Tool = Tool::new("ffprobe", "ffmpeg", "capture time or location", &[]);
+// For previews in `castle serve`, which says "no preview" instead of counting.
+pub static FFMPEG: Tool = Tool::new("ffmpeg", "ffmpeg", "previews", &[]);
 // For OCR (`--ocr`), which checks for them up front instead of counting.
 pub static PDFINFO: Tool = Tool::new("pdfinfo", "poppler", TEXT, &[]);
 pub static PDFTOPPM: Tool = Tool::new("pdftoppm", "poppler", TEXT, &[]);
@@ -80,8 +83,8 @@ pub fn extract_text(tool: &Tool, file: &Path, limit: u64) -> Option<String> {
 }
 
 /// What a command printed, and whether it finished successfully.
-pub struct Output {
-    pub stdout: String,
+pub struct Output<T = String> {
+    pub stdout: T,
     pub success: bool,
     /// Output reached `limit` and was cut there; a tool that then fails on
     /// the closed pipe did not really fail.
@@ -92,12 +95,33 @@ pub struct Output {
 /// its standard output, cut at a character boundary. `name` and `file` are
 /// for warnings. None if it could not be started.
 pub fn capture(
-    mut cmd: Command,
+    cmd: Command,
     name: &str,
     file: &Path,
     limit: u64,
     timeout: Duration,
 ) -> Option<Output> {
+    let Output {
+        mut stdout,
+        success,
+        truncated,
+    } = capture_bytes(cmd, name, file, limit, timeout)?;
+    trim_partial_char(&mut stdout);
+    Some(Output {
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        success,
+        truncated,
+    })
+}
+
+/// `capture`, for output that is not text.
+pub fn capture_bytes(
+    mut cmd: Command,
+    name: &str,
+    file: &Path,
+    limit: u64,
+    timeout: Duration,
+) -> Option<Output<Vec<u8>>> {
     let mut child = match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -134,11 +158,10 @@ pub fn capture(
         }
         Err(_) => false,
     };
-    let mut buf = reader.join().ok()?;
+    let buf = reader.join().ok()?;
     let truncated = limit > 0 && buf.len() as u64 >= limit;
-    trim_partial_char(&mut buf);
     Some(Output {
-        stdout: String::from_utf8_lossy(&buf).into_owned(),
+        stdout: buf,
         success,
         truncated,
     })

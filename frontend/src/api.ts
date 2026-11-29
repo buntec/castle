@@ -279,21 +279,42 @@ export function dups(limit: number, signal?: AbortSignal): Promise<Dup[]> {
   return get(`/api/dups?limit=${limit}`, signal);
 }
 
-/** Types castle makes previews of; see `thumb::supports` in src/thumb.rs. */
+/**
+ * Types castle makes previews of: photos (HEIC and camera RAW too) and
+ * videos. The same list, in the same order, as `TYPES` in src/thumb.rs.
+ */
 const PREVIEW_TYPES = new Set([
   'image/jpeg',
   'image/png',
   'image/gif',
   'image/webp',
-  'image/tiff',
   'image/bmp',
+  'image/tiff',
+  'image/x-canon-cr2',
+  'image/x-canon-cr3',
+  'image/x-fuji-raf',
+  'image/x-olympus-orf',
+  'image/x-panasonic-rw2',
+  'image/heif',
+  'image/avif',
+  'video/mp4',
+  'video/x-m4v',
+  'video/quicktime',
+  'video/3gpp',
+  'video/3gpp2',
+  'video/x-matroska',
+  'video/webm',
+  'video/x-msvideo',
+  'video/x-ms-wmv',
+  'video/mpeg',
+  'video/x-flv',
 ]);
 
 export function hasThumbnail(mime: string | null): boolean {
   return mime != null && PREVIEW_TYPES.has(mime);
 }
 
-/** A JPEG at most 320 pixels on each side. */
+/** A JPEG at most 320 pixels on each side; of a video, a frame. */
 export function thumbnailUrl(hash: string): string {
   return `/api/blobs/${hash}/thumbnail`;
 }
