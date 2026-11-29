@@ -2,10 +2,10 @@
 
 See the [README](../README.md#usage) for a quick tour.
 
-## Global options
+## Store location
 
-- `--store` / `CASTLE_STORE`: store location (default `~/.local/share/castle/store`).
-- `--device`: name of this device's log (default: the hostname). Must not be empty.
+`--store` or `CASTLE_STORE`. Default: `$XDG_DATA_HOME/castle/store`, or
+`~/.local/share/castle/store` if `XDG_DATA_HOME` is unset.
 
 ## ingest
 
@@ -13,7 +13,7 @@ See the [README](../README.md#usage) for a quick tour.
   XFS, copies on the same volume are copy-on-write clones.
 - Skips a file only if the same path was ingested before with the same size and
   the same mtime (to the nanosecond), and its content is still in the store.
-  Anything else is hashed again.
+  Anything else is hashed again. `--rehash` hashes everything.
 - Exits with an error if any file failed. Stored files stay stored, so a script
   can gate deleting originals on the exit status.
 - Once ingested, originals can be deleted: the store has the content and the
@@ -22,6 +22,8 @@ See the [README](../README.md#usage) for a quick tour.
   Syncthing temp files. Add more with `--exclude NAME`.
 - `--ocr` OCRs new scans as they arrive (see [metadata](metadata.md#ocr)).
 - Content that was removed is refused unless you pass `--allow-removed`.
+- `--device NAME` records sources under that device name instead of the
+  hostname. Must not be empty. Other commands always log under the hostname.
 
 ## find
 
@@ -30,6 +32,7 @@ See the [README](../README.md#usage) for a quick tour.
 - `--after` / `--before`: a capture time known only to the year or month stands
   for that whole period, and matches if it overlaps the range.
 - `--tag` can be repeated; files must have all of them.
+- `--sort taken|name|size|type|added` (default `taken`); `--desc` reverses it.
 
 ### --near
 
@@ -74,6 +77,17 @@ Tags and corrections:
 - The first one upgrades the store to format 2. Castle versions without tags
   refuse to open it rather than misread it.
 
+## show, stats, dups
+
+- `show HASH`: everything known about one blob (a hash prefix is enough).
+- `stats`: sources, stored blobs, duplication, metadata coverage.
+- `dups`: content ingested from more than one path, largest first (`--limit`, default 20).
+
+## remove
+
+- Asks before deleting; `--yes` skips the question.
+- Details in [store](store.md#remove).
+
 ## export, open
 
 - Files get the name they were last ingested with, plus an extension detected
@@ -89,10 +103,14 @@ Tags and corrections:
 
 - Commands that change the store (`ingest`, `remove`, `reindex`, `tag`, `untag`,
   `correct`) take an exclusive lock.
-- Everything else takes a shared lock, opens the index read-only and writes
+- Other CLI commands take a shared lock, open the index read-only and write
   nothing (`ingest --dry-run` included). So they work on a read-only copy.
 - A second castle process waits until the store is free.
-- `castle locked -- <cmd>` holds off changes while `<cmd>` runs (see [backups](backups.md)).
-- Exception: an index from an older castle is rebuilt first if the store is
-  writable. On a read-only copy, an index that only lacks newer metadata is used
-  with a note; one whose tables changed cannot be read.
+- `castle locked -- <cmd>` holds a shared lock while `<cmd>` runs, holding off
+  changes (see [backups](backups.md)). It needs a writable store.
+- `castle serve` never waits: a request that finds the store busy gets an
+  error. Saving tags or corrections takes the exclusive lock.
+- Exception: an index that is stale (from an older castle, or behind the log)
+  is rebuilt first if the store is writable. On a read-only copy, or if the
+  rebuild fails, an index that only lacks newer metadata or log records is
+  used with a note; one whose tables changed cannot be read.

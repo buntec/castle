@@ -16,11 +16,11 @@ tmp/                   files being ingested
 - The blobs and the log are the source of truth. Everything else is derived.
 - Private to its owner: directories 0700, files 0600, blobs 0400.
 - The index and log contain file names and the text of your files.
-- Each device writes its own log, named after `--device`.
+- Each device writes its own log, named after the hostname (or `ingest --device`).
 
 ## Ingesting a file, step by step
 
-1. Copy to `tmp/`, sync, hash again, make read-only, link into `blobs/`.
+1. Copy to `tmp/`, make read-only, sync, hash again, link into `blobs/`.
    Every new directory on the way is synced into its parent.
 2. Size and mtime are checked before and after. A file that changed meanwhile
    is an error, not a record that mismatches the stored bytes.
@@ -58,7 +58,7 @@ Checks the store against the log, not just the index:
 - logged blobs missing from disk
 - blobs on disk that were never logged
 - removed blobs still on disk
-- an index whose blobs, sources or tombstones disagree with the log
+- an index whose blobs, sources, tombstones, tags or corrections disagree with the log
 - files in `blobs/` outside their expected location
 
 `--full` also re-hashes every blob, reporting read errors separately from corruption.
@@ -66,6 +66,7 @@ Checks the store against the log, not just the index:
 ## remove
 
 - Logs a tombstone before deleting, so a rebuild does not bring the content back.
+- Deletes the blob and its kept OCR text.
 - Ingesting the same content again is refused unless you pass `--allow-removed`.
 - Also accepts hashes of blobs that are only on disk, to clean up what `verify`
   reports after an interrupted ingest or removal.
@@ -85,3 +86,4 @@ Checks the store against the log, not just the index:
 | `tags`        | tags of each blob, from the log                                  |
 | `corrections` | capture times and locations set by hand, from the log            |
 | `text_fts`    | FTS5 over text, PDFs and DjVu (first 1 MiB of text per blob)     |
+| `log_state`   | highest log sequence number applied (index behind log = rebuild) |

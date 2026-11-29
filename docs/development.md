@@ -29,6 +29,7 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
 
 ## Optional tools in tests
 
-Tests that need `pdftotext`, `djvutxt`, `tesseract` or `ffprobe` are skipped
-where the tool is missing (macOS). On Linux the OCR tests fail without them;
-CI installs them there, so they really run.
+- Tests that need `pdftotext`, `djvutxt`, `tesseract`, `ffmpeg` or `ffprobe`
+  are skipped where the tool is missing.
+- Exception: on Linux with `CI` set, the OCR and ffmpeg tests fail instead.
+  CI installs the tools there, so they really run.

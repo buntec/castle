@@ -29,4 +29,7 @@ castle serve --no-open     # only print the link
   server stops. Only signed-in browsers get the API.
 - Changes must also come from the UI's own page.
 - Files are shown inline only if they are images (not SVG), video, audio or
-  PDF, and then in a sandbox. Everything else is a download.
+  PDF. Everything else is a download.
+- Inline images, video and audio are served with a `sandbox` CSP. PDFs are not,
+  because Chrome refuses to show sandboxed PDFs; its viewer runs PDF scripts
+  apart from the page.

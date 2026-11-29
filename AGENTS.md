@@ -30,7 +30,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/maintenance.rs`| `remove`, `reindex`, `verify`, log replay               |
 | `src/annotate.rs`   | tags and corrections (log records)                      |
 | `src/db.rs`         | SQLite index: derived, rebuilt from blobs + log         |
-| `src/query.rs`      | `find`                                                  |
+| `src/query.rs`      | `find`, `show`, `stats`, `dups`                         |
 | `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |
 | `src/video.rs`      | video metadata via `ffprobe`                            |
 | `src/ocr.rs`        | OCR via `pdftoppm` + `tesseract`                        |
@@ -44,14 +44,15 @@ Guidance for AI coding agents working on castle. Human docs are in
 ## Invariants
 
 - Blobs and the log are the source of truth. The index is derived: change its
-  schema freely, `reindex` rebuilds it.
+  schema freely, `reindex` rebuilds it. Bump `SCHEMA_VERSION` in `src/db.rs`
+  so existing indexes get rebuilt.
 - Anything users say about content (tags, corrections) goes in the log, never
   only in the index.
 - Extraction must be deterministic from the bytes (plus kept OCR text), so
   `reindex` reproduces it exactly.
 - Nothing derived from file content is cached on disk outside the store
   (previews, browser caches), so `remove` leaves no copies.
-- Writes follow: copy, sync, hash, link, then log + sync, then index.
+- Writes follow: copy, make read-only, sync, hash, link, then log + sync, then index.
   Read [docs/store.md](docs/store.md) before changing this.
 - A new store format must be refused by older castle versions, not misread.
 

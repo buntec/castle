@@ -9,7 +9,7 @@ STORE=~/.local/share/castle/store
 
 # Back up. The index and tmp/ are derived or transient, so leave them out.
 # ocr/ is derived too, but slow to redo, so keep it.
-castle locked -- restic backup \
+castle --store "$STORE" locked -- restic backup \
     --exclude "$STORE/tmp" --exclude "$STORE/index.sqlite*" \
     --exclude "$STORE/index.rebuilding" "$STORE"
 
@@ -32,7 +32,8 @@ castle --store "/tmp/restored$STORE" verify --full
 To purge it everywhere:
 
 ```sh
-castle remove 6d941b40                  # note the full hash it prints
+castle show 6d941b40                    # note the full hash: remove prints only 12 digits
+castle remove 6d941b40
 restic rewrite --forget --exclude "$STORE/blobs/6d/94/<full hash>" \
     --exclude "$STORE/ocr/6d/94/<full hash>"   # its OCR text, if it is a scan
 restic prune

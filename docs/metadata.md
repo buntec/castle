@@ -30,9 +30,9 @@ source filename like `IMG_20150614_123045.jpg` or `VID_20150614_123045.mp4`.
 ## OCR
 
 Scanned PDFs have no text layer. `ingest` and `reindex` report how many they
-found; `find --no-text` lists them.
+found; `find --mime application/pdf --no-text` lists them.
 
-- `castle reindex --ocr` OCRs them with `pdftoppm` (poppler) and `tesseract`,
+- `castle reindex --ocr` OCRs them with poppler (`pdfinfo`, `pdftoppm`) and `tesseract`,
   first 100 pages each. `ingest --ocr` does the same for new content.
 - Languages: `--ocr-lang deu+eng` (default `eng`).
 - OCR takes seconds per page, so results are kept in the store under `ocr/`.
