@@ -40,6 +40,8 @@ const MAX_DECODE_BYTES: u64 = 256 << 20;
 const JPEG_EXIF_WINDOW: u64 = 256 << 10;
 /// A preview that takes longer is not worth waiting for in a browser.
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
+/// A HEIF file's item list is in its `meta` box, at the start.
+const HEIF_META_WINDOW: u64 = 64 << 10;
 /// Embedded JPEGs tried, largest first, before giving up on a RAW file.
 const MAX_EMBEDDED_TRIES: usize = 4;
 
@@ -251,7 +253,7 @@ fn tiff_orientation(data: &[u8]) -> Option<Orientation> {
 /// applies the rotation the file asks for.
 fn ffmpeg_frame(path: &Path, demuxer: &str, video: bool) -> Result<DynamicImage> {
     let exe = FFMPEG.path().context("needs ffmpeg")?;
-    let run = |seek: bool| -> Result<Vec<u8>> {
+    let run = |seek: bool, map: Option<&str>| -> Result<Vec<u8>> {
         let mut cmd = Command::new(exe);
         cmd.args(["-nostdin", "-v", "quiet"])
             // Local files only, and only the type castle found: no network,
@@ -260,7 +262,11 @@ fn ffmpeg_frame(path: &Path, demuxer: &str, video: bool) -> Result<DynamicImage>
         if seek {
             cmd.args(["-ss", "1"]);
         }
-        cmd.arg("-i").arg(path).args([
+        cmd.arg("-i").arg(path);
+        if let Some(map) = map {
+            cmd.args(["-map", map]);
+        }
+        cmd.args([
             "-an",
             "-sn",
             "-dn",
@@ -284,15 +290,43 @@ fn ffmpeg_frame(path: &Path, demuxer: &str, video: bool) -> Result<DynamicImage>
         }
         Ok(out.stdout)
     };
-    let mut frame = run(video)?;
-    if frame.is_empty() && video {
-        // Shorter than the seek: its first frame.
-        frame = run(false)?;
-    }
+    let frame = if video {
+        match run(true, None)? {
+            // Shorter than the seek: its first frame.
+            f if f.is_empty() => run(false, None)?,
+            f => f,
+        }
+    } else {
+        // Phones tile their photos: ffmpeg puts the tiles together as the
+        // first stream group, but picks it by itself only since 8.1.
+        match run(false, Some("[0:g:0]")) {
+            Ok(f) if !f.is_empty() => f,
+            // Older than 8.0: every tile on its own. Never show one of them.
+            _ if has_grid(&read_head(path, HEIF_META_WINDOW)) => {
+                bail!("ffmpeg 8 or later needed for tiled photos")
+            }
+            _ => run(false, None)?,
+        }
+    };
     if frame.is_empty() {
         bail!("ffmpeg found no picture");
     }
     from_ppm(frame).map(DynamicImage::from)
+}
+
+/// Whether a HEIF file (HEIC, AVIF) has a grid item: tiles put together.
+/// Items are declared in `infe` boxes near the start (`HEIF_META_WINDOW`).
+fn has_grid(head: &[u8]) -> bool {
+    memchr::memmem::find_iter(head, b"infe").any(|at| {
+        // Version 2 has a 2-byte item ID, version 3 a 4-byte one; then the
+        // protection index (2 bytes) and the item type.
+        let item_type = match head.get(at + 4) {
+            Some(2) => at + 12,
+            Some(3) => at + 14,
+            _ => return false,
+        };
+        head.get(item_type..item_type + 4) == Some(b"grid")
+    })
 }
 
 /// An 8-bit binary PPM (`P6 <width> <height> 255`, then RGB samples), as
@@ -798,42 +832,34 @@ mod tests {
     #[test]
     fn heic_previews_when_ffmpeg_can_read_them() {
         let dir = temp_dir("thumb-heic");
-        let path = dir.join("gradient.heic");
-        // 1200x800 in a grid of 512x512 tiles, as phones write HEIC; made
-        // with macOS `sips` from a generated gradient.
-        std::fs::write(&path, include_bytes!("../testdata/gradient-grid.heic")).unwrap();
-        // ffmpeg reads HEIC since 7.1.
-        match ffmpeg_version() {
-            _ if FFMPEG.path().is_none() => {
-                say!("ffmpeg not installed; skipping");
-                return;
-            }
-            Some(v) if v < (7, 1) => {
-                say!("ffmpeg {v:?} cannot read HEIC; skipping");
-                assert!(thumbnail(&path).is_err());
-                return;
-            }
-            _ => {}
+        // Generated gradients, made into HEIC with macOS `sips`: 1200x800 in
+        // a grid of 512x512 tiles, as phones write HEIC, and 400x300 whole.
+        let tiled = dir.join("tiled.heic");
+        std::fs::write(&tiled, include_bytes!("../testdata/gradient-grid.heic")).unwrap();
+        let whole = dir.join("whole.heic");
+        std::fs::write(&whole, include_bytes!("../testdata/gradient-single.heic")).unwrap();
+        assert!(has_grid(&std::fs::read(&tiled).unwrap()));
+        assert!(!has_grid(&std::fs::read(&whole).unwrap()));
+
+        if FFMPEG.path().is_none() {
+            say!("ffmpeg not installed; skipping");
+            return;
         }
-        // TEMPORARY: diagnose CI.
-        for args in [
-            &["-v", "verbose", "-f", "mov", "-i"][..],
-            &["-v", "verbose", "-i"][..],
-        ] {
-            let out = Command::new(FFMPEG.path().unwrap())
-                .args(args)
-                .arg(&path)
-                .args(["-frames:v", "1", "-f", "null", "-"])
-                .output()
-                .unwrap();
-            eprintln!("DIAG {args:?}\n{}", String::from_utf8_lossy(&out.stderr));
+        // ffmpeg reads HEIC since 7.1, and puts tiles together since 8.0.
+        let version = ffmpeg_version();
+        if version.is_some_and(|v| v < (7, 1)) {
+            say!("ffmpeg {version:?} cannot read HEIC; skipping");
+            assert!(thumbnail(&whole).is_err());
+            return;
         }
-        let out = Command::new("ffprobe")
-            .args(["-v", "error", "-show_stream_groups", "-show_streams"])
-            .arg(&path)
-            .output()
-            .unwrap();
-        eprintln!("DIAG probe\n{}", String::from_utf8_lossy(&out.stdout));
+        assert_eq!(size_of(&thumbnail(&whole).unwrap()), (320, 240));
+        if version.is_some_and(|v| v < (8, 0)) {
+            say!("ffmpeg {version:?} cannot put tiles together; skipping");
+            let err = thumbnail(&tiled).unwrap_err();
+            assert!(err.to_string().contains("ffmpeg 8"), "{err:#}");
+            return;
+        }
+        let path = tiled;
         let preview = image::load_from_memory(&thumbnail(&path).unwrap())
             .unwrap()
             .to_rgb8();

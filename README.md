@@ -25,7 +25,7 @@ Optional tools, used when on `PATH` (run `castle reindex` after installing one,
 | `pdftotext` (poppler)    | text of PDFs                    |
 | `djvutxt` (djvulibre)    | text of DjVu files              |
 | `ffprobe` (ffmpeg)       | capture time, GPS, camera of videos |
-| `ffmpeg` (7.1+ for HEIC) | web UI previews of videos and HEIC |
+| `ffmpeg` (8+ for HEIC)   | web UI previews of videos and HEIC |
 | poppler + `tesseract`    | OCR of scanned PDFs (`--ocr`)   |
 
 ## Usage
