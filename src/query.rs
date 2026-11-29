@@ -909,6 +909,7 @@ mod tests {
                 &db::Source {
                     device: "d",
                     path,
+                    raw: path.as_bytes(),
                     hash: &hash,
                     size: 1,
                     mtime: None,

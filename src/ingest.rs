@@ -22,7 +22,7 @@ use crate::extract::{self, Analysis};
 use crate::log::{LogWriter, Record};
 use crate::progress::Progress;
 use crate::store::{self, Put, Store};
-use crate::{db, ocr, tools};
+use crate::{db, ocr, source_path, tools};
 
 /// Skipped by default: Syncthing internals and OS litter.
 const DEFAULT_EXCLUDES: &[&str] = &[".stfolder", ".stversions", ".stignore", ".DS_Store"];
@@ -231,7 +231,8 @@ fn write_results(
         let mut tx = conn.transaction()?;
         for (c, result) in receiver {
             summary.processed += 1;
-            let path = c.path.to_string_lossy();
+            let raw = source_path::raw(&c.path);
+            let path = source_path::text(&raw);
             let (result, stat, changed) = match result {
                 Ok((outcome, stat, changed)) => (Ok(outcome), stat, changed),
                 Err(e) => (
@@ -303,7 +304,8 @@ fn write_results(
                         hash: hash.clone(),
                         size: stat.size,
                         device: opts.device.clone(),
-                        path: path.to_string(),
+                        path_hex: source_path::hex_if_needed(&path, &raw),
+                        path: path.clone(),
                         mtime,
                         mtime_ns: stat.mtime_ns,
                         at: now,
@@ -330,6 +332,7 @@ fn write_results(
                         &db::Source {
                             device: &opts.device,
                             path: &path,
+                            raw: &raw,
                             hash: &hash,
                             size: stat.size,
                             mtime,
@@ -534,7 +537,7 @@ fn unchanged(
         return Ok(false);
     };
     Ok(
-        match db::last_ingest(conn, device, &path.to_string_lossy())? {
+        match db::last_ingest(conn, device, &source_path::raw(path))? {
             Some((s, Some(m), hash)) => s == size as i64 && m == mtime_ns && store.has(&hash),
             _ => false,
         },

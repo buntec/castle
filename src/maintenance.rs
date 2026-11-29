@@ -30,7 +30,10 @@ const NEW_INDEX: &str = "index.sqlite.new";
 
 pub struct LoggedSource {
     pub device: String,
+    /// As text, see `source_path::text`.
     pub path: String,
+    /// Exactly.
+    pub raw: Vec<u8>,
     pub size: u64,
     pub mtime: Option<i64>,
     pub mtime_ns: Option<i64>,
@@ -65,6 +68,7 @@ pub fn replay(store: &Store) -> Result<Replayed> {
                 size,
                 device,
                 path,
+                path_hex,
                 mtime,
                 mtime_ns,
                 at,
@@ -72,6 +76,7 @@ pub fn replay(store: &Store) -> Result<Replayed> {
                 r.removed.remove(&hash);
                 r.sources.entry(hash).or_default().push(LoggedSource {
                     device,
+                    raw: crate::source_path::logged(&path, path_hex.as_deref()),
                     path,
                     size,
                     mtime,
@@ -114,6 +119,7 @@ fn add_sources(conn: &Connection, hash: &str, sources: &[LoggedSource]) -> Resul
             &db::Source {
                 device: &s.device,
                 path: &s.path,
+                raw: &s.raw,
                 hash,
                 size: s.size,
                 mtime: s.mtime,
@@ -564,18 +570,18 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
             .symmetric_difference(&db::removed_set(conn)?)
             .map(|h| format!("{h} (tombstone)")),
     );
-    let logged_sources: HashSet<(String, String, String)> = replayed
+    let logged_sources: HashSet<db::SourceKey> = replayed
         .sources
         .iter()
         .flat_map(|(h, srcs)| {
             srcs.iter()
-                .map(|s| (s.device.clone(), s.path.clone(), h.clone()))
+                .map(|s| (s.device.clone(), s.path.clone(), s.raw.clone(), h.clone()))
         })
         .collect();
     index_mismatch.extend(
         logged_sources
             .symmetric_difference(&db::source_set(conn)?)
-            .map(|(d, p, h)| format!("{h} (source {d}:{p})")),
+            .map(|(d, p, _, h)| format!("{h} (source {d}:{p})")),
     );
     // Tags as stored, key included: search goes by the stored key.
     let logged_tags: HashSet<(String, String, String)> = replayed
@@ -747,7 +753,7 @@ pub mod tests {
         let mut out = Vec::new();
         for sql in [
             "SELECT hash || ' ' || size || ' ' || coalesce(mime, '') || ' ' || kind || ' ' || first_seen FROM blobs ORDER BY hash",
-            "SELECT device || ' ' || path || ' ' || hash || ' ' || size || ' ' || first_at || ' ' || last_at || ' ' || last_seq || ' ' || coalesce(mtime_ns, '') FROM provenance ORDER BY 1",
+            "SELECT device || ' ' || path || ' ' || hex(raw) || ' ' || hash || ' ' || size || ' ' || first_at || ' ' || last_at || ' ' || last_seq || ' ' || coalesce(mtime_ns, '') FROM provenance ORDER BY 1",
             "SELECT hash FROM removed ORDER BY hash",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(taken_source, '') FROM media ORDER BY 1",
             "SELECT b.hash || ' ' || t.body FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
@@ -1000,6 +1006,271 @@ pub mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A file named by bytes that are not UTF-8, in `dir`; `None` where the
+    /// filesystem refuses such names (APFS). Linux filesystems take any
+    /// bytes, so there the tests never skip.
+    #[cfg(unix)]
+    fn non_utf8_file(dir: &Path, name: &[u8], content: &str) -> Option<PathBuf> {
+        let path = dir.join(crate::source_path::os_string(name));
+        match fs::write(&path, content) {
+            Ok(()) => Some(path),
+            Err(e) if cfg!(target_os = "linux") => panic!("creating {}: {e}", path.display()),
+            Err(_) => None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_are_kept_exactly() {
+        let (dir, store, mut conn) = setup("non-utf8");
+        let src = dir.join("src");
+        // Lossily, both names would be "\u{fffd}.txt".
+        let Some(ff) = non_utf8_file(&src, b"\xff.txt", "first") else {
+            return;
+        };
+        non_utf8_file(&src, b"\xfe.txt", "second").unwrap();
+        // Valid UTF-8 that reads like the text of `ff`: told apart by its bytes.
+        // A backslash is no separator on Unix.
+        let name = std::ffi::OsStr::new(r"\xFF.txt");
+        let literal = src.join(name);
+        fs::write(&literal, "literal").unwrap();
+        let s = ingest(&store, &mut conn, std::slice::from_ref(&src), &opts()).unwrap();
+        assert_eq!((s.processed, s.errors), (6, 0));
+        assert_eq!(
+            count(
+                &conn,
+                r"SELECT count(*) FROM provenance WHERE path LIKE '%/\xFF.txt'"
+            ),
+            2
+        );
+
+        let raw = crate::source_path::raw(&ff);
+        let (path, hash): (String, String) = conn
+            .query_row(
+                "SELECT path, hash FROM provenance WHERE raw = ?1",
+                [&raw],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(path.ends_with("/\\xFF.txt"), "{path}");
+        assert_eq!(fs::read_to_string(store.blob_path(&hash)).unwrap(), "first");
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM provenance WHERE path LIKE '%.txt' AND raw != CAST(path AS BLOB)"
+            ),
+            2
+        );
+        let logged = crate::log::read_all(&store).unwrap();
+        let hexes: Vec<_> = logged
+            .iter()
+            .filter_map(|r| match r {
+                Record::Ingest { path_hex, .. } => path_hex.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hexes.len(), 2);
+        assert!(hexes.contains(&crate::source_path::to_hex(&raw)));
+
+        // Each is recognized as unchanged by its exact path.
+        let s = ingest(&store, &mut conn, std::slice::from_ref(&src), &opts()).unwrap();
+        assert_eq!((s.processed, s.unchanged), (0, 6));
+
+        // Each exported under its exact name, side by side.
+        let lit: String = conn
+            .query_row(
+                "SELECT hash FROM provenance WHERE raw = ?1",
+                [crate::source_path::raw(&literal)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let out =
+            crate::export::export_hashes(&store, &conn, &[hash.clone(), lit], &dir.join("out"))
+                .unwrap();
+        assert_eq!(
+            out,
+            [ff.file_name().unwrap(), literal.file_name().unwrap()]
+                .map(|n| dir.join("out").join(n))
+        );
+        assert_eq!(fs::read_to_string(&out[0]).unwrap(), "first");
+        assert_eq!(fs::read_to_string(&out[1]).unwrap(), "literal");
+
+        let before = snapshot(&conn);
+        let (mut conn, _) = rebuild(&store, conn);
+        assert_eq!(snapshot(&conn), before);
+        assert_eq!(verify(&store, &conn, false).unwrap().problems(), 0);
+
+        // Removing it leaves neither its text nor its bytes in log or index.
+        remove(&store, &mut conn, &[hash], "test", true).unwrap();
+        let mut log = String::new();
+        for e in fs::read_dir(store.log_dir()).unwrap() {
+            log.push_str(&fs::read_to_string(e.unwrap().path()).unwrap());
+        }
+        assert!(!log.contains(&crate::source_path::to_hex(&raw)), "{log}");
+        assert_eq!(
+            log.matches(r"\\xFF.txt").count(),
+            1,
+            "only the literal name: {log}"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                r"SELECT count(*) FROM provenance WHERE path LIKE '%/\xFF.txt'"
+            ),
+            1
+        );
+        let left: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM provenance WHERE raw = ?1",
+                [&raw],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A path an older castle logged lossily is ingested again once, under
+    /// its exact bytes, and skipped as unchanged from then on.
+    #[cfg(unix)]
+    #[test]
+    fn lossily_logged_paths_are_logged_exactly_on_the_next_ingest() {
+        let (dir, store, mut conn) = setup("non-utf8-legacy");
+        let src = dir.join("src");
+        let Some(file) = non_utf8_file(&src, b"caf\xe9.txt", "coffee") else {
+            return;
+        };
+        ingest(&store, &mut conn, std::slice::from_ref(&src), &opts()).unwrap();
+        // Rewrite its record as an older castle wrote it: lossy, no path_hex.
+        let log = store.log_dir().join("test.jsonl");
+        let lines: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                if v.as_object_mut().unwrap().remove("path_hex").is_some() {
+                    v["path"] = file.to_string_lossy().into();
+                }
+                v.to_string() + "\n"
+            })
+            .collect();
+        fs::write(&log, lines.concat()).unwrap();
+        let (mut conn, _) = rebuild(&store, conn);
+        let lossy = file.to_string_lossy().into_owned();
+        let raw: Vec<u8> = conn
+            .query_row(
+                "SELECT raw FROM provenance WHERE path = ?1",
+                [&lossy],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw, lossy.as_bytes());
+
+        let s = ingest(&store, &mut conn, std::slice::from_ref(&src), &opts()).unwrap();
+        assert_eq!((s.processed, s.unchanged, s.new_blobs), (1, 3, 0));
+        let exact = crate::source_path::raw(&file);
+        let hexes = crate::log::read_all(&store)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Ingest { path_hex, .. } => path_hex,
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(hexes, [crate::source_path::to_hex(&exact)]);
+        let s = ingest(&store, &mut conn, std::slice::from_ref(&src), &opts()).unwrap();
+        assert_eq!((s.processed, s.unchanged), (0, 4));
+        assert_eq!(verify(&store, &conn, false).unwrap().problems(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two names that are the same as text are exported side by side, where
+    /// the filesystem refuses them too, never one over the other.
+    #[test]
+    fn names_alike_as_text_are_exported_side_by_side() {
+        let (dir, store, mut conn) = setup("non-utf8-export");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let other = hash_of(&conn, "other.txt");
+        {
+            let mut log = crate::log::LogWriter::open(&store, "other").unwrap();
+            for (hash, raw) in [(&fox, &b"/x/\xff.txt"[..]), (&other, b"/x/\xfe.txt")] {
+                let text = crate::source_path::text(raw);
+                log.append(Record::Ingest {
+                    seq: 0,
+                    hash: hash.clone(),
+                    size: 1,
+                    device: "other".into(),
+                    path_hex: crate::source_path::hex_if_needed(&text, raw),
+                    path: text,
+                    mtime: None,
+                    mtime_ns: None,
+                    at: 2,
+                })
+                .unwrap();
+            }
+        }
+        let (conn, _) = rebuild(&store, conn);
+        let out_dir = dir.join("out");
+        let out = crate::export::export_hashes(&store, &conn, &[fox, other], &out_dir).unwrap();
+        let names: Vec<Vec<u8>> = out
+            .iter()
+            .map(|p| crate::source_path::raw(Path::new(p.file_name().unwrap())))
+            .collect();
+        let exact = [b"\xff.txt".to_vec(), b"\xfe.txt".to_vec()];
+        let lossy = ["\u{fffd}.txt", "\u{fffd} (1).txt"].map(|n| n.as_bytes().to_vec());
+        assert!(names == exact || names == lossy, "{names:?}");
+        assert_eq!(fs::read_to_string(&out[0]).unwrap(), "the quick brown fox");
+        assert_eq!(fs::read_to_string(&out[1]).unwrap(), "something else");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A non-UTF-8 path logged elsewhere (another device's log) is indexed and
+    /// exported exactly, or under its text where the filesystem refuses it.
+    #[test]
+    fn non_utf8_paths_from_another_device() {
+        let (dir, store, mut conn) = setup("non-utf8-log");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let raw = b"/elsewhere/r\xe9sum\xe9.txt";
+        let text = crate::source_path::text(raw);
+        assert_eq!(text, "/elsewhere/r\\xE9sum\\xE9.txt");
+        {
+            let mut log = crate::log::LogWriter::open(&store, "other").unwrap();
+            log.append(Record::Ingest {
+                seq: 0,
+                hash: fox.clone(),
+                size: 19,
+                device: "other".into(),
+                path_hex: crate::source_path::hex_if_needed(&text, raw),
+                path: text.clone(),
+                mtime: None,
+                mtime_ns: None,
+                at: 2,
+            })
+            .unwrap();
+        }
+        let (conn, s) = rebuild(&store, conn);
+        assert_eq!(s.errors, 0);
+        let indexed: Vec<u8> = conn
+            .query_row(
+                "SELECT raw FROM provenance WHERE device = 'other' AND path = ?1",
+                [&text],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, raw);
+        assert_eq!(verify(&store, &conn, false).unwrap().problems(), 0);
+
+        let out = crate::export::export_hashes(&store, &conn, &[fox], &dir.join("out")).unwrap();
+        let name = crate::source_path::raw(Path::new(out[0].file_name().unwrap()));
+        assert!(
+            name == b"r\xe9sum\xe9.txt" || name == "r\u{fffd}sum\u{fffd}.txt".as_bytes(),
+            "{name:?}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn videos_get_capture_metadata_and_dates_from_names() {
         use crate::video::tests::{have_ffmpeg, video_with};
@@ -1095,6 +1366,7 @@ pub mod tests {
              DELETE FROM media WHERE hash IN (SELECT hash FROM blobs WHERE kind = 'video');",
         )
         .unwrap();
+        db::tests::drop_raw_paths(&conn);
         drop(conn);
         assert_eq!(db::state(&store.index_path()).unwrap(), db::State::Stale);
         assert!(needs_rebuild(&store).unwrap());
@@ -1175,6 +1447,7 @@ pub mod tests {
         let (dir, store, mut conn) = setup("reindex-unreadable-stale");
         ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
         conn.pragma_update(None, "user_version", 7).unwrap();
+        db::tests::drop_raw_paths(&conn);
         let fox = hash_of(&conn, "note.txt");
         drop(conn);
         store::make_private(&store.blob_path(&fox), 0o000).unwrap();
@@ -1202,7 +1475,9 @@ pub mod tests {
     fn failed_rebuild_falls_back_to_a_stale_index_only() {
         let (dir, store, mut conn) = setup("stale-rebuild-fails");
         ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
         conn.pragma_update(None, "user_version", 7).unwrap();
+        db::tests::drop_raw_paths(&conn);
         drop(conn);
         // The rebuild's new index cannot be created.
         fs::create_dir(store.root().join("index.sqlite.new")).unwrap();
@@ -1214,6 +1489,18 @@ pub mod tests {
         assert_eq!(db::state(&store.index_path()).unwrap(), db::State::Stale);
         let conn = crate::read_index(&store).unwrap();
         assert_eq!(count(&conn, "SELECT count(*) FROM blobs"), 2);
+        let (name, _) = crate::export::export_name(&store, &conn, &fox).unwrap();
+        assert!(name == "note.txt" || name == "copy.txt", "{name:?}");
+        let path: String = conn
+            .query_row(
+                "SELECT path FROM provenance WHERE path LIKE '%note.txt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let last = db::last_ingest(&conn, "test", path.as_bytes()).unwrap();
+        assert_eq!(last.unwrap().2, fox);
+        assert!(verify(&store, &conn, false).is_ok());
         drop(conn);
 
         let rw = rusqlite::Connection::open(store.index_path()).unwrap();

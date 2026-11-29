@@ -542,6 +542,7 @@ struct BlobReply {
 fn blob_reply(store: &Store, conn: &Connection, hash: &str) -> Result<BlobReply, ApiError> {
     let info = query::blob_info(conn, hash, TEXT_CHARS)?;
     let (name, _) = export::export_name(store, conn, hash)?;
+    let name = name.to_string_lossy().into_owned();
     Ok(BlobReply { info, name })
 }
 
@@ -680,6 +681,7 @@ async fn content(
             })
             .map_err(anyhow::Error::from)?;
         let (name, _) = export::export_name(store, conn, &hash)?;
+        let name = name.to_string_lossy().into_owned();
         Ok((store.blob_path(&hash), mime, name))
     })
     .await?;

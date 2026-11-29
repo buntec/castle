@@ -37,7 +37,12 @@ pub enum Record {
         hash: String,
         size: u64,
         device: String,
+        /// As text, see `source_path::text`.
         path: String,
+        /// The path's exact bytes in hex, if `path` does not say them exactly
+        /// (it is not valid UTF-8). Older readers ignore it and take `path`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_hex: Option<String>,
         /// Whole seconds; kept for older readers.
         mtime: Option<i64>,
         /// Nanoseconds since the epoch, where the filesystem provides them.
@@ -192,6 +197,14 @@ impl Record {
                 }
                 _ => {}
             },
+            Record::Ingest {
+                path_hex: Some(hex),
+                ..
+            } => {
+                if crate::source_path::from_hex(hex).is_none_or(|b| b.is_empty()) {
+                    bail!("invalid path_hex {hex:?}");
+                }
+            }
             Record::Ingest { .. } | Record::Remove { .. } => {}
         }
         Ok(())
@@ -727,6 +740,7 @@ pub mod tests {
             size: 5,
             device: device.into(),
             path: path.into(),
+            path_hex: None,
             mtime: Some(1),
             mtime_ns: Some(1_000_000_000),
             at,
@@ -735,6 +749,24 @@ pub mod tests {
 
     fn h(c: char) -> String {
         c.to_string().repeat(64)
+    }
+
+    #[test]
+    fn path_hex_is_written_only_when_needed_and_checked() {
+        let mut r = ingest_record(&h('a'), "d", "/a.txt", 1);
+        let line = serde_json::to_string(&r).unwrap();
+        assert!(!line.contains("path_hex"), "{line}");
+        if let Record::Ingest { path_hex, .. } = &mut r {
+            *path_hex = Some("2fff".into());
+        }
+        let line = serde_json::to_vec(&r).unwrap();
+        assert_eq!(parse_line(&line).unwrap(), r);
+        for bad in ["\"2fFF\"", "\"2ff\"", "\"\"", "7"] {
+            let line = String::from_utf8(line.clone())
+                .unwrap()
+                .replace("\"2fff\"", bad);
+            assert!(parse_line(line.as_bytes()).is_err(), "{line}");
+        }
     }
 
     #[test]

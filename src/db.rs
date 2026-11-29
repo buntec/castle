@@ -33,7 +33,8 @@ use crate::store;
 /// (and the rebuild has the log forget removed content's history).
 /// 12: CR3, RAF, ORF and RW2 files are typed as photos.
 /// 13: NEF, ARW, DNG, PEF and SRW typed as RAW, and EXIF read from RAW files.
-const SCHEMA_VERSION: i64 = 13;
+/// 14: `provenance.raw`, the exact bytes of source paths that are not UTF-8.
+const SCHEMA_VERSION: i64 = 14;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -46,7 +47,9 @@ const SCHEMA_VERSION: i64 = 13;
 /// 11: the same tables, before CR3, RAF, ORF and RW2 were typed as photos.
 /// 12: the same tables, before NEF, ARW, DNG, PEF and SRW were typed as RAW
 ///     and EXIF was read from RAW files.
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12];
+/// 13: the same tables, before `provenance.raw` (all of these lack it; a
+///     view stands in).
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -71,7 +74,8 @@ CREATE INDEX IF NOT EXISTS blobs_kind ON blobs(kind);
 -- different content, and the source may no longer exist.
 CREATE TABLE IF NOT EXISTS provenance (
     device    TEXT NOT NULL,
-    path      TEXT NOT NULL,
+    path      TEXT NOT NULL,           -- as text: invalid UTF-8 bytes as \xNN
+    raw       BLOB NOT NULL,           -- the path's exact bytes
     hash      TEXT NOT NULL,
     size      INTEGER NOT NULL,
     mtime     INTEGER,                 -- unix seconds, of the source file
@@ -79,7 +83,7 @@ CREATE TABLE IF NOT EXISTS provenance (
     first_at  INTEGER NOT NULL,        -- first and latest ingest of this (path, content)
     last_at   INTEGER NOT NULL,
     last_seq  INTEGER NOT NULL,        -- log sequence number of the latest ingest
-    PRIMARY KEY (device, path, hash)
+    PRIMARY KEY (device, raw, hash)
 );
 CREATE INDEX IF NOT EXISTS provenance_hash ON provenance(hash);
 
@@ -258,6 +262,21 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
     if !has_tags {
         conn.execute_batch(ADDED_TABLES)?;
     }
+    // Before version 14, paths were stored lossily as text, so their bytes are
+    // the text's. A temporary view hides the table of its name.
+    let has_raw: bool = conn.query_row(
+        "SELECT count(*) > 0 FROM pragma_table_info('provenance', 'main') WHERE name = 'raw'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_raw {
+        conn.execute_batch(
+            "CREATE TEMP VIEW provenance AS
+             SELECT device, path, CAST(path AS BLOB) AS raw, hash, size, mtime, mtime_ns,
+                    first_at, last_at, last_seq
+             FROM main.provenance;",
+        )?;
+    }
     Ok(conn)
 }
 
@@ -377,7 +396,10 @@ fn write_media(conn: &Connection, hash: &str, m: &Media) -> Result<()> {
 /// One ingest of a source path, as logged.
 pub struct Source<'a> {
     pub device: &'a str,
+    /// As text, see `source_path::text`.
     pub path: &'a str,
+    /// Exactly.
+    pub raw: &'a [u8],
     pub hash: &'a str,
     pub size: u64,
     pub mtime: Option<i64>,
@@ -389,15 +411,16 @@ pub struct Source<'a> {
 pub fn add_provenance(conn: &Connection, s: &Source) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO provenance
-             (device, path, hash, size, mtime, mtime_ns, first_at, last_at, last_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)
-         ON CONFLICT (device, path, hash) DO UPDATE SET
+             (device, path, raw, hash, size, mtime, mtime_ns, first_at, last_at, last_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)
+         ON CONFLICT (device, raw, hash) DO UPDATE SET
              size = excluded.size, mtime = excluded.mtime, mtime_ns = excluded.mtime_ns,
              last_at = excluded.last_at, last_seq = excluded.last_seq",
     )?
     .execute(params![
         s.device,
         s.path,
+        s.raw,
         s.hash,
         s.size as i64,
         s.mtime,
@@ -405,13 +428,15 @@ pub fn add_provenance(conn: &Connection, s: &Source) -> Result<()> {
         s.at,
         s.seq as i64
     ])?;
-    fill_date_from_name(conn, s.hash, s.path)?;
+    fill_date_from_name(conn, s.hash, s.raw)?;
     Ok(())
 }
 
 /// Give a photo or video without a capture time the date found in a source
-/// filename.
-pub fn fill_date_from_name(conn: &Connection, hash: &str, path: &str) -> Result<()> {
+/// filename. Taken from the path's exact bytes, not its text, whose `\xNN`
+/// escapes could run into a date; split on both separators, so a log from
+/// one platform gives the same dates on another.
+pub fn fill_date_from_name(conn: &Connection, hash: &str, raw: &[u8]) -> Result<()> {
     let kind: Option<String> = conn
         .prepare_cached("SELECT kind FROM blobs WHERE hash = ?1")?
         .query_row([hash], |r| r.get(0))
@@ -436,11 +461,11 @@ pub fn fill_date_from_name(conn: &Connection, hash: &str, path: &str) -> Result<
     if media.taken_at.is_some() {
         return Ok(());
     }
-    let name = Path::new(path)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+    let name = raw
+        .rsplit(|&b| b == b'/' || b == b'\\')
+        .next()
         .unwrap_or_default();
-    if let Some(date) = extract::date_from_filename(&name) {
+    if let Some(date) = extract::date_from_filename(&String::from_utf8_lossy(name)) {
         media.taken_at = Some(date);
         media.taken_source = Some("filename");
         write_media(conn, hash, &media)?;
@@ -455,18 +480,21 @@ pub fn set_first_seen(conn: &Connection, hash: &str, at: i64) -> Result<()> {
     Ok(())
 }
 
-/// The most recent ingest of a source path: (size, mtime in ns, hash).
+/// The most recent ingest of a source path (its exact bytes): (size, mtime
+/// in ns, hash).
 pub fn last_ingest(
     conn: &Connection,
     device: &str,
-    path: &str,
+    raw: &[u8],
 ) -> Result<Option<(i64, Option<i64>, String)>> {
     Ok(conn
         .prepare_cached(
-            "SELECT size, mtime_ns, hash FROM provenance WHERE device = ?1 AND path = ?2
+            "SELECT size, mtime_ns, hash FROM provenance WHERE device = ?1 AND raw = ?2
              ORDER BY last_seq DESC, last_at DESC LIMIT 1",
         )?
-        .query_row([device, path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row(params![device, raw], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?)
 }
 
@@ -476,10 +504,13 @@ pub fn removed_set(conn: &Connection) -> Result<HashSet<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Every (device, path, hash) source in the index.
-pub fn source_set(conn: &Connection) -> Result<HashSet<(String, String, String)>> {
-    let mut stmt = conn.prepare("SELECT device, path, hash FROM provenance")?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+/// A source: (device, path as text, its exact bytes, hash).
+pub type SourceKey = (String, String, Vec<u8>, String);
+
+/// Every source in the index.
+pub fn source_set(conn: &Connection) -> Result<HashSet<SourceKey>> {
+    let mut stmt = conn.prepare("SELECT device, path, raw, hash FROM provenance")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -697,7 +728,7 @@ pub fn one_match(prefix: &str, mut found: Vec<String>) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     const H: &str = "abababababababababababababababababababababababababababababababab";
@@ -719,6 +750,7 @@ mod tests {
         Source {
             device: "d",
             path,
+            raw: path.as_bytes(),
             hash,
             size,
             mtime: None,
@@ -760,13 +792,13 @@ mod tests {
         let other = "cd".repeat(32);
         add_provenance(&conn, &src("/a/copy.jpg", &other, 4, 5, 4)).unwrap();
         assert_eq!(
-            last_ingest(&conn, "d", "/a/copy.jpg").unwrap(),
+            last_ingest(&conn, "d", b"/a/copy.jpg").unwrap(),
             Some((4, Some(5_000_000_000), other.clone()))
         );
         // The path returns to its earlier content: that is the latest again.
         add_provenance(&conn, &src("/a/copy.jpg", H, 3, 6, 5)).unwrap();
         assert_eq!(
-            last_ingest(&conn, "d", "/a/copy.jpg").unwrap().unwrap().2,
+            last_ingest(&conn, "d", b"/a/copy.jpg").unwrap().unwrap().2,
             H
         );
         assert_eq!(
@@ -892,6 +924,69 @@ mod tests {
         );
     }
 
+    /// Make a current index's `provenance` look like one from before version
+    /// 14: without `raw`.
+    pub fn drop_raw_paths(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE old (
+                 device TEXT NOT NULL, path TEXT NOT NULL, hash TEXT NOT NULL,
+                 size INTEGER NOT NULL, mtime INTEGER, mtime_ns INTEGER,
+                 first_at INTEGER NOT NULL, last_at INTEGER NOT NULL,
+                 last_seq INTEGER NOT NULL, PRIMARY KEY (device, path, hash));
+             INSERT INTO old SELECT device, path, hash, size, mtime, mtime_ns,
+                 first_at, last_at, last_seq FROM provenance;
+             DROP TABLE provenance;
+             ALTER TABLE old RENAME TO provenance;
+             CREATE INDEX provenance_hash ON provenance(hash);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn dates_from_names_that_are_not_utf8() {
+        let conn = create(Path::new(":memory:")).unwrap();
+        put_blob(&conn, H, 3, &analysis("image/jpeg", None), 1).unwrap();
+        // Escaped as text, the byte before the date would end in a digit.
+        let raw = b"/a/caf\xe92019-06-14 12.30.45.jpg";
+        let text = crate::source_path::text(raw);
+        assert!(text.contains("\\xE92019"), "{text}");
+        let mut s = src(&text, H, 3, 1, 1);
+        s.raw = raw;
+        add_provenance(&conn, &s).unwrap();
+        let taken: String = conn
+            .query_row("SELECT taken_at FROM media WHERE hash = ?1", [H], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(taken.starts_with("2019-06-14"), "{taken}");
+    }
+
+    #[test]
+    fn an_index_from_before_raw_paths_is_read_with_a_stand_in() {
+        let dir = crate::store::tests::temp_dir("db-v13");
+        let path = dir.join("index.sqlite");
+        let conn = create(&path).unwrap();
+        put_blob(&conn, H, 3, &analysis("text/plain", Some("fox")), 1).unwrap();
+        add_provenance(&conn, &src("/a/x.txt", H, 3, 1, 1)).unwrap();
+        drop_raw_paths(&conn);
+        conn.pragma_update(None, "user_version", 13).unwrap();
+        drop(conn);
+        assert_eq!(state(&path).unwrap(), State::Stale);
+        let conn = open_read_only(&path).unwrap();
+        assert_eq!(last_ingest(&conn, "d", b"/a/x.txt").unwrap().unwrap().2, H);
+        let sources = source_set(&conn).unwrap();
+        assert!(sources.contains(&(
+            "d".into(),
+            "/a/x.txt".into(),
+            b"/a/x.txt".to_vec(),
+            H.into()
+        )));
+        let info = crate::query::blob_info(&conn, H, 10).unwrap();
+        assert_eq!(info.sources.len(), 1);
+        drop(conn);
+        assert_eq!(state(&path).unwrap(), State::Stale, "nothing was written");
+    }
+
     #[test]
     fn an_index_from_before_tags_is_read_with_stand_ins() {
         let dir = crate::store::tests::temp_dir("db-before-tags");
@@ -900,6 +995,7 @@ mod tests {
         put_blob(&conn, H, 3, &analysis("text/plain", Some("fox")), 1).unwrap();
         conn.execute_batch("DROP TABLE tags; DROP TABLE corrections; PRAGMA user_version = 8;")
             .unwrap();
+        drop_raw_paths(&conn);
         drop(conn);
         assert_eq!(state(&path).unwrap(), State::Stale);
         let conn = open_read_only(&path).unwrap();
@@ -932,6 +1028,7 @@ mod tests {
             )
             .unwrap();
             conn.pragma_update(None, "user_version", version).unwrap();
+            drop_raw_paths(&conn);
             drop(conn);
             assert_eq!(state(&path).unwrap(), State::Stale, "{version}");
             let conn = open_read_only(&path).unwrap();

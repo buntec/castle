@@ -12,6 +12,7 @@ mod places;
 mod query;
 mod raw;
 mod replicate;
+mod source_path;
 mod store;
 mod thumb;
 mod tools;

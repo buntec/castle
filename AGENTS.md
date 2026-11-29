@@ -30,6 +30,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/maintenance.rs`| `remove`, `reindex`, `verify`, log replay               |
 | `src/annotate.rs`   | tags and corrections (log records)                      |
 | `src/db.rs`         | SQLite index: derived, rebuilt from blobs + log         |
+| `src/source_path.rs`| source paths as text and exact bytes (non-UTF-8)        |
 | `src/query.rs`      | `find`, `show`, `stats`, `dups`                         |
 | `src/replicate.rs`  | `replicate`: copy what a second store lacks             |
 | `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |

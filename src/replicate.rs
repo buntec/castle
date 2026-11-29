@@ -442,6 +442,7 @@ fn apply_record(
             size,
             device,
             path,
+            path_hex,
             mtime,
             mtime_ns,
             at,
@@ -466,6 +467,7 @@ fn apply_record(
                 &db::Source {
                     device,
                     path,
+                    raw: &crate::source_path::logged(path, path_hex.as_deref()),
                     hash,
                     size: *size,
                     mtime: *mtime,
@@ -755,6 +757,47 @@ mod tests {
         };
         assert_eq!(first(&cb), 1);
         rebuilt(&b, cb);
+    }
+
+    /// A path that is not UTF-8 reaches the other store exactly.
+    #[test]
+    fn non_utf8_paths_are_replicated_exactly() {
+        let (dir, a, mut ca) = setup("replicate-non-utf8");
+        ingest(&a, &mut ca, &[dir.join("src/a")], &opts()).unwrap();
+        let fox = hash_of(&ca, "note.txt");
+        drop(ca);
+        let raw = b"/x/caf\xe9.txt";
+        let text = crate::source_path::text(raw);
+        log::LogWriter::open(&a, "other")
+            .unwrap()
+            .append(Record::Ingest {
+                seq: 0,
+                hash: fox.clone(),
+                size: 19,
+                device: "other".into(),
+                path_hex: crate::source_path::hex_if_needed(&text, raw),
+                path: text.clone(),
+                mtime: None,
+                mtime_ns: None,
+                at: 2,
+            })
+            .unwrap();
+        reindex(&a, None).unwrap();
+        let b = Store::open_or_create(&dir.join("b")).unwrap();
+        let mut cb = open(&b);
+        run(&a, &b, &mut cb).unwrap();
+        let indexed: Vec<u8> = cb
+            .query_row(
+                "SELECT raw FROM provenance WHERE device = 'other' AND path = ?1",
+                [&text],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, raw);
+        let (cb, _) = rebuilt(&b, cb);
+        assert_eq!(verify(&b, &cb, false).unwrap().problems(), 0);
+        let mut cb = cb;
+        assert_eq!(run(&a, &b, &mut cb).unwrap(), Summary::default());
     }
 
     #[test]
