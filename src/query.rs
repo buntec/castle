@@ -77,6 +77,20 @@ const TAKEN: &str = "coalesce(c.taken_at, mf.taken_at)";
 const LAT: &str = "iif(c.lat IS NULL, mf.lat, c.lat)";
 const LON: &str = "iif(c.lat IS NULL, mf.lon, c.lon)";
 
+/// ` AND b.hash IN (…)`: blobs whose effective metadata matches `cond`, a
+/// condition on columns that `media` and `corrections` share. `column` says
+/// which correction overrides what `media` has: a blob with a correction of
+/// it matches through `corrections` only. Takes `cond`'s values twice.
+fn candidates(cond: &str, column: &str) -> String {
+    format!(
+        " AND b.hash IN (
+            SELECT hash FROM media WHERE {cond}
+                AND hash NOT IN (SELECT hash FROM corrections WHERE {column} IS NOT NULL)
+            UNION ALL
+            SELECT hash FROM corrections WHERE {cond})"
+    )
+}
+
 /// What search results are ordered by. Results without the value come last.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum SortKey {
@@ -182,8 +196,8 @@ impl FindArgs {
     }
 }
 
-/// Run a search. Returns at most `a.limit()` hits and whether more matched.
-pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
+/// The SQL of a search and its parameters.
+fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
     let mut sql = format!(
         "SELECT b.hash, b.size, b.kind, b.mime, {TAKEN}, {LAT}, {LON},
                 {sort} AS sort_key
@@ -227,34 +241,55 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
             crate::annotate::search_key(t),
         );
     }
-    if let Some(t) = &a.after {
-        push(&format!(" AND {TAKEN} >= ?"), t.clone());
-    }
-    if let Some(t) = &a.before {
-        push(&format!(" AND {TAKEN} < ?"), t.clone());
+    // Capture time and place: the candidates come from range lookups in the
+    // indexes of `media` (what files say, unless corrected) and `corrections`,
+    // so a narrow search does not look at every blob.
+    if a.after.is_some() || a.before.is_some() {
+        let mut cond = Vec::new();
+        let mut values = Vec::new();
+        if let Some(t) = &a.after {
+            cond.push("taken_at >= ?");
+            values.push(Value::Text(t.clone()));
+        }
+        if let Some(t) = &a.before {
+            cond.push("taken_at < ?");
+            values.push(Value::Text(t.clone()));
+        }
+        sql.push_str(&candidates(&cond.join(" AND "), "taken_at"));
+        args.extend(values.iter().cloned());
+        args.extend(values);
     }
     if let Some(c) = a.near {
         // Conservative bounding box in SQL, exact distance below.
         let b = bounding_box(c.lat, c.lon, a.radius);
-        sql.push_str(&format!(" AND {LAT} BETWEEN ? AND ?"));
-        args.extend([b.lat.0, b.lat.1].map(Value::Real));
+        let mut cond = "lat BETWEEN ? AND ?".to_string();
+        let mut values = vec![Value::Real(b.lat.0), Value::Real(b.lat.1)];
         match b.lon {
             Some(ranges) => {
-                let clauses = vec![format!("{LON} BETWEEN ? AND ?"); ranges.len()].join(" OR ");
-                sql.push_str(&format!(" AND ({clauses})"));
+                let clauses = vec!["lon BETWEEN ? AND ?"; ranges.len()].join(" OR ");
+                cond.push_str(&format!(" AND ({clauses})"));
                 for (lo, hi) in ranges {
-                    args.extend([lo, hi].map(Value::Real));
+                    values.extend([lo, hi].map(Value::Real));
                 }
             }
             // Any longitude qualifies, but there must be one.
-            None => sql.push_str(&format!(" AND {LON} IS NOT NULL")),
+            None => cond.push_str(" AND lon IS NOT NULL"),
         }
+        sql.push_str(&candidates(&cond, "lat"));
+        args.extend(values.iter().cloned());
+        args.extend(values);
     }
     // The hash breaks ties, so a longer page of the same search starts the same.
     let dir = if a.desc { "DESC" } else { "ASC" };
     sql.push_str(&format!(
         " ORDER BY sort_key IS NULL, sort_key {dir}, b.hash {dir}"
     ));
+    (sql, args)
+}
+
+/// Run a search. Returns at most `a.limit()` hits and whether more matched.
+pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
+    let (sql, args) = search_sql(a);
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |r| {
@@ -1095,6 +1130,41 @@ mod tests {
         let at = parse_near("Lisbon").unwrap();
         assert!((at.lat - 38.72).abs() < 0.1 && (at.lon + 9.14).abs() < 0.1);
         assert_eq!(at.place.unwrap().country, "PT");
+    }
+
+    /// The query plan of a search.
+    fn plan(conn: &Connection, a: &FindArgs) -> String {
+        let (sql, args) = search_sql(a);
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn date_and_place_searches_use_indexes() {
+        let conn = index_with(&[]);
+        let by_date = FindArgs {
+            after: Some("2019".into()),
+            before: Some("2020".into()),
+            ..Default::default()
+        };
+        let near = FindArgs {
+            near: Some(parse_near("38.72,-9.14").unwrap()),
+            ..Default::default()
+        };
+        for (a, indexes) in [
+            (&by_date, ["media_taken", "corrections_taken"]),
+            (&near, ["media_geo", "corrections_geo"]),
+        ] {
+            let p = plan(&conn, a);
+            for index in indexes {
+                assert!(p.contains(index), "{index}: {p}");
+            }
+            assert!(!p.contains("SCAN b"), "no scan of all blobs: {p}");
+        }
     }
 
     #[test]

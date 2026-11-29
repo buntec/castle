@@ -27,14 +27,15 @@ use crate::store;
 /// Bump on any change to the index: its tables, or what analysis puts in
 /// them. An index with another version is rebuilt (by any castle, older ones
 /// included, so none of them adds to an index it did not build).
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
 /// (`State::Stale`), with empty stand-ins for the tables it lacks.
 ///
 /// 7: before video metadata (ffprobe) and 3GP.
-/// 8: before tags and corrections.
+/// 8: before tags and corrections (and before `log_state`, which only a
+///    current index is checked against).
 const READABLE_OLDER: &[i64] = &[7, 8];
 
 /// Tables added since the oldest readable version, which a stale index gets
@@ -108,6 +109,18 @@ CREATE TABLE IF NOT EXISTS corrections (
     lat       REAL,                    -- lat and lon: both or neither
     lon       REAL
 );
+CREATE INDEX IF NOT EXISTS corrections_taken ON corrections(taken_at);
+CREATE INDEX IF NOT EXISTS corrections_geo   ON corrections(lat, lon);
+
+-- The highest log sequence number this index has applied, written in the
+-- same transaction as the changes, after the log records are synced. A log
+-- that goes further (a write whose index update failed or was interrupted)
+-- means the index is behind and is rebuilt before use.
+CREATE TABLE IF NOT EXISTS log_state (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    applied_seq  INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO log_state (id, applied_seq) VALUES (1, 0);
 
 -- rowid = blobs.id. Always address rows by rowid: filtering an FTS5 table on any
 -- other column is a full scan.
@@ -277,6 +290,20 @@ fn name_key(path: &str) -> String {
         .filter(|c| !is_combining_mark(*c))
         .collect::<String>()
         .to_lowercase()
+}
+
+/// Record that the index has applied the log up to `seq`. Call in the
+/// transaction that applies it, after the log is synced.
+pub fn set_applied(conn: &Connection, seq: u64) -> Result<()> {
+    conn.prepare_cached("UPDATE log_state SET applied_seq = max(applied_seq, ?1)")?
+        .execute([seq as i64])?;
+    Ok(())
+}
+
+/// The highest log sequence number the index has applied.
+pub fn applied_seq(conn: &Connection) -> Result<u64> {
+    let seq: i64 = conn.query_row("SELECT applied_seq FROM log_state", [], |r| r.get(0))?;
+    Ok(seq as u64)
 }
 
 pub fn has_blob(conn: &Connection, hash: &str) -> Result<bool> {
@@ -559,6 +586,13 @@ pub fn all_annotations(conn: &Connection) -> Result<HashMap<String, Annotations>
             Ok((h, a))
         })
         .collect()
+}
+
+/// Every (hash, tag, tag key) row of the tags table, as stored.
+pub fn tag_rows(conn: &Connection) -> Result<HashSet<(String, String, String)>> {
+    let mut stmt = conn.prepare("SELECT hash, tag, tag_key FROM tags")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// A blob's tags, sorted ignoring case.

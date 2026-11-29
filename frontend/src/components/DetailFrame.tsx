@@ -44,7 +44,9 @@ export function DetailFrame({
 
   const detail = (compact: boolean) =>
     selected == null ? null : (
+      // Keyed by the file: replies to edits of another file never land here.
       <BlobDetail
+        key={selected}
         hash={selected}
         onClose={() => onSelect(null)}
         onFindNearby={onFindNearby}

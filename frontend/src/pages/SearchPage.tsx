@@ -92,7 +92,7 @@ export function SearchPage({
   // A tag in the results adds itself to the filter.
   const filterByTag = useCallback(
     (tag: string) => {
-      if (filters.tags.some(t => t.toLowerCase() === tag.toLowerCase())) return;
+      if (filters.tags.includes(tag)) return;
       setLimit(PAGE);
       onFiltersChange({...filters, tags: [...filters.tags, tag]});
     },

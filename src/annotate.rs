@@ -45,14 +45,18 @@ pub fn normalize_tag(raw: &str) -> Result<String> {
 }
 
 /// What tags are compared by: two tags are the same if their keys are.
+/// Unicode canonical caseless matching (NFC of the case folding of NFD), so
+/// that `Straße` and `STRASSE` are one tag, as are composed and decomposed
+/// accents.
 pub fn tag_key(tag: &str) -> String {
-    tag.to_lowercase()
+    let decomposed: String = tag.nfd().collect();
+    caseless::default_case_fold_str(&decomposed).nfc().collect()
 }
 
 /// The key a search for `raw` looks for. Lenient: a search for something
 /// that cannot be a tag finds nothing rather than failing.
 pub fn search_key(raw: &str) -> String {
-    normalize_tag(raw).map_or_else(|_| raw.trim().to_lowercase(), |t| tag_key(&t))
+    normalize_tag(raw).map_or_else(|_| tag_key(raw.trim()), |t| tag_key(&t))
 }
 
 /// A capture time given by hand, in the form the index uses for capture times
@@ -236,6 +240,7 @@ pub fn record(
     for r in records {
         db::apply_annotation(&tx, r)?;
     }
+    db::set_applied(&tx, log.last_seq())?;
     tx.commit()?;
     Ok(())
 }
@@ -274,6 +279,31 @@ pub fn tag_records(
             }),
             _ => {}
         }
+    }
+    Ok(records)
+}
+
+/// The records that give `hash` (an indexed blob) exactly the tags `wanted`:
+/// it loses those it has that are not among them and gains the others. Tags
+/// in `wanted` that differ only in case count once.
+pub fn set_tags_records(conn: &Connection, hash: &str, wanted: &[String]) -> Result<Vec<Record>> {
+    let mut keys = std::collections::HashSet::new();
+    let mut tags = Vec::new();
+    for raw in wanted {
+        let tag = normalize_tag(raw)?;
+        if keys.insert(tag_key(&tag)) {
+            tags.push(tag);
+        }
+    }
+    let hash = [hash.to_string()];
+    let mut records = Vec::new();
+    for current in db::tags_of(conn, &hash[0])? {
+        if !keys.contains(&tag_key(&current)) {
+            records.extend(tag_records(conn, &current, &hash, false)?);
+        }
+    }
+    for tag in &tags {
+        records.extend(tag_records(conn, tag, &hash, true)?);
     }
     Ok(records)
 }
@@ -334,11 +364,13 @@ pub fn read_stdin_hashes(prefixes: Vec<String>) -> Result<Vec<String>> {
     Ok(given)
 }
 
+/// Full hashes for `prefixes`, each once, in the order given.
 fn resolve_all(conn: &Connection, prefixes: &[String]) -> Result<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
     let mut hashes = Vec::new();
     for p in prefixes {
         let h = db::resolve(conn, p)?;
-        if !hashes.contains(&h) {
+        if seen.insert(h.clone()) {
             hashes.push(h);
         }
     }
@@ -427,6 +459,9 @@ mod tests {
         assert!(normalize_tag(&"x".repeat(101)).is_err());
         assert!(normalize_tag(&"ü".repeat(100)).is_ok());
         assert_eq!(tag_key("Ärger"), tag_key("äRGER"));
+        assert_eq!(tag_key("Straße"), tag_key("STRASSE"));
+        assert_eq!(tag_key("A\u{30a}"), tag_key("\u{e5}"), "decomposed or not");
+        assert_eq!(tag_key("ΣΊΣΥΦΟΣ"), tag_key("σίσυφος"));
         assert_eq!(search_key(" LISBON  2019"), "lisbon 2019");
     }
 
@@ -514,6 +549,7 @@ mod tests {
     use crate::db;
     use crate::ingest::tests::{count, opts, setup};
     use crate::ingest::{self, ingest};
+    use crate::log::LogWriter;
     use crate::maintenance::tests::{hash_of, snapshot};
     use crate::maintenance::{self, reindex};
     use crate::query::{self, FindArgs};
@@ -678,5 +714,111 @@ mod tests {
         let conn = db::open(&store.index_path()).unwrap();
         assert_eq!(snapshot(&conn), before);
         assert_eq!(db::tags_of(&conn, &fox).unwrap(), ["beach", "Lisbon 2019"]);
+    }
+
+    #[test]
+    fn a_logged_change_the_index_missed_is_recovered_before_use() {
+        let (dir, store, mut conn) = setup("annotate-behind");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        assert!(!maintenance::needs_rebuild(&store).unwrap());
+
+        // The tag is logged, but its index update fails (here: never runs).
+        let records = tag_records(&conn, "Lisbon", std::slice::from_ref(&fox), true).unwrap();
+        {
+            let mut log = LogWriter::open(&store, "test").unwrap();
+            log.append(records[0].clone()).unwrap();
+            log.sync().unwrap();
+        }
+        drop(conn);
+        // The index is behind the log, so it is rebuilt before it is trusted,
+        // and untagging then finds the tag.
+        assert!(maintenance::needs_rebuild(&store).unwrap());
+        crate::rebuild_if_needed(&store).unwrap();
+        assert!(!maintenance::needs_rebuild(&store).unwrap());
+        let mut conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(db::tags_of(&conn, &fox).unwrap(), ["Lisbon"]);
+        tag(&store, &mut conn, "lisbon", &[&fox], false);
+        assert!(db::tags_of(&conn, &fox).unwrap().is_empty());
+        assert!(
+            !maintenance::needs_rebuild(&store).unwrap(),
+            "writes keep it current"
+        );
+    }
+
+    #[test]
+    fn corrected_coordinates_replay_exactly() {
+        let (dir, store, mut conn) = setup("annotate-float");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let at = Location {
+            lat: -40.04478133029677,
+            lon: -99.09055574272145,
+        };
+        correct(&store, &mut conn, &fox, &[Correction::Location(Some(at))]);
+        assert_eq!(db::annotations_of(&conn, &fox).unwrap().location, Some(at));
+        assert!(
+            maintenance::verify(&store, &conn, false)
+                .unwrap()
+                .index_mismatch
+                .is_empty()
+        );
+        drop(conn);
+        reindex(&store, None).unwrap();
+        let conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(db::annotations_of(&conn, &fox).unwrap().location, Some(at));
+    }
+
+    #[test]
+    fn tags_are_one_tag_under_unicode_case_folding_and_verify_checks_keys() {
+        let (dir, store, mut conn) = setup("annotate-fold");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let other = hash_of(&conn, "other.txt");
+        tag(&store, &mut conn, "Straße", &[&fox], true);
+        tag(&store, &mut conn, "STRASSE", &[&fox, &other], true);
+        assert_eq!(
+            db::tag_counts(&conn).unwrap(),
+            [db::TagCount {
+                tag: "Straße".into(),
+                count: 2
+            }]
+        );
+        let by = |t: &str| FindArgs {
+            tags: vec![t.into()],
+            ..Default::default()
+        };
+        assert_eq!(found(&conn, by("strasse")).len(), 2);
+
+        // An index whose stored key is wrong finds nothing; verify says so.
+        assert!(
+            maintenance::verify(&store, &conn, false)
+                .unwrap()
+                .index_mismatch
+                .is_empty()
+        );
+        conn.execute("UPDATE tags SET tag_key = 'x' WHERE hash = ?1", [&fox])
+            .unwrap();
+        let v = maintenance::verify(&store, &conn, false).unwrap();
+        assert_eq!(v.index_mismatch.len(), 2, "{:?}", v.index_mismatch);
+    }
+
+    #[test]
+    fn setting_all_tags_at_once() {
+        let (dir, store, mut conn) = setup("annotate-set");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let set = |conn: &mut Connection, tags: &[&str]| {
+            let tags: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
+            let records = set_tags_records(conn, &fox, &tags).unwrap();
+            record(&store, conn, "test", &records).unwrap();
+            records.len()
+        };
+        assert_eq!(set(&mut conn, &["a", "b", "B"]), 2);
+        assert_eq!(set(&mut conn, &["A", "c", "d"]), 3, "untag b, tag c and d");
+        assert_eq!(db::tags_of(&conn, &fox).unwrap(), ["a", "c", "d"]);
+        assert_eq!(set(&mut conn, &[]), 3);
+        let bad = set_tags_records(&conn, &fox, &["ok".into(), "a,b".into()]);
+        assert!(bad.is_err());
     }
 }

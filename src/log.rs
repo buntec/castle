@@ -237,6 +237,12 @@ impl LogWriter {
         Ok(seq)
     }
 
+    /// The sequence number of the last record appended (or, if none was, the
+    /// highest in the store when this writer was opened).
+    pub fn last_seq(&self) -> u64 {
+        self.next_seq - 1
+    }
+
     /// Flush and fsync everything appended so far.
     pub fn sync(&mut self) -> Result<()> {
         self.out
@@ -309,7 +315,7 @@ fn repair_tail(path: &Path) -> Result<()> {
 }
 
 /// The highest sequence number in any log file, read from each file's tail.
-fn max_seq(store: &Store) -> Result<u64> {
+pub fn max_seq(store: &Store) -> Result<u64> {
     let mut max = 0;
     for path in log_files(store)? {
         let mut file = File::open(&path)?;

@@ -5,7 +5,7 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {Tokenizer} from '@astryxdesign/core/Tokenizer';
-import {addTag, ApiError, correct, removeTag, SignedOut} from '../api';
+import {ApiError, correct, setTags, SignedOut} from '../api';
 import type {Blob, CorrectionChange} from '../api';
 import {takenAt} from '../format';
 import {tagItem, tagSource} from '../tagSource';
@@ -24,7 +24,11 @@ function messageOf(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** The blob's tags: add one by typing it, remove one with its ×. */
+/**
+ * The blob's tags: add one by typing it, remove one with its ×. Saves the
+ * whole selection, since the editor may report several changes at once (its
+ * bottom sheet on a phone saves them together).
+ */
 export function TagEditor({blob, onBlobChange, onSignedOut}: Props) {
   const [error, setError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
@@ -42,12 +46,11 @@ export function TagEditor({blob, onBlobChange, onSignedOut}: Props) {
       isDisabled={isSaving}
       status={error == null ? undefined : {type: 'error', message: error}}
       width="100%"
-      onChange={(_, change) => {
+      onChange={(items, change) => {
         if (change.type === 'reorder') return;
-        const tag = change.item.label;
         setIsSaving(true);
         setError(null);
-        (change.type === 'remove' ? removeTag(blob.hash, tag) : addTag(blob.hash, tag))
+        setTags(blob.hash, items.map(i => i.label))
           .then(onBlobChange)
           .catch((e: unknown) => {
             if (e instanceof SignedOut) onSignedOut();

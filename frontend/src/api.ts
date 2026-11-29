@@ -191,7 +191,7 @@ async function get<T>(url: string, signal?: AbortSignal): Promise<T> {
 }
 
 /** A request that changes something, with a JSON body; replies with JSON. */
-async function send<T>(method: 'POST' | 'DELETE', url: string, body: unknown): Promise<T> {
+async function send<T>(method: 'POST' | 'PUT', url: string, body: unknown): Promise<T> {
   const res = await fetch(url, {
     method,
     credentials: 'same-origin',
@@ -257,12 +257,9 @@ export function blob(hash: string, signal?: AbortSignal): Promise<Blob> {
   return get(`/api/blobs/${hash}`, signal);
 }
 
-export function addTag(hash: string, tag: string): Promise<Blob> {
-  return send('POST', `/api/blobs/${hash}/tags`, {tag});
-}
-
-export function removeTag(hash: string, tag: string): Promise<Blob> {
-  return send('DELETE', `/api/blobs/${hash}/tags`, {tag});
+/** Give a file exactly these tags: all of them, not one change. */
+export function setTags(hash: string, tags: string[]): Promise<Blob> {
+  return send('PUT', `/api/blobs/${hash}/tags`, {tags});
 }
 
 export function correct(hash: string, change: CorrectionChange): Promise<CorrectionReply> {

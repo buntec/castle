@@ -72,8 +72,9 @@ store has the content, and the index remembers where it came from.
 
 Tags and corrections are log records like ingests, so they survive
 `castle reindex` and reach every copy of the store. A tag is at most 100
-characters, without commas; tags that differ only in case are the same tag,
-written the way it was first written. `castle correct` sets the capture time
+characters, without commas; tags that differ only in case, by Unicode's rules
+(`Straße` and `STRASSE`), are the same tag, written the way it was first
+written. `castle correct` sets the capture time
 (`2019-06-14 12:30`, `2019-06-14`, `2019-06` or `2019`; local time, with `Z` or
 an offset such as `+02:00` if known) or the location (a place name, as for
 `--near`, or `LAT,LON`) of any file, photos or not; searches, sorting and
@@ -154,7 +155,9 @@ not by memory-mapping, so a file truncated meanwhile or a failing disk gives an
 error instead of a crash. Only
 then is its log record written and synced, and only after that is the index
 updated. A crash can at worst leave a blob without a log record, which
-`castle verify` reports. A log line cut short by a crash is moved aside the next
+`castle verify` reports. The index records the last log record it has applied:
+if a write was logged but its index update failed or was interrupted, the next
+command rebuilds the index before using it. A log line cut short by a crash is moved aside the next
 time castle writes to that log (or completed, if only its newline is missing).
 
 Every log record has a sequence number, assigned under the store lock and

@@ -29,7 +29,7 @@ use axum::extract::{Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use clap::ValueEnum;
 use rusqlite::Connection;
 use rust_embed::Embed;
@@ -151,7 +151,7 @@ fn router(app: Shared) -> Router {
     let api = Router::new()
         .route("/find", get(find))
         .route("/blobs/{hash}", get(blob))
-        .route("/blobs/{hash}/tags", post(add_tag).delete(remove_tag))
+        .route("/blobs/{hash}/tags", put(set_tags))
         .route("/blobs/{hash}/corrections", post(correct))
         .route("/tags", get(tags))
         .route("/blobs/{hash}/content", get(content))
@@ -550,37 +550,21 @@ async fn blob(
 }
 
 #[derive(Deserialize)]
-struct TagRequest {
-    tag: String,
+struct TagsRequest {
+    /// The blob's tags after the change: all of them.
+    tags: Vec<String>,
 }
 
-async fn add_tag(
+/// Give a blob exactly these tags, in one write; replies with its details.
+/// The whole set, not one change: a tag editor may make several at once.
+async fn set_tags(
     State(app): State<Shared>,
     UrlPath(hash): UrlPath<String>,
-    axum::Json(req): axum::Json<TagRequest>,
-) -> Result<Response, ApiError> {
-    change_tag(app, hash, req.tag, true).await
-}
-
-async fn remove_tag(
-    State(app): State<Shared>,
-    UrlPath(hash): UrlPath<String>,
-    axum::Json(req): axum::Json<TagRequest>,
-) -> Result<Response, ApiError> {
-    change_tag(app, hash, req.tag, false).await
-}
-
-/// Tag or untag one blob; replies with its details.
-async fn change_tag(
-    app: Shared,
-    hash: String,
-    tag: String,
-    add: bool,
+    axum::Json(req): axum::Json<TagsRequest>,
 ) -> Result<Response, ApiError> {
     let reply = with_index_mut(&app, move |store, conn, device| {
         let hash = db::resolve(conn, &hash).map_err(not_found)?;
-        let records = annotate::tag_records(conn, &tag, std::slice::from_ref(&hash), add)
-            .map_err(bad_request)?;
+        let records = annotate::set_tags_records(conn, &hash, &req.tags).map_err(bad_request)?;
         annotate::record(store, conn, device, &records)?;
         blob_reply(store, conn, &hash)
     })
@@ -1120,26 +1104,38 @@ mod tests {
 
         // Only the UI's own page may change anything.
         for origin in ["http://localhost:2", "http://evil.example", "null"] {
-            let req = send("POST", &tags_uri, r#"{"tag":"x"}"#, Some(origin));
+            let req = send("PUT", &tags_uri, r#"{"tags":["x"]}"#, Some(origin));
             assert_eq!(call(&app, req).await.0, StatusCode::FORBIDDEN, "{origin}");
         }
-        let (status, _, body) = call(&app, send("POST", &tags_uri, r#"{"tag":"a,b"}"#, own)).await;
+        let (status, _, body) =
+            call(&app, send("PUT", &tags_uri, r#"{"tags":["a,b"]}"#, own)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-        let (status, _, body) = call(
-            &app,
-            send("POST", &tags_uri, r#"{"tag":" Lisbon  2019 "}"#, own),
-        )
-        .await;
+        // The whole selection at once, as a tag editor may make several
+        // changes before it saves.
+        let set = |tags: &str| send("PUT", &tags_uri, &format!(r#"{{"tags":{tags}}}"#), own);
+        let (status, _, body) = call(&app, set(r#"[" Lisbon  2019 ", "Beach"]"#)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(json(&body)["tags"], serde_json::json!(["Lisbon 2019"]));
+        assert_eq!(
+            json(&body)["tags"],
+            serde_json::json!(["Beach", "Lisbon 2019"])
+        );
+        // One removed, one kept in another case, one added twice (case folded).
+        let (status, _, body) = call(&app, set(r#"["lisbon 2019", "STRASSE", "Straße"]"#)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            json(&body)["tags"],
+            serde_json::json!(["Lisbon 2019", "STRASSE"])
+        );
+        let (status, _, body) = call(&app, set(r#"["Lisbon 2019", "STRASSE"]"#)).await;
+        assert_eq!(status, StatusCode::OK, "no change is fine: {body}");
         let (_, _, body) = call(&app, get("/api/find?tags=lisbon%202019,%20", c)).await;
         assert_eq!(json(&body)["hits"][0]["hash"], hash.as_str());
         assert_eq!(json(&body)["hits"][0]["tags"][0], "Lisbon 2019");
         let (_, _, body) = call(&app, get("/api/tags", c)).await;
         assert_eq!(
             json(&body),
-            serde_json::json!([{"tag": "Lisbon 2019", "count": 1}])
+            serde_json::json!([{"tag": "Lisbon 2019", "count": 1}, {"tag": "STRASSE", "count": 1}])
         );
 
         // Corrections: a place by name, a time, then the time undone.
@@ -1162,21 +1158,19 @@ mod tests {
         assert!(reply["taken_at"].is_null(), "{body}");
         assert_eq!(reply["location_corrected"], true, "an absent field stays");
 
-        let (status, _, body) = call(
-            &app,
-            send("DELETE", &tags_uri, r#"{"tag":"LISBON 2019"}"#, None),
-        )
-        .await;
+        let req = send("PUT", &tags_uri, r#"{"tags":[]}"#, None);
+        let (status, _, body) = call(&app, req).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(json(&body)["tags"], serde_json::json!([]));
 
-        // All of it is in the log, recorded as made by this server's device.
+        // All of it is in the log, recorded as made by this server's device:
+        // 2 tags, an untag and a tag, 3 corrections, 2 untags.
         let log = std::fs::read_to_string(store.log_dir().join("web.jsonl")).unwrap();
-        assert_eq!(log.lines().count(), 5, "{log}");
+        assert_eq!(log.lines().count(), 9, "{log}");
 
         // While a reader holds the store for long, a change gives up with 503.
         let _shared = store.lock_exclusive().unwrap();
-        let req = send("POST", &tags_uri, r#"{"tag":"x"}"#, own);
+        let req = send("PUT", &tags_uri, r#"{"tags":["x"]}"#, own);
         assert_eq!(call(&app, req).await.0, StatusCode::SERVICE_UNAVAILABLE);
     }
 

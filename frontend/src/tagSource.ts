@@ -3,9 +3,12 @@ import {tags} from './api';
 
 export type TagItem = SearchableItem<{count?: number}>;
 
-/** Tags are the same if they differ only in case. */
+/**
+ * A tag as a token. The server writes each tag one way (tags that differ only
+ * in case, in Unicode's sense, are one tag), so its spelling identifies it.
+ */
 export function tagItem(tag: string, count?: number): TagItem {
-  return {id: tag.toLowerCase(), label: tag, auxiliaryData: {count}};
+  return {id: tag, label: tag, auxiliaryData: {count}};
 }
 
 /**

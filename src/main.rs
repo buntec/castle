@@ -314,8 +314,9 @@ pub fn rebuild_for_reading(root: &Path, wait: bool) -> Result<()> {
     let fall_back = |e: anyhow::Error| -> Result<()> {
         if maintenance::is_stale(&Store::open(root)?)? {
             eprintln!(
-                "note: the index was built by an older castle and lacks newer metadata \
-                 (such as that of videos), but could not be rebuilt ({e:#}); using it as it is"
+                "note: the index lacks newer metadata (it was built by an older castle) \
+                 or the latest changes in the log, but could not be rebuilt ({e:#}); \
+                 using it as it is"
             );
             Ok(())
         } else {
@@ -341,7 +342,9 @@ pub fn rebuild_if_needed(store: &Store) -> Result<()> {
     // A crash during a write leaves a journal that only a writer can roll back.
     db::recover(&store.index_path())?;
     if maintenance::needs_rebuild(store)? {
-        eprintln!("the index is missing or outdated; rebuilding it from the store first");
+        eprintln!(
+            "the index is missing, outdated or behind the log; rebuilding it from the store first"
+        );
         let summary = maintenance::reindex(store, None)?;
         if !summary.complete() {
             eprintln!("warning: the rebuilt index is incomplete; run `castle verify`");
