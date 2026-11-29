@@ -26,6 +26,13 @@ castle --store "/tmp/restored$STORE" verify --full
 - **Test restores.** Restore into an empty directory now and then and run
   `verify --full`. A backup is only as good as the last restore that worked.
 
+## A second store
+
+`castle replicate /Volumes/Backup/castle` keeps a second, complete store up
+to date (a drive, another machine), ready to use as it is. Unlike a snapshot
+backup, it has no history: a removal is replicated too. See
+[commands](commands.md#replicate).
+
 ## Removing content from backups
 
 `castle remove` deletes a blob from the store, but old snapshots still have it.

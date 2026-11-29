@@ -444,6 +444,13 @@ pub fn fill_date_from_name(conn: &Connection, hash: &str, path: &str) -> Result<
     Ok(())
 }
 
+/// Set when a blob was first ingested (since its last removal).
+pub fn set_first_seen(conn: &Connection, hash: &str, at: i64) -> Result<()> {
+    conn.prepare_cached("UPDATE blobs SET first_seen = ?2 WHERE hash = ?1")?
+        .execute(params![hash, at])?;
+    Ok(())
+}
+
 /// The most recent ingest of a source path: (size, mtime in ns, hash).
 pub fn last_ingest(
     conn: &Connection,

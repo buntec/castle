@@ -127,6 +127,15 @@ impl Record {
         }
     }
 
+    /// The record without its sequence number, as JSON: what it says,
+    /// whichever store it is in. Copies of a record in two stores (see
+    /// `replicate`) have the same identity but their own sequence numbers.
+    pub fn identity(&self) -> String {
+        let mut r = self.clone();
+        r.set_seq(0);
+        serde_json::to_string(&r).expect("records serialize")
+    }
+
     fn set_seq(&mut self, n: u64) {
         match self {
             Record::Ingest { seq, .. }
@@ -201,9 +210,17 @@ pub struct LogWriter {
 
 impl LogWriter {
     pub fn open(store: &Store, device: &str) -> Result<LogWriter> {
+        LogWriter::open_file(store, &format!("{}.jsonl", file_name_for(device)?))
+    }
+
+    /// Open the log file `name` (in `log/`) for appending.
+    fn open_file(store: &Store, name: &str) -> Result<LogWriter> {
+        if !is_log_name(name) {
+            bail!("{name:?} is not the name of a log file");
+        }
         let dir = store.log_dir();
         store::create_dirs_synced(&dir)?;
-        let path = dir.join(format!("{}.jsonl", file_name_for(device)?));
+        let path = dir.join(name);
         let created = !path.exists();
         let file = store::private_options()
             .create(true)
@@ -265,6 +282,48 @@ impl Drop for LogWriter {
     fn drop(&mut self) {
         let _ = self.sync();
     }
+}
+
+/// Append records copied from another store, each to the log file of the
+/// name it had there, numbered in the order given after every record already
+/// in this store, and sync them. Returns the records with their new numbers.
+/// Call under the exclusive lock.
+pub fn append_copied(store: &Store, records: Vec<(String, Record)>) -> Result<Vec<Record>> {
+    if let Some((name, _)) = records.iter().find(|(name, _)| !is_log_name(name)) {
+        bail!("{name:?} is not the name of a log file");
+    }
+    // One writer per file, also where names differing only in case are one
+    // file (the macOS default): log names are ASCII. On other filesystems
+    // such records share the file whose name came first, which is harmless
+    // (see `file_name_for`).
+    let mut writers: HashMap<String, LogWriter> = HashMap::new();
+    let mut next = max_seq(store)? + 1;
+    let mut out = Vec::with_capacity(records.len());
+    for (name, mut record) in records {
+        let writer = match writers.entry(name.to_ascii_lowercase()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(LogWriter::open_file(store, &name)?)
+            }
+        };
+        writer.next_seq = next;
+        let seq = writer.append(record.clone())?;
+        record.set_seq(seq);
+        next = seq + 1;
+        out.push(record);
+    }
+    for w in writers.values_mut() {
+        w.sync()?;
+    }
+    Ok(out)
+}
+
+/// Whether `name` can be a log file's name: a plain file name ending in
+/// `.jsonl`.
+fn is_log_name(name: &str) -> bool {
+    name.ends_with(".jsonl")
+        && !name.contains(['/', '\\'])
+        && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
 }
 
 /// An interrupted write can leave the last line without its newline. Appending
@@ -446,6 +505,19 @@ fn read_placed(files: &[PathBuf], warn: bool) -> Result<(Vec<Placed>, Vec<Torn>)
 pub fn read_all(store: &Store) -> Result<Vec<Record>> {
     let (records, _) = read_placed(&log_files(store)?, true)?;
     Ok(records.into_iter().map(|r| r.4).collect())
+}
+
+/// Like `read_all`, with the name of the log file each record is in.
+pub fn read_all_with_files(store: &Store) -> Result<Vec<(String, Record)>> {
+    let files = log_files(store)?;
+    let (records, _) = read_placed(&files, true)?;
+    Ok(records
+        .into_iter()
+        .map(|r| {
+            let name = files[r.2].file_name().unwrap_or_default();
+            (name.to_string_lossy().into_owned(), r.4)
+        })
+        .collect())
 }
 
 /// What `forget_removed` dropped.
