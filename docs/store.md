@@ -46,7 +46,11 @@ Crash safety:
 
 ## reindex
 
-- Builds a new index next to the old one and swaps it in when done.
+- First has the log forget removed content's history, as `remove` does: an
+  older castle kept it. Content ingested again afterwards stays.
+- Builds a new index next to the old one and swaps it in when done. An index
+  from a castle before this forgetting is rebuilt automatically, so no deleted
+  rows linger in its free space.
 - Happens automatically when the index is missing or from another version.
 - Exits with an error if a logged blob is missing or unreadable. If blobs could
   not be read and the previous index is still current, it is kept.
@@ -58,7 +62,8 @@ Checks the store against the log, not just the index:
 - logged blobs missing from disk
 - blobs on disk that were never logged
 - removed blobs still on disk
-- removed content whose history (paths, tags) is still in the log
+- removed content whose history (paths, tags) is still in the log (`reindex`
+  forgets it)
 - an index whose blobs, sources, tombstones, tags or corrections disagree with the log
 - files in `blobs/` outside their expected location
 
@@ -79,10 +84,10 @@ Checks the store against the log, not just the index:
   (torn last lines, `*.torn-*` files) go too.
 - Each rewritten log is replaced atomically, before the blob is deleted. An
   interruption leaves the blob, so `verify` reports it and `remove` finishes.
-- Also accepts hashes of content already removed, to forget the history an
-  older castle kept; `verify` lists those.
+- Traces of a blob that was never logged (a torn record of its ingest) go too.
 - The index overwrites deleted rows (`secure_delete`) and merges its full-text
-  index, so no paths or words of removed content stay in `index.sqlite`.
+  index, so no paths or words of removed content stay in `index.sqlite`. A
+  rebuild abandoned before its swap (`index.sqlite.new`) is deleted.
 - Cannot reach what the filesystem, an SSD or a backup still has of old files.
 - To purge it from backups too, see [backups](backups.md#removing-content-from-backups).
 

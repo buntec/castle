@@ -27,7 +27,11 @@ use crate::store;
 /// Bump on any change to the index: its tables, or what analysis puts in
 /// them. An index with another version is rebuilt (by any castle, older ones
 /// included, so none of them adds to an index it did not build).
-const SCHEMA_VERSION: i64 = 10;
+///
+/// 11: written with `secure_delete`. An older index may keep deleted rows of
+/// removed content in its free space, so it is rebuilt into a fresh file
+/// (and the rebuild has the log forget removed content's history).
+const SCHEMA_VERSION: i64 = 11;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -36,7 +40,8 @@ const SCHEMA_VERSION: i64 = 10;
 /// 7: before video metadata (ffprobe) and 3GP.
 /// 8: before tags and corrections (and before `log_state`, which only a
 ///    current index is checked against).
-const READABLE_OLDER: &[i64] = &[7, 8];
+/// 10: the same tables, written without `secure_delete`.
+const READABLE_OLDER: &[i64] = &[7, 8, 10];
 
 /// Tables added since the oldest readable version, which a stale index gets
 /// as empty temporary tables (`open_read_only`).
@@ -655,19 +660,6 @@ pub fn matching(conn: &Connection, prefix: &str) -> Result<Vec<String>> {
     let hi = format!("{lo}g");
     let mut stmt =
         conn.prepare_cached("SELECT hash FROM blobs WHERE hash >= ?1 AND hash < ?2 LIMIT 2")?;
-    let found = stmt
-        .query_map(params![lo, hi], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(found)
-}
-
-/// Up to two removed hashes starting with `prefix`.
-pub fn matching_removed(conn: &Connection, prefix: &str) -> Result<Vec<String>> {
-    check_prefix(prefix)?;
-    let lo = prefix.to_ascii_lowercase();
-    let hi = format!("{lo}g");
-    let mut stmt =
-        conn.prepare_cached("SELECT hash FROM removed WHERE hash >= ?1 AND hash < ?2 LIMIT 2")?;
     let found = stmt
         .query_map(params![lo, hi], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
