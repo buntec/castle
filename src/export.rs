@@ -365,7 +365,10 @@ fn sniff_extension(path: &Path) -> Option<&'static str> {
         .take(8192)
         .read_to_end(&mut head)
         .ok()?;
-    infer::get(&head).map(|t| t.extension())
+    // RAW first, as `extract` does: most look like TIFF to `infer`.
+    crate::raw::sniff(&head)
+        .and_then(crate::raw::extension)
+        .or_else(|| infer::get(&head).map(|t| t.extension()))
 }
 
 /// `photo.tar.gz` → ("photo.tar", ".gz"); `notes` → ("notes", "").
@@ -472,6 +475,26 @@ mod tests {
         let pdf = hash_of(&conn, "/scan");
         let out = export_hashes(&store, &conn, &[pdf], &dir.join("out")).unwrap();
         assert_eq!(out, vec![dir.join("out/scan.pdf")]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn adds_a_raw_extension_from_the_content() {
+        use crate::raw::tests::{V, tiff};
+        let (dir, store, mut conn) = setup("export-raw-ext");
+        let ifd0 = vec![
+            (0x010f, V::Ascii("NIKON CORPORATION")),
+            (0x014a, V::Long(0)),
+        ];
+        fs::write(
+            dir.join("src/shot"),
+            tiff(false, 42, &[], ifd0, vec![], vec![]),
+        )
+        .unwrap();
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let nef = hash_of(&conn, "/shot");
+        let out = export_hashes(&store, &conn, &[nef], &dir.join("out")).unwrap();
+        assert_eq!(out, vec![dir.join("out/shot.nef")]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

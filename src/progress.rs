@@ -1,5 +1,5 @@
 //! Progress bars on stderr for long-running commands (`ingest`, `reindex`,
-//! `verify --full`).
+//! `replicate`, `verify --full`).
 //!
 //! Bars are drawn only when stderr is a terminal. While a bar is shown,
 //! everything else printed to stderr must go through [`say!`], which prints

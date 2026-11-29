@@ -4,14 +4,14 @@
 //! Runs in parallel; must not touch the database.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::path::Path;
 use std::sync::LazyLock;
 
 use anyhow::Result;
 
 use crate::store::Store;
-use crate::{ocr, tools, video};
+use crate::{ocr, raw, tools, video};
 
 /// Bytes read for type sniffing.
 pub const SNIFF_LEN: u64 = 8 * 1024;
@@ -44,6 +44,15 @@ pub struct Media {
 pub fn analyze(store: &Store, hash: &str, ocr: Option<&ocr::Options>) -> Result<Analysis> {
     let path = store.blob_path(hash);
     analyze_file(&path, || scanned_text(store, hash, ocr))
+}
+
+/// Like `analyze`, with `text` as the blob's kept OCR text (which need not
+/// be in the store yet).
+pub fn analyze_with_scanned(store: &Store, hash: &str, text: &str) -> Result<Analysis> {
+    let path = store.blob_path(hash);
+    analyze_file(&path, || {
+        Some(text.to_string()).filter(|t| !t.trim().is_empty())
+    })
 }
 
 /// A PDF that has no text although pdftotext could look for some: no text
@@ -88,7 +97,7 @@ fn analyze_file(path: &Path, scanned: impl FnOnce() -> Option<String>) -> Result
     let kind = kind_of(mime.as_deref());
 
     let media = match kind {
-        "image" => read_exif(path),
+        "image" => read_exif(path, mime.as_deref()),
         "video" => video::read(path),
         _ => None,
     };
@@ -119,32 +128,20 @@ pub fn sniff(head: &[u8]) -> Option<String> {
     if head.is_empty() {
         return None;
     }
+    // Before `infer`, which takes most RAW formats for TIFF or nothing.
+    if let Some(mime) = raw::sniff(head) {
+        return Some(mime.to_string());
+    }
     if let Some(t) = infer::get(head) {
         return Some(t.mime_type().to_string());
     }
-    if let Some(mime) = camera_raw(head).or_else(|| iso_media_3gpp(head)) {
+    if let Some(mime) = iso_media_3gpp(head) {
         return Some(mime.to_string());
     }
     if is_mpeg_audio(head) {
         return Some("audio/mpeg".to_string());
     }
     looks_like_text(head).then(|| "text/plain".to_string())
-}
-
-/// Camera RAW formats that `infer` does not know. CR2 it knows; NEF, ARW,
-/// DNG, PEF and most others are TIFF files to it (`image/tiff`).
-fn camera_raw(head: &[u8]) -> Option<&'static str> {
-    if head.starts_with(b"FUJIFILMCCD-RAW") {
-        return Some("image/x-fuji-raf");
-    }
-    if head.get(4..12)? == b"ftypcrx " {
-        return Some("image/x-canon-cr3");
-    }
-    match head.get(..4)? {
-        b"IIRO" | b"IIRS" | b"MMOR" => Some("image/x-olympus-orf"),
-        b"IIU\0" => Some("image/x-panasonic-rw2"),
-        _ => None,
-    }
 }
 
 /// 3GPP and 3GPP2 files (old phones; Android's camera and recorder still
@@ -309,14 +306,11 @@ fn days_in_month(y: u32, m: u32) -> u32 {
     }
 }
 
-fn read_exif(path: &Path) -> Option<Media> {
-    use exif::{In, Tag, Value};
+fn read_exif(path: &Path, mime: Option<&str>) -> Option<Media> {
+    use exif::{Tag, Value};
 
-    let file = File::open(path).ok()?;
-    let exif = exif::Reader::new()
-        .read_from_container(&mut BufReader::new(file))
-        .ok()?;
-    let field = |tag| exif.get_field(tag, In::PRIMARY).map(|f| &f.value);
+    let exif = raw::read_exif(path, mime)?;
+    let field = |tag| exif.field(tag);
     let ascii = |tag| match field(tag) {
         Some(Value::Ascii(v)) => v.first().map(|s| {
             String::from_utf8_lossy(s)
@@ -450,6 +444,128 @@ mod tests {
         assert_eq!(iso_media_3gpp(b"\0\0\0\x1cmoov3gp4"), None);
     }
 
+    /// Every RAW container, made up, with the same EXIF: capture time and
+    /// offset, GPS position and camera.
+    #[test]
+    fn raw_photos_have_exif() {
+        use raw::tests::{V, cr3, jpeg_with_exif, raf, tiff};
+        let camera = |make: &'static str| {
+            vec![
+                (0x010f, V::Ascii(make)),
+                (0x0110, V::Ascii("Model 7")),
+                // Sub-IFDs: sensor data elsewhere.
+                (0x014a, V::Long(0)),
+            ]
+        };
+        let exif = || {
+            vec![
+                (0x9003, V::Ascii("2019:06:14 12:30:45")),
+                (0x9011, V::Ascii("+01:00")),
+            ]
+        };
+        let gps = || {
+            vec![
+                (0x0001, V::Ascii("N")),
+                (0x0002, V::Rational(vec![(38, 1), (43, 1), (12, 1)])),
+                (0x0003, V::Ascii("W")),
+                (0x0004, V::Rational(vec![(9, 1), (8, 1), (24, 1)])),
+            ]
+        };
+        let full =
+            |be, magic, extra: &[u8], make| tiff(be, magic, extra, camera(make), exif(), gps());
+        let alone = |ifd| tiff(false, 42, &[], ifd, vec![], vec![]);
+        let cases = [
+            (
+                "image/x-canon-cr2",
+                full(false, 42, b"CR\x02\0\0\0\0\0", "Canon"),
+            ),
+            (
+                "image/x-nikon-nef",
+                full(false, 42, &[], "NIKON CORPORATION"),
+            ),
+            ("image/x-sony-arw", full(false, 42, &[], "SONY")),
+            ("image/x-pentax-pef", full(true, 42, &[], "PENTAX")),
+            ("image/x-olympus-orf", full(false, 0x4f52, &[], "OLYMPUS")),
+            ("image/x-olympus-orf", full(true, 0x4f52, &[], "OLYMPUS")),
+            // "IIRS": ORF from some Olympus cameras.
+            ("image/x-olympus-orf", full(false, 0x5352, &[], "OLYMPUS")),
+            ("image/x-samsung-srw", full(false, 42, &[], "SAMSUNG")),
+            (
+                "image/x-panasonic-rw2",
+                full(false, 0x0055, &[], "Panasonic"),
+            ),
+            ("image/x-fuji-raf", raf(&full(true, 42, &[], "FUJIFILM"))),
+            (
+                "image/x-canon-cr3",
+                cr3(&alone(camera("Canon")), &alone(exif()), &alone(gps())),
+            ),
+            ("image/jpeg", jpeg_with_exif(&full(false, 42, &[], "Canon"))),
+            ("image/tiff", full(false, 42, &[], "ACME")),
+        ];
+        let mut dng = camera("Canon");
+        dng.push((0xc612, V::Byte(vec![1, 4, 0, 0])));
+        let cases = cases.into_iter().chain([(
+            "image/x-adobe-dng",
+            tiff(false, 42, &[], dng, exif(), gps()),
+        )]);
+
+        let dir = std::env::temp_dir().join(format!("castle-extract-raw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, (mime, bytes)) in cases.enumerate() {
+            let path = dir.join(i.to_string());
+            std::fs::write(&path, bytes).unwrap();
+            let x = analyze_file(&path, || None).unwrap();
+            assert_eq!((x.mime.as_deref(), x.kind), (Some(mime), "image"));
+            let m = x.media.unwrap_or_else(|| panic!("no EXIF in {mime}"));
+            assert_eq!(
+                m.taken_at.as_deref(),
+                Some("2019-06-14T12:30:45+01:00"),
+                "{mime}"
+            );
+            assert_eq!(m.taken_source, Some("exif"));
+            assert!((m.lat.unwrap() - 38.72).abs() < 1e-9, "{mime}");
+            assert!((m.lon.unwrap() + 9.14).abs() < 1e-9, "{mime}");
+            assert_eq!(m.model.as_deref(), Some("Model 7"), "{mime}");
+            assert!(m.make.is_some());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// RAW files often break the EXIF rules somewhere; what is readable counts.
+    #[test]
+    fn damaged_exif_keeps_what_is_readable() {
+        use raw::tests::{V, tiff};
+        let mut bytes = tiff(
+            false,
+            42,
+            &[],
+            vec![
+                (0x010f, V::Ascii("NIKON CORPORATION")),
+                (0x014a, V::Long(0)),
+            ],
+            vec![(0x9003, V::Ascii("2019:06:14 12:30:45"))],
+            vec![],
+        );
+        // IFD0 points on to an IFD with an entry whose value lies past the
+        // end of the file, which the strict reader rejects outright.
+        let at = bytes.len() as u32;
+        let ifd0_count = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+        let next = 8 + 2 + 12 * ifd0_count;
+        bytes[next..next + 4].copy_from_slice(&at.to_le_bytes());
+        bytes.extend([
+            1, 0, 0x10, 0x01, 2, 0, 100, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0,
+        ]);
+        assert!(exif::Reader::new().read_raw(bytes.clone()).is_err());
+        let dir = std::env::temp_dir().join(format!("castle-extract-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x");
+        std::fs::write(&path, bytes).unwrap();
+        let m = analyze_file(&path, || None).unwrap().media.unwrap();
+        assert_eq!(m.taken_at.as_deref(), Some("2019-06-14T12:30:45"));
+        assert_eq!(m.make.as_deref(), Some("NIKON CORPORATION"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn sniffs_camera_raw() {
         let pad = |start: &[u8]| [start, &[0; 32]].concat();
@@ -464,6 +580,10 @@ mod tests {
             assert_eq!(sniff(&pad(start)).as_deref(), Some(mime));
             assert_eq!(kind_of(Some(mime)), "image");
         }
+        // Signatures alone, too short for the CR3 check before them.
+        assert_eq!(raw::sniff(b"IIRO"), Some("image/x-olympus-orf"));
+        assert_eq!(raw::sniff(b"IIU\0"), Some("image/x-panasonic-rw2"));
+        assert_eq!(raw::sniff(b"II"), None);
         // NEF, ARW, DNG: TIFF files.
         assert_eq!(
             sniff(&pad(b"II*\0\x08\0\0\0")).as_deref(),
