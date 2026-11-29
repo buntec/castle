@@ -477,6 +477,9 @@ mod tests {
             ("image/x-pentax-pef", full(true, 42, &[], "PENTAX")),
             ("image/x-olympus-orf", full(false, 0x4f52, &[], "OLYMPUS")),
             ("image/x-olympus-orf", full(true, 0x4f52, &[], "OLYMPUS")),
+            // "IIRS": ORF from some Olympus cameras.
+            ("image/x-olympus-orf", full(false, 0x5352, &[], "OLYMPUS")),
+            ("image/x-samsung-srw", full(false, 42, &[], "SAMSUNG")),
             (
                 "image/x-panasonic-rw2",
                 full(false, 0x0055, &[], "Panasonic"),

@@ -20,7 +20,7 @@ for OCR).
 | type                    | format                    | EXIF from                 |
 |-------------------------|---------------------------|---------------------------|
 | `image/x-canon-cr2`     | Canon CR2                 | TIFF structure            |
-| `image/x-canon-cr3`     | Canon CR3                 | `CMT1`–`CMT4` boxes       |
+| `image/x-canon-cr3`     | Canon CR3                 | `CMT1`, `CMT2`, `CMT4` boxes |
 | `image/x-nikon-nef`     | Nikon NEF                 | TIFF structure            |
 | `image/x-sony-arw`      | Sony ARW                  | TIFF structure            |
 | `image/x-pentax-pef`    | Pentax PEF                | TIFF structure            |
@@ -35,6 +35,7 @@ for OCR).
 - Tested with generated files of each format, checked against exiftool. Not
   read: Minolta MRW, Sigma X3F.
 - Damaged EXIF (common in maker notes) keeps the fields that can be read.
+- Of TIFF-based files, the first 256 MiB are read for EXIF.
 
 ## Videos
 

@@ -45,7 +45,7 @@ const LINEAR_RAW: u32 = 34892;
 fn tiff_raw(head: &[u8]) -> Option<&'static str> {
     let be = head.starts_with(b"MM");
     let u16_at = |i: usize| -> Option<u16> {
-        let b: [u8; 2] = head.get(i..i + 2)?.try_into().ok()?;
+        let b: [u8; 2] = head.get(i..i.checked_add(2)?)?.try_into().ok()?;
         Some(if be {
             u16::from_be_bytes(b)
         } else {
@@ -53,7 +53,7 @@ fn tiff_raw(head: &[u8]) -> Option<&'static str> {
         })
     };
     let u32_at = |i: usize| -> Option<u32> {
-        let b: [u8; 4] = head.get(i..i + 4)?.try_into().ok()?;
+        let b: [u8; 4] = head.get(i..i.checked_add(4)?)?.try_into().ok()?;
         Some(if be {
             u32::from_be_bytes(b)
         } else {
@@ -64,7 +64,7 @@ fn tiff_raw(head: &[u8]) -> Option<&'static str> {
     let count = u16_at(ifd)? as usize;
     let (mut raw, mut make) = (false, None);
     for i in 0..count {
-        let e = ifd + 2 + 12 * i;
+        let e = ifd.checked_add(2 + 12 * i)?;
         let (tag, typ, n) = (u16_at(e)?, u16_at(e + 2)?, u32_at(e + 4)? as usize);
         match tag {
             DNG_VERSION => return Some("image/x-adobe-dng"),
@@ -84,12 +84,15 @@ fn tiff_raw(head: &[u8]) -> Option<&'static str> {
                 } else {
                     u32_at(e + 8)? as usize
                 };
-                make = head.get(at..at.checked_add(n)?);
+                // Not found: look on, a DNGVersion may follow.
+                make = at.checked_add(n).and_then(|end| head.get(at..end));
             }
             _ => {}
         }
     }
-    let make = String::from_utf8_lossy(make?).to_ascii_uppercase();
+    let make = String::from_utf8_lossy(make?)
+        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+        .to_ascii_uppercase();
     if !raw {
         return None;
     }
@@ -144,8 +147,7 @@ pub fn read_exif(path: &Path, mime: Option<&str>) -> Option<Exif> {
         Some("image/x-canon-cr3") => cr3(&mut BufReader::new(file)),
         Some("image/x-fuji-raf") => raf(&mut file).map(Exif::Tiff),
         Some("image/x-olympus-orf" | "image/x-panasonic-rw2") => {
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf).ok()?;
+            let mut buf = tiff_prefix(file)?;
             // Their IFDs are plain TIFF; only the magic number differs.
             let forty_two: &[u8] = if buf.starts_with(b"MM") {
                 b"\0*"
@@ -155,8 +157,47 @@ pub fn read_exif(path: &Path, mime: Option<&str>) -> Option<Exif> {
             buf.get_mut(2..4)?.copy_from_slice(forty_two);
             tiff(buf).map(Exif::Tiff)
         }
+        Some(
+            "image/tiff"
+            | "image/x-canon-cr2"
+            | "image/x-nikon-nef"
+            | "image/x-sony-arw"
+            | "image/x-pentax-pef"
+            | "image/x-samsung-srw"
+            | "image/x-adobe-dng",
+        ) => tiff(tiff_prefix(file)?).map(Exif::Tiff),
         _ => lenient(reader().read_from_container(&mut BufReader::new(file))).map(Exif::Tiff),
     }
+}
+
+/// Bounds the memory one TIFF-structured file may take while its EXIF is
+/// read, since files are analysed in parallel. Metadata of RAW files comes
+/// first; past this, IFDs and values are not read.
+const MAX_TIFF: u64 = 256 << 20;
+
+/// The first `MAX_TIFF` bytes of a TIFF-structured file: its offsets may
+/// point anywhere, so the reader needs all of it, not a stream.
+fn tiff_prefix(file: File) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    file.take(MAX_TIFF).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// The usual file extension of a RAW type from `sniff`.
+pub fn extension(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "image/x-canon-cr2" => "cr2",
+        "image/x-canon-cr3" => "cr3",
+        "image/x-nikon-nef" => "nef",
+        "image/x-sony-arw" => "arw",
+        "image/x-pentax-pef" => "pef",
+        "image/x-samsung-srw" => "srw",
+        "image/x-adobe-dng" => "dng",
+        "image/x-olympus-orf" => "orf",
+        "image/x-panasonic-rw2" => "rw2",
+        "image/x-fuji-raf" => "raf",
+        _ => return None,
+    })
 }
 
 /// Keeps what could be read of damaged EXIF: RAW files in particular carry
@@ -207,14 +248,22 @@ fn cr3(r: &mut (impl Read + Seek)) -> Option<Exif> {
     let moov = loop {
         let (kind, len) = box_header(r)?;
         if &kind == b"moov" {
-            if len > MAX_MOOV {
+            // To the end of the file if no length: read one byte more than
+            // allowed to tell whether it fits.
+            if len.is_some_and(|n| n > MAX_MOOV) {
                 return None;
             }
             let mut buf = Vec::new();
-            r.take(len).read_to_end(&mut buf).ok()?;
+            r.take(len.unwrap_or(MAX_MOOV + 1))
+                .read_to_end(&mut buf)
+                .ok()?;
+            if buf.len() as u64 > MAX_MOOV {
+                return None;
+            }
             break buf;
         }
-        r.seek(SeekFrom::Current(i64::try_from(len).ok()?)).ok()?;
+        // Another box running to the end of the file: no `moov` after it.
+        r.seek(SeekFrom::Current(i64::try_from(len?).ok()?)).ok()?;
     };
     let canon = boxes(&moov)
         .find(|(kind, body)| kind == b"uuid" && body.starts_with(&CANON_UUID))
@@ -231,9 +280,9 @@ fn cr3(r: &mut (impl Read + Seek)) -> Option<Exif> {
         .then(|| Exif::Split(Box::new(parts)))
 }
 
-/// Type and body length of the next box, leaving `r` at its body. A box
-/// running to the end of the file has no length to skip, so ends the search.
-fn box_header(r: &mut impl Read) -> Option<([u8; 4], u64)> {
+/// Type and body length of the next box, leaving `r` at its body. The length
+/// is None for a box running to the end of the file (size 0).
+fn box_header(r: &mut impl Read) -> Option<([u8; 4], Option<u64>)> {
     let mut h = [0u8; 8];
     r.read_exact(&mut h).ok()?;
     let kind: [u8; 4] = h[4..8].try_into().ok()?;
@@ -241,9 +290,10 @@ fn box_header(r: &mut impl Read) -> Option<([u8; 4], u64)> {
         1 => {
             let mut large = [0u8; 8];
             r.read_exact(&mut large).ok()?;
-            Some((kind, u64::from_be_bytes(large).checked_sub(16)?))
+            Some((kind, Some(u64::from_be_bytes(large).checked_sub(16)?)))
         }
-        n => Some((kind, u64::from(n).checked_sub(8)?)),
+        0 => Some((kind, None)),
+        n => Some((kind, Some(u64::from(n).checked_sub(8)?))),
     }
 }
 
@@ -366,7 +416,16 @@ pub mod tests {
 
     /// A RAF file whose preview JPEG has the EXIF `tiff`.
     pub fn raf(tiff: &[u8]) -> Vec<u8> {
-        let jpeg = jpeg_with_exif(tiff);
+        raf_padded(tiff, 0)
+    }
+
+    /// A RAF file whose preview JPEG has `pad` bytes of image data.
+    fn raf_padded(tiff: &[u8], pad: usize) -> Vec<u8> {
+        let mut jpeg = jpeg_with_exif(tiff);
+        jpeg.splice(
+            jpeg.len() - 2..,
+            std::iter::repeat_n(0x55, pad).chain([0xff, 0xd9]),
+        );
         let mut out = b"FUJIFILMCCD-RAW 0201FF000000".to_vec();
         out.resize(84, 0);
         // A gap before the JPEG, as in real files.
@@ -381,22 +440,30 @@ pub mod tests {
 
     /// A CR3 file with these TIFFs in `CMT1`, `CMT2` and `CMT4`.
     pub fn cr3(ifd0: &[u8], exif: &[u8], gps: &[u8]) -> Vec<u8> {
-        let canon = [
+        [
+            CR3_FTYP,
+            &iso_box(b"moov", &cr3_moov(ifd0, exif, Some(gps))),
+            &iso_box(b"mdat", &[0; 256]),
+        ]
+        .concat()
+    }
+
+    const CR3_FTYP: &[u8] = b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom";
+
+    /// The body of CR3's `moov`; without `CMT4` if `gps` is None.
+    fn cr3_moov(ifd0: &[u8], exif: &[u8], gps: Option<&[u8]>) -> Vec<u8> {
+        let mut canon = [
             &CANON_UUID[..],
             &iso_box(b"CNCV", b"CanonCR3_001/00.09.00/00.00.00"),
             &iso_box(b"CMT1", ifd0),
             &iso_box(b"CMT2", exif),
             &iso_box(b"CMT3", b"II*\0\x08\0\0\0\0\0\0\0\0\0"),
-            &iso_box(b"CMT4", gps),
         ]
         .concat();
-        let moov = [iso_box(b"uuid", &canon), iso_box(b"mvhd", &[0; 100])].concat();
-        [
-            iso_box(b"ftyp", b"crx \0\0\0\x01crx isom"),
-            iso_box(b"moov", &moov),
-            iso_box(b"mdat", &[0; 256]),
-        ]
-        .concat()
+        if let Some(gps) = gps {
+            canon.extend(iso_box(b"CMT4", gps));
+        }
+        [iso_box(b"uuid", &canon), iso_box(b"mvhd", &[0; 100])].concat()
     }
 
     fn le(ifd0: Ifd) -> Vec<u8> {
@@ -447,6 +514,40 @@ pub mod tests {
             ),
             (le(vec![]), None),
             (
+                le(vec![
+                    (MAKE, V::Ascii("RICOH IMAGING COMPANY, LTD.")),
+                    (PHOTOMETRIC, V::Short(32803)),
+                ]),
+                Some("image/x-pentax-pef"),
+            ),
+            (
+                le(vec![
+                    (MAKE, V::Ascii("NIKON")),
+                    (PHOTOMETRIC, V::Long(34892)),
+                ]),
+                Some("image/x-nikon-nef"),
+            ),
+            // Padding around the make.
+            (
+                le(vec![(MAKE, V::Ascii(" SONY ")), (SUB_IFDS, V::Long(0))]),
+                Some("image/x-sony-arw"),
+            ),
+            // A make whose value lies past the head does not hide DNGVersion.
+            (
+                {
+                    let mut t = le(vec![
+                        (MAKE, V::Ascii("NIKON CORPORATION")),
+                        (DNG_VERSION, V::Byte(vec![1, 4, 0, 0])),
+                    ]);
+                    // The make's value offset: first entry, bytes 8..12.
+                    t[18..22].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+                    t
+                },
+                Some("image/x-adobe-dng"),
+            ),
+            (b"IIRS\x08\0\0\0".to_vec(), Some("image/x-olympus-orf")),
+            (b"MMOR\0\0\0\x08".to_vec(), Some("image/x-olympus-orf")),
+            (
                 tiff(false, 42, b"CR\x02\0\0\0\0\0", vec![], vec![], vec![]),
                 Some("image/x-canon-cr2"),
             ),
@@ -469,6 +570,76 @@ pub mod tests {
         for (bytes, want) in cases {
             assert_eq!(sniff(&bytes), want, "{:?}", &bytes[..bytes.len().min(16)]);
         }
+    }
+
+    fn ascii(e: &Exif, tag: Tag) -> Option<String> {
+        match e.field(tag)? {
+            Value::Ascii(v) => Some(String::from_utf8_lossy(v.first()?).into_owned()),
+            _ => None,
+        }
+    }
+
+    /// The common case without GPS, and a date in IFD0 whose offset is in
+    /// the Exif IFD: each tag is found in its own box.
+    #[test]
+    fn cr3_without_gps_and_tags_across_boxes() {
+        let ifd0 = le(vec![
+            (MAKE, V::Ascii("Canon")),
+            (0x0132, V::Ascii("2019:06:14 12:30:45")),
+        ]);
+        let exif = le(vec![(0x9010, V::Ascii("+01:00"))]);
+        let moov = cr3_moov(&ifd0, &exif, None);
+        let file = [CR3_FTYP, &iso_box(b"moov", &moov)].concat();
+        let e = super::cr3(&mut Cursor::new(file)).unwrap();
+        assert_eq!(ascii(&e, Tag::Make).as_deref(), Some("Canon"));
+        assert_eq!(
+            ascii(&e, Tag::DateTime).as_deref(),
+            Some("2019:06:14 12:30:45")
+        );
+        assert_eq!(ascii(&e, Tag::OffsetTime).as_deref(), Some("+01:00"));
+        assert!(e.field(Tag::GPSLatitude).is_none());
+        // Not looked for in the wrong box: IFD0's DateTime number in CMT2.
+        assert!(e.field(Tag::DateTimeOriginal).is_none());
+    }
+
+    #[test]
+    fn cr3_large_boxes_and_moov_to_the_end() {
+        let ifd0 = le(vec![(MAKE, V::Ascii("Canon"))]);
+        let moov = cr3_moov(&ifd0, &le(vec![]), None);
+        // A box with a 64-bit size before `moov`.
+        let mut large = 1u32.to_be_bytes().to_vec();
+        large.extend(b"free");
+        large.extend(((16 + 40) as u64).to_be_bytes());
+        large.extend([0; 40]);
+        let file = [CR3_FTYP, &large, &iso_box(b"moov", &moov)].concat();
+        assert!(super::cr3(&mut Cursor::new(file)).is_some());
+        // `moov` last, with size 0: to the end of the file.
+        let file = [CR3_FTYP, &[0, 0, 0, 0], b"moov", &moov].concat();
+        let e = super::cr3(&mut Cursor::new(file)).unwrap();
+        assert_eq!(ascii(&e, Tag::Make).as_deref(), Some("Canon"));
+        // Another box to the end of the file: no `moov` after it.
+        let file = [CR3_FTYP, &[0, 0, 0, 0], b"mdat", &[0; 64]].concat();
+        assert!(super::cr3(&mut Cursor::new(file)).is_none());
+    }
+
+    /// The EXIF segment comes first in the preview, so a preview longer than
+    /// what is read still has it.
+    #[test]
+    fn raf_with_a_large_preview() {
+        let tiff = le(vec![(MAKE, V::Ascii("FUJIFILM"))]);
+        let bytes = raf_padded(&tiff, 2 * RAF_JPEG_HEAD as usize);
+        let path = std::env::temp_dir().join(format!("castle-raw-raf-{}", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let e = read_exif(&path, Some("image/x-fuji-raf")).unwrap();
+        assert_eq!(ascii(&e, Tag::Make).as_deref(), Some("FUJIFILM"));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn extensions() {
+        assert_eq!(extension("image/x-nikon-nef"), Some("nef"));
+        assert_eq!(extension("image/x-canon-cr3"), Some("cr3"));
+        assert_eq!(extension("image/tiff"), None);
     }
 
     #[test]

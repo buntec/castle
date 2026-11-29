@@ -45,7 +45,10 @@ pub fn thumbnail(path: &Path) -> Result<Vec<u8>> {
         .with_context(|| format!("opening {}", path.display()))?
         .take(8192)
         .read_to_end(&mut head)?;
-    let mime = infer::get(&head).map_or("unknown", |t| t.mime_type());
+    // RAW first, as `extract` does: most look like TIFF to `infer`.
+    let mime = crate::raw::sniff(&head)
+        .or_else(|| infer::get(&head).map(|t| t.mime_type()))
+        .unwrap_or("unknown");
     if !supports(mime) {
         bail!("no preview for {mime}");
     }
@@ -335,6 +338,17 @@ mod tests {
                 .to_string()
                 .contains("no preview")
         );
+
+        // RAW files that `infer` takes for TIFF: not decoded as TIFF.
+        use crate::raw::tests::{V, tiff};
+        let nef = dir.join("photo");
+        let ifd0 = vec![
+            (0x010f, V::Ascii("NIKON CORPORATION")),
+            (0x014a, V::Long(0)),
+        ];
+        std::fs::write(&nef, tiff(false, 42, &[], ifd0, vec![], vec![])).unwrap();
+        let err = thumbnail(&nef).unwrap_err().to_string();
+        assert!(err.contains("no preview for image/x-nikon-nef"), "{err}");
 
         // White on transparent black: resizing must not darken the edge.
         let logo = dir.join("logo.png");
