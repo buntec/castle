@@ -331,9 +331,14 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
 /// (an interrupted ingest) is deleted without a tombstone, since it was never
 /// part of the archive; ingesting its original later works as usual. Whether a
 /// blob was logged is decided by the log, not the index, which can lag behind
-/// it after a crash. Files are deleted only after log and index say so, so an
-/// interruption leaves at worst a removed blob on disk, which this cleans up.
-/// Call with the exclusive lock held.
+/// it after a crash.
+///
+/// The log then forgets the history of all removed content (source paths,
+/// tags, corrections), keeping only tombstones; content removed before
+/// castle did this can be given again to forget its history now. Files are
+/// deleted only after log and index say so, so an interruption leaves at
+/// worst a removed blob on disk, which this cleans up. Call with the
+/// exclusive lock held.
 pub fn remove(
     store: &Store,
     conn: &mut Connection,
@@ -347,6 +352,7 @@ pub fn remove(
     for p in prefixes {
         let mut found = db::matching(conn, p)?;
         found.extend(store.blobs_with_prefix(p)?);
+        found.extend(db::matching_removed(conn, p)?);
         let h = db::one_match(p, found)?;
         if !hashes.contains(&h) {
             hashes.push(h);
@@ -367,7 +373,9 @@ pub fn remove(
             total += size;
             eprintln!("{}  {}", &h[..12], human_bytes(size));
             if indexed.is_none() {
-                let why = if removed.contains(h) {
+                let why = if removed.contains(h) && !store.has(h) {
+                    "removed before; forgetting its history in the log"
+                } else if removed.contains(h) {
                     "removed before, but still on disk"
                 } else if logged.contains(h) {
                     "in the log, but not in the index"
@@ -423,11 +431,22 @@ pub fn remove(
             db::mark_removed(&tx, h, now)?;
         }
     }
+    db::purge_deleted_text(&tx)?;
     tx.commit()?;
+    // Before the blobs go, so that an interruption leaves a removed blob on
+    // disk, which `verify` reports and running this again finishes.
+    drop(log);
+    let forgotten = log::forget_removed(store, true)?;
     for h in &hashes {
         store.delete(h)?;
     }
     eprintln!("removed {} blob(s), {}", hashes.len(), human_bytes(total));
+    if forgotten.records + forgotten.torn > 0 {
+        eprintln!(
+            "forgot {} log record(s) of removed content",
+            forgotten.records + forgotten.torn
+        );
+    }
     Ok(())
 }
 
@@ -440,6 +459,8 @@ pub struct VerifySummary {
     pub unlogged: Vec<String>,
     /// Removed in the log, but still on disk.
     pub not_removed: Vec<String>,
+    /// Removed, but the log still has its history (source paths, tags).
+    pub history: Vec<String>,
     /// In the log, but not in the index (or the other way round).
     pub index_mismatch: Vec<String>,
     /// Files under blobs/ that are not at a canonical blob path.
@@ -455,6 +476,7 @@ impl VerifySummary {
         self.missing.len()
             + self.unlogged.len()
             + self.not_removed.len()
+            + self.history.len()
             + self.index_mismatch.len()
             + self.misplaced.len()
             + self.corrupt.len()
@@ -545,6 +567,10 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
                 .collect(),
         ),
         not_removed: sorted(on_disk.intersection(&removed).copied().collect()),
+        history: log::forget_removed(store, false)?
+            .hashes
+            .into_iter()
+            .collect(),
         index_mismatch,
         misplaced: listing.misplaced.clone(),
         corrupt: Vec::new(),
@@ -591,6 +617,11 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
         "removed but still on disk",
         s.not_removed.clone(),
         "interrupted removal: run `castle remove` on it again",
+    );
+    report(
+        "removed, but its history is still in the log",
+        s.history.clone(),
+        "removed by an older castle, or an interrupted removal: run `castle remove` on it again",
     );
     report(
         "index disagrees with the log",
@@ -717,6 +748,97 @@ pub mod tests {
         assert_eq!(s.new_blobs, 1);
         assert!(store.has(&fox));
         assert!(db::removed_set(&conn).unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every file in the store outside `blobs/` and `ocr/`, read whole.
+    fn store_files(store: &Store) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut dirs = vec![store.root().to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for e in fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    if !p.ends_with("blobs") && !p.ends_with("ocr") {
+                        dirs.push(p);
+                    }
+                } else {
+                    out.push((p.clone(), fs::read(&p).unwrap()));
+                }
+            }
+        }
+        out
+    }
+
+    fn mentions(files: &[(PathBuf, Vec<u8>)], needle: &str) -> Vec<PathBuf> {
+        files
+            .iter()
+            .filter(|(_, b)| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
+    #[test]
+    fn remove_leaves_no_paths_or_text_in_log_or_index() {
+        let (dir, store, mut conn) = setup("remove-forget");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let before = store_files(&store);
+        assert!(!mentions(&before, "note.txt").is_empty());
+        assert!(!mentions(&before, "brown").is_empty());
+
+        remove(&store, &mut conn, &[fox[..8].to_string()], "test", true).unwrap();
+        let after = store_files(&store);
+        for needle in ["note.txt", "copy.txt", "brown"] {
+            assert!(
+                mentions(&after, needle).is_empty(),
+                "{needle}: {:?}",
+                mentions(&after, needle)
+            );
+        }
+        // The tombstone stays, other content is untouched, and the store is consistent.
+        assert!(!mentions(&after, &fox).is_empty());
+        assert!(!mentions(&after, "other.txt").is_empty());
+        assert_eq!(verify(&store, &conn, false).unwrap().problems(), 0);
+        let indexed = snapshot(&conn);
+        let (conn, s) = rebuild(&store, conn);
+        assert!(s.complete());
+        assert_eq!(snapshot(&conn), indexed);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn history_left_by_an_older_castle_is_reported_and_forgotten() {
+        let (dir, store, mut conn) = setup("remove-legacy");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        // What an older castle left after removing content: its ingest stays.
+        let gone = "9".repeat(64);
+        {
+            let mut w = LogWriter::open(&store, "old").unwrap();
+            w.append(crate::log::tests::ingest_record(
+                &gone,
+                "old",
+                "/x/secret.txt",
+                1,
+            ))
+            .unwrap();
+            w.append(Record::Remove {
+                seq: 0,
+                hash: gone.clone(),
+                at: 2,
+            })
+            .unwrap();
+        }
+        let (mut conn, _) = rebuild(&store, conn);
+        let s = verify(&store, &conn, false).unwrap();
+        assert_eq!(s.history, vec![gone.clone()]);
+        assert_eq!(s.problems(), 1);
+
+        // Removing it again, though only its tombstone is left, forgets it.
+        remove(&store, &mut conn, &[gone[..6].to_string()], "test", true).unwrap();
+        assert!(mentions(&store_files(&store), "secret.txt").is_empty());
+        assert_eq!(verify(&store, &conn, false).unwrap().problems(), 0);
+        assert!(db::removed_set(&conn).unwrap().contains(&gone));
         fs::remove_dir_all(&dir).unwrap();
     }
 

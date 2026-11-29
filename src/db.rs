@@ -209,7 +209,9 @@ pub fn open(path: &Path) -> Result<Connection> {
         }
     }
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-    conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
+    // Deleted rows are overwritten, not left in free pages: `remove` must not
+    // leave the paths or text of removed content in the index file.
+    conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;")?;
     prepare(&conn)?;
     Ok(conn)
 }
@@ -252,7 +254,7 @@ pub fn create(path: &Path) -> Result<Connection> {
             .with_context(|| format!("creating {}", path.display()))?;
     }
     let conn = Connection::open(path).with_context(|| format!("creating {}", path.display()))?;
-    conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
+    conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;")?;
     conn.execute_batch(SCHEMA)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     prepare(&conn)?;
@@ -486,6 +488,13 @@ pub fn remove_blob(conn: &Connection, hash: &str, at: i64) -> Result<()> {
     mark_removed(conn, hash, at)
 }
 
+/// Merge the full-text index, so that the words of deleted rows are gone from
+/// it: FTS5 only marks them deleted until its segments are merged.
+pub fn purge_deleted_text(conn: &Connection) -> Result<()> {
+    conn.execute("INSERT INTO text_fts (text_fts) VALUES ('optimize')", [])?;
+    Ok(())
+}
+
 /// Put a tag, untag or correct record into the index.
 pub fn apply_annotation(conn: &Connection, record: &Record) -> Result<()> {
     match record {
@@ -646,6 +655,19 @@ pub fn matching(conn: &Connection, prefix: &str) -> Result<Vec<String>> {
     let hi = format!("{lo}g");
     let mut stmt =
         conn.prepare_cached("SELECT hash FROM blobs WHERE hash >= ?1 AND hash < ?2 LIMIT 2")?;
+    let found = stmt
+        .query_map(params![lo, hi], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(found)
+}
+
+/// Up to two removed hashes starting with `prefix`.
+pub fn matching_removed(conn: &Connection, prefix: &str) -> Result<Vec<String>> {
+    check_prefix(prefix)?;
+    let lo = prefix.to_ascii_lowercase();
+    let hi = format!("{lo}g");
+    let mut stmt =
+        conn.prepare_cached("SELECT hash FROM removed WHERE hash >= ?1 AND hash < ?2 LIMIT 2")?;
     let found = stmt
         .query_map(params![lo, hi], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;

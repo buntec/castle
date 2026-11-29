@@ -25,7 +25,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 |---------------------|---------------------------------------------------------|
 | `src/main.rs`       | CLI, locking per command                                |
 | `src/store.rs`      | on-disk layout, permissions, lock                       |
-| `src/log.rs`        | append-only per-device log: the source of truth         |
+| `src/log.rs`        | per-device log, the source of truth; `remove` scrubs it |
 | `src/ingest.rs`     | `ingest`                                                |
 | `src/maintenance.rs`| `remove`, `reindex`, `verify`, log replay               |
 | `src/annotate.rs`   | tags and corrections (log records)                      |

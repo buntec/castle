@@ -6,7 +6,7 @@
 castle-store.json      marker with the store format; castle refuses other directories
 lock                   held by every castle command (exclusive while changing the store)
 blobs/ab/cd/<blake3>   immutable, read-only files named by their content hash
-log/<device>.jsonl     append-only records: ingest (source path, size, mtime), remove,
+log/<device>.jsonl     appended records: ingest (source path, size, mtime), remove,
                        tag, untag, correct
 ocr/ab/cd/<blake3>     kept OCR text of scans (derived, but slow to redo)
 index.sqlite           derived from blobs + log; `castle reindex` rebuilds it
@@ -58,6 +58,7 @@ Checks the store against the log, not just the index:
 - logged blobs missing from disk
 - blobs on disk that were never logged
 - removed blobs still on disk
+- removed content whose history (paths, tags) is still in the log
 - an index whose blobs, sources, tombstones, tags or corrections disagree with the log
 - files in `blobs/` outside their expected location
 
@@ -72,7 +73,17 @@ Checks the store against the log, not just the index:
   reports after an interrupted ingest or removal.
 - A blob that was never logged is deleted without a tombstone, so its original
   can still be ingested later.
-- The log still records the path the removed content came from.
+- Then rewrites the logs so that removed content keeps only its tombstone: its
+  ingests (source paths), tags, corrections and earlier removals are dropped.
+  Replay gives the same index without them. Incomplete records mentioning it
+  (torn last lines, `*.torn-*` files) go too.
+- Each rewritten log is replaced atomically, before the blob is deleted. An
+  interruption leaves the blob, so `verify` reports it and `remove` finishes.
+- Also accepts hashes of content already removed, to forget the history an
+  older castle kept; `verify` lists those.
+- The index overwrites deleted rows (`secure_delete`) and merges its full-text
+  index, so no paths or words of removed content stay in `index.sqlite`.
+- Cannot reach what the filesystem, an SSD or a backup still has of old files.
 - To purge it from backups too, see [backups](backups.md#removing-content-from-backups).
 
 ## Index tables

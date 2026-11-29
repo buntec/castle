@@ -1,6 +1,6 @@
 # Backups
 
-The store is immutable files plus append-only logs, which any file backup tool
+The store is immutable files plus logs that only grow (except on `remove`), which any file backup tool
 handles well. Example with [restic](https://restic.net), which also encrypts
 and deduplicates:
 
@@ -41,5 +41,6 @@ restic prune
 
 - Snapshots older than the removal then report that blob as missing on restore
   (their log does not record the removal yet). Later snapshots are consistent.
-- The log, in the store and in every snapshot, still records the path the
-  removed content was ingested from.
+- The store's log forgets the path the removed content was ingested from,
+  but snapshots from before the removal still have it, until you `restic forget`
+  them (rewriting them without their log would make them unrestorable).
