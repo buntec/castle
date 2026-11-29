@@ -45,4 +45,8 @@ jobs:
       # (macOS). On Linux the OCR tests fail without them, so they really run.
       - if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends poppler-utils djvulibre-bin tesseract-ocr tesseract-ocr-eng ffmpeg
+      # Homebrew's ffmpeg is recent enough (8.1+) to put tiled HEIC together,
+      # which Ubuntu's is not: the HEIC preview test runs in full here.
+      - if: runner.os == 'macOS'
+        run: brew install ffmpeg
       - run: cargo test --locked
