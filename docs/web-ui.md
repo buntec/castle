@@ -31,6 +31,8 @@ castle serve --no-open     # only print the link
 - Videos: MP4, MOV, 3GP, MKV, WebM, AVI, WMV, MPEG, FLV.
 - HEIC from phones is tiled: ffmpeg 7.1 and 8.0 read only untiled HEIC.
   With them, a tiled photo gets no preview rather than one of its tiles.
+- A tiled photo's tiles are found with `ffprobe` (part of ffmpeg); its HDR
+  gain map, tiled too in iPhone photos, is never taken for the photo.
 - Made on request, never written to disk. ffmpeg pipes its frame to castle
   (at most 320 × 320 pixels).
 - ffmpeg reads a file only as the type castle found, and no network.

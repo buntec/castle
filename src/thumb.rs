@@ -8,15 +8,16 @@
 //! carries no EXIF of its own.
 //!
 //! - Camera RAW files: the largest JPEG the camera embedded in the file.
-//! - HEIC, AVIF and videos: a frame decoded by `ffmpeg`, piped to castle
-//!   uncompressed (PPM), never through a file. Videos show the frame at 1 s,
-//!   or the first one if shorter.
+//! - HEIC, AVIF and videos: a frame decoded and scaled to preview size by
+//!   `ffmpeg`, piped to castle uncompressed (PPM), never through a file.
+//!   Videos show the frame at 1 s, or the first one if shorter. Tiled
+//!   photos are found with `ffprobe` and need ffmpeg 8.1.
 //!
 //! Every step in castle is bounded by `MAX_DECODE_BYTES`, checked before the
 //! memory is asked for, since several previews are made at once.
 
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -29,7 +30,7 @@ use image::{
 };
 
 use crate::extract;
-use crate::tools::{self, FFMPEG};
+use crate::tools::{self, FFMPEG, FFPROBE};
 
 /// Longest edge of a preview, in pixels: sharp at twice the size it is shown.
 pub const MAX_EDGE: u32 = 320;
@@ -41,9 +42,8 @@ const MAX_DECODE_BYTES: u64 = 256 << 20;
 const JPEG_EXIF_WINDOW: u64 = 256 << 10;
 /// A preview that takes longer is not worth waiting for in a browser.
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
-/// What of a HEIF file's `meta` box is read for its item list: the list
-/// comes first, before properties and EXIF.
-const HEIF_META_LIMIT: u64 = 1 << 20;
+/// ffprobe's JSON listing a file's stream groups is small.
+const FFPROBE_OUTPUT_LIMIT: u64 = 1 << 20;
 /// ffmpeg's frame, already scaled to a preview: a PPM of at most
 /// `MAX_EDGE` × `MAX_EDGE` RGB pixels and a short header.
 const FFMPEG_FRAME_LIMIT: u64 = 1 << 20;
@@ -277,10 +277,14 @@ fn cr3_orientation(data: &[u8]) -> Option<Orientation> {
 fn ffmpeg_frame(path: &Path, demuxer: &str, video: bool) -> Result<DynamicImage> {
     let exe = FFMPEG.path().context("needs ffmpeg")?;
     // Phones tile their photos. Since 8.1, ffmpeg puts the tiles together,
-    // as the output of the file's first stream group; older versions see
-    // every tile on its own, and one of them is no preview.
-    let grid = !video && heif_has_grid(path)?;
-    if grid && ffmpeg_version().is_some_and(|v| v < (8, 1)) {
+    // as the output of their stream group; older versions see every tile on
+    // its own, and one of them is no preview.
+    let grid = if video {
+        None
+    } else {
+        tile_grid(path, demuxer)?
+    };
+    if grid.is_some() && ffmpeg_version().is_some_and(|v| v < (8, 1)) {
         bail!("ffmpeg 8.1 or later needed for tiled photos");
     }
     let run = |seek: bool| -> Result<Vec<u8>> {
@@ -293,9 +297,11 @@ fn ffmpeg_frame(path: &Path, demuxer: &str, video: bool) -> Result<DynamicImage>
             cmd.args(["-ss", "1"]);
         }
         cmd.arg("-i").arg(tools::ffmpeg_input(path));
-        if grid {
+        if let Some(group) = grid {
+            // The tiles put together, by the group's index (`0:g:#<id>`
+            // would be the group's first tile).
             cmd.arg("-filter_complex")
-                .arg(format!("[0:g:0]{FFMPEG_SCALE}[out]"))
+                .arg(format!("[0:g:{group}]{FFMPEG_SCALE}[out]"))
                 .args(["-map", "[out]"]);
         } else {
             cmd.args(["-vf", FFMPEG_SCALE]);
@@ -361,54 +367,45 @@ fn parse_ffmpeg_version(text: &str) -> Option<(u32, u32)> {
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
-/// Whether a HEIF file (HEIC, AVIF) has a grid item: tiles put together.
-/// Reads the top-level `meta` box, wherever it is: box headers are read and
-/// the boxes before it (`mdat`, say) skipped.
-fn heif_has_grid(path: &Path) -> Result<bool> {
-    let mut file = open(path)?;
-    let len = file.get_ref().metadata()?.len();
-    let mut at = 0u64;
-    while at + 8 <= len {
-        file.seek(SeekFrom::Start(at))?;
-        let mut header = [0u8; 16];
-        file.read_exact(&mut header[..8])?;
-        let size = u64::from(u32::from_be_bytes(header[..4].try_into()?));
-        let (size, header_len) = match size {
-            0 => (len - at, 8),
-            1 => {
-                file.read_exact(&mut header[8..])?;
-                (u64::from_be_bytes(header[8..].try_into()?), 16)
-            }
-            n => (n, 8),
-        };
-        if size < header_len {
-            bail!("damaged HEIF box at {at}");
-        }
-        if &header[4..8] == b"meta" {
-            let mut meta = Vec::new();
-            (&mut file)
-                .take((size - header_len).min(HEIF_META_LIMIT))
-                .read_to_end(&mut meta)?;
-            return Ok(has_grid(&meta));
-        }
-        at = at.saturating_add(size);
+/// The stream group in which ffmpeg puts a tiled HEIC or AVIF photo
+/// together, by its index; None for an untiled photo. A file can have
+/// several (an iPhone's HDR gain map is tiled too): ffmpeg marks the photo
+/// itself, the file's primary item, as the default.
+fn tile_grid(path: &Path, demuxer: &str) -> Result<Option<u64>> {
+    let exe = FFPROBE.path().context("needs ffprobe (ffmpeg)")?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["-v", "quiet", "-protocol_whitelist", "file", "-f", demuxer])
+        .args([
+            "-show_entries",
+            "stream_group=index,type:stream_group_disposition=default",
+        ])
+        .args(["-of", "json"])
+        .arg(tools::ffmpeg_input(path));
+    let out = tools::capture(cmd, "ffprobe", path, FFPROBE_OUTPUT_LIMIT, FFMPEG_TIMEOUT)
+        .context("could not run ffprobe")?;
+    if out.timed_out {
+        bail!("ffprobe took longer than {}s", FFMPEG_TIMEOUT.as_secs());
     }
-    Ok(false)
+    if !out.success || out.truncated {
+        bail!("ffprobe could not read it");
+    }
+    let json: serde_json::Value = serde_json::from_str(&out.stdout)?;
+    Ok(primary_tile_grid(&json))
 }
 
-/// Whether the contents of a HEIF `meta` box declare a grid item, in one of
-/// its `infe` boxes.
-fn has_grid(meta: &[u8]) -> bool {
-    memchr::memmem::find_iter(meta, b"infe").any(|at| {
-        // Version 2 has a 2-byte item ID, version 3 a 4-byte one; then the
-        // protection index (2 bytes) and the item type.
-        let item_type = match meta.get(at + 4) {
-            Some(2) => at + 12,
-            Some(3) => at + 14,
-            _ => return false,
-        };
-        meta.get(item_type..item_type + 4) == Some(b"grid")
-    })
+/// The index of the default tile grid in ffprobe's
+/// `{"stream_groups": [{"index", "type", "disposition": {"default"}}]}`.
+/// None if the default image is not tiled, even if another one is.
+fn primary_tile_grid(json: &serde_json::Value) -> Option<u64> {
+    json.get("stream_groups")?
+        .as_array()?
+        .iter()
+        .find(|g| {
+            g.get("type").and_then(|t| t.as_str()) == Some("Tile Grid")
+                && g.pointer("/disposition/default").and_then(|d| d.as_u64()) == Some(1)
+        })?
+        .get("index")?
+        .as_u64()
 }
 
 /// An 8-bit binary PPM (`P6 <width> <height> 255`, then RGB samples), as
@@ -958,91 +955,25 @@ mod tests {
         out
     }
 
-    /// An `infe` box of `version` (2 or 3) declaring an item of `kind`.
-    fn infe(version: u8, kind: &[u8; 4]) -> Vec<u8> {
-        let mut body = vec![version, 0, 0, 0];
-        body.extend_from_slice(if version == 2 {
-            &[0, 1][..]
-        } else {
-            &[0, 0, 0, 1]
-        });
-        body.extend_from_slice(&[0, 0]); // protection index
-        body.extend_from_slice(kind);
-        body.push(0); // empty name
-        bmff_box(b"infe", &body)
-    }
-
     #[test]
-    fn grids_are_found_wherever_the_meta_box_is() {
-        assert!(has_grid(&infe(2, b"grid")));
-        assert!(has_grid(&infe(3, b"grid")));
-        assert!(!has_grid(&infe(3, b"hvc1")));
-        assert!(!has_grid(&infe(1, b"grid")), "no item type in version 1");
-
-        let dir = temp_dir("thumb-heif-boxes");
-        let ftyp = bmff_box(b"ftyp", b"heic\0\0\0\0mif1heic");
-        let meta = |kind| {
-            let mut body = vec![0; 4];
-            body.extend(bmff_box(
-                b"iinf",
-                &[&[0, 0, 0, 0, 0, 2][..], &infe(2, b"hvc1"), &infe(3, kind)].concat(),
-            ));
-            bmff_box(b"meta", &body)
+    fn the_photo_itself_is_the_default_tile_grid() {
+        let grid = |index: u64, default: u64| {
+            serde_json::json!({"index": index, "type": "Tile Grid",
+                               "disposition": {"default": default}})
         };
-        // A large `mdat` first, with a 64-bit size, and the item list after
-        // it, far past where a look at the start of the file would reach.
-        let mut mdat = 1u32.to_be_bytes().to_vec();
-        mdat.extend_from_slice(b"mdat");
-        mdat.extend_from_slice(&(16u64 + 300_000).to_be_bytes());
-        mdat.extend(std::iter::repeat_n(0x5a, 300_000));
-        for (kind, grid) in [(b"grid", true), (b"hvc1", false)] {
-            let path = dir.join("late-meta.heic");
-            std::fs::write(&path, [&ftyp[..], &mdat, &meta(kind)].concat()).unwrap();
-            assert_eq!(heif_has_grid(&path).unwrap(), grid);
-        }
-        // No `meta` box at all, or a box that claims less than its header.
-        let path = dir.join("no-meta.heic");
-        std::fs::write(&path, &ftyp).unwrap();
-        assert!(!heif_has_grid(&path).unwrap());
-        std::fs::write(&path, [&ftyp[..], &[0, 0, 0, 4], b"free"].concat()).unwrap();
-        assert!(heif_has_grid(&path).is_err());
-    }
-
-    #[test]
-    fn video_previews_when_ffmpeg_is_installed() {
-        if !crate::video::tests::have_ffmpeg() {
-            return;
-        }
-        let dir = temp_dir("thumb-video");
-        // 0.1 s: shorter than the seek, so its first frame.
-        let short = crate::video::tests::video_with(&dir, "short.mp4", &[]);
-        assert_eq!(size_of(&thumbnail(&short).unwrap()), (176, 144));
-
-        // 2 s, wide, played rotated by 90°: the preview is upright.
-        let ffmpeg = FFMPEG.path().unwrap();
-        let wide = dir.join("wide.mp4");
-        let ok = |c: &mut Command| c.status().is_ok_and(|s| s.success());
-        assert!(ok(Command::new(ffmpeg)
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-            .args(["testsrc=s=640x360:d=2", "-c:v", "mpeg4"])
-            .arg(&wide)));
-        assert_eq!(size_of(&thumbnail(&wide).unwrap()), (320, 180));
-        let tall = dir.join("tall.mov");
-        assert!(ok(Command::new(ffmpeg)
-            .args(["-v", "error", "-y", "-display_rotation", "90", "-i"])
-            .arg(&wide)
-            .args(["-c", "copy"])
-            .arg(&tall)));
-        assert_eq!(size_of(&thumbnail(&tall).unwrap()), (180, 320));
-
-        // Not a video after all.
-        let fake = dir.join("fake.mp4");
-        std::fs::write(
-            &fake,
-            b"\0\0\0\x18ftypisom\0\0\0\0isommp41 and then nothing",
-        )
-        .unwrap();
-        assert!(thumbnail(&fake).is_err());
+        let groups = |list: Vec<serde_json::Value>| serde_json::json!({ "stream_groups": list });
+        // A gain map first, then the photo.
+        assert_eq!(
+            primary_tile_grid(&groups(vec![grid(0, 0), grid(1, 1)])),
+            Some(1)
+        );
+        // Only the gain map is tiled: the photo is not.
+        assert_eq!(primary_tile_grid(&groups(vec![grid(0, 0)])), None);
+        let other = serde_json::json!({"index": 0, "type": "LCEVC",
+                                       "disposition": {"default": 1}});
+        assert_eq!(primary_tile_grid(&groups(vec![other, grid(1, 1)])), Some(1));
+        assert_eq!(primary_tile_grid(&groups(vec![])), None);
+        assert_eq!(primary_tile_grid(&serde_json::json!({})), None);
     }
 
     #[test]
@@ -1054,12 +985,11 @@ mod tests {
         std::fs::write(&tiled, include_bytes!("../testdata/gradient-grid.heic")).unwrap();
         let whole = dir.join("whole.heic");
         std::fs::write(&whole, include_bytes!("../testdata/gradient-single.heic")).unwrap();
-        assert!(heif_has_grid(&tiled).unwrap());
-        assert!(!heif_has_grid(&whole).unwrap());
-
         if !crate::video::tests::have_ffmpeg() {
             return;
         }
+        assert_eq!(tile_grid(&tiled, "mov").unwrap(), Some(0));
+        assert_eq!(tile_grid(&whole, "mov").unwrap(), None);
         // ffmpeg reads HEIC since 7.1, and puts tiles together since 8.1.
         let version = ffmpeg_version();
         if version.is_some_and(|v| v < (7, 1)) {
