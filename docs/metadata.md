@@ -17,25 +17,25 @@ for OCR).
 - RAW files get their own type, so `find --mime image/x-nikon-nef` finds them
   (`--kind image` too):
 
-| type                    | format                    | EXIF from                 |
-|-------------------------|---------------------------|---------------------------|
-| `image/x-canon-cr2`     | Canon CR2                 | TIFF structure            |
-| `image/x-canon-cr3`     | Canon CR3                 | `CMT1`, `CMT2`, `CMT4` boxes |
-| `image/x-nikon-nef`     | Nikon NEF                 | TIFF structure            |
-| `image/x-sony-arw`      | Sony ARW                  | TIFF structure            |
-| `image/x-pentax-pef`    | Pentax PEF                | TIFF structure            |
-| `image/x-samsung-srw`   | Samsung SRW               | TIFF structure            |
-| `image/x-adobe-dng`     | DNG (any camera)          | TIFF structure            |
-| `image/x-olympus-orf`   | Olympus / OM System ORF   | TIFF with its own magic   |
-| `image/x-panasonic-rw2` | Panasonic RW2             | TIFF with its own magic   |
-| `image/x-fuji-raf`      | Fujifilm RAF              | embedded JPEG preview     |
+| type                    | format                  | EXIF from                    |
+|-------------------------|-------------------------|------------------------------|
+| `image/x-canon-cr2`     | Canon CR2               | TIFF structure               |
+| `image/x-canon-cr3`     | Canon CR3               | `CMT1`, `CMT2`, `CMT4` boxes |
+| `image/x-nikon-nef`     | Nikon NEF               | TIFF structure               |
+| `image/x-sony-arw`      | Sony ARW                | TIFF structure               |
+| `image/x-pentax-pef`    | Pentax PEF              | TIFF structure               |
+| `image/x-samsung-srw`   | Samsung SRW             | TIFF structure               |
+| `image/x-adobe-dng`     | DNG (any camera)        | TIFF structure               |
+| `image/x-olympus-orf`   | Olympus / OM System ORF | TIFF with its own magic      |
+| `image/x-panasonic-rw2` | Panasonic RW2           | TIFF with its own magic      |
+| `image/x-fuji-raf`      | Fujifilm RAF            | embedded JPEG preview        |
 
 - Other TIFF-based RAW files (Hasselblad, Leaf, Epson, …) are typed
   `image/tiff`, and their EXIF is read the same way.
 - Tested with generated files of each format, checked against exiftool. Not
   read: Minolta MRW, Sigma X3F.
 - Damaged EXIF (common in maker notes) keeps the fields that can be read.
-- Of TIFF-based files, the first 256 MiB are read for EXIF.
+- Of RAW files, the first 256 MiB are read for EXIF (cameras write it first).
 
 ## Videos
 

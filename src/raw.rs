@@ -157,9 +157,10 @@ pub fn read_exif(path: &Path, mime: Option<&str>) -> Option<Exif> {
             buf.get_mut(2..4)?.copy_from_slice(forty_two);
             tiff(buf).map(Exif::Tiff)
         }
+        // Not plain TIFF: writers often put IFD0 after the image data, so a
+        // large scan needs all of it, as before RAW support.
         Some(
-            "image/tiff"
-            | "image/x-canon-cr2"
+            "image/x-canon-cr2"
             | "image/x-nikon-nef"
             | "image/x-sony-arw"
             | "image/x-pentax-pef"
@@ -170,12 +171,12 @@ pub fn read_exif(path: &Path, mime: Option<&str>) -> Option<Exif> {
     }
 }
 
-/// Bounds the memory one TIFF-structured file may take while its EXIF is
-/// read, since files are analysed in parallel. Metadata of RAW files comes
-/// first; past this, IFDs and values are not read.
+/// Bounds the memory one RAW file may take while its EXIF is read, since
+/// files are analysed in parallel. Cameras write metadata first; past this,
+/// IFDs and values are not read.
 const MAX_TIFF: u64 = 256 << 20;
 
-/// The first `MAX_TIFF` bytes of a TIFF-structured file: its offsets may
+/// The first `MAX_TIFF` bytes of a TIFF-based RAW file: its offsets may
 /// point anywhere, so the reader needs all of it, not a stream.
 fn tiff_prefix(file: File) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
