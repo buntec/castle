@@ -91,6 +91,41 @@ Checks the store against the log, not just the index:
 - Cannot reach what the filesystem, an SSD or a backup still has of old files.
 - To purge it from backups too, see [backups](backups.md#removing-content-from-backups).
 
+## Replication
+
+`castle replicate TO` (see [commands](commands.md#replicate)):
+
+- A record is missing from `TO` if no record there says the same (sequence
+  numbers aside). Each store numbers records itself.
+- Copies go into the log file of the same name (the device), numbered after
+  all of `TO`'s records, in the source's replay order.
+- Records from before the source's last removal of their content (history an
+  older castle kept) are never copied.
+- Records of content `TO` removed are left out, unless they follow a removal
+  `TO` will have: its own last one, if the source has it too, or one copied
+  now. So only content ingested again after a removal comes back.
+- Removals are always copied. Content removed in both stores, at different
+  times, ends up with the same tombstone in both.
+- A removal that is copied deletes the blob in `TO`, and its log forgets the
+  content's history, as `remove` does.
+- Blobs `TO`'s log names but its disk lacks are copied back if the source has
+  them.
+- Order, as for ingest: blobs (copied, synced, hashed, linked) with their OCR
+  text, then log records (synced), then the index. The index is updated from the
+  copied records, not rebuilt; it ends up as `reindex` would build it.
+- OCR text for blobs `TO` already had goes into the index first, then into
+  `ocr/`.
+- A crash leaves at worst blobs without records, OCR text not yet copied, or
+  removed blobs still on disk; running it again finishes all of these.
+- Checks the source before writing anything: fails if it lacks a blob its log
+  names (`castle verify` there).
+- Changes made to the same file in both stores between runs (a tag added in
+  one and taken away in the other, two corrections) each end up last in the
+  other store, so the two can disagree. Make the change again in one store
+  and replicate.
+- Locks are taken in the order of the stores' paths, so replicating both ways
+  at once cannot deadlock.
+
 ## Index tables
 
 | table         | contents                                                         |

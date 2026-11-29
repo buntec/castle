@@ -89,6 +89,8 @@ pub struct Output<T = String> {
     /// Output reached `limit` and was cut there; a tool that then fails on
     /// the closed pipe did not really fail.
     pub truncated: bool,
+    /// It was killed after the timeout (and so did not succeed).
+    pub timed_out: bool,
 }
 
 /// Run `cmd`, killing it after `timeout`, and return at most `limit` bytes of
@@ -105,12 +107,14 @@ pub fn capture(
         mut stdout,
         success,
         truncated,
+        timed_out,
     } = capture_bytes(cmd, name, file, limit, timeout)?;
     trim_partial_char(&mut stdout);
     Some(Output {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         success,
         truncated,
+        timed_out,
     })
 }
 
@@ -144,9 +148,11 @@ pub fn capture_bytes(
         buf
     });
 
+    let mut timed_out = false;
     let success = match child.wait_timeout(timeout) {
         Ok(Some(status)) => status.success(),
         Ok(None) => {
+            timed_out = true;
             say!(
                 "warn: {}: {name} timed out after {}s; keeping partial output",
                 file.display(),
@@ -164,6 +170,7 @@ pub fn capture_bytes(
         stdout: buf,
         success,
         truncated,
+        timed_out,
     })
 }
 
@@ -191,6 +198,14 @@ pub fn report_skipped(then: &str) {
             );
         }
     }
+}
+
+/// A file for ffmpeg or ffprobe to read: a `file:` URL, so a path that
+/// starts like one (`dir:1/…`) is not taken for another protocol.
+pub fn ffmpeg_input(path: &Path) -> std::ffi::OsString {
+    let mut input = std::ffi::OsString::from("file:");
+    input.push(path);
+    input
 }
 
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -240,6 +255,30 @@ pub mod tests {
         cmd.arg("ok");
         let out = capture(cmd, "printf", Path::new("-"), 3, TIMEOUT).unwrap();
         assert!(!out.truncated && out.success);
+    }
+
+    #[test]
+    fn binary_output_is_kept_as_it_is() {
+        let mut cmd = Command::new("printf");
+        cmd.arg("\\377\\000\\303(\\342");
+        let out = capture_bytes(cmd, "printf", Path::new("-"), 1024, TIMEOUT).unwrap();
+        assert_eq!(out.stdout, [0xff, 0x00, 0xc3, b'(', 0xe2]);
+        assert!(out.success && !out.truncated && !out.timed_out);
+    }
+
+    #[test]
+    fn slow_tools_are_reported_as_timed_out() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let out = capture_bytes(cmd, "sleep", Path::new("-"), 10, Duration::from_millis(100));
+        let out = out.unwrap();
+        assert!(out.timed_out && !out.success);
+    }
+
+    #[test]
+    fn ffmpeg_inputs_are_file_urls() {
+        assert_eq!(ffmpeg_input(Path::new("dir:1/x")), "file:dir:1/x");
+        assert_eq!(ffmpeg_input(Path::new("/s/blobs/ab")), "file:/s/blobs/ab");
     }
 
     #[test]

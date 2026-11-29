@@ -46,6 +46,15 @@ pub fn analyze(store: &Store, hash: &str, ocr: Option<&ocr::Options>) -> Result<
     analyze_file(&path, || scanned_text(store, hash, ocr))
 }
 
+/// Like `analyze`, with `text` as the blob's kept OCR text (which need not
+/// be in the store yet).
+pub fn analyze_with_scanned(store: &Store, hash: &str, text: &str) -> Result<Analysis> {
+    let path = store.blob_path(hash);
+    analyze_file(&path, || {
+        Some(text.to_string()).filter(|t| !t.trim().is_empty())
+    })
+}
+
 /// A PDF that has no text although pdftotext could look for some: no text
 /// layer, and no text from OCR.
 pub fn is_pdf_without_text(a: &Analysis) -> bool {
@@ -571,6 +580,10 @@ mod tests {
             assert_eq!(sniff(&pad(start)).as_deref(), Some(mime));
             assert_eq!(kind_of(Some(mime)), "image");
         }
+        // Signatures alone, too short for the CR3 check before them.
+        assert_eq!(raw::sniff(b"IIRO"), Some("image/x-olympus-orf"));
+        assert_eq!(raw::sniff(b"IIU\0"), Some("image/x-panasonic-rw2"));
+        assert_eq!(raw::sniff(b"II"), None);
         // NEF, ARW, DNG: TIFF files.
         assert_eq!(
             sniff(&pad(b"II*\0\x08\0\0\0")).as_deref(),

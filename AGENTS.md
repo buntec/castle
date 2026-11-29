@@ -31,6 +31,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/annotate.rs`   | tags and corrections (log records)                      |
 | `src/db.rs`         | SQLite index: derived, rebuilt from blobs + log         |
 | `src/query.rs`      | `find`, `show`, `stats`, `dups`                         |
+| `src/replicate.rs`  | `replicate`: copy what a second store lacks             |
 | `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |
 | `src/raw.rs`        | camera RAW types and where their EXIF is                |
 | `src/video.rs`      | video metadata via `ffprobe`                            |

@@ -43,7 +43,9 @@ const SCHEMA_VERSION: i64 = 13;
 /// 8: before tags and corrections (and before `log_state`, which only a
 ///    current index is checked against).
 /// 10: the same tables, written without `secure_delete`.
-/// 11, 12: the same tables, with fewer RAW types and no EXIF of RAW files.
+/// 11: the same tables, before CR3, RAF, ORF and RW2 were typed as photos.
+/// 12: the same tables, before NEF, ARW, DNG, PEF and SRW were typed as RAW
+///     and EXIF was read from RAW files.
 const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12];
 
 /// Tables added since the oldest readable version (both in version 9), which
@@ -443,6 +445,13 @@ pub fn fill_date_from_name(conn: &Connection, hash: &str, path: &str) -> Result<
         media.taken_source = Some("filename");
         write_media(conn, hash, &media)?;
     }
+    Ok(())
+}
+
+/// Set when a blob was first ingested (since its last removal).
+pub fn set_first_seen(conn: &Connection, hash: &str, at: i64) -> Result<()> {
+    conn.prepare_cached("UPDATE blobs SET first_seen = ?2 WHERE hash = ?1")?
+        .execute(params![hash, at])?;
     Ok(())
 }
 
@@ -912,20 +921,22 @@ mod tests {
 
     #[test]
     fn an_older_index_with_tags_is_read_with_its_tags() {
-        let dir = crate::store::tests::temp_dir("db-v10");
-        let path = dir.join("index.sqlite");
-        let conn = create(&path).unwrap();
-        put_blob(&conn, H, 3, &analysis("text/plain", Some("fox")), 1).unwrap();
-        conn.execute(
-            "INSERT INTO tags (hash, tag, tag_key) VALUES (?1, 'Trip', 'trip')",
-            [H],
-        )
-        .unwrap();
-        conn.pragma_update(None, "user_version", 10).unwrap();
-        drop(conn);
-        assert_eq!(state(&path).unwrap(), State::Stale);
-        let conn = open_read_only(&path).unwrap();
-        assert_eq!(tags_of(&conn, H).unwrap(), ["Trip"]);
+        for version in [10, 11] {
+            let dir = crate::store::tests::temp_dir(&format!("db-v{version}"));
+            let path = dir.join("index.sqlite");
+            let conn = create(&path).unwrap();
+            put_blob(&conn, H, 3, &analysis("text/plain", Some("fox")), 1).unwrap();
+            conn.execute(
+                "INSERT INTO tags (hash, tag, tag_key) VALUES (?1, 'Trip', 'trip')",
+                [H],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+            assert_eq!(state(&path).unwrap(), State::Stale, "{version}");
+            let conn = open_read_only(&path).unwrap();
+            assert_eq!(tags_of(&conn, H).unwrap(), ["Trip"]);
+        }
     }
 
     #[test]
