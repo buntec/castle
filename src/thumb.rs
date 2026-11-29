@@ -815,6 +815,25 @@ mod tests {
             }
             _ => {}
         }
+        // TEMPORARY: diagnose CI.
+        for args in [
+            &["-v", "verbose", "-f", "mov", "-i"][..],
+            &["-v", "verbose", "-i"][..],
+        ] {
+            let out = Command::new(FFMPEG.path().unwrap())
+                .args(args)
+                .arg(&path)
+                .args(["-frames:v", "1", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            eprintln!("DIAG {args:?}\n{}", String::from_utf8_lossy(&out.stderr));
+        }
+        let out = Command::new("ffprobe")
+            .args(["-v", "error", "-show_stream_groups", "-show_streams"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        eprintln!("DIAG probe\n{}", String::from_utf8_lossy(&out.stdout));
         let preview = image::load_from_memory(&thumbnail(&path).unwrap())
             .unwrap()
             .to_rgb8();
