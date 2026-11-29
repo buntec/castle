@@ -7,7 +7,8 @@ See the [README](../README.md#usage) for a quick tour.
 - `ingest`, `reindex` and `verify --full` show a progress bar on stderr when it
   is a terminal.
 - Piped or redirected, there is no bar. `ingest` prints a count every 500
-  files instead; `reindex` and `verify` print only their start and summary.
+  files instead; `reindex` prints only its start and summary, `verify` only
+  its report.
 
 ## Store location
 

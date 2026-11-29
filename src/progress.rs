@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-/// The bar being drawn, if any, with the id of the [`Progress`] that owns it.
-/// Hidden bars are never registered.
-static ACTIVE: Mutex<Option<(u64, ProgressBar)>> = Mutex::new(None);
+/// The bars being drawn, newest last, with the ids of the [`Progress`] that own
+/// them. `say!` prints above the newest. Hidden bars are never registered.
+static ACTIVE: Mutex<Vec<(u64, ProgressBar)>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// `eprintln!`, but printed above the progress bar if one is shown.
@@ -27,14 +27,14 @@ macro_rules! say {
 #[doc(hidden)]
 pub fn print(args: fmt::Arguments) {
     // Suspend outside the lock: a bar finished meanwhile just runs the closure.
-    let active = active().as_ref().map(|(_, bar)| bar.clone());
+    let active = active().last().map(|(_, bar)| bar.clone());
     match active {
         Some(bar) => bar.suspend(|| eprintln!("{args}")),
         None => eprintln!("{args}"),
     }
 }
 
-fn active() -> MutexGuard<'static, Option<(u64, ProgressBar)>> {
+fn active() -> MutexGuard<'static, Vec<(u64, ProgressBar)>> {
     ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -93,7 +93,7 @@ impl Progress {
             return Progress { bar, id: None };
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        *active() = Some((id, bar.clone()));
+        active().push((id, bar.clone()));
         bar.enable_steady_tick(Duration::from_millis(100));
         Progress { bar, id: Some(id) }
     }
@@ -121,9 +121,8 @@ impl Drop for Progress {
     fn drop(&mut self) {
         // Clear first: until then, `say!` must keep suspending the bar.
         self.bar.finish_and_clear();
-        let mut active = active();
-        if self.id.is_some() && active.as_ref().map(|(id, _)| *id) == self.id {
-            *active = None;
+        if let Some(id) = self.id {
+            active().retain(|(other, _)| *other != id);
         }
     }
 }
@@ -193,7 +192,7 @@ mod tests {
     }
 
     fn active_id() -> Option<u64> {
-        active().as_ref().map(|(id, _)| *id)
+        active().last().map(|(id, _)| *id)
     }
 
     #[test]
@@ -228,6 +227,22 @@ mod tests {
         drop(new);
         assert_eq!(active_id(), None);
         say!("printed without a bar");
+    }
+
+    #[test]
+    fn dropping_a_newer_bar_hands_back_to_the_older() {
+        let _serial = serial();
+        let outer = drawn("outer");
+        let inner = drawn("inner");
+        assert_eq!(active_id(), inner.id);
+        drop(inner);
+        assert_eq!(
+            active_id(),
+            outer.id,
+            "say! must still print above the outer bar"
+        );
+        drop(outer);
+        assert_eq!(active_id(), None);
     }
 
     #[test]
