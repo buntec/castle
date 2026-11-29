@@ -1,0 +1,119 @@
+# Commands
+
+See the [README](../README.md#usage) for a quick tour.
+
+## Store location
+
+`--store` or `CASTLE_STORE`. Default: `$XDG_DATA_HOME/castle/store`, or
+`~/.local/share/castle/store` if `XDG_DATA_HOME` is unset.
+
+## ingest
+
+- Copies files into the store; originals are never touched. On APFS, Btrfs and
+  XFS, copies on the same volume are copy-on-write clones.
+- Skips a file only if the same device and path were ingested before with the
+  same size and the same mtime (to the nanosecond), and its content is still in the store.
+  Anything else is hashed again. `--rehash` hashes everything.
+- Exits with an error if any file failed. Stored files stay stored, so a script
+  can gate deleting originals on the exit status.
+- Once ingested, originals can be deleted: the store has the content and the
+  log remembers where it came from.
+- Skipped by default: `.stfolder`, `.stversions`, `.stignore`, `.DS_Store` and
+  Syncthing temp files. Add more with `--exclude NAME`.
+- `--ocr` OCRs new scans as they arrive (see [metadata](metadata.md#ocr)).
+- Content that was removed is refused unless you pass `--allow-removed`.
+- `--device NAME` records sources under that device name instead of the
+  hostname. Must not be empty. Other commands always log under the hostname.
+
+## find
+
+- Shows 50 results unless you pass `--limit`. `--export`, `--paths` and
+  `--hashes` give all matches unless you pass one.
+- `--after` / `--before`: a capture time known only to the year or month stands
+  for that whole period, and matches if it overlaps the range.
+- `--tag` can be repeated; files must have all of them.
+- `--sort taken|name|size|type|added` (default `taken`); `--desc` reverses it.
+
+### --near
+
+Takes `LAT,LON` or a city or town name.
+
+- Names come from an offline list of about 34,000 places built into the binary
+  (GeoNames places with 15,000+ people, plus capitals and city districts).
+  Searches never leave your machine.
+- Matching ignores case, accents and hyphens, and works in other languages and
+  scripts (`München`, `Lisboa`, `東京`).
+- A name means the most populous place with that main name, or else the most
+  populous place with it as an alternate name.
+- Narrow it with a region or country after commas: `Paris, Texas`, `Paris, TX`,
+  `Paris, US`.
+- An ambiguous qualifier is an error (`Richmond, CA`: Canada or California?).
+  Write it out or give both: `Richmond, CA, US`.
+- A country or region on its own is not a place (unless a city has that name,
+  like `Singapore`).
+- `find` prints which place it chose; the web UI shows it with the results.
+
+## tag, untag, tags
+
+- A tag is any label up to 100 characters, without commas.
+- Not case-sensitive, by Unicode's rules (`Straße` = `STRASSE`). A new use of
+  a tag takes the spelling it already has in the store.
+- `-` reads hashes from stdin.
+
+## correct
+
+Overrides a file's capture time or location (any file, not just photos).
+
+- `--taken`: `2019-06-14 12:30`, `2019-06-14`, `2019-06` or `2019`. Local time,
+  or with `Z` or an offset like `+02:00` if known.
+- `--location`: a place name (as for `--near`) or `LAT,LON`.
+- `--reset taken` (or `location`) goes back to the file's own metadata.
+- Searches, sorting and `show` use the correction; `show` also shows the
+  original value.
+
+Tags and corrections:
+
+- Are log records, so they survive `reindex` and travel with every copy or backup of
+  the store.
+- Are dropped when a file is removed.
+- The first one upgrades the store to format 2. Castle versions without tags
+  refuse to open it rather than misread it.
+
+## show, stats, dups
+
+- `show HASH`: everything known about one blob (a hash prefix is enough).
+- `stats`: sources, stored blobs, duplication, metadata coverage.
+- `dups`: content ingested from more than one path, largest first (`--limit`, default 20).
+
+## remove
+
+- Asks before deleting; `--yes` skips the question. Without a terminal it
+  refuses unless you pass `--yes`.
+- Details in [store](store.md#remove).
+
+## export, open
+
+- Files get the name they were last ingested with, plus an extension detected
+  from the content if the name had none, and their original mtime.
+- Never overwrites. A different file with the same name gets a numbered name
+  (shortened to fit the 255-byte limit); an identical one is reused.
+- Permissions are those of new files in the destination (your umask applies).
+- `open` exports into a new private temp folder (cleaned up by the OS) and runs
+  `open` (macOS) or `xdg-open`, failing if it reports an error. Set
+  `CASTLE_OPENER` to use something else. The store is not locked meanwhile.
+
+## Locking and read-only stores
+
+- Commands that change the store (`ingest`, `remove`, `reindex`, `tag`, `untag`,
+  `correct`) take an exclusive lock.
+- Other CLI commands take a shared lock, open the index read-only and write
+  nothing (`ingest --dry-run` included). So they work on a read-only copy.
+- A second castle process waits until the store is free.
+- `castle locked -- <cmd>` holds a shared lock while `<cmd>` runs, holding off
+  changes (see [backups](backups.md)). It needs a writable store.
+- `castle serve` waits for the store at startup. Once running, a request that
+  finds the store busy gets an error. Saving tags or corrections takes the exclusive lock.
+- Exception: an index that is stale (from an older castle, or behind the log)
+  is rebuilt first if the store is writable. On a read-only copy, or if the
+  rebuild fails, an index that only lacks newer metadata or log records is
+  used with a note; one whose tables changed cannot be read.

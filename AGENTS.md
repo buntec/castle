@@ -1,0 +1,64 @@
+# AGENTS.md
+
+Guidance for AI coding agents working on castle. Human docs are in
+[README.md](README.md) and [docs/](docs).
+
+## Checks
+
+- Run `just ci` before declaring work done. It matches CI: `cargo fmt --check`,
+  `cargo clippy --all-targets --locked -- -D warnings`, frontend checks, tests.
+- CI's clippy (latest stable) can be stricter than a local toolchain. Check CI
+  after pushing.
+- Never run castle against the real store (`~/.local/share/castle/store`).
+  Use `just run`, `just try` or `--store` with a temp directory.
+
+## Privacy
+
+- Never commit the user's personal files (photos, documents, store contents,
+  test data taken from them) to the repo.
+- Never mention them in commits, PRs, issues, code comments, docs or test
+  names: no file names, folder names, paths or contents. Use made-up examples.
+
+## Source map
+
+| file                | role                                                    |
+|---------------------|---------------------------------------------------------|
+| `src/main.rs`       | CLI, locking per command                                |
+| `src/store.rs`      | on-disk layout, permissions, lock                       |
+| `src/log.rs`        | append-only per-device log: the source of truth         |
+| `src/ingest.rs`     | `ingest`                                                |
+| `src/maintenance.rs`| `remove`, `reindex`, `verify`, log replay               |
+| `src/annotate.rs`   | tags and corrections (log records)                      |
+| `src/db.rs`         | SQLite index: derived, rebuilt from blobs + log         |
+| `src/query.rs`      | `find`, `show`, `stats`, `dups`                         |
+| `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |
+| `src/video.rs`      | video metadata via `ffprobe`                            |
+| `src/ocr.rs`        | OCR via `pdftoppm` + `tesseract`                        |
+| `src/tools.rs`      | external tool invocation                                |
+| `src/places.rs`     | offline gazetteer for `--near`                          |
+| `src/export.rs`     | `export`, `open`                                        |
+| `src/web.rs`        | `serve`                                                 |
+| `src/thumb.rs`      | in-memory photo previews                                |
+| `frontend/`         | web UI; follow [`frontend/AGENTS.md`](frontend/AGENTS.md) |
+
+## Invariants
+
+- Blobs and the log are the source of truth. The index is derived: change its
+  schema freely, `reindex` rebuilds it. Bump `SCHEMA_VERSION` in `src/db.rs`
+  so existing indexes get rebuilt.
+- Anything users say about content (tags, corrections) goes in the log, never
+  only in the index.
+- Extraction must be deterministic from the bytes (plus kept OCR text), so
+  `reindex` reproduces it exactly.
+- Nothing derived from file content is cached on disk outside the store
+  (previews, browser caches), so `remove` leaves no copies. Files the user
+  exports or opens are the only exception.
+- Writes follow: copy, make read-only, sync, hash, link, then log + sync, then index.
+  Read [docs/store.md](docs/store.md) before changing this.
+- A new store format must be refused by older castle versions, not misread.
+
+## Docs
+
+- Keep the README under 100 lines. Details go in `docs/`.
+- Prefer short bullets and tables over long paragraphs.
+- Update the matching doc in `docs/` when behavior changes.
