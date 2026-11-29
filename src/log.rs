@@ -153,20 +153,23 @@ impl Record {
     }
 
     /// Whether the record's own values are well-formed: they were checked
-    /// before it was written, so anything else is damage.
+    /// before it was written, so anything else is damage. Only invariants
+    /// that cannot drift: re-normalizing a tag with a later castle (or newer
+    /// Unicode tables) need not give the same string, and a record that was
+    /// valid when written must stay readable.
     fn check(&self) -> Result<()> {
         if !store::is_hash(self.hash()) {
             bail!("invalid blob hash {:?}", self.hash());
         }
         match self {
             Record::Tag { tag, .. } | Record::Untag { tag, .. } => {
-                if crate::annotate::normalize_tag(tag).ok().as_ref() != Some(tag) {
+                if !crate::annotate::is_plausible_tag(tag) {
                     bail!("invalid tag {tag:?}");
                 }
             }
             Record::Correct { correction, .. } => match correction {
                 Correction::TakenAt(Some(t)) => {
-                    if crate::annotate::parse_taken(t).ok().as_ref() != Some(t) {
+                    if crate::annotate::parse_taken(t).is_err() {
                         bail!("invalid capture time {t:?}");
                     }
                 }

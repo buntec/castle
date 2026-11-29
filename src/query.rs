@@ -77,17 +77,17 @@ const TAKEN: &str = "coalesce(c.taken_at, mf.taken_at)";
 const LAT: &str = "iif(c.lat IS NULL, mf.lat, c.lat)";
 const LON: &str = "iif(c.lat IS NULL, mf.lon, c.lon)";
 
-/// ` AND b.hash IN (…)`: blobs whose effective metadata matches `cond`, a
-/// condition on columns that `media` and `corrections` share. `column` says
-/// which correction overrides what `media` has: a blob with a correction of
-/// it matches through `corrections` only. Takes `cond`'s values twice.
-fn candidates(cond: &str, column: &str) -> String {
+/// ` AND b.hash IN (…)`: blobs whose effective metadata matches: what
+/// `media` has matches `media_cond`, unless a correction of `column`
+/// overrides it, which must match `corrections_cond`. Takes the values of
+/// `media_cond`, then those of `corrections_cond`.
+fn candidates(media_cond: &str, corrections_cond: &str, column: &str) -> String {
     format!(
         " AND b.hash IN (
-            SELECT hash FROM media WHERE {cond}
+            SELECT hash FROM media WHERE {media_cond}
                 AND hash NOT IN (SELECT hash FROM corrections WHERE {column} IS NOT NULL)
             UNION ALL
-            SELECT hash FROM corrections WHERE {cond})"
+            SELECT hash FROM corrections WHERE {corrections_cond})"
     )
 }
 
@@ -157,7 +157,7 @@ pub struct FindArgs {
     /// Reverse the order: latest, largest or Z first
     #[arg(long)]
     pub desc: bool,
-    /// Maximum number of results [default: 50, or all with --export]
+    /// Maximum number of results [default: 50, or all with --export, --paths or --hashes]
     #[arg(long)]
     pub limit: Option<usize>,
     /// Print the stored file of each result and nothing else (for piping)
@@ -186,13 +186,15 @@ pub struct Hit {
 }
 
 impl FindArgs {
-    /// Results to return: `--limit`, else all when exporting, else 50.
+    /// Results to return: `--limit`, else all when exporting or printing
+    /// for a pipe (`--paths`, `--hashes`), else 50.
     pub fn limit(&self) -> usize {
-        self.limit.unwrap_or(if self.export.is_some() {
-            usize::MAX
-        } else {
-            50
-        })
+        self.limit
+            .unwrap_or(if self.export.is_some() || self.paths || self.hashes {
+                usize::MAX
+            } else {
+                50
+            })
     }
 }
 
@@ -244,20 +246,33 @@ fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
     // Capture time and place: the candidates come from range lookups in the
     // indexes of `media` (what files say, unless corrected) and `corrections`,
     // so a narrow search does not look at every blob.
+    //
+    // A corrected time can be just a year or a month (`2019`): it stands for
+    // that whole period, which matches if it overlaps the one searched. It
+    // starts before `--before`, and it ends after `--after` if it starts
+    // after it or contains it (`--after 2019-03` is within `2019`).
     if a.after.is_some() || a.before.is_some() {
-        let mut cond = Vec::new();
-        let mut values = Vec::new();
+        let (mut media, mut corrected) = (Vec::new(), Vec::new());
+        let (mut media_values, mut corrected_values) = (Vec::new(), Vec::new());
         if let Some(t) = &a.after {
-            cond.push("taken_at >= ?");
-            values.push(Value::Text(t.clone()));
+            media.push("taken_at >= ?");
+            media_values.push(Value::Text(t.clone()));
+            corrected.push("(taken_at >= ? OR substr(?, 1, length(taken_at)) = taken_at)");
+            corrected_values.extend([Value::Text(t.clone()), Value::Text(t.clone())]);
         }
         if let Some(t) = &a.before {
-            cond.push("taken_at < ?");
-            values.push(Value::Text(t.clone()));
+            media.push("taken_at < ?");
+            media_values.push(Value::Text(t.clone()));
+            corrected.push("taken_at < ?");
+            corrected_values.push(Value::Text(t.clone()));
         }
-        sql.push_str(&candidates(&cond.join(" AND "), "taken_at"));
-        args.extend(values.iter().cloned());
-        args.extend(values);
+        sql.push_str(&candidates(
+            &media.join(" AND "),
+            &corrected.join(" AND "),
+            "taken_at",
+        ));
+        args.extend(media_values);
+        args.extend(corrected_values);
     }
     if let Some(c) = a.near {
         // Conservative bounding box in SQL, exact distance below.
@@ -275,7 +290,7 @@ fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
             // Any longitude qualifies, but there must be one.
             None => cond.push_str(" AND lon IS NOT NULL"),
         }
-        sql.push_str(&candidates(&cond, "lat"));
+        sql.push_str(&candidates(&cond, &cond, "lat"));
         args.extend(values.iter().cloned());
         args.extend(values);
     }
@@ -1141,6 +1156,24 @@ mod tests {
             .map(Result::unwrap)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn output_for_pipes_has_every_match() {
+        let pipe = |paths: bool, hashes: bool| FindArgs {
+            paths,
+            hashes,
+            ..Default::default()
+        };
+        assert_eq!(pipe(false, false).limit(), 50);
+        assert_eq!(pipe(true, false).limit(), usize::MAX);
+        assert_eq!(pipe(false, true).limit(), usize::MAX);
+        let limited = FindArgs {
+            hashes: true,
+            limit: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(limited.limit(), 3);
     }
 
     #[test]

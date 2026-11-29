@@ -56,7 +56,7 @@ time. Existing files are never overwritten: a different file with the same name
 gets a numbered name (shortened if needed to fit the 255-byte name limit), an
 identical one is reused. Exported files get the permissions new files in the
 destination normally get (your umask applies). `find` shows 50 results unless
-you pass `--limit`; `find --export` exports all matches unless you pass one.
+you pass `--limit`; `find --export`, `--paths` and `--hashes` give all matches unless you pass one.
 `castle open` exports into a new private temporary folder, which the OS cleans
 up with the rest of its temp files, and runs `open` (macOS) or `xdg-open`,
 failing if it reports an error; set `CASTLE_OPENER` to use something else. The
@@ -78,7 +78,9 @@ written. `castle correct` sets the capture time
 (`2019-06-14 12:30`, `2019-06-14`, `2019-06` or `2019`; local time, with `Z` or
 an offset such as `+02:00` if known) or the location (a place name, as for
 `--near`, or `LAT,LON`) of any file, photos or not; searches, sorting and
-`show` then use it, and `show` also says what the file itself says. A removed
+`show` then use it, and `show` also says what the file itself says. A time
+known only to the year or month stands for that whole period: `--after` and
+`--before` find it if it overlaps the range searched. A removed
 file loses its tags and corrections. The first tag or correction upgrades the
 store to format 2, which castle versions without tags refuse to open (rather
 than misread).

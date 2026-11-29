@@ -411,8 +411,6 @@ impl Store {
     }
 }
 
-/// Fails unless a new store may be created at `root`: it must be missing or an
-/// empty directory. Changes nothing.
 /// Raise the store's format to `format`, if it is lower: replaces the marker
 /// atomically and durably, so an older castle refuses the store from then on.
 /// Call under the exclusive lock, before writing anything that needs it.
@@ -434,6 +432,8 @@ pub fn upgrade_format(root: &Path, format: u64) -> Result<()> {
     Ok(())
 }
 
+/// Fails unless a new store may be created at `root`: it must be missing or an
+/// empty directory. Changes nothing.
 pub fn check_creatable(root: &Path) -> Result<()> {
     if root.exists() && fs::read_dir(root)?.next().is_some() {
         bail!(

@@ -44,6 +44,17 @@ pub fn normalize_tag(raw: &str) -> Result<String> {
     Ok(tag)
 }
 
+/// What a tag read from the log must be, whatever castle wrote it: not empty
+/// or padded, without commas or control characters, and of a sane length.
+/// Weaker than `normalize_tag`, which a later castle may do differently.
+pub fn is_plausible_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.trim() == tag
+        // Bytes, with room for 4-byte characters and a later, larger limit.
+        && tag.len() <= 16 * MAX_TAG_CHARS
+        && !tag.chars().any(|c| c.is_control() || c == ',')
+}
+
 /// What tags are compared by: two tags are the same if their keys are.
 /// Unicode canonical caseless matching (NFC of the case folding of NFD), so
 /// that `Straße` and `STRASSE` are one tag, as are composed and decomposed
@@ -463,6 +474,10 @@ mod tests {
         assert_eq!(tag_key("A\u{30a}"), tag_key("\u{e5}"), "decomposed or not");
         assert_eq!(tag_key("ΣΊΣΥΦΟΣ"), tag_key("σίσυφος"));
         assert_eq!(search_key(" LISBON  2019"), "lisbon 2019");
+        assert!(is_plausible_tag("Lisbon 2019") && is_plausible_tag("Caf\u{301}"));
+        for bad in ["", " x", "x ", "a,b", "a\nb", &"x".repeat(1601)] {
+            assert!(!is_plausible_tag(bad), "{bad:?}");
+        }
     }
 
     #[test]
@@ -642,12 +657,52 @@ mod tests {
             0,
             "no change, no record"
         );
-        let when = FindArgs {
-            after: Some("1987".into()),
-            before: Some("1988".into()),
+        let when = |after: Option<&str>, before: Option<&str>| FindArgs {
+            after: after.map(Into::into),
+            before: before.map(Into::into),
             ..Default::default()
         };
-        assert_eq!(found(&conn, when), ["other.txt"]);
+        assert_eq!(
+            found(&conn, when(Some("1987"), Some("1988"))),
+            ["other.txt"]
+        );
+        // A time known only to the month or year is that whole period, found
+        // by any search it overlaps.
+        correct(
+            &store,
+            &mut conn,
+            &other,
+            &[Correction::TakenAt(Some("1987".into()))],
+        );
+        for (after, before) in [
+            (Some("1987-03"), Some("1987-12")),
+            (Some("1987-01"), Some("1988")),
+            (None, Some("1987-06")),
+            (Some("1987-12-31"), None),
+            (Some("1986"), Some("1987-01-02")),
+        ] {
+            assert_eq!(
+                found(&conn, when(after, before)),
+                ["other.txt"],
+                "{after:?} {before:?}"
+            );
+        }
+        for (after, before) in [
+            (Some("1988"), None),
+            (None, Some("1987")),
+            (Some("1986"), Some("1986-12")),
+        ] {
+            assert!(
+                found(&conn, when(after, before)).is_empty(),
+                "{after:?} {before:?}"
+            );
+        }
+        correct(
+            &store,
+            &mut conn,
+            &other,
+            &[Correction::TakenAt(Some("1987-03-01".into()))],
+        );
         let near = FindArgs {
             near: Some(query::parse_near("38.7,-9.1").unwrap()),
             radius: 10.0,

@@ -386,6 +386,14 @@ async fn with_index_mut<T: Send + 'static>(
                     tries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
+                // Any other castle command, a reader too, keeps a change out.
+                Err(e) if e.is::<Busy>() => {
+                    return Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "another castle command is using the store; try again when it \
+                         has finished",
+                    ));
+                }
                 Err(e) => return Err(e.into()),
             }
         };
