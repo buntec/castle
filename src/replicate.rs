@@ -102,13 +102,19 @@ pub fn plan(source: &Store, dest: Option<&Store>) -> Result<Plan> {
     // Removed content whose records from here on follow a removal the
     // destination will have.
     let mut after_removal: HashSet<String> = HashSet::new();
+    let mut copied_removal: HashSet<String> = HashSet::new();
     for (i, (file, r)) in theirs.into_iter().enumerate() {
         let hash = r.hash().to_string();
         if their_last_remove.get(&hash).is_some_and(|&last| i < last) {
             continue;
         }
         let id = r.identity();
-        if let Some(n) = have.get_mut(&id).filter(|n| **n > 0) {
+        // After a removal the destination lacks, nothing can be there yet,
+        // even a record the same as one from before it.
+        if let Some(n) = have
+            .get_mut(&id)
+            .filter(|n| **n > 0 && !copied_removal.contains(&hash))
+        {
             *n -= 1;
             if last_remove.get(&hash) == Some(&id) {
                 after_removal.insert(hash);
@@ -117,7 +123,8 @@ pub fn plan(source: &Store, dest: Option<&Store>) -> Result<Plan> {
         }
         if matches!(r, Record::Remove { .. }) {
             // Copied after everything the destination has.
-            after_removal.insert(hash);
+            after_removal.insert(hash.clone());
+            copied_removal.insert(hash);
         } else if last_remove.contains_key(&hash) && !after_removal.contains(&hash) {
             plan.skipped += 1;
             continue;
@@ -831,6 +838,42 @@ mod tests {
             assert_eq!(verify(store, &conn, false).unwrap().problems(), 0);
             assert!(store.has(&fox));
         }
+    }
+
+    #[test]
+    fn content_ingested_again_in_the_same_second_is_copied() {
+        let (dir, a, _ca) = setup("replicate-same-second");
+        let file = dir.join("src/a/note.txt");
+        let fox = crate::store::hash_file(&file).unwrap();
+        let ingest = crate::log::tests::ingest_record(&fox, "d", "/x/fox.txt", 5);
+        let b = Store::open_or_create(&dir.join("b")).unwrap();
+        for store in [&a, &b] {
+            store.put(&file, &fox).unwrap();
+        }
+        // Both had it; a removed it and logged the very same ingest again.
+        for (store, records) in [
+            (
+                &a,
+                vec![
+                    ingest.clone(),
+                    Record::Remove {
+                        seq: 0,
+                        hash: fox.clone(),
+                        at: 5,
+                    },
+                    ingest.clone(),
+                ],
+            ),
+            (&b, vec![ingest.clone()]),
+        ] {
+            let mut w = log::LogWriter::open(store, "d").unwrap();
+            for r in records {
+                w.append(r).unwrap();
+            }
+        }
+        let p = plan(&a, Some(&b)).unwrap();
+        assert_eq!(p.records.len(), 2, "{:?}", p.records);
+        assert!(p.live.contains_key(&fox));
     }
 
     #[test]
