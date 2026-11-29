@@ -33,6 +33,6 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
   are skipped where the tool is missing.
 - Exception: on Linux with `CI` set, the OCR and ffmpeg tests fail instead.
   CI installs the tools there, so they really run.
-- The HEIC preview test needs ffmpeg 8 or later (7.1 for untiled HEIC);
+- The HEIC preview test needs ffmpeg 8.1 or later (7.1 for untiled HEIC);
   with an older one it checks only that there is no preview. Its fixtures
   in `testdata/` are generated gradients, made HEIC with macOS `sips`.

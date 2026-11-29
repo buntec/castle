@@ -297,13 +297,13 @@ fn ffmpeg_frame(path: &Path, demuxer: &str, video: bool) -> Result<DynamicImage>
             f => f,
         }
     } else {
-        // Phones tile their photos: ffmpeg puts the tiles together as the
-        // first stream group, but picks it by itself only since 8.1.
+        // Phones tile their photos: since 8.1, ffmpeg puts the tiles
+        // together, as the output of its first stream group.
         match run(false, Some("[0:g:0]")) {
             Ok(f) if !f.is_empty() => f,
-            // Older than 8.0: every tile on its own. Never show one of them.
+            // Older ffmpeg sees every tile on its own. Never show one of them.
             _ if has_grid(&read_head(path, HEIF_META_WINDOW)) => {
-                bail!("ffmpeg 8 or later needed for tiled photos")
+                bail!("ffmpeg 8.1 or later needed for tiled photos")
             }
             _ => run(false, None)?,
         }
@@ -845,7 +845,7 @@ mod tests {
             say!("ffmpeg not installed; skipping");
             return;
         }
-        // ffmpeg reads HEIC since 7.1, and puts tiles together since 8.0.
+        // ffmpeg reads HEIC since 7.1, and puts tiles together since 8.1.
         let version = ffmpeg_version();
         if version.is_some_and(|v| v < (7, 1)) {
             say!("ffmpeg {version:?} cannot read HEIC; skipping");
@@ -853,10 +853,10 @@ mod tests {
             return;
         }
         assert_eq!(size_of(&thumbnail(&whole).unwrap()), (320, 240));
-        if version.is_some_and(|v| v < (8, 0)) {
+        if version.is_some_and(|v| v < (8, 1)) {
             say!("ffmpeg {version:?} cannot put tiles together; skipping");
             let err = thumbnail(&tiled).unwrap_err();
-            assert!(err.to_string().contains("ffmpeg 8"), "{err:#}");
+            assert!(err.to_string().contains("ffmpeg 8.1"), "{err:#}");
             return;
         }
         let path = tiled;
