@@ -10,6 +10,7 @@ mod maintenance;
 mod ocr;
 mod places;
 mod query;
+mod raw;
 mod replicate;
 mod store;
 mod thumb;

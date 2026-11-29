@@ -33,6 +33,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/query.rs`      | `find`, `show`, `stats`, `dups`                         |
 | `src/replicate.rs`  | `replicate`: copy what a second store lacks             |
 | `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |
+| `src/raw.rs`        | camera RAW types and where their EXIF is                |
 | `src/video.rs`      | video metadata via `ffprobe`                            |
 | `src/ocr.rs`        | OCR via `pdftoppm` + `tesseract`                        |
 | `src/tools.rs`      | external tool invocation                                |

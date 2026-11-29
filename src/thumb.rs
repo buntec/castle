@@ -81,6 +81,11 @@ const TYPES: &[(&str, Source)] = &[
     ("image/webp", Source::Image),
     ("image/bmp", Source::Image),
     ("image/tiff", Source::Tiff),
+    ("image/x-nikon-nef", Source::Tiff),
+    ("image/x-sony-arw", Source::Tiff),
+    ("image/x-pentax-pef", Source::Tiff),
+    ("image/x-samsung-srw", Source::Tiff),
+    ("image/x-adobe-dng", Source::Tiff),
     ("image/x-canon-cr2", Source::Raw),
     ("image/x-canon-cr3", Source::Raw),
     ("image/x-fuji-raf", Source::Raw),
@@ -927,6 +932,17 @@ mod tests {
         let ui: Vec<&str> = api[start..end].split('\'').skip(1).step_by(2).collect();
         let ours: Vec<&str> = TYPES.iter().map(|(m, _)| *m).collect();
         assert_eq!(ui, ours);
+    }
+
+    /// Every RAW type extraction gives has a preview: TIFF-based ones the
+    /// TIFF way (their own image, else the embedded JPEG).
+    #[test]
+    fn every_raw_type_has_a_preview() {
+        for (mime, _) in crate::raw::TYPES {
+            assert!(source(mime).is_some(), "{mime}");
+        }
+        assert!(matches!(source("image/x-nikon-nef"), Some(Source::Tiff)));
+        assert!(matches!(source("image/x-adobe-dng"), Some(Source::Tiff)));
     }
 
     #[test]
