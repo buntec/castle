@@ -5,7 +5,9 @@ See the [README](../README.md#usage) for a quick tour.
 ## Progress
 
 - `ingest`, `reindex` and `verify --full` show a progress bar on stderr when it
-  is a terminal. Piped or redirected, they print plain lines instead.
+  is a terminal.
+- Piped or redirected, there is no bar. `ingest` prints a count every 500
+  files instead; `reindex` and `verify` print only their start and summary.
 
 ## Store location
 

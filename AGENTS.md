@@ -60,8 +60,11 @@ Guidance for AI coding agents working on castle. Human docs are in
 
 ## Output
 
-- Print to stderr with `say!`, not `eprintln!`: it prints above a progress bar
-  (`src/progress.rs`) instead of garbling it.
+- Print to stderr with `say!`, not `eprintln!` or `eprint!`: it prints above
+  a progress bar (`src/progress.rs`) instead of garbling it. Print whole lines; only prompts that wait for input,
+  with no bar running, use `eprint!`.
+- Create a `Progress` before starting threads that may print, and drop it
+  after joining them.
 
 ## Docs
 

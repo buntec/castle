@@ -413,11 +413,11 @@ pub fn tag_cmd(
     } else {
         ("untagged", "did not have it")
     };
-    eprint!("{verb} {} blob(s) {name:?}", records.len());
+    let mut msg = format!("{verb} {} blob(s) {name:?}", records.len());
     if unchanged > 0 {
-        eprint!("; {unchanged} {already}");
+        msg.push_str(&format!("; {unchanged} {already}"));
     }
-    say!();
+    say!("{msg}");
     Ok(())
 }
 

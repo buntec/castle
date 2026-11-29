@@ -71,7 +71,7 @@ struct Candidate {
 fn progress_message(s: &Summary, dry_run: bool) -> String {
     let verb = if dry_run { "new" } else { "stored" };
     let mut msg = format!(
-        "{verb} {} ({})",
+        " · {verb} {} ({})",
         s.new_blobs,
         crate::query::human_bytes(s.new_bytes as i64)
     );
@@ -177,6 +177,8 @@ pub fn ingest(
     let (sender, receiver) = mpsc::sync_channel(256);
     let dry_run = opts.dry_run;
     let cancelled = AtomicBool::new(false);
+    // Outlives the workers, which may `say!` something.
+    let bar = Progress::bar(total as u64, if dry_run { "checking" } else { "ingesting" });
     std::thread::scope(|scope| -> Result<()> {
         let removed = &removed;
         let cancelled = &cancelled;
@@ -196,6 +198,7 @@ pub fn ingest(
             opts,
             now,
             total,
+            &bar,
             &mut summary,
             &mut log,
         );
@@ -204,6 +207,7 @@ pub fn ingest(
         }
         result
     })?;
+    drop(bar);
 
     Ok(summary)
 }
@@ -216,6 +220,7 @@ fn write_results(
     opts: &Options,
     now: i64,
     total: usize,
+    bar: &Progress,
     summary: &mut Summary,
     log: &mut Option<LogWriter>,
 ) -> Result<()> {
@@ -224,7 +229,6 @@ fn write_results(
         let mut seen_this_run = HashSet::new();
         let mut without_text = HashSet::new();
         let mut tx = conn.transaction()?;
-        let bar = Progress::bar(total as u64, if dry_run { "checking" } else { "ingesting" });
         for (c, result) in receiver {
             summary.processed += 1;
             let path = c.path.to_string_lossy();
@@ -356,9 +360,8 @@ fn write_results(
                 }
             }
             bar.inc(1);
-            bar.set_message(progress_message(summary, dry_run));
+            bar.set_message(|| progress_message(summary, dry_run));
         }
-        drop(bar);
         if let Some(log) = log.as_mut() {
             log.sync()?;
             db::set_applied(&tx, log.last_seq())?;
@@ -488,7 +491,6 @@ fn walk(
             if !entry.file_type().is_file() {
                 continue;
             }
-            scan.inc(1);
             let md = match entry.metadata() {
                 Ok(m) => m,
                 Err(e) => {
@@ -503,13 +505,14 @@ fn walk(
             if !seen.insert(path.clone()) {
                 continue;
             }
+            scan.inc(1);
 
             if !opts.rehash && unchanged(store, conn, &opts.device, &path, size, mtime_ns)? {
                 summary.unchanged += 1;
                 continue;
             }
             candidates.push(Candidate { path });
-            scan.set_message(format!("({} to ingest)", candidates.len()));
+            scan.set_message(|| format!(" ({} to process)", candidates.len()));
         }
     }
     Ok(candidates)

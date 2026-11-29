@@ -258,6 +258,8 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
     }
     let mut without_text = 0;
     let (sender, receiver) = mpsc::sync_channel(256);
+    // Outlives the workers, which may `say!` something (OCR does).
+    let bar = Progress::bar(total, "reindexing");
     std::thread::scope(|scope| -> Result<()> {
         scope.spawn(move || {
             hashes.into_par_iter().for_each_with(sender, |s, h| {
@@ -273,9 +275,7 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
                 let _ = s.send((h, r));
             });
         });
-        let bar = Progress::bar(total, "reindexing");
         for (hash, result) in receiver {
-            bar.inc(1);
             let srcs = &replayed.sources[&hash];
             match result {
                 Ok(Some((a, size))) => {
@@ -301,9 +301,11 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
                     summary.errors += 1;
                 }
             }
+            bar.inc(1);
         }
         Ok(())
     })?;
+    drop(bar);
     tx.commit()?;
     drop(conn);
     tools::report_skipped("run `castle reindex` again");
