@@ -41,7 +41,7 @@ pub fn read(path: &Path) -> Option<Media> {
         "-show_entries",
         "format_tags:stream_tags",
     ])
-    .arg(path);
+    .arg(tools::ffmpeg_input(path));
     let out = tools::capture(cmd, "ffprobe", path, OUTPUT_LIMIT, tools::TIMEOUT)?;
     if !out.success || out.truncated {
         return None;
