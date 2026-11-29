@@ -105,6 +105,7 @@ Tags and corrections:
 (`--store`): log records, the blobs they name, kept OCR text.
 
 - Creates `TO` if it is missing or an empty directory.
+- Refuses `TO` if it is the source store, inside it, or holds it.
 - Run it both ways to merge two stores, e.g. a laptop's and a backup drive's.
   Running it again copies nothing new.
 - Blobs are hashed again as they are copied, so a corrupt source blob is an

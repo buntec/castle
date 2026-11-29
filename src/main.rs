@@ -314,13 +314,15 @@ fn main() -> Result<()> {
 /// paths, so that replicating both ways at once cannot deadlock.
 fn replicate_cmd(root: &Path, to: &Path, dry_run: bool) -> Result<()> {
     let source = Store::open(root)?;
-    let same = |dest: &Store| {
-        if dest.root() == source.root() {
-            anyhow::bail!("{} is the store being replicated", to.display());
+    // Neither the same store nor one inside the other (`tmp/` is emptied).
+    let apart = |dest: &Store| {
+        let (a, b) = (source.root(), dest.root());
+        if a.starts_with(b) || b.starts_with(a) {
+            anyhow::bail!("{} is or holds the store being replicated", to.display());
         }
         Ok(())
     };
-    same(&Store::at(to))?;
+    apart(&Store::at(to))?;
     let lock_both = |dest: &Store, exclusive: bool| -> Result<Vec<Option<store::StoreLock>>> {
         let lock_dest = || -> Result<Option<store::StoreLock>> {
             if exclusive {
@@ -337,7 +339,8 @@ fn replicate_cmd(root: &Path, to: &Path, dry_run: bool) -> Result<()> {
             vec![d, source.lock_shared()?]
         })
     };
-    if !Store::at(to).exists() {
+    let existed = Store::at(to).exists();
+    if !existed {
         // Check the source before creating anything.
         store::check_creatable(to)?;
         let plan = {
@@ -348,18 +351,19 @@ fn replicate_cmd(root: &Path, to: &Path, dry_run: bool) -> Result<()> {
             replicate::report(&plan, &Store::at(to));
             return Ok(());
         }
-    }
-    if dry_run {
+    } else if dry_run {
         let dest = Store::open(to)?;
         let _locks = lock_both(&dest, false)?;
         replicate::report(&replicate::plan(&source, Some(&dest))?, &dest);
         return Ok(());
     }
     let dest = Store::open_or_create(to)?;
-    same(&dest)?;
+    apart(&dest)?;
     let _locks = lock_both(&dest, true)?;
-    // Before a rebuild there changes anything.
-    replicate::plan(&source, Some(&dest))?;
+    if existed {
+        // Before a rebuild there changes anything.
+        replicate::plan(&source, Some(&dest))?;
+    }
     rebuild_if_needed(&dest)?;
     let mut conn = db::open(&dest.index_path())?;
     replicate::run(&source, &dest, &mut conn)?;
@@ -547,6 +551,9 @@ mod tests {
             std::os::unix::fs::symlink(a.root(), dir.join("link")).unwrap();
             assert!(replicate_cmd(a.root(), &dir.join("link"), false).is_err());
         }
+        assert!(replicate_cmd(a.root(), &a.root().join("tmp/inside"), false).is_err());
+        assert!(replicate_cmd(a.root(), &dir, false).is_err());
+        assert!(!a.root().join("tmp/inside").exists());
         std::fs::create_dir(dir.join("other")).unwrap();
         std::fs::write(dir.join("other/file"), "x").unwrap();
         assert!(replicate_cmd(a.root(), &dir.join("other"), true).is_err());

@@ -345,19 +345,32 @@ fn apply(
         return Ok(());
     }
     let tx = conn.transaction()?;
+    // Kept OCR text counts only for PDFs without a text layer.
+    let mut pdfs = Vec::new();
+    for (h, text) in ocr {
+        let mime: Option<Option<String>> = tx
+            .prepare_cached("SELECT mime FROM blobs WHERE hash = ?1")?
+            .query_row([h], |r| r.get(0))
+            .optional()?;
+        if mime.flatten().as_deref() == Some("application/pdf") {
+            pdfs.push((h, text));
+        }
+    }
+    // Outlives the analyses below, which may `say!` something.
+    let bar = Progress::bar((lost.len() + records.len() + pdfs.len()) as u64, "indexing");
+
     let mut lost: Vec<(&String, &Vec<Record>)> = lost.iter().collect();
     lost.sort_by_key(|(h, _)| *h);
     for (hash, own) in lost {
-        if db::has_blob(&tx, hash)? {
-            continue;
+        if !db::has_blob(&tx, hash)? {
+            let mut analysed = HashMap::new();
+            for r in own {
+                apply_record(&tx, dest, r, live, &mut analysed)?;
+            }
         }
-        let mut analysed = HashMap::new();
-        for r in own {
-            apply_record(&tx, dest, r, live, &mut analysed)?;
-        }
+        bar.inc(1);
     }
 
-    let bar = Progress::bar(records.len() as u64, "indexing");
     for chunk in records.chunks(CHUNK) {
         // Analysed ahead, in parallel: the content this chunk ingests that
         // the index lacks.
@@ -380,7 +393,6 @@ fn apply(
             bar.inc(1);
         }
     }
-    drop(bar);
     // Copies may bring earlier ingests of content the index has.
     let ingested: HashSet<&str> = records
         .iter()
@@ -396,17 +408,6 @@ fn apply(
         db::set_applied(&tx, last)?;
     }
 
-    // Kept OCR text counts only for PDFs without a text layer.
-    let mut pdfs = Vec::new();
-    for (h, text) in ocr {
-        let mime: Option<Option<String>> = tx
-            .prepare_cached("SELECT mime FROM blobs WHERE hash = ?1")?
-            .query_row([h], |r| r.get(0))
-            .optional()?;
-        if mime.flatten().as_deref() == Some("application/pdf") {
-            pdfs.push((h, text));
-        }
-    }
     for chunk in pdfs.chunks(CHUNK) {
         let analysed: Vec<(&String, Result<Analysis>)> = chunk
             .par_iter()
@@ -417,8 +418,10 @@ fn apply(
             let stored = fs::metadata(dest.blob_path(h))?.len();
             // `first_seen` is kept: the blob is indexed.
             db::put_blob(&tx, h, stored, &a, 0)?;
+            bar.inc(1);
         }
     }
+    drop(bar);
     tx.commit()?;
     Ok(())
 }
