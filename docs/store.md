@@ -1,0 +1,87 @@
+# Store
+
+## Layout
+
+```text
+castle-store.json      marker with the store format; castle refuses other directories
+lock                   held by every castle command (exclusive while changing the store)
+blobs/ab/cd/<blake3>   immutable, read-only files named by their content hash
+log/<device>.jsonl     append-only records: ingest (source path, size, mtime), remove,
+                       tag, untag, correct
+ocr/ab/cd/<blake3>     kept OCR text of scans (derived, but slow to redo)
+index.sqlite           derived from blobs + log; `castle reindex` rebuilds it
+tmp/                   files being ingested
+```
+
+- The blobs and the log are the source of truth. Everything else is derived.
+- Private to its owner: directories 0700, files 0600, blobs 0400.
+- The index and log contain file names and the text of your files.
+- Each device writes its own log, named after `--device`.
+
+## Ingesting a file, step by step
+
+1. Copy to `tmp/`, sync, hash again, make read-only, link into `blobs/`.
+   Every new directory on the way is synced into its parent.
+2. Size and mtime are checked before and after. A file that changed meanwhile
+   is an error, not a record that mismatches the stored bytes.
+3. Files are read, not memory-mapped: a truncated file or failing disk gives an
+   error, not a crash.
+4. Only then is the log record written and synced, then the index updated.
+
+Crash safety:
+
+- At worst a crash leaves a blob without a log record; `castle verify` reports it.
+- The index records the last log record it applied. If an index update failed
+  or was interrupted, the next command rebuilds the index first.
+- A log line cut short by a crash is moved aside the next time castle writes to
+  that log (or completed, if only its newline is missing).
+
+## Log replay
+
+- Every record has a sequence number, assigned under the store lock and
+  increasing across all devices' logs. Rebuilds replay in that order.
+- Records from before sequence numbers are replayed first, by timestamp.
+- Any other unreadable line stops a rebuild with its file and line number; the
+  previous index stays.
+
+## reindex
+
+- Builds a new index next to the old one and swaps it in when done.
+- Happens automatically when the index is missing or from another version.
+- Exits with an error if a logged blob is missing or unreadable. If blobs could
+  not be read and the previous index is still current, it is kept.
+
+## verify
+
+Checks the store against the log, not just the index:
+
+- logged blobs missing from disk
+- blobs on disk that were never logged
+- removed blobs still on disk
+- an index whose blobs, sources or tombstones disagree with the log
+- files in `blobs/` outside their expected location
+
+`--full` also re-hashes every blob, reporting read errors separately from corruption.
+
+## remove
+
+- Logs a tombstone before deleting, so a rebuild does not bring the content back.
+- Ingesting the same content again is refused unless you pass `--allow-removed`.
+- Also accepts hashes of blobs that are only on disk, to clean up what `verify`
+  reports after an interrupted ingest or removal.
+- A blob that was never logged is deleted without a tombstone, so its original
+  can still be ingested later.
+- The log still records the path the removed content came from.
+- To purge it from backups too, see [backups](backups.md#removing-content-from-backups).
+
+## Index tables
+
+| table         | contents                                                         |
+|---------------|------------------------------------------------------------------|
+| `blobs`       | one row per stored content: hash, size, sniffed MIME type, kind  |
+| `provenance`  | every (device, path) a blob was ingested from: size, mtime, when |
+| `removed`     | tombstones of removed content                                    |
+| `media`       | capture time, GPS, camera of photos (EXIF) and videos (ffprobe)  |
+| `tags`        | tags of each blob, from the log                                  |
+| `corrections` | capture times and locations set by hand, from the log            |
+| `text_fts`    | FTS5 over text, PDFs and DjVu (first 1 MiB of text per blob)     |

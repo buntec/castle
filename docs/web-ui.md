@@ -1,0 +1,32 @@
+# Web UI
+
+```sh
+castle serve               # 127.0.0.1:8071 (or a free port), opens the browser
+castle serve --port 9000
+castle serve --no-open     # only print the link
+```
+
+## What it does
+
+- Searches with the same filters as `find`, as a list or a grid of photo previews.
+- Shows photos, videos, audio and PDFs; downloads files under their original names.
+- Its only changes to the store are tags and corrections, made in a file's
+  details. It never changes or deletes files.
+- Tags and corrections are logged under the device name of the machine running `serve`.
+- While another castle command changes the store, the UI says so instead of
+  waiting. Photo previews keep coming.
+
+## Previews
+
+- JPEG, PNG, GIF, WebP, TIFF and BMP up to 256 MiB. Not HEIC, RAW or video yet.
+- Made on request, never written to disk.
+- The browser is told not to cache previews or files, so no copy outlives a `castle remove`.
+
+## Security
+
+- Answers only requests for `localhost`, `127.0.0.1` or `[::1]`.
+- The printed link carries a random token that signs a browser in until the
+  server stops. Only signed-in browsers get the API.
+- Changes must also come from the UI's own page.
+- Files are shown inline only if they are images (not SVG), video, audio or
+  PDF, and then in a sandbox. Everything else is a download.
