@@ -25,6 +25,7 @@ Optional tools, used when on `PATH` (run `castle reindex` after installing one,
 | `pdftotext` (poppler)    | text of PDFs                    |
 | `djvutxt` (djvulibre)    | text of DjVu files              |
 | `ffprobe` (ffmpeg)       | capture time, GPS, camera of videos |
+| `ffmpeg` (8.1+ for HEIC) | web UI previews of videos and HEIC |
 | poppler + `tesseract`    | OCR of scanned PDFs (`--ocr`)   |
 
 ## Usage
@@ -87,7 +88,7 @@ Good to know:
 - [x] `castle remove` leaves no source paths in the log
 - [ ] EXIF inside camera RAW files: untested (HEIC verified)
 - [x] Non-UTF-8 paths are kept exactly
-- [ ] Web UI: previews of HEIC and RAW photos and of videos
+- [x] Web UI: previews of HEIC and RAW photos and of videos
 
 ## License
 

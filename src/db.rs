@@ -31,8 +31,9 @@ use crate::store;
 /// 11: written with `secure_delete`. An older index may keep deleted rows of
 /// removed content in its free space, so it is rebuilt into a fresh file
 /// (and the rebuild has the log forget removed content's history).
-/// 12: `provenance.raw`, the exact bytes of source paths that are not UTF-8.
-const SCHEMA_VERSION: i64 = 12;
+/// 12: CR3, RAF, ORF and RW2 files are typed as photos.
+/// 13: `provenance.raw`, the exact bytes of source paths that are not UTF-8.
+const SCHEMA_VERSION: i64 = 13;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -42,8 +43,10 @@ const SCHEMA_VERSION: i64 = 12;
 /// 8: before tags and corrections (and before `log_state`, which only a
 ///    current index is checked against).
 /// 10: the same tables, written without `secure_delete`.
-/// 11: before `provenance.raw` (all of these lack it; a view stands in).
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11];
+/// 11: the same tables, before CR3, RAF, ORF and RW2 were typed as photos.
+/// 12: the same tables, before `provenance.raw` (all of these lack it; a view
+///     stands in).
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -256,7 +259,7 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
     if !has_tags {
         conn.execute_batch(ADDED_TABLES)?;
     }
-    // Before version 12, paths were stored lossily as text, so their bytes are
+    // Before version 13, paths were stored lossily as text, so their bytes are
     // the text's. A temporary view hides the table of its name.
     let has_raw: bool = conn.query_row(
         "SELECT count(*) > 0 FROM pragma_table_info('provenance', 'main') WHERE name = 'raw'",
@@ -912,7 +915,7 @@ pub mod tests {
     }
 
     /// Make a current index's `provenance` look like one from before version
-    /// 12: without `raw`.
+    /// 13: without `raw`.
     pub fn drop_raw_paths(conn: &Connection) {
         conn.execute_batch(
             "CREATE TABLE old (
@@ -950,13 +953,13 @@ pub mod tests {
 
     #[test]
     fn an_index_from_before_raw_paths_is_read_with_a_stand_in() {
-        let dir = crate::store::tests::temp_dir("db-v11");
+        let dir = crate::store::tests::temp_dir("db-v12");
         let path = dir.join("index.sqlite");
         let conn = create(&path).unwrap();
         put_blob(&conn, H, 3, &analysis("text/plain", Some("fox")), 1).unwrap();
         add_provenance(&conn, &src("/a/x.txt", H, 3, 1, 1)).unwrap();
         drop_raw_paths(&conn);
-        conn.pragma_update(None, "user_version", 11).unwrap();
+        conn.pragma_update(None, "user_version", 12).unwrap();
         drop(conn);
         assert_eq!(state(&path).unwrap(), State::Stale);
         let conn = open_read_only(&path).unwrap();

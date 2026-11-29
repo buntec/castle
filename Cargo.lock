@@ -219,6 +219,7 @@ dependencies = [
  "infer",
  "jpeg-decoder",
  "kamadak-exif",
+ "memchr",
  "rayon",
  "regex",
  "rusqlite",
