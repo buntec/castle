@@ -85,8 +85,8 @@ Checks the store against the log, not just the index:
 - Each rewritten log is replaced atomically, before the blob is deleted. An
   interruption leaves the blob, so `verify` reports it and `remove` finishes.
 - Traces of a blob that was never logged (a torn record of its ingest) go too.
-- The index overwrites deleted rows (`secure_delete`) and merges its full-text
-  index, so no paths or words of removed content stay in `index.sqlite`. A
+- The index overwrites deleted rows (`secure_delete`, also in its full-text
+  index), so no paths or words of removed content stay in `index.sqlite`. A
   rebuild abandoned before its swap (`index.sqlite.new`) is deleted.
 - Cannot reach what the filesystem, an SSD or a backup still has of old files.
 - To purge it from backups too, see [backups](backups.md#removing-content-from-backups).

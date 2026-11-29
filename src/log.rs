@@ -396,10 +396,11 @@ type Placed = (u64, i64, usize, usize, Record);
 type Torn = (usize, usize, Vec<u8>);
 
 /// Every record of every log file, in replay order, and the incomplete last
-/// lines (traces of interrupted writes), which are skipped. Any other
+/// lines (traces of interrupted writes), which are skipped (with a warning,
+/// if `warn`). Any other
 /// unreadable line is an error, so that a damaged log never produces a
 /// silently incomplete index. Lines are numbered from 1, blank ones included.
-fn read_placed(files: &[PathBuf]) -> Result<(Vec<Placed>, Vec<Torn>)> {
+fn read_placed(files: &[PathBuf], warn: bool) -> Result<(Vec<Placed>, Vec<Torn>)> {
     let mut records = Vec::new();
     let mut torn = Vec::new();
     for (file_no, path) in files.iter().enumerate() {
@@ -420,10 +421,12 @@ fn read_placed(files: &[PathBuf]) -> Result<(Vec<Placed>, Vec<Torn>)> {
             match parse_line(content) {
                 Ok(r) => records.push((r.seq(), r.at(), file_no, n, r)),
                 Err(e) if !terminated => {
-                    eprintln!(
-                        "warn: {}:{n}: skipping incomplete last record (interrupted write): {e}",
-                        path.display()
-                    );
+                    if warn {
+                        eprintln!(
+                            "warn: {}:{n}: skipping incomplete last record (interrupted write): {e}",
+                            path.display()
+                        );
+                    }
                     torn.push((file_no, n, content.to_vec()));
                 }
                 Err(e) => bail!(
@@ -441,7 +444,7 @@ fn read_placed(files: &[PathBuf]) -> Result<(Vec<Placed>, Vec<Torn>)> {
 /// All records from all devices, in replay order (see `read_placed` for
 /// unreadable lines).
 pub fn read_all(store: &Store) -> Result<Vec<Record>> {
-    let (records, _) = read_placed(&log_files(store)?)?;
+    let (records, _) = read_placed(&log_files(store)?, true)?;
     Ok(records.into_iter().map(|r| r.4).collect())
 }
 
@@ -497,7 +500,7 @@ pub fn forget_removed(store: &Store, also: &HashSet<String>) -> Result<Forgotten
         fs::remove_file(&leftover).with_context(|| format!("deleting {}", leftover.display()))?;
     }
     let files = log_files(store)?;
-    let (records, torn) = read_placed(&files)?;
+    let (records, torn) = read_placed(&files, false)?;
     let mut last_remove: HashMap<&str, usize> = HashMap::new();
     for (rank, r) in records.iter().enumerate() {
         if let Record::Remove { hash, .. } = &r.4 {

@@ -43,8 +43,8 @@ const SCHEMA_VERSION: i64 = 11;
 /// 10: the same tables, written without `secure_delete`.
 const READABLE_OLDER: &[i64] = &[7, 8, 10];
 
-/// Tables added since the oldest readable version, which a stale index gets
-/// as empty temporary tables (`open_read_only`).
+/// Tables added since the oldest readable version (both in version 9), which
+/// a stale index without them gets as empty temporary tables (`open_read_only`).
 const ADDED_TABLES: &str = r#"
 CREATE TEMP TABLE IF NOT EXISTS tags (hash TEXT, tag TEXT, tag_key TEXT);
 CREATE TEMP TABLE IF NOT EXISTS corrections (hash TEXT, taken_at TEXT, lat REAL, lon REAL);
@@ -130,6 +130,9 @@ INSERT OR IGNORE INTO log_state (id, applied_seq) VALUES (1, 0);
 -- rowid = blobs.id. Always address rows by rowid: filtering an FTS5 table on any
 -- other column is a full scan.
 CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(body);
+-- Deleting a row removes its words from the full-text index at once, rather
+-- than marking them deleted until segments are merged.
+INSERT INTO text_fts (text_fts, rank) VALUES ('secure-delete', 1);
 "#;
 
 #[derive(Debug, PartialEq)]
@@ -240,9 +243,14 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening {}", path.display()))?;
     prepare(&conn)?;
-    // A stale index lacks newer tables; empty ones in memory stand in.
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != SCHEMA_VERSION {
+    // A stale index may lack newer tables; empty ones in memory stand in.
+    // Only where missing: a temporary table hides a real one of its name.
+    let has_tags: bool = conn.query_row(
+        "SELECT count(*) > 0 FROM main.sqlite_master WHERE type = 'table' AND name = 'tags'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_tags {
         conn.execute_batch(ADDED_TABLES)?;
     }
     Ok(conn)
@@ -491,13 +499,6 @@ pub fn remove_blob(conn: &Connection, hash: &str, at: i64) -> Result<()> {
         conn.execute(&format!("DELETE FROM {table} WHERE hash = ?1"), [hash])?;
     }
     mark_removed(conn, hash, at)
-}
-
-/// Merge the full-text index, so that the words of deleted rows are gone from
-/// it: FTS5 only marks them deleted until its segments are merged.
-pub fn purge_deleted_text(conn: &Connection) -> Result<()> {
-    conn.execute("INSERT INTO text_fts (text_fts) VALUES ('optimize')", [])?;
-    Ok(())
 }
 
 /// Put a tag, untag or correct record into the index.
@@ -904,6 +905,24 @@ mod tests {
         // Nothing was written to the file.
         drop(conn);
         assert_eq!(state(&path).unwrap(), State::Stale);
+    }
+
+    #[test]
+    fn an_older_index_with_tags_is_read_with_its_tags() {
+        let dir = crate::store::tests::temp_dir("db-v10");
+        let path = dir.join("index.sqlite");
+        let conn = create(&path).unwrap();
+        put_blob(&conn, H, 3, &analysis("text/plain", Some("fox")), 1).unwrap();
+        conn.execute(
+            "INSERT INTO tags (hash, tag, tag_key) VALUES (?1, 'Trip', 'trip')",
+            [H],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 10).unwrap();
+        drop(conn);
+        assert_eq!(state(&path).unwrap(), State::Stale);
+        let conn = open_read_only(&path).unwrap();
+        assert_eq!(tags_of(&conn, H).unwrap(), ["Trip"]);
     }
 
     #[test]

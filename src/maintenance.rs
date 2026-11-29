@@ -451,7 +451,6 @@ pub fn remove(
             db::mark_removed(&tx, h, now)?;
         }
     }
-    db::purge_deleted_text(&tx)?;
     tx.commit()?;
     // Before the blobs go, so that an interruption leaves a removed blob on
     // disk, which `verify` reports and running this again finishes.
@@ -463,13 +462,21 @@ pub fn remove(
         .filter(|h| !indexed.contains(*h) && !logged.contains(*h))
         .cloned()
         .collect();
-    let forgotten = log::forget_removed(store, &unlogged)?;
+    // Failing to forget is no reason to keep the blobs: the removal is
+    // logged, and `verify` lists the history that is left.
+    let forgotten = log::forget_removed(store, &unlogged);
     discard_abandoned_rebuild(store)?;
     for h in &hashes {
         store.delete(h)?;
     }
     eprintln!("removed {} blob(s), {}", hashes.len(), human_bytes(total));
-    report_forgotten(&forgotten);
+    match forgotten {
+        Ok(f) => report_forgotten(&f),
+        Err(e) => eprintln!(
+            "warn: the log still has the history of removed content \
+             (source paths, tags): {e:#}. `castle reindex` tries again"
+        ),
+    }
     Ok(())
 }
 
