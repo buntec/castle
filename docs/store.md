@@ -6,7 +6,7 @@
 castle-store.json      marker with the store format; castle refuses other directories
 lock                   held by every castle command (exclusive while changing the store)
 blobs/ab/cd/<blake3>   immutable, read-only files named by their content hash
-log/<device>.jsonl     append-only records: ingest (source path, size, mtime), remove,
+log/<device>.jsonl     appended records: ingest (source path, size, mtime), remove,
                        tag, untag, correct
 ocr/ab/cd/<blake3>     kept OCR text of scans (derived, but slow to redo)
 index.sqlite           derived from blobs + log; `castle reindex` rebuilds it
@@ -46,7 +46,11 @@ Crash safety:
 
 ## reindex
 
-- Builds a new index next to the old one and swaps it in when done.
+- First has the log forget removed content's history, as `remove` does: an
+  older castle kept it. Content ingested again afterwards stays.
+- Builds a new index next to the old one and swaps it in when done. An index
+  from a castle before this forgetting is rebuilt automatically, so no deleted
+  rows linger in its free space.
 - Happens automatically when the index is missing or from another version.
 - Exits with an error if a logged blob is missing or unreadable. If blobs could
   not be read and the previous index is still current, it is kept.
@@ -58,6 +62,8 @@ Checks the store against the log, not just the index:
 - logged blobs missing from disk
 - blobs on disk that were never logged
 - removed blobs still on disk
+- removed content whose history (paths, tags) is still in the log (`reindex`
+  forgets it)
 - an index whose blobs, sources, tombstones, tags or corrections disagree with the log
 - files in `blobs/` outside their expected location
 
@@ -72,7 +78,17 @@ Checks the store against the log, not just the index:
   reports after an interrupted ingest or removal.
 - A blob that was never logged is deleted without a tombstone, so its original
   can still be ingested later.
-- The log still records the path the removed content came from.
+- Then rewrites the logs so that removed content keeps only its tombstone: its
+  ingests (source paths), tags, corrections and earlier removals are dropped.
+  Replay gives the same index without them. Incomplete records mentioning it
+  (torn last lines, `*.torn-*` files) go too.
+- Each rewritten log is replaced atomically, before the blob is deleted. An
+  interruption leaves the blob, so `verify` reports it and `remove` finishes.
+- Traces of a blob that was never logged (a torn record of its ingest) go too.
+- The index overwrites deleted rows (`secure_delete`, also in its full-text
+  index), so no paths or words of removed content stay in `index.sqlite`. A
+  rebuild abandoned before its swap (`index.sqlite.new`) is deleted.
+- Cannot reach what the filesystem, an SSD or a backup still has of old files.
 - To purge it from backups too, see [backups](backups.md#removing-content-from-backups).
 
 ## Index tables

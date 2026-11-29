@@ -1,5 +1,5 @@
-//! The append-only record of what happened to a store, one JSON object per line,
-//! one file per device (`log/<device>.jsonl`). Together with the blobs it is the
+//! The record of what happened to a store, one JSON object per line, one file
+//! per device (`log/<device>.jsonl`). Together with the blobs it is the
 //! source of truth: the index is rebuilt from it by replaying all records.
 //!
 //! Every record carries `seq`, a sequence number assigned under the store's
@@ -12,7 +12,12 @@
 //! (`correct`). Records of these need store format 2 (`store::FORMAT_ANNOTATIONS`),
 //! to which the store is upgraded before the first one is written, so that an
 //! older castle refuses the store instead of failing on a record it cannot read.
+//!
+//! The one exception to appending: `remove` drops everything the log says about
+//! removed content before its removal (see `forget_removed`), so the tombstone
+//! is all that is left of it.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -384,14 +389,22 @@ fn parse_line(line: &[u8]) -> Result<Record> {
     Ok(record)
 }
 
-/// All records from all devices, in replay order. A final line without newline
-/// that does not parse is the trace of an interrupted write and is skipped;
-/// any other unreadable line is an error, so that a damaged log never produces
-/// a silently incomplete index.
-pub fn read_all(store: &Store) -> Result<Vec<Record>> {
+/// A record and where it is: (seq, at, file, line), the replay order.
+type Placed = (u64, i64, usize, usize, Record);
+
+/// An incomplete last line: (file, line, bytes).
+type Torn = (usize, usize, Vec<u8>);
+
+/// Every record of every log file, in replay order, and the incomplete last
+/// lines (traces of interrupted writes), which are skipped (with a warning,
+/// if `warn`). Any other
+/// unreadable line is an error, so that a damaged log never produces a
+/// silently incomplete index. Lines are numbered from 1, blank ones included.
+fn read_placed(files: &[PathBuf], warn: bool) -> Result<(Vec<Placed>, Vec<Torn>)> {
     let mut records = Vec::new();
-    for (file_no, path) in log_files(store)?.into_iter().enumerate() {
-        let mut reader = BufReader::new(File::open(&path)?);
+    let mut torn = Vec::new();
+    for (file_no, path) in files.iter().enumerate() {
+        let mut reader = BufReader::new(File::open(path)?);
         let mut line = Vec::new();
         let mut n = 0;
         loop {
@@ -407,10 +420,15 @@ pub fn read_all(store: &Store) -> Result<Vec<Record>> {
             }
             match parse_line(content) {
                 Ok(r) => records.push((r.seq(), r.at(), file_no, n, r)),
-                Err(e) if !terminated => eprintln!(
-                    "warn: {}:{n}: skipping incomplete last record (interrupted write): {e}",
-                    path.display()
-                ),
+                Err(e) if !terminated => {
+                    if warn {
+                        eprintln!(
+                            "warn: {}:{n}: skipping incomplete last record (interrupted write): {e}",
+                            path.display()
+                        );
+                    }
+                    torn.push((file_no, n, content.to_vec()));
+                }
                 Err(e) => bail!(
                     "{}:{n}: unreadable log record: {e:#}. The log is the source of truth, \
                      so castle stops here; repair or remove this line by hand.",
@@ -420,7 +438,188 @@ pub fn read_all(store: &Store) -> Result<Vec<Record>> {
         }
     }
     records.sort_by_key(|r| (r.0, r.1, r.2, r.3));
+    Ok((records, torn))
+}
+
+/// All records from all devices, in replay order (see `read_placed` for
+/// unreadable lines).
+pub fn read_all(store: &Store) -> Result<Vec<Record>> {
+    let (records, _) = read_placed(&log_files(store)?, true)?;
     Ok(records.into_iter().map(|r| r.4).collect())
+}
+
+/// What `forget_removed` dropped.
+#[derive(Debug, Default, PartialEq)]
+pub struct Forgotten {
+    /// Content the log had history of from before its removal.
+    pub hashes: BTreeSet<String>,
+    /// Records dropped from the logs.
+    pub records: usize,
+    /// Log files rewritten.
+    pub files: usize,
+    /// Incomplete records (torn last lines, or files they were moved aside
+    /// to by `repair_tail`) dropped because they mention removed content.
+    pub torn: usize,
+}
+
+/// The file a log is rewritten to before it replaces the log: short, so it
+/// fits wherever a log's own (possibly long) name does, and not `*.jsonl`, so
+/// a leftover one is never read as a log. Deleted when found.
+const REWRITING: &str = "rewriting.tmp";
+
+/// Whether `name` is what `repair_tail` moves an incomplete record aside to:
+/// `<log>.jsonl.torn-<pid>-<secs>`. Never a log itself, whatever the device
+/// is called: logs end in `.jsonl`.
+fn is_torn_aside(name: &str) -> bool {
+    let Some((_, tail)) = name.rsplit_once(".jsonl.torn-") else {
+        return false;
+    };
+    let mut parts = tail.split('-');
+    let number =
+        |p: Option<&str>| p.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    number(parts.next()) && number(parts.next()) && parts.next().is_none()
+}
+
+/// Forget the history of removed content: every record of a hash that
+/// replays before that hash's last `remove` (its ingests with their source
+/// paths, tags, corrections, earlier removals) is dropped, so only the
+/// tombstone remains. Replay gives the same result without them: a removal
+/// discards everything before it. Records after it (content ingested again
+/// with `--allow-removed`) stay.
+///
+/// Incomplete records that mention removed content, or any hash in `also`
+/// (blobs deleted without a tombstone because they were never logged), are
+/// dropped as well. Each changed file is replaced atomically.
+///
+/// Call with the exclusive lock held and no `LogWriter` open: it would keep
+/// appending to the replaced file.
+pub fn forget_removed(store: &Store, also: &HashSet<String>) -> Result<Forgotten> {
+    let dir = store.log_dir();
+    let leftover = dir.join(REWRITING);
+    if leftover.exists() {
+        fs::remove_file(&leftover).with_context(|| format!("deleting {}", leftover.display()))?;
+    }
+    let files = log_files(store)?;
+    let (records, torn) = read_placed(&files, false)?;
+    let mut last_remove: HashMap<&str, usize> = HashMap::new();
+    for (rank, r) in records.iter().enumerate() {
+        if let Record::Remove { hash, .. } = &r.4 {
+            last_remove.insert(hash, rank);
+        }
+    }
+    let mut out = Forgotten::default();
+    let mut dropped: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for (rank, r) in records.iter().enumerate() {
+        let hash = r.4.hash();
+        if last_remove.get(hash).is_some_and(|&last| rank < last) {
+            dropped.entry(r.2).or_default().insert(r.3);
+            out.hashes.insert(hash.to_string());
+            out.records += 1;
+        }
+    }
+    let mentioned = |bytes: &[u8]| -> Option<String> {
+        let text = String::from_utf8_lossy(bytes);
+        last_remove
+            .keys()
+            .copied()
+            .chain(also.iter().map(String::as_str))
+            .find(|h| text.contains(h))
+            .map(str::to_string)
+    };
+    for (file_no, line_no, bytes) in &torn {
+        if let Some(h) = mentioned(bytes) {
+            dropped.entry(*file_no).or_default().insert(*line_no);
+            out.hashes.insert(h);
+            out.torn += 1;
+        }
+    }
+    let torn_files = torn_aside_mentioning(store, mentioned)?;
+    for (_, h) in &torn_files {
+        out.hashes.insert(h.clone());
+        out.torn += 1;
+    }
+    drop(records);
+
+    let mut file_nos: Vec<&usize> = dropped.keys().collect();
+    file_nos.sort();
+    for &file_no in file_nos {
+        rewrite_without(&files[file_no], &leftover, &dropped[&file_no])?;
+        out.files += 1;
+    }
+    for (path, _) in &torn_files {
+        fs::remove_file(path).with_context(|| format!("deleting {}", path.display()))?;
+    }
+    if out.files > 0 || !torn_files.is_empty() {
+        store::sync_dir(&dir)?;
+    }
+    Ok(out)
+}
+
+/// The files incomplete records were moved aside to that mention a hash
+/// (`mentioned` says which), with that hash.
+fn torn_aside_mentioning(
+    store: &Store,
+    mentioned: impl Fn(&[u8]) -> Option<String>,
+) -> Result<Vec<(PathBuf, String)>> {
+    let dir = store.log_dir();
+    let mut found = Vec::new();
+    if !dir.is_dir() {
+        return Ok(found);
+    }
+    for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if is_torn_aside(&name)
+            && path.is_file()
+            && let Some(h) = mentioned(&fs::read(&path)?)
+        {
+            found.push((path, h));
+        }
+    }
+    Ok(found)
+}
+
+/// Removed content that files with incomplete records still mention (which
+/// `forget_removed` deletes). Last lines of logs are not checked: `read_all`
+/// warns about those, and the next write moves them aside.
+pub fn torn_aside_mentions(store: &Store, removed: &HashSet<&String>) -> Result<Vec<String>> {
+    let found = torn_aside_mentioning(store, |bytes| {
+        let text = String::from_utf8_lossy(bytes);
+        removed
+            .iter()
+            .find(|h| text.contains(h.as_str()))
+            .map(|h| (*h).clone())
+    })?;
+    Ok(found.into_iter().map(|(_, h)| h).collect())
+}
+
+/// Replace the log at `path` with a copy, written via `tmp`, that lacks the
+/// lines numbered in `drop` (from 1, as `read_placed` counts them). Every
+/// other line is copied byte for byte, streamed rather than held in memory.
+fn rewrite_without(path: &Path, tmp: &Path, drop: &HashSet<usize>) -> Result<()> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let file = store::private_options()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    let mut out = BufWriter::new(file);
+    let mut line = Vec::new();
+    let mut n = 0;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        n += 1;
+        if !drop.contains(&n) {
+            out.write_all(&line)?;
+        }
+    }
+    let file = out.into_inner().map_err(|e| e.into_error())?;
+    file.sync_all()?;
+    fs::rename(tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
 }
 
 /// The log file name for a device: letters, digits, `-`, `_` and non-leading
@@ -668,6 +867,144 @@ pub mod tests {
             w.append(ingest_record(&h('b'), "d", "/b", 2)).unwrap();
         }
         assert_eq!(read_all(&store).unwrap().len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forgetting_removed_content_keeps_only_what_replay_needs() {
+        let dir = temp_dir("log-forget");
+        let store = Store::open_or_create(&dir.join("store")).unwrap();
+        let remove = |hash: &str| Record::Remove {
+            seq: 0,
+            hash: hash.into(),
+            at: 1,
+        };
+        let tag = |hash: &str| Record::Tag {
+            seq: 0,
+            hash: hash.into(),
+            tag: "trip".into(),
+            at: 1,
+        };
+        {
+            let mut a = LogWriter::open(&store, "a").unwrap();
+            a.append(ingest_record(&h('a'), "a", "/first/a.txt", 1))
+                .unwrap();
+            a.append(ingest_record(&h('b'), "a", "/keep/b.txt", 1))
+                .unwrap();
+            a.append(tag(&h('a'))).unwrap();
+            a.append(remove(&h('a'))).unwrap();
+            // Ingested again with --allow-removed, then removed for good.
+            a.append(ingest_record(&h('a'), "a", "/second/a.txt", 2))
+                .unwrap();
+        }
+        {
+            let mut b = LogWriter::open(&store, "b").unwrap();
+            b.append(ingest_record(&h('c'), "b", "/third/c.txt", 3))
+                .unwrap();
+            b.append(remove(&h('a'))).unwrap();
+            // Removed, then ingested again: that ingest stays.
+            b.append(remove(&h('c'))).unwrap();
+            b.append(ingest_record(&h('c'), "b", "/again/c.txt", 4))
+                .unwrap();
+        }
+        // An interrupted write about removed content, and an older one moved aside.
+        let torn = format!(
+            r#"{{"op":"ingest","seq":99,"hash":"{}","size":5,"device":"a","path":"/torn"#,
+            h('a')
+        );
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(store.log_dir().join("a.jsonl"))
+            .unwrap();
+        f.write_all(torn.as_bytes()).unwrap();
+        drop(f);
+        fs::write(store.log_dir().join("a.jsonl.torn-1-1"), &torn).unwrap();
+        fs::write(store.log_dir().join("b.jsonl.torn-1-1"), "unrelated").unwrap();
+
+        let done = forget_removed(&store, &HashSet::new()).unwrap();
+        assert_eq!(
+            (done.hashes.len(), done.records, done.files, done.torn),
+            (2, 5, 2, 2),
+            "{done:?}"
+        );
+
+        let after = read_all(&store).unwrap();
+        let ops: Vec<String> = after
+            .iter()
+            .map(|r| match r {
+                Record::Ingest { path, .. } => path.clone(),
+                Record::Remove { hash, .. } => format!("-{}", &hash[..1]),
+                _ => "?".into(),
+            })
+            .collect();
+        assert_eq!(ops, ["/keep/b.txt", "-a", "-c", "/again/c.txt"]);
+        for log in ["a.jsonl", "b.jsonl"] {
+            let text = fs::read_to_string(store.log_dir().join(log)).unwrap();
+            assert!(
+                !text.contains("a.txt") && !text.contains("/torn") && !text.contains("trip"),
+                "{text}"
+            );
+            assert!(text.ends_with('\n'));
+        }
+        assert!(!store.log_dir().join("a.jsonl.torn-1-1").exists());
+        assert!(store.log_dir().join("b.jsonl.torn-1-1").exists());
+        assert_eq!(max_seq(&store).unwrap(), 9, "the highest seq survives");
+        assert_eq!(
+            forget_removed(&store, &HashSet::new()).unwrap(),
+            Forgotten::default()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forgetting_spares_logs_with_odd_names_and_catches_unlogged_traces() {
+        let dir = temp_dir("log-forget-names");
+        let store = Store::open_or_create(&dir.join("store")).unwrap();
+        // A device name that looks like a file a torn record was moved to, and
+        // one so long that its log's name is near the filesystem's limit.
+        let odd = "x.jsonl.torn-1-1";
+        let long = "d".repeat(245);
+        {
+            let mut w = LogWriter::open(&store, odd).unwrap();
+            w.append(ingest_record(&h('a'), odd, "/x/a.txt", 1))
+                .unwrap();
+            w.append(ingest_record(&h('b'), odd, "/x/b.txt", 1))
+                .unwrap();
+        }
+        {
+            let mut w = LogWriter::open(&store, &long).unwrap();
+            w.append(ingest_record(&h('c'), &long, "/long/c.txt", 1))
+                .unwrap();
+        }
+        {
+            let mut w = LogWriter::open(&store, "a").unwrap();
+            for hash in [h('a'), h('c')] {
+                w.append(Record::Remove {
+                    seq: 0,
+                    hash,
+                    at: 2,
+                })
+                .unwrap();
+            }
+        }
+        // The trace of an ingest of a blob that was never logged.
+        let torn = format!(
+            r#"{{"op":"ingest","seq":9,"hash":"{}","path":"/torn/e"#,
+            h('e')
+        );
+        fs::write(store.log_dir().join("a.jsonl.torn-2-2"), &torn).unwrap();
+
+        let done = forget_removed(&store, &HashSet::from([h('e')])).unwrap();
+        assert_eq!((done.records, done.files, done.torn), (2, 2, 1), "{done:?}");
+        let odd_log = fs::read_to_string(store.log_dir().join(format!("{odd}.jsonl"))).unwrap();
+        assert!(odd_log.contains("/x/b.txt") && !odd_log.contains("/x/a.txt"));
+        let long_log = fs::read_to_string(store.log_dir().join(format!("{long}.jsonl"))).unwrap();
+        assert!(long_log.is_empty());
+        assert!(!store.log_dir().join("a.jsonl.torn-2-2").exists());
+        assert!(!store.log_dir().join(REWRITING).exists());
+        assert!(is_torn_aside("a.jsonl.torn-12-345"));
+        assert!(!is_torn_aside("x.jsonl.torn-1-1.jsonl"));
+        assert!(!is_torn_aside("a.jsonl.torn-1"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

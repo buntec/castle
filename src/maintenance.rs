@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::SystemTime;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension};
 
@@ -23,6 +23,9 @@ use crate::{ocr, tools};
 
 /// Present while an index is being swapped in; an index next to it is not trusted.
 const REBUILDING: &str = "index.rebuilding";
+
+/// A rebuilt index before it is swapped in.
+const NEW_INDEX: &str = "index.sqlite.new";
 
 pub struct LoggedSource {
     pub device: String,
@@ -43,6 +46,9 @@ pub struct Replayed {
     pub removed: HashMap<String, i64>,
     /// Tags and corrections of live content that has any.
     pub annotations: HashMap<String, Annotations>,
+    /// Content with records from before its last removal: history that
+    /// `log::forget_removed` drops.
+    pub history: HashSet<String>,
     /// The highest sequence number in the log.
     pub max_seq: u64,
 }
@@ -74,6 +80,11 @@ pub fn replay(store: &Store) -> Result<Replayed> {
                 });
             }
             Record::Remove { hash, at, .. } => {
+                // Ingested or removed before: tags and corrections only count
+                // for live content, which has an ingest.
+                if r.sources.contains_key(&hash) || r.removed.contains_key(&hash) {
+                    r.history.insert(hash.clone());
+                }
                 r.sources.remove(&hash);
                 r.annotations.remove(&hash);
                 r.removed.insert(hash, at);
@@ -207,16 +218,28 @@ impl ReindexSummary {
     }
 }
 
-/// Rebuild the index from the store: replay the log, analyse every blob again
+fn report_forgotten(f: &log::Forgotten) {
+    if f.records + f.torn > 0 {
+        eprintln!(
+            "forgot {} log record(s) of removed content",
+            f.records + f.torn
+        );
+    }
+}
+
+/// Rebuild the index from the store: first drop the history of removed
+/// content from the log (`log::forget_removed`; an older castle kept it), then
+/// replay the log, analyse every blob again
 /// (with `ocr`, OCRing PDFs that have neither a text layer nor kept OCR text),
 /// then swap the new index in. Call with the exclusive lock held and no open
 /// connection to the index. If the log cannot be replayed, the old index stays.
 pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSummary> {
+    report_forgotten(&log::forget_removed(store, &HashSet::new())?);
     let replayed = replay(store)?;
     let root = store.root();
     // Restored from a backup, the store may lack tmp/, which OCR needs.
     store.clean_tmp()?;
-    let new_path = root.join("index.sqlite.new");
+    let new_path = root.join(NEW_INDEX);
     for f in with_companions(&new_path) {
         let _ = fs::remove_file(f);
     }
@@ -331,9 +354,14 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
 /// (an interrupted ingest) is deleted without a tombstone, since it was never
 /// part of the archive; ingesting its original later works as usual. Whether a
 /// blob was logged is decided by the log, not the index, which can lag behind
-/// it after a crash. Files are deleted only after log and index say so, so an
-/// interruption leaves at worst a removed blob on disk, which this cleans up.
-/// Call with the exclusive lock held.
+/// it after a crash.
+///
+/// The log then forgets the history of all removed content (source paths,
+/// tags, corrections), keeping only tombstones, and a rebuild abandoned
+/// before its swap is discarded, so no copy of the index keeps it. Files are
+/// deleted only after log and index say so, so an interruption leaves at
+/// worst a removed blob on disk, which this cleans up. Call with the
+/// exclusive lock held.
 pub fn remove(
     store: &Store,
     conn: &mut Connection,
@@ -424,10 +452,48 @@ pub fn remove(
         }
     }
     tx.commit()?;
+    // Before the blobs go, so that an interruption leaves a removed blob on
+    // disk, which `verify` reports and running this again finishes.
+    drop(log);
+    // Never logged, so without a tombstone, but an incomplete record of
+    // its ingest may hold its source path.
+    let unlogged: HashSet<String> = hashes
+        .iter()
+        .filter(|h| !indexed.contains(*h) && !logged.contains(*h))
+        .cloned()
+        .collect();
+    // Failing to forget is no reason to keep the blobs: the removal is
+    // logged, and `verify` lists the history that is left.
+    let forgotten = log::forget_removed(store, &unlogged);
+    discard_abandoned_rebuild(store)?;
     for h in &hashes {
         store.delete(h)?;
     }
     eprintln!("removed {} blob(s), {}", hashes.len(), human_bytes(total));
+    match forgotten {
+        Ok(f) => report_forgotten(&f),
+        Err(e) => eprintln!(
+            "warn: the log still has the history of removed content \
+             (source paths, tags): {e:#}. `castle reindex` tries again"
+        ),
+    }
+    Ok(())
+}
+
+/// Delete a new index that a rebuild left behind before swapping it in (it
+/// would keep removed content). Once the swap has begun (`REBUILDING`
+/// exists), the next command finishes the rebuild instead.
+fn discard_abandoned_rebuild(store: &Store) -> Result<()> {
+    if store.root().join(REBUILDING).exists() {
+        return Ok(());
+    }
+    for f in with_companions(&store.root().join(NEW_INDEX)) {
+        match fs::remove_file(&f) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("deleting {}", f.display())),
+        }
+    }
     Ok(())
 }
 
@@ -440,6 +506,9 @@ pub struct VerifySummary {
     pub unlogged: Vec<String>,
     /// Removed in the log, but still on disk.
     pub not_removed: Vec<String>,
+    /// Removed before, but the log still has its history from then (source
+    /// paths, tags); it may be live again.
+    pub history: Vec<String>,
     /// In the log, but not in the index (or the other way round).
     pub index_mismatch: Vec<String>,
     /// Files under blobs/ that are not at a canonical blob path.
@@ -455,6 +524,7 @@ impl VerifySummary {
         self.missing.len()
             + self.unlogged.len()
             + self.not_removed.len()
+            + self.history.len()
             + self.index_mismatch.len()
             + self.misplaced.len()
             + self.corrupt.len()
@@ -529,6 +599,11 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
     }
     index_mismatch.sort();
 
+    let mut history: Vec<String> = replayed.history.iter().cloned().collect();
+    history.extend(log::torn_aside_mentions(store, &removed)?);
+    history.sort();
+    history.dedup();
+
     let sorted = |set: Vec<&String>| {
         let mut v: Vec<String> = set.into_iter().cloned().collect();
         v.sort();
@@ -545,6 +620,7 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
                 .collect(),
         ),
         not_removed: sorted(on_disk.intersection(&removed).copied().collect()),
+        history,
         index_mismatch,
         misplaced: listing.misplaced.clone(),
         corrupt: Vec::new(),
@@ -591,6 +667,12 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
         "removed but still on disk",
         s.not_removed.clone(),
         "interrupted removal: run `castle remove` on it again",
+    );
+    report(
+        "removed content whose history is still in the log",
+        s.history.clone(),
+        "left by an older castle or an interrupted removal: run `castle reindex`, \
+         which forgets it",
     );
     report(
         "index disagrees with the log",
@@ -717,6 +799,137 @@ pub mod tests {
         assert_eq!(s.new_blobs, 1);
         assert!(store.has(&fox));
         assert!(db::removed_set(&conn).unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every file in the store outside `blobs/` and `ocr/`, read whole.
+    fn store_files(store: &Store) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut dirs = vec![store.root().to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for e in fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    if !p.ends_with("blobs") && !p.ends_with("ocr") {
+                        dirs.push(p);
+                    }
+                } else {
+                    out.push((p.clone(), fs::read(&p).unwrap()));
+                }
+            }
+        }
+        out
+    }
+
+    fn mentions(files: &[(PathBuf, Vec<u8>)], needle: &str) -> Vec<PathBuf> {
+        files
+            .iter()
+            .filter(|(_, b)| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
+    #[test]
+    fn remove_leaves_no_paths_or_text_in_log_or_index() {
+        let (dir, store, mut conn) = setup("remove-forget");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let before = store_files(&store);
+        assert!(!mentions(&before, "note.txt").is_empty());
+        assert!(!mentions(&before, "brown").is_empty());
+
+        remove(&store, &mut conn, &[fox[..8].to_string()], "test", true).unwrap();
+        let after = store_files(&store);
+        for needle in ["note.txt", "copy.txt", "brown"] {
+            assert!(
+                mentions(&after, needle).is_empty(),
+                "{needle}: {:?}",
+                mentions(&after, needle)
+            );
+        }
+        // The tombstone stays, other content is untouched, and the store is consistent.
+        assert!(!mentions(&after, &fox).is_empty());
+        assert!(!mentions(&after, "other.txt").is_empty());
+        assert_eq!(verify(&store, &conn, false).unwrap().problems(), 0);
+        let indexed = snapshot(&conn);
+        let (conn, s) = rebuild(&store, conn);
+        assert!(s.complete());
+        assert_eq!(snapshot(&conn), indexed);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_older_castles_index_and_history_are_rebuilt_and_forgotten() {
+        let (dir, store, mut conn) = setup("remove-legacy");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let other = hash_of(&conn, "other.txt");
+        // What an older castle leaves: it removed `fox` without forgetting its
+        // ingests and without `secure_delete`, and removed `other`, which was
+        // then ingested again with --allow-removed.
+        {
+            let mut w = LogWriter::open(&store, "old").unwrap();
+            for hash in [&fox, &other] {
+                w.append(Record::Remove {
+                    seq: 0,
+                    hash: hash.clone(),
+                    at: 2,
+                })
+                .unwrap();
+            }
+            w.append(crate::log::tests::ingest_record(
+                &other,
+                "old",
+                "/y/restored.txt",
+                3,
+            ))
+            .unwrap();
+            w.sync().unwrap();
+            conn.execute_batch("PRAGMA secure_delete = OFF").unwrap();
+            let tx = conn.transaction().unwrap();
+            db::remove_blob(&tx, &fox, 2).unwrap();
+            db::set_applied(&tx, w.last_seq()).unwrap();
+            tx.commit().unwrap();
+            conn.pragma_update(None, "user_version", 10).unwrap();
+        }
+        store.delete(&fox).unwrap();
+        assert!(!mentions(&store_files(&store), "brown").is_empty());
+
+        // verify points to reindex, which keeps restored content.
+        let s = verify(&store, &conn, false).unwrap();
+        let mut both = vec![fox.clone(), other.clone()];
+        both.sort();
+        assert_eq!(s.history, both);
+
+        // The old index is rebuilt by the next command that writes.
+        assert!(needs_rebuild(&store).unwrap());
+        let (conn, s) = rebuild(&store, conn);
+        assert!(s.complete());
+        let files = store_files(&store);
+        for needle in ["note.txt", "copy.txt", "brown"] {
+            assert!(
+                mentions(&files, needle).is_empty(),
+                "{needle}: {:?}",
+                mentions(&files, needle)
+            );
+        }
+        assert!(!mentions(&files, "restored.txt").is_empty());
+        assert!(store.has(&other));
+        assert_eq!(verify(&store, &conn, false).unwrap().problems(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remove_discards_an_abandoned_rebuild() {
+        let (dir, store, mut conn) = setup("remove-abandoned");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        // A rebuild interrupted after writing its new index, before the swap.
+        fs::copy(store.index_path(), store.root().join(NEW_INDEX)).unwrap();
+        assert!(!needs_rebuild(&store).unwrap());
+        remove(&store, &mut conn, std::slice::from_ref(&fox), "test", true).unwrap();
+        assert!(!store.root().join(NEW_INDEX).exists());
+        assert!(mentions(&store_files(&store), "brown").is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 

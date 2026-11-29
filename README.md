@@ -84,7 +84,7 @@ Good to know:
 
 - [x] Tags and corrections as log records
 - [ ] Replication: copy missing blobs and log records to a second store
-- [ ] `castle remove` leaves the removed content's source paths in the log
+- [x] `castle remove` leaves no source paths in the log
 - [ ] EXIF inside camera RAW files: untested (HEIC verified)
 - [ ] Non-UTF-8 paths are currently stored lossily
 - [ ] Web UI: previews of HEIC and RAW photos and of videos
