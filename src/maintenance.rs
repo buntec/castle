@@ -12,6 +12,7 @@ use anyhow::{Result, bail};
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension};
 
+use crate::annotate::{self, Annotations};
 use crate::db;
 use crate::extract;
 use crate::ingest::unix_secs;
@@ -40,6 +41,8 @@ pub struct Replayed {
     pub sources: HashMap<String, Vec<LoggedSource>>,
     /// Removed content and when.
     pub removed: HashMap<String, i64>,
+    /// Tags and corrections of live content that has any.
+    pub annotations: HashMap<String, Annotations>,
 }
 
 pub fn replay(store: &Store) -> Result<Replayed> {
@@ -69,7 +72,20 @@ pub fn replay(store: &Store) -> Result<Replayed> {
             }
             Record::Remove { hash, at, .. } => {
                 r.sources.remove(&hash);
+                r.annotations.remove(&hash);
                 r.removed.insert(hash, at);
+            }
+            // Only live content has tags and corrections: a removal takes
+            // them away, and a record about content not in the store (which
+            // castle does not write) is ignored.
+            Record::Tag { .. } | Record::Untag { .. } | Record::Correct { .. } => {
+                if r.sources.contains_key(record.hash()) {
+                    let a = r.annotations.entry(record.hash().to_string()).or_default();
+                    a.apply(&record);
+                    if a.is_empty() {
+                        r.annotations.remove(record.hash());
+                    }
+                }
             }
         }
     }
@@ -222,6 +238,9 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
                     db::put_blob(&tx, &hash, size, &a, first)?;
                     without_text += usize::from(extract::is_pdf_without_text(&a));
                     add_sources(&tx, &hash, srcs)?;
+                    if let Some(a) = replayed.annotations.get(&hash) {
+                        db::put_annotations(&tx, &hash, a)?;
+                    }
                     summary.blobs += 1;
                     summary.sources += srcs.len() as u64;
                 }
@@ -460,6 +479,28 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
             .symmetric_difference(&db::source_set(conn)?)
             .map(|(d, p, h)| format!("{h} (source {d}:{p})")),
     );
+    let indexed_annotations = db::all_annotations(conn)?;
+    let keys = |a: &Annotations| -> Vec<String> {
+        let mut k: Vec<String> = a.tags.iter().map(|t| annotate::tag_key(t)).collect();
+        k.sort();
+        k
+    };
+    let none = Annotations::default();
+    let annotated: HashSet<&String> = replayed
+        .annotations
+        .keys()
+        .chain(indexed_annotations.keys())
+        .collect();
+    for h in annotated {
+        let logged = replayed.annotations.get(h).unwrap_or(&none);
+        let index = indexed_annotations.get(h).unwrap_or(&none);
+        if keys(logged) != keys(index) {
+            index_mismatch.push(format!("{h} (tags)"));
+        }
+        if (&logged.taken_at, logged.location) != (&index.taken_at, index.location) {
+            index_mismatch.push(format!("{h} (corrections)"));
+        }
+    }
     index_mismatch.sort();
 
     let sorted = |set: Vec<&String>| {
@@ -573,13 +614,13 @@ fn with_companions(db: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::ingest::tests::{count, opts, setup};
     use crate::ingest::{Options, ingest};
     use std::fs;
 
-    fn snapshot(conn: &Connection) -> Vec<String> {
+    pub fn snapshot(conn: &Connection) -> Vec<String> {
         let mut out = Vec::new();
         for sql in [
             "SELECT hash || ' ' || size || ' ' || coalesce(mime, '') || ' ' || kind || ' ' || first_seen FROM blobs ORDER BY hash",
@@ -587,6 +628,8 @@ mod tests {
             "SELECT hash FROM removed ORDER BY hash",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(taken_source, '') FROM media ORDER BY 1",
             "SELECT b.hash || ' ' || t.body FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
+            "SELECT hash || ' ' || tag || ' ' || tag_key FROM tags ORDER BY 1",
+            "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(lat, '') || ' ' || coalesce(lon, '') FROM corrections ORDER BY 1",
         ] {
             let mut stmt = conn.prepare(sql).unwrap();
             out.extend(
@@ -598,7 +641,7 @@ mod tests {
         out
     }
 
-    fn hash_of(conn: &Connection, path_suffix: &str) -> String {
+    pub fn hash_of(conn: &Connection, path_suffix: &str) -> String {
         conn.query_row(
             "SELECT hash FROM provenance WHERE path LIKE '%' || ?1",
             [path_suffix],

@@ -9,7 +9,7 @@
 //! keeps writers apart from readers, and a single self-contained file can be
 //! opened read-only and swapped atomically.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,19 +17,32 @@ use anyhow::{Context, Result, bail};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
+use serde::Serialize;
+
+use crate::annotate::{self, Annotations};
 use crate::extract::{self, Analysis, Media};
+use crate::log::{Correction, Location, Record};
 use crate::store;
 
 /// Bump on any change to the index: its tables, or what analysis puts in
 /// them. An index with another version is rebuilt (by any castle, older ones
 /// included, so none of them adds to an index it did not build).
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
-/// Older versions with the same tables, which this castle can still read: a
-/// read-only copy of the store is used as it is (`State::Stale`).
+/// Older versions with the same tables, or a subset of them, which this castle
+/// can still read: a read-only copy of the store is used as it is
+/// (`State::Stale`), with empty stand-ins for the tables it lacks.
 ///
 /// 7: before video metadata (ffprobe) and 3GP.
-const READABLE_OLDER: &[i64] = &[7];
+/// 8: before tags and corrections.
+const READABLE_OLDER: &[i64] = &[7, 8];
+
+/// Tables added since the oldest readable version, which a stale index gets
+/// as empty temporary tables (`open_read_only`).
+const ADDED_TABLES: &str = r#"
+CREATE TEMP TABLE IF NOT EXISTS tags (hash TEXT, tag TEXT, tag_key TEXT);
+CREATE TEMP TABLE IF NOT EXISTS corrections (hash TEXT, taken_at TEXT, lat REAL, lon REAL);
+"#;
 
 const SCHEMA: &str = r#"
 -- One row per stored content.
@@ -65,7 +78,8 @@ CREATE TABLE IF NOT EXISTS removed (
     removed_at  INTEGER NOT NULL
 );
 
--- Capture metadata of photos (EXIF) and videos (container tags, via ffprobe).
+-- Capture metadata of photos (EXIF) and videos (container tags, via ffprobe):
+-- what the files say. Corrections, where there are any, take precedence.
 CREATE TABLE IF NOT EXISTS media (
     hash          TEXT PRIMARY KEY,
     taken_at      TEXT,                -- ISO-8601, local time, offset appended if known (Z: UTC)
@@ -77,6 +91,23 @@ CREATE TABLE IF NOT EXISTS media (
 );
 CREATE INDEX IF NOT EXISTS media_taken ON media(taken_at);
 CREATE INDEX IF NOT EXISTS media_geo   ON media(lat, lon);
+
+-- Tags, from the log. One row per blob and tag key (the tag in lowercase).
+CREATE TABLE IF NOT EXISTS tags (
+    hash     TEXT NOT NULL,
+    tag      TEXT NOT NULL,            -- as written
+    tag_key  TEXT NOT NULL,            -- annotate::tag_key
+    PRIMARY KEY (hash, tag_key)
+);
+CREATE INDEX IF NOT EXISTS tags_key ON tags(tag_key);
+
+-- Capture time and location set by hand, from the log. NULL: not corrected.
+CREATE TABLE IF NOT EXISTS corrections (
+    hash      TEXT PRIMARY KEY,
+    taken_at  TEXT,                    -- same form as media.taken_at
+    lat       REAL,                    -- lat and lon: both or neither
+    lon       REAL
+);
 
 -- rowid = blobs.id. Always address rows by rowid: filtering an FTS5 table on any
 -- other column is a full scan.
@@ -189,6 +220,11 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening {}", path.display()))?;
     prepare(&conn)?;
+    // A stale index lacks newer tables; empty ones in memory stand in.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version != SCHEMA_VERSION {
+        conn.execute_batch(ADDED_TABLES)?;
+    }
     Ok(conn)
 }
 
@@ -417,10 +453,148 @@ pub fn remove_blob(conn: &Connection, hash: &str, at: i64) -> Result<()> {
         "DELETE FROM text_fts WHERE rowid = (SELECT id FROM blobs WHERE hash = ?1)",
         [hash],
     )?;
-    for table in ["media", "provenance", "blobs"] {
+    for table in ["media", "tags", "corrections", "provenance", "blobs"] {
         conn.execute(&format!("DELETE FROM {table} WHERE hash = ?1"), [hash])?;
     }
     mark_removed(conn, hash, at)
+}
+
+/// Put a tag, untag or correct record into the index.
+pub fn apply_annotation(conn: &Connection, record: &Record) -> Result<()> {
+    match record {
+        Record::Tag { hash, tag, .. } => {
+            conn.prepare_cached(
+                "INSERT OR IGNORE INTO tags (hash, tag, tag_key) VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![hash, tag, annotate::tag_key(tag)])?;
+        }
+        Record::Untag { hash, tag, .. } => {
+            conn.prepare_cached("DELETE FROM tags WHERE hash = ?1 AND tag_key = ?2")?
+                .execute(params![hash, annotate::tag_key(tag)])?;
+        }
+        Record::Correct {
+            hash, correction, ..
+        } => {
+            conn.prepare_cached("INSERT OR IGNORE INTO corrections (hash) VALUES (?1)")?
+                .execute([hash])?;
+            match correction {
+                Correction::TakenAt(t) => {
+                    conn.prepare_cached("UPDATE corrections SET taken_at = ?2 WHERE hash = ?1")?
+                        .execute(params![hash, t])?;
+                }
+                Correction::Location(l) => {
+                    conn.prepare_cached(
+                        "UPDATE corrections SET lat = ?2, lon = ?3 WHERE hash = ?1",
+                    )?
+                    .execute(params![
+                        hash,
+                        l.map(|l| l.lat),
+                        l.map(|l| l.lon)
+                    ])?;
+                }
+            }
+            conn.prepare_cached(
+                "DELETE FROM corrections
+                 WHERE hash = ?1 AND taken_at IS NULL AND lat IS NULL AND lon IS NULL",
+            )?
+            .execute([hash])?;
+        }
+        Record::Ingest { .. } | Record::Remove { .. } => {
+            bail!("not a tag or correction record")
+        }
+    }
+    Ok(())
+}
+
+/// Put a blob's replayed tags and corrections into the index.
+pub fn put_annotations(conn: &Connection, hash: &str, a: &Annotations) -> Result<()> {
+    let mut insert =
+        conn.prepare_cached("INSERT OR IGNORE INTO tags (hash, tag, tag_key) VALUES (?1, ?2, ?3)")?;
+    for t in &a.tags {
+        insert.execute(params![hash, t, annotate::tag_key(t)])?;
+    }
+    if a.taken_at.is_some() || a.location.is_some() {
+        conn.prepare_cached(
+            "INSERT OR REPLACE INTO corrections (hash, taken_at, lat, lon) VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![
+            hash,
+            a.taken_at,
+            a.location.map(|l| l.lat),
+            a.location.map(|l| l.lon)
+        ])?;
+    }
+    Ok(())
+}
+
+/// A blob's tags (sorted, ignoring case) and corrections.
+pub fn annotations_of(conn: &Connection, hash: &str) -> Result<Annotations> {
+    let tags = tags_of(conn, hash)?;
+    let (taken_at, lat, lon): (Option<String>, Option<f64>, Option<f64>) = conn
+        .prepare_cached("SELECT taken_at, lat, lon FROM corrections WHERE hash = ?1")?
+        .query_row([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?
+        .unwrap_or_default();
+    let location = match (lat, lon) {
+        (Some(lat), Some(lon)) => Some(Location { lat, lon }),
+        _ => None,
+    };
+    Ok(Annotations {
+        tags,
+        taken_at,
+        location,
+    })
+}
+
+/// The tags and corrections of every blob that has any.
+pub fn all_annotations(conn: &Connection) -> Result<HashMap<String, Annotations>> {
+    let mut stmt = conn.prepare("SELECT hash FROM tags UNION SELECT hash FROM corrections")?;
+    let hashes: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    hashes
+        .into_iter()
+        .map(|h| {
+            let a = annotations_of(conn, &h)?;
+            Ok((h, a))
+        })
+        .collect()
+}
+
+/// A blob's tags, sorted ignoring case.
+pub fn tags_of(conn: &Connection, hash: &str) -> Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT tag FROM tags WHERE hash = ?1 ORDER BY tag_key, tag")?;
+    let tags = stmt
+        .query_map([hash], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(tags)
+}
+
+/// How the store writes the tag with this key, if any blob has it.
+pub fn tag_spelling(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT min(tag) FROM tags WHERE tag_key = ?1")?
+        .query_row([key], |r| r.get(0))?)
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct TagCount {
+    pub tag: String,
+    pub count: i64,
+}
+
+/// Every tag and how many blobs have it, by name.
+pub fn tag_counts(conn: &Connection) -> Result<Vec<TagCount>> {
+    let mut stmt =
+        conn.prepare("SELECT min(tag), count(*) FROM tags GROUP BY tag_key ORDER BY tag_key")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(TagCount {
+            tag: r.get(0)?,
+            count: r.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Resolve a hash prefix (at least 4 hex characters) to one indexed blob.
@@ -655,6 +829,33 @@ mod tests {
             1,
             "the interrupted delete was rolled back"
         );
+    }
+
+    #[test]
+    fn an_index_from_before_tags_is_read_with_stand_ins() {
+        let dir = crate::store::tests::temp_dir("db-before-tags");
+        let path = dir.join("index.sqlite");
+        let conn = create(&path).unwrap();
+        put_blob(&conn, H, 3, &analysis("text/plain", Some("fox")), 1).unwrap();
+        conn.execute_batch("DROP TABLE tags; DROP TABLE corrections; PRAGMA user_version = 8;")
+            .unwrap();
+        drop(conn);
+        assert_eq!(state(&path).unwrap(), State::Stale);
+        let conn = open_read_only(&path).unwrap();
+        let args = crate::query::FindArgs {
+            tags: vec!["x".into()],
+            ..Default::default()
+        };
+        assert!(crate::query::search(&conn, &args).unwrap().0.is_empty());
+        let all = crate::query::search(&conn, &Default::default()).unwrap().0;
+        assert_eq!(all.len(), 1);
+        let info = crate::query::blob_info(&conn, H, 10).unwrap();
+        assert!(info.tags.is_empty() && info.found.is_none());
+        assert!(tag_counts(&conn).unwrap().is_empty());
+        crate::query::stats_of(&conn).unwrap();
+        // Nothing was written to the file.
+        drop(conn);
+        assert_eq!(state(&path).unwrap(), State::Stale);
     }
 
     #[test]

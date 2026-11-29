@@ -1,7 +1,8 @@
 //! `castle serve`: a web UI on localhost for searching and viewing the store.
 //!
 //! The UI (`frontend/`, built into `frontend/dist` by `build.rs`) is embedded
-//! in the binary. It talks to a small read-only JSON API under `/api`.
+//! in the binary. It talks to a small JSON API under `/api`, which reads the
+//! store and changes only tags and corrections (`annotate`): never its files.
 //!
 //! The store is private, so is the server: it listens on 127.0.0.1 only,
 //! answers only requests addressed to a loopback host name (no DNS
@@ -12,8 +13,10 @@
 //!
 //! Every request that reads the index takes the shared store lock just long
 //! enough to do so, without waiting for it: while an ingest or removal holds
-//! the store, the API answers 503 and the UI says so. Photo previews read
-//! only the blob, which needs no lock.
+//! the store, the API answers 503 and the UI says so. A tag or correction
+//! takes the exclusive lock the same way, waiting a moment for readers to
+//! finish. Photo previews read only the blob, which needs no lock. Requests
+//! that change something must come from the UI's own origin.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -33,9 +36,10 @@ use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 
+use crate::log::Correction;
 use crate::query::{self, FindArgs, SortKey};
 use crate::store::{Busy, Store};
-use crate::{db, export, maintenance, thumb};
+use crate::{annotate, db, export, maintenance, thumb};
 
 #[derive(Embed)]
 #[folder = "frontend/dist"]
@@ -54,10 +58,13 @@ pub struct Options {
     pub port: Option<u16>,
     /// Open the UI in the default browser.
     pub open: bool,
+    /// Recorded with the tags and corrections made in the UI.
+    pub device: String,
 }
 
 struct App {
     root: PathBuf,
+    device: String,
     token: String,
     /// Includes the port: cookies are shared between ports of one host.
     cookie: String,
@@ -66,10 +73,11 @@ struct App {
 }
 
 impl App {
-    fn new(root: PathBuf, token: String, cookie: String) -> App {
+    fn new(root: PathBuf, device: String, token: String, cookie: String) -> App {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         App {
             root,
+            device,
             token,
             cookie,
             previews: Arc::new(tokio::sync::Semaphore::new(cores)),
@@ -106,6 +114,7 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         let port = listener.local_addr()?.port();
         let app = Arc::new(App::new(
             root.clone(),
+            opts.device,
             token,
             format!("castle_session_{port}"),
         ));
@@ -142,11 +151,15 @@ fn router(app: Shared) -> Router {
     let api = Router::new()
         .route("/find", get(find))
         .route("/blobs/{hash}", get(blob))
+        .route("/blobs/{hash}/tags", post(add_tag).delete(remove_tag))
+        .route("/blobs/{hash}/corrections", post(correct))
+        .route("/tags", get(tags))
         .route("/blobs/{hash}/content", get(content))
         .route("/blobs/{hash}/thumbnail", get(thumbnail))
         .route("/stats", get(stats))
         .route("/dups", get(dups))
         .layer(middleware::from_fn_with_state(app.clone(), require_session))
+        .layer(middleware::from_fn(require_same_origin_for_changes))
         // The one API route a browser without the cookie may use.
         .route("/session", post(session));
     Router::new()
@@ -175,6 +188,29 @@ async fn require_loopback_host(req: Request, next: Next) -> Response {
         error(
             StatusCode::FORBIDDEN,
             "castle serve only answers requests for localhost",
+        )
+    }
+}
+
+/// Browsers send `Origin` with every request that can change something. One
+/// from another page (another port of localhost, say) is refused, although
+/// the session cookie and the JSON body already keep such pages out.
+async fn require_same_origin_for_changes(req: Request, next: Next) -> Response {
+    let reads = [axum::http::Method::GET, axum::http::Method::HEAD].contains(req.method());
+    let same = reads || {
+        let header_str = |name| req.headers().get(name).and_then(|h| h.to_str().ok());
+        match (header_str(header::ORIGIN), header_str(header::HOST)) {
+            (None, _) => true,
+            (Some(origin), Some(host)) => origin == format!("http://{host}"),
+            (Some(_), None) => false,
+        }
+    };
+    if same {
+        next.run(req).await
+    } else {
+        error(
+            StatusCode::FORBIDDEN,
+            "changes are accepted only from castle's own page",
         )
     }
 }
@@ -331,6 +367,39 @@ async fn with_index<T: Send + 'static>(
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
 }
 
+/// Run `f` on the index in a blocking thread, under the exclusive lock, to
+/// change it. Readers hold the lock only briefly, so this waits a moment for
+/// them, then fails with `Busy`.
+async fn with_index_mut<T: Send + 'static>(
+    app: &Shared,
+    f: impl FnOnce(&Store, &mut Connection, &str) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let root = app.root.clone();
+    let device = app.device.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = Store::open_writable(&root)?;
+        let mut tries = 0;
+        let lock = loop {
+            match store.try_lock_exclusive() {
+                Ok(lock) => break lock,
+                Err(e) if e.is::<Busy>() && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        crate::rebuild_if_needed(&store)?;
+        let mut conn = db::open(&store.index_path())?;
+        let result = f(&store, &mut conn, &device);
+        drop(conn);
+        drop(lock);
+        result
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
+}
+
 fn bad_request(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, e)
 }
@@ -351,6 +420,8 @@ struct FindQuery {
     no_text: bool,
     after: Option<String>,
     before: Option<String>,
+    /// Tags, separated by commas (which tags cannot contain): all must match.
+    tags: Option<String>,
     /// `LAT,LON` or a place name
     near: Option<String>,
     /// km
@@ -401,6 +472,15 @@ impl FindQuery {
             kind,
             after: given(self.after),
             before: given(self.before),
+            tags: given(self.tags)
+                .map(|t| {
+                    t.split(',')
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
             near,
             radius,
             sort,
@@ -451,18 +531,140 @@ struct BlobReply {
     name: String,
 }
 
+fn blob_reply(store: &Store, conn: &Connection, hash: &str) -> Result<BlobReply, ApiError> {
+    let info = query::blob_info(conn, hash, TEXT_CHARS)?;
+    let (name, _) = export::export_name(store, conn, hash)?;
+    Ok(BlobReply { info, name })
+}
+
 async fn blob(
     State(app): State<Shared>,
     UrlPath(hash): UrlPath<String>,
 ) -> Result<Response, ApiError> {
     let reply = with_index(&app, move |store, conn| {
         let hash = db::resolve(conn, &hash).map_err(not_found)?;
-        let info = query::blob_info(conn, &hash, TEXT_CHARS)?;
-        let (name, _) = export::export_name(store, conn, &hash)?;
-        Ok(BlobReply { info, name })
+        blob_reply(store, conn, &hash)
     })
     .await?;
     Ok(axum::Json(reply).into_response())
+}
+
+#[derive(Deserialize)]
+struct TagRequest {
+    tag: String,
+}
+
+async fn add_tag(
+    State(app): State<Shared>,
+    UrlPath(hash): UrlPath<String>,
+    axum::Json(req): axum::Json<TagRequest>,
+) -> Result<Response, ApiError> {
+    change_tag(app, hash, req.tag, true).await
+}
+
+async fn remove_tag(
+    State(app): State<Shared>,
+    UrlPath(hash): UrlPath<String>,
+    axum::Json(req): axum::Json<TagRequest>,
+) -> Result<Response, ApiError> {
+    change_tag(app, hash, req.tag, false).await
+}
+
+/// Tag or untag one blob; replies with its details.
+async fn change_tag(
+    app: Shared,
+    hash: String,
+    tag: String,
+    add: bool,
+) -> Result<Response, ApiError> {
+    let reply = with_index_mut(&app, move |store, conn, device| {
+        let hash = db::resolve(conn, &hash).map_err(not_found)?;
+        let records = annotate::tag_records(conn, &tag, std::slice::from_ref(&hash), add)
+            .map_err(bad_request)?;
+        annotate::record(store, conn, device, &records)?;
+        blob_reply(store, conn, &hash)
+    })
+    .await?;
+    Ok(axum::Json(reply).into_response())
+}
+
+/// Each field: absent leaves it as it is, null undoes its correction, a
+/// value sets it.
+#[derive(Deserialize)]
+struct CorrectionRequest {
+    #[serde(default, deserialize_with = "present")]
+    taken_at: Option<Option<String>>,
+    /// `LAT,LON` or a place name.
+    #[serde(default, deserialize_with = "present")]
+    location: Option<Option<String>>,
+}
+
+/// A field that is present, null or not: `Some(None)` for null.
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+#[derive(Serialize)]
+struct CorrectionReply {
+    #[serde(flatten)]
+    blob: BlobReply,
+    /// The place a location name was taken to be, with its coordinates.
+    place: Option<String>,
+}
+
+async fn correct(
+    State(app): State<Shared>,
+    UrlPath(hash): UrlPath<String>,
+    axum::Json(req): axum::Json<CorrectionRequest>,
+) -> Result<Response, ApiError> {
+    // Off the async threads: a place name loads the gazetteer.
+    let (changes, place) = tokio::task::spawn_blocking(move || {
+        let mut changes = Vec::new();
+        let mut place = None;
+        let given = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+        match req.taken_at {
+            None => {}
+            Some(t) => {
+                let t = t
+                    .and_then(given)
+                    .map(|t| annotate::parse_taken(&t))
+                    .transpose();
+                changes.push(Correction::TakenAt(t.map_err(bad_request)?));
+            }
+        }
+        match req.location {
+            None => {}
+            Some(l) => {
+                let at = l
+                    .and_then(given)
+                    .map(|l| query::parse_near(&l))
+                    .transpose()
+                    .map_err(bad_request)?;
+                place = at.filter(|at| at.place.is_some()).map(|at| at.to_string());
+                changes.push(Correction::Location(at.map(|at| at.location())));
+            }
+        }
+        Ok::<_, ApiError>((changes, place))
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))??;
+    let blob = with_index_mut(&app, move |store, conn, device| {
+        let hash = db::resolve(conn, &hash).map_err(not_found)?;
+        let records = annotate::correct_records(conn, &hash, &changes)?;
+        annotate::record(store, conn, device, &records)?;
+        blob_reply(store, conn, &hash)
+    })
+    .await?;
+    Ok(axum::Json(CorrectionReply { blob, place }).into_response())
+}
+
+async fn tags(State(app): State<Shared>) -> Result<Response, ApiError> {
+    let tags = with_index(&app, |_, conn| Ok(db::tag_counts(conn)?)).await?;
+    Ok(axum::Json(tags).into_response())
 }
 
 #[derive(Deserialize)]
@@ -724,6 +926,7 @@ mod tests {
         drop(conn);
         let app = router(Arc::new(App::new(
             store.root().to_path_buf(),
+            "test".into(),
             "secret".into(),
             "castle_session_1".into(),
         )));
@@ -878,6 +1081,103 @@ mod tests {
         // Previews need no index, so they keep coming.
         let (status, _, _) = call(&app, get(&format!("/api/blobs/{photo}/thumbnail"), c)).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn tags_and_corrections_from_the_ui() {
+        let (dir, store, mut conn) = crate::ingest::tests::setup("web-annotate");
+        crate::ingest::ingest(
+            &store,
+            &mut conn,
+            &[dir.join("src")],
+            &crate::ingest::tests::opts(),
+        )
+        .unwrap();
+        let hash = crate::maintenance::tests::hash_of(&conn, "other.txt");
+        drop(conn);
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "web".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
+        let c = Some("castle_session_1=secret");
+        let send = |method: &str, uri: &str, body: &str, origin: Option<&str>| {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "localhost:1")
+                .header(header::COOKIE, "castle_session_1=secret")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(o) = origin {
+                b = b.header(header::ORIGIN, o);
+            }
+            b.body(Body::from(body.to_string())).unwrap()
+        };
+        let json = |body: &str| -> serde_json::Value { serde_json::from_str(body).unwrap() };
+        let tags_uri = format!("/api/blobs/{}/tags", &hash[..8]);
+        let own = Some("http://localhost:1");
+
+        // Only the UI's own page may change anything.
+        for origin in ["http://localhost:2", "http://evil.example", "null"] {
+            let req = send("POST", &tags_uri, r#"{"tag":"x"}"#, Some(origin));
+            assert_eq!(call(&app, req).await.0, StatusCode::FORBIDDEN, "{origin}");
+        }
+        let (status, _, body) = call(&app, send("POST", &tags_uri, r#"{"tag":"a,b"}"#, own)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        let (status, _, body) = call(
+            &app,
+            send("POST", &tags_uri, r#"{"tag":" Lisbon  2019 "}"#, own),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json(&body)["tags"], serde_json::json!(["Lisbon 2019"]));
+        let (_, _, body) = call(&app, get("/api/find?tags=lisbon%202019,%20", c)).await;
+        assert_eq!(json(&body)["hits"][0]["hash"], hash.as_str());
+        assert_eq!(json(&body)["hits"][0]["tags"][0], "Lisbon 2019");
+        let (_, _, body) = call(&app, get("/api/tags", c)).await;
+        assert_eq!(
+            json(&body),
+            serde_json::json!([{"tag": "Lisbon 2019", "count": 1}])
+        );
+
+        // Corrections: a place by name, a time, then the time undone.
+        let uri = format!("/api/blobs/{hash}/corrections");
+        let body = r#"{"taken_at":"1987-03-01 09:15","location":"Lisbon"}"#;
+        let (status, _, body) = call(&app, send("POST", &uri, body, own)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply = json(&body);
+        assert_eq!(reply["taken_at"], "1987-03-01T09:15:00");
+        assert_eq!(reply["taken_source"], "corrected");
+        assert_eq!(reply["location_corrected"], true);
+        assert!(
+            reply["place"].as_str().unwrap().starts_with("Lisbon"),
+            "{body}"
+        );
+        let (status, _, body) = call(&app, send("POST", &uri, r#"{"taken_at":"soon"}"#, own)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (_, _, body) = call(&app, send("POST", &uri, r#"{"taken_at":null}"#, own)).await;
+        let reply = json(&body);
+        assert!(reply["taken_at"].is_null(), "{body}");
+        assert_eq!(reply["location_corrected"], true, "an absent field stays");
+
+        let (status, _, body) = call(
+            &app,
+            send("DELETE", &tags_uri, r#"{"tag":"LISBON 2019"}"#, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json(&body)["tags"], serde_json::json!([]));
+
+        // All of it is in the log, recorded as made by this server's device.
+        let log = std::fs::read_to_string(store.log_dir().join("web.jsonl")).unwrap();
+        assert_eq!(log.lines().count(), 5, "{log}");
+
+        // While a reader holds the store for long, a change gives up with 503.
+        let _shared = store.lock_exclusive().unwrap();
+        let req = send("POST", &tags_uri, r#"{"tag":"x"}"#, own);
+        assert_eq!(call(&app, req).await.0, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

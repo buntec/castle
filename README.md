@@ -31,6 +31,14 @@ castle find --kind document invoice --paths   # stored files, for piping
 castle find --mime application/pdf --no-text  # PDFs without text: usually scans
 castle show 6d941b40                          # everything known about one blob
 
+castle tag 'Lisbon 2019' 6d941b40 0a1f2e      # tags: any short label, not case-sensitive
+castle find --near Lisbon --after 2019-06 --before 2019-07 --hashes | castle tag 'Lisbon 2019' -
+castle untag 'Lisbon 2019' 0a1f2e
+castle tags                                   # every tag and how many files have it
+castle find --tag 'lisbon 2019' --kind image  # repeat --tag for files with all of them
+castle correct 6d941b40 --taken '2019-06-14 12:30' --location Lisbon
+castle correct 6d941b40 --reset taken         # back to what the file itself says
+
 castle open 6d941b40                          # open with the default app
 castle export 6d941b40 0a1f2e -o ~/Desktop    # copy out under the original names
 castle find --after 2019-06 --before 2019-07 --export ~/june-2019   # all matches
@@ -62,17 +70,33 @@ again. `castle ingest` exits with an error if any file could not be ingested
 of originals on its exit status. Once ingested, originals can be deleted: the
 store has the content, and the index remembers where it came from.
 
+Tags and corrections are log records like ingests, so they survive
+`castle reindex` and reach every copy of the store. A tag is at most 100
+characters, without commas; tags that differ only in case are the same tag,
+written the way it was first written. `castle correct` sets the capture time
+(`2019-06-14 12:30`, `2019-06-14`, `2019-06` or `2019`; local time, with `Z` or
+an offset such as `+02:00` if known) or the location (a place name, as for
+`--near`, or `LAT,LON`) of any file, photos or not; searches, sorting and
+`show` then use it, and `show` also says what the file itself says. A removed
+file loses its tags and corrections. The first tag or correction upgrades the
+store to format 2, which castle versions without tags refuse to open (rather
+than misread).
+
 `castle serve` serves a web UI on 127.0.0.1 (port 8071, or a free port if that
 is taken; `--port` to choose) and opens it in the browser (`--no-open` to only
 print the link). It searches with the same filters as `find`, as a list or a
 grid of photo previews, shows photos, videos, audio and PDFs, and downloads
-files under their original names; it never changes the store. Previews (JPEG,
+files under their original names. Its only changes to the store are tags and
+corrections, made in a file's details; it never changes or deletes files. Previews (JPEG,
 PNG, GIF, WebP, TIFF and BMP up to 256 MiB; not HEIC or RAW) are made when they
 are asked for and never written to disk, and the browser is told not to store
-previews or files either, so no copy outlives a `castle remove`. The printed
+previews or files either, so no copy outlives a `castle remove`. Tags and
+corrections made in the UI are logged under the device name of the machine
+running `castle serve`. The printed
 link carries a random token that signs a browser in until the server stops; the
 server answers only requests for `localhost`, `127.0.0.1` or `[::1]`, and only
-signed-in browsers get the API. A stored file is shown in the browser only if
+signed-in browsers get the API; a change must also come from the UI's own
+page. A stored file is shown in the browser only if
 it is an image (not SVG), video, audio or PDF, and in a sandbox; everything
 else is a download. While another castle command changes the store the UI says
 so instead of waiting; photo previews, which need only the stored file, keep
@@ -113,7 +137,8 @@ when source and store are on the same volume.
 castle-store.json      marker with the store format; castle refuses other directories
 lock                   held by every castle command (exclusive while changing the store)
 blobs/ab/cd/<blake3>   immutable, read-only files named by their content hash
-log/<device>.jsonl     append-only records: ingest (source path, size, mtime), remove
+log/<device>.jsonl     append-only records: ingest (source path, size, mtime), remove,
+                       tag, untag, correct
 index.sqlite           derived from blobs + log; `castle reindex` rebuilds it
 ```
 
@@ -164,6 +189,8 @@ still be ingested later.
 | `provenance` | every (device, path) a blob was ingested from: size, mtime, when |
 | `removed`    | tombstones of removed content                                   |
 | `media`      | capture time, GPS, camera of photos (EXIF) and videos (ffprobe) |
+| `tags`       | tags of each blob, from the log                                 |
+| `corrections`| capture times and locations set by hand, from the log           |
 | `text_fts`   | FTS5 over text, PDFs and DjVu (first 1 MiB of text per blob)    |
 
 Text from PDFs and DjVu comes from `pdftotext` (poppler) and `djvutxt`
@@ -255,7 +282,7 @@ The web UI lives in [`frontend/`](frontend) (React, TypeScript, Vite and the
 
 ## Known gaps / next steps
 
-- [ ] Tags and corrections as log records
+- [x] Tags and corrections as log records
 - [ ] Replication: copy missing blobs and log records to a second store
 - [ ] `castle remove` keeps the removed content's source paths in the log
 - [ ] EXIF inside camera RAW files: untested (HEIC verified)
