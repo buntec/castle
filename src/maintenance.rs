@@ -1007,11 +1007,16 @@ pub mod tests {
     }
 
     /// A file named by bytes that are not UTF-8, in `dir`; `None` where the
-    /// filesystem refuses such names (APFS).
+    /// filesystem refuses such names (APFS). Linux filesystems take any
+    /// bytes, so there the tests never skip.
     #[cfg(unix)]
     fn non_utf8_file(dir: &Path, name: &[u8], content: &str) -> Option<PathBuf> {
         let path = dir.join(crate::source_path::os_string(name));
-        fs::write(&path, content).ok().map(|()| path)
+        match fs::write(&path, content) {
+            Ok(()) => Some(path),
+            Err(e) if cfg!(target_os = "linux") => panic!("creating {}: {e}", path.display()),
+            Err(_) => None,
+        }
     }
 
     #[cfg(unix)]
@@ -1072,18 +1077,13 @@ pub mod tests {
         assert_eq!((s.processed, s.unchanged), (0, 6));
 
         // Each exported under its exact name, side by side.
-        let lit = hash_of(&conn, r"\xFF.txt");
-        let lit = if lit == hash {
-            // `hash_of` may have found `ff`'s row: same text.
-            conn.query_row(
+        let lit: String = conn
+            .query_row(
                 "SELECT hash FROM provenance WHERE raw = ?1",
                 [crate::source_path::raw(&literal)],
                 |r| r.get(0),
             )
-            .unwrap()
-        } else {
-            lit
-        };
+            .unwrap();
         let out =
             crate::export::export_hashes(&store, &conn, &[hash.clone(), lit], &dir.join("out"))
                 .unwrap();
