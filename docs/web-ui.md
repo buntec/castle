@@ -25,11 +25,14 @@ castle serve --no-open     # only print the link
 | HEIC, AVIF                      | the photo                             | `ffmpeg` 8.1+ |
 | videos                          | the frame at 1 s (or the first)       | `ffmpeg`      |
 
-- Photos and RAW files up to 256 MiB.
+- Photos and RAW files up to 256 MiB. HEIC, AVIF and videos of any size:
+  ffmpeg scales the frame down before castle sees it.
 - RAW: CR2, CR3, NEF, ARW, DNG, PEF, RAF, ORF, RW2 and other TIFF-based ones.
 - Videos: MP4, MOV, 3GP, MKV, WebM, AVI, WMV, MPEG, FLV.
 - HEIC from phones is tiled: ffmpeg 7.1 and 8.0 read only untiled HEIC.
-- Made on request, never written to disk. ffmpeg pipes its frame to castle.
+  With them, a tiled photo gets no preview rather than one of its tiles.
+- Made on request, never written to disk. ffmpeg pipes its frame to castle
+  (at most 320 × 320 pixels).
 - ffmpeg reads a file only as the type castle found, and no network.
 - Photos a browser cannot show (HEIC, TIFF, RAW) show their preview in a
   file's details. So does a video the browser cannot play.

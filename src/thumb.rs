@@ -16,9 +16,10 @@
 //! memory is asked for, since several previews are made at once.
 
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -40,8 +41,15 @@ const MAX_DECODE_BYTES: u64 = 256 << 20;
 const JPEG_EXIF_WINDOW: u64 = 256 << 10;
 /// A preview that takes longer is not worth waiting for in a browser.
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
-/// A HEIF file's item list is in its `meta` box, at the start.
-const HEIF_META_WINDOW: u64 = 64 << 10;
+/// What of a HEIF file's `meta` box is read for its item list: the list
+/// comes first, before properties and EXIF.
+const HEIF_META_LIMIT: u64 = 1 << 20;
+/// ffmpeg's frame, already scaled to a preview: a PPM of at most
+/// `MAX_EDGE` × `MAX_EDGE` RGB pixels and a short header.
+const FFMPEG_FRAME_LIMIT: u64 = 1 << 20;
+/// Scales ffmpeg's frame to fit `MAX_EDGE` × `MAX_EDGE`, never enlarging it.
+const FFMPEG_SCALE: &str = "scale=w='min(320,iw)':h='min(320,ih)':\
+                            force_original_aspect_ratio=decrease:flags=area";
 /// Embedded JPEGs tried, largest first, before giving up on a RAW file.
 const MAX_EMBEDDED_TRIES: usize = 4;
 
@@ -111,7 +119,8 @@ pub fn thumbnail(path: &Path) -> Result<Vec<u8>> {
         bail!("no preview for {mime}");
     };
     let (img, orientation) = match source {
-        // ffmpeg reads videos as it goes; its frame is bounded below.
+        // ffmpeg reads the file as it goes and scales its frame down: no
+        // size limit.
         &Source::Ffmpeg { demuxer, video } => (ffmpeg_frame(path, demuxer, video)?, None),
         _ => {
             let size = std::fs::metadata(path)
@@ -187,7 +196,9 @@ fn raw_preview(path: &Path) -> Result<(DynamicImage, Option<Orientation>)> {
             Err(_) => continue,
         };
         let window = jpeg.len().min(JPEG_EXIF_WINDOW as usize);
-        let orientation = tiff_orientation(&data).or_else(|| jpeg_orientation(&jpeg[..window]));
+        let orientation = tiff_orientation(&data)
+            .or_else(|| cr3_orientation(&data))
+            .or_else(|| jpeg_orientation(&jpeg[..window]));
         return Ok((img, orientation));
     }
     bail!("no embedded preview found")
@@ -249,11 +260,30 @@ fn tiff_orientation(data: &[u8]) -> Option<Orientation> {
     Orientation::from_exif(u8::try_from(value).ok()?).filter(|o| *o != Orientation::NoTransforms)
 }
 
-/// A frame of a video, HEIC or AVIF file, decoded by ffmpeg, upright: ffmpeg
-/// applies the rotation the file asks for.
+/// The orientation of a Canon CR3 file, if other than upright: in the first
+/// IFD of its `CMT1` box, a TIFF file of its own. CR3 previews carry none.
+fn cr3_orientation(data: &[u8]) -> Option<Orientation> {
+    if data.get(4..12) != Some(b"ftypcrx ") {
+        return None;
+    }
+    memchr::memmem::find_iter(data, b"CMT1")
+        .map(|at| &data[at + 4..])
+        .find(|tiff| tiff.starts_with(b"II*\0") || tiff.starts_with(b"MM\0*"))
+        .and_then(tiff_orientation)
+}
+
+/// A frame of a video, HEIC or AVIF file, decoded and scaled to a preview
+/// by ffmpeg, upright: ffmpeg applies the rotation the file asks for.
 fn ffmpeg_frame(path: &Path, demuxer: &str, video: bool) -> Result<DynamicImage> {
     let exe = FFMPEG.path().context("needs ffmpeg")?;
-    let run = |seek: bool, map: Option<&str>| -> Result<Vec<u8>> {
+    // Phones tile their photos. Since 8.1, ffmpeg puts the tiles together,
+    // as the output of the file's first stream group; older versions see
+    // every tile on its own, and one of them is no preview.
+    let grid = !video && heif_has_grid(path)?;
+    if grid && ffmpeg_version().is_some_and(|v| v < (8, 1)) {
+        bail!("ffmpeg 8.1 or later needed for tiled photos");
+    }
+    let run = |seek: bool| -> Result<Vec<u8>> {
         let mut cmd = Command::new(exe);
         cmd.args(["-nostdin", "-v", "quiet"])
             // Local files only, and only the type castle found: no network,
@@ -262,9 +292,13 @@ fn ffmpeg_frame(path: &Path, demuxer: &str, video: bool) -> Result<DynamicImage>
         if seek {
             cmd.args(["-ss", "1"]);
         }
-        cmd.arg("-i").arg(path);
-        if let Some(map) = map {
-            cmd.args(["-map", map]);
+        cmd.arg("-i").arg(tools::ffmpeg_input(path));
+        if grid {
+            cmd.arg("-filter_complex")
+                .arg(format!("[0:g:0]{FFMPEG_SCALE}[out]"))
+                .args(["-map", "[out]"]);
+        } else {
+            cmd.args(["-vf", FFMPEG_SCALE]);
         }
         cmd.args([
             "-an",
@@ -280,52 +314,100 @@ fn ffmpeg_frame(path: &Path, demuxer: &str, video: bool) -> Result<DynamicImage>
             "ppm",
             "-",
         ]);
-        let out = tools::capture_bytes(cmd, "ffmpeg", path, MAX_DECODE_BYTES, FFMPEG_TIMEOUT)
+        let out = tools::capture_bytes(cmd, "ffmpeg", path, FFMPEG_FRAME_LIMIT, FFMPEG_TIMEOUT)
             .context("could not run ffmpeg")?;
+        if out.timed_out {
+            bail!("ffmpeg took longer than {}s", FFMPEG_TIMEOUT.as_secs());
+        }
         if out.truncated {
-            bail!("frame too large for a preview");
+            bail!("ffmpeg's frame is larger than a preview");
         }
         if !out.success {
             bail!("ffmpeg could not decode it");
         }
         Ok(out.stdout)
     };
-    let frame = if video {
-        match run(true, None)? {
-            // Shorter than the seek: its first frame.
-            f if f.is_empty() => run(false, None)?,
-            f => f,
-        }
-    } else {
-        // Phones tile their photos: since 8.1, ffmpeg puts the tiles
-        // together, as the output of its first stream group.
-        match run(false, Some("[0:g:0]")) {
-            Ok(f) if !f.is_empty() => f,
-            // Older ffmpeg sees every tile on its own. Never show one of them.
-            _ if has_grid(&read_head(path, HEIF_META_WINDOW)) => {
-                bail!("ffmpeg 8.1 or later needed for tiled photos")
-            }
-            _ => run(false, None)?,
-        }
-    };
+    let mut frame = run(video)?;
+    if frame.is_empty() && video {
+        // Shorter than the seek: its first frame.
+        frame = run(false)?;
+    }
     if frame.is_empty() {
         bail!("ffmpeg found no picture");
     }
     from_ppm(frame).map(DynamicImage::from)
 }
 
+/// The installed ffmpeg's version as (major, minor), asked once; None if it
+/// says none (a build from git: new enough).
+fn ffmpeg_version() -> Option<(u32, u32)> {
+    static VERSION: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let out = Command::new(FFMPEG.path()?)
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        parse_ffmpeg_version(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
+/// (major, minor) from `ffmpeg -version`: `ffmpeg version 8.0.1-3ubuntu2 …`,
+/// `ffmpeg version n7.1 …`.
+fn parse_ffmpeg_version(text: &str) -> Option<(u32, u32)> {
+    let version = text.split_whitespace().nth(2)?.trim_start_matches('n');
+    let mut parts = version.split(|c: char| !c.is_ascii_digit());
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
 /// Whether a HEIF file (HEIC, AVIF) has a grid item: tiles put together.
-/// Items are declared in `infe` boxes near the start (`HEIF_META_WINDOW`).
-fn has_grid(head: &[u8]) -> bool {
-    memchr::memmem::find_iter(head, b"infe").any(|at| {
+/// Reads the top-level `meta` box, wherever it is: box headers are read and
+/// the boxes before it (`mdat`, say) skipped.
+fn heif_has_grid(path: &Path) -> Result<bool> {
+    let mut file = open(path)?;
+    let len = file.get_ref().metadata()?.len();
+    let mut at = 0u64;
+    while at + 8 <= len {
+        file.seek(SeekFrom::Start(at))?;
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header[..8])?;
+        let size = u64::from(u32::from_be_bytes(header[..4].try_into()?));
+        let (size, header_len) = match size {
+            0 => (len - at, 8),
+            1 => {
+                file.read_exact(&mut header[8..])?;
+                (u64::from_be_bytes(header[8..].try_into()?), 16)
+            }
+            n => (n, 8),
+        };
+        if size < header_len {
+            bail!("damaged HEIF box at {at}");
+        }
+        if &header[4..8] == b"meta" {
+            let mut meta = Vec::new();
+            (&mut file)
+                .take((size - header_len).min(HEIF_META_LIMIT))
+                .read_to_end(&mut meta)?;
+            return Ok(has_grid(&meta));
+        }
+        at = at.saturating_add(size);
+    }
+    Ok(false)
+}
+
+/// Whether the contents of a HEIF `meta` box declare a grid item, in one of
+/// its `infe` boxes.
+fn has_grid(meta: &[u8]) -> bool {
+    memchr::memmem::find_iter(meta, b"infe").any(|at| {
         // Version 2 has a 2-byte item ID, version 3 a 4-byte one; then the
         // protection index (2 bytes) and the item type.
-        let item_type = match head.get(at + 4) {
+        let item_type = match meta.get(at + 4) {
             Some(2) => at + 12,
             Some(3) => at + 14,
             _ => return false,
         };
-        head.get(item_type..item_type + 4) == Some(b"grid")
+        meta.get(item_type..item_type + 4) == Some(b"grid")
     })
 }
 
@@ -357,7 +439,11 @@ fn from_ppm(mut buf: Vec<u8>) -> Result<RgbImage> {
     if max != 255 {
         bail!("PPM with {max} levels per sample");
     }
-    if (buf.len() - at) as u64 != w * h * 3 {
+    let samples = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(3))
+        .context("PPM dimensions overflow")?;
+    if (buf.len() - at) as u64 != samples {
         bail!("PPM of {w}x{h} has {} bytes of samples", buf.len() - at);
     }
     buf.drain(..at);
@@ -665,13 +751,31 @@ mod tests {
     /// A TIFF header and one IFD with the orientation tag only, as a RAW
     /// file starts: `magic` is 42 for TIFF, `RO` for ORF, and so on.
     fn tiff_ifd(magic: &[u8; 2], orientation: u16) -> Vec<u8> {
-        let mut out = b"II".to_vec();
-        out.extend_from_slice(magic);
-        out.extend_from_slice(&8u32.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0]);
-        out.extend_from_slice(&orientation.to_le_bytes());
-        out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        tiff_with(true, magic, &[(0x0112, 3, u32::from(orientation))])
+    }
+
+    /// A TIFF header and one IFD of `(tag, type, value)` entries, each with
+    /// one value (SHORTs (type 3) in the value's first two bytes), little-
+    /// or big-endian.
+    fn tiff_with(le: bool, magic: &[u8; 2], entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let u16b = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let u32b = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let mut out = if le { b"II".to_vec() } else { b"MM".to_vec() };
+        out.extend_from_slice(&if le { *magic } else { [magic[1], magic[0]] });
+        out.extend_from_slice(&u32b(8));
+        out.extend_from_slice(&u16b(entries.len() as u16));
+        for &(tag, kind, value) in entries {
+            out.extend_from_slice(&u16b(tag));
+            out.extend_from_slice(&u16b(kind));
+            out.extend_from_slice(&u32b(1));
+            if kind == 3 {
+                out.extend_from_slice(&u16b(value as u16));
+                out.extend_from_slice(&[0, 0]);
+            } else {
+                out.extend_from_slice(&u32b(value));
+            }
+        }
+        out.extend_from_slice(&[0; 4]);
         out
     }
 
@@ -698,6 +802,20 @@ mod tests {
         cr3.extend(with_orientation_6(&jpeg(1000, 500)));
         let path = dir.join("photo.cr3");
         std::fs::write(&path, &cr3).unwrap();
+        assert_eq!(size_of(&thumbnail(&path).unwrap()), (160, 320));
+
+        // As Canon writes CR3: the orientation in the `CMT1` box (a TIFF of
+        // its own), the preview without EXIF.
+        let mut cr3 = b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom".to_vec();
+        cr3.extend(bmff_box(
+            b"CMT1",
+            &tiff_with(true, &[42, 0], &[(0x0112, 3, 6)]),
+        ));
+        cr3.extend_from_slice(&[0; 64]);
+        cr3.extend(jpeg(1000, 500));
+        let path = dir.join("canon.cr3");
+        std::fs::write(&path, &cr3).unwrap();
+        assert_eq!(cr3_orientation(&cr3), Some(Orientation::Rotate90));
         assert_eq!(size_of(&thumbnail(&path).unwrap()), (160, 320));
 
         // A RAW file with no preview inside.
@@ -737,6 +855,29 @@ mod tests {
         let path = dir.join("icon.tif");
         std::fs::write(&path, tiff(100, 50)).unwrap();
         assert_eq!(size_of(&thumbnail(&path).unwrap()), (100, 50));
+
+        // Like a DNG whose first image is the sensor data (a color filter
+        // array, which the TIFF decoder refuses): the embedded preview.
+        let mut dng = tiff_with(
+            true,
+            &[42, 0],
+            &[
+                (0x0100, 4, 4000),  // width
+                (0x0101, 4, 3000),  // height
+                (0x0102, 3, 16),    // bits per sample
+                (0x0103, 3, 1),     // no compression
+                (0x0106, 3, 32803), // color filter array
+                (0x0111, 4, 0),     // strip offsets
+                (0x0115, 3, 1),     // samples per pixel
+                (0x0116, 4, 3000),  // rows per strip
+                (0x0117, 4, 0),     // strip byte counts
+            ],
+        );
+        dng.extend(jpeg(2000, 1000));
+        let path = dir.join("sensor.dng");
+        std::fs::write(&path, &dng).unwrap();
+        assert!(decode_full(&path).is_err(), "the TIFF decoder refuses it");
+        assert_eq!(size_of(&thumbnail(&path).unwrap()), (320, 160));
     }
 
     #[test]
@@ -755,6 +896,13 @@ mod tests {
             assert_eq!(tiff_orientation(&cut[..len]), None, "{len}");
         }
         assert_eq!(tiff_orientation(b"\0\0\0\x18ftypcrx "), None);
+        // Big-endian (Nikon, Pentax, Olympus' MMOR).
+        let be = tiff_with(false, &[42, 0], &[(0x0100, 4, 640), (0x0112, 3, 8)]);
+        assert_eq!(&be[..4], b"MM\0*");
+        assert_eq!(tiff_orientation(&be), Some(Orientation::Rotate270));
+        // Not a SHORT: not trusted.
+        let long = tiff_with(true, &[42, 0], &[(0x0112, 4, 6)]);
+        assert_eq!(tiff_orientation(&long), None);
     }
 
     #[test]
@@ -770,6 +918,8 @@ mod tests {
         assert!(from_ppm(b"P6\n1 1\n65535\n\0\0\0\0\0\0".to_vec()).is_err());
         assert!(from_ppm(b"P6\n1".to_vec()).is_err());
         assert!(from_ppm(Vec::new()).is_err());
+        let huge = from_ppm(b"P6\n4294967296 4294967296 255\n\0\0\0".to_vec());
+        assert!(huge.unwrap_err().to_string().contains("overflow"));
     }
 
     #[test]
@@ -782,14 +932,80 @@ mod tests {
         assert_eq!(ui, ours);
     }
 
-    /// The installed ffmpeg's version as (major, minor); None if it says
-    /// none (a build from git: new enough).
-    fn ffmpeg_version() -> Option<(u32, u32)> {
-        let out = Command::new(FFMPEG.path()?).arg("-version").output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let version = text.split_whitespace().nth(2)?.trim_start_matches('n');
-        let mut parts = version.split(|c: char| !c.is_ascii_digit());
-        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    #[test]
+    fn ffmpeg_versions() {
+        let v = |s| parse_ffmpeg_version(s);
+        assert_eq!(v("ffmpeg version 8.0.1-3ubuntu2 Copyright"), Some((8, 0)));
+        assert_eq!(v("ffmpeg version n7.1 Copyright"), Some((7, 1)));
+        assert_eq!(v("ffmpeg version 9.0.2 Copyright"), Some((9, 0)));
+        assert_eq!(v("ffmpeg version N-118000-gabcdef Copyright"), None);
+        assert_eq!(v(""), None);
+    }
+
+    #[test]
+    fn ffmpeg_scales_to_a_preview() {
+        let edge = format!("min({MAX_EDGE},");
+        assert_eq!(FFMPEG_SCALE.matches(&edge).count(), 2, "{FFMPEG_SCALE}");
+        assert!(FFMPEG_SCALE.contains(":force_original"), "{FFMPEG_SCALE}");
+        assert!(FFMPEG_FRAME_LIMIT > u64::from(MAX_EDGE * MAX_EDGE * 3) + 32);
+    }
+
+    /// An ISO media box.
+    fn bmff_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// An `infe` box of `version` (2 or 3) declaring an item of `kind`.
+    fn infe(version: u8, kind: &[u8; 4]) -> Vec<u8> {
+        let mut body = vec![version, 0, 0, 0];
+        body.extend_from_slice(if version == 2 {
+            &[0, 1][..]
+        } else {
+            &[0, 0, 0, 1]
+        });
+        body.extend_from_slice(&[0, 0]); // protection index
+        body.extend_from_slice(kind);
+        body.push(0); // empty name
+        bmff_box(b"infe", &body)
+    }
+
+    #[test]
+    fn grids_are_found_wherever_the_meta_box_is() {
+        assert!(has_grid(&infe(2, b"grid")));
+        assert!(has_grid(&infe(3, b"grid")));
+        assert!(!has_grid(&infe(3, b"hvc1")));
+        assert!(!has_grid(&infe(1, b"grid")), "no item type in version 1");
+
+        let dir = temp_dir("thumb-heif-boxes");
+        let ftyp = bmff_box(b"ftyp", b"heic\0\0\0\0mif1heic");
+        let meta = |kind| {
+            let mut body = vec![0; 4];
+            body.extend(bmff_box(
+                b"iinf",
+                &[&[0, 0, 0, 0, 0, 2][..], &infe(2, b"hvc1"), &infe(3, kind)].concat(),
+            ));
+            bmff_box(b"meta", &body)
+        };
+        // A large `mdat` first, with a 64-bit size, and the item list after
+        // it, far past where a look at the start of the file would reach.
+        let mut mdat = 1u32.to_be_bytes().to_vec();
+        mdat.extend_from_slice(b"mdat");
+        mdat.extend_from_slice(&(16u64 + 300_000).to_be_bytes());
+        mdat.extend(std::iter::repeat_n(0x5a, 300_000));
+        for (kind, grid) in [(b"grid", true), (b"hvc1", false)] {
+            let path = dir.join("late-meta.heic");
+            std::fs::write(&path, [&ftyp[..], &mdat, &meta(kind)].concat()).unwrap();
+            assert_eq!(heif_has_grid(&path).unwrap(), grid);
+        }
+        // No `meta` box at all, or a box that claims less than its header.
+        let path = dir.join("no-meta.heic");
+        std::fs::write(&path, &ftyp).unwrap();
+        assert!(!heif_has_grid(&path).unwrap());
+        std::fs::write(&path, [&ftyp[..], &[0, 0, 0, 4], b"free"].concat()).unwrap();
+        assert!(heif_has_grid(&path).is_err());
     }
 
     #[test]
@@ -838,11 +1054,10 @@ mod tests {
         std::fs::write(&tiled, include_bytes!("../testdata/gradient-grid.heic")).unwrap();
         let whole = dir.join("whole.heic");
         std::fs::write(&whole, include_bytes!("../testdata/gradient-single.heic")).unwrap();
-        assert!(has_grid(&std::fs::read(&tiled).unwrap()));
-        assert!(!has_grid(&std::fs::read(&whole).unwrap()));
+        assert!(heif_has_grid(&tiled).unwrap());
+        assert!(!heif_has_grid(&whole).unwrap());
 
-        if FFMPEG.path().is_none() {
-            say!("ffmpeg not installed; skipping");
+        if !crate::video::tests::have_ffmpeg() {
             return;
         }
         // ffmpeg reads HEIC since 7.1, and puts tiles together since 8.1.

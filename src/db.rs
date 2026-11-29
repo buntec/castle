@@ -42,7 +42,8 @@ const SCHEMA_VERSION: i64 = 12;
 /// 8: before tags and corrections (and before `log_state`, which only a
 ///    current index is checked against).
 /// 10: the same tables, written without `secure_delete`.
-const READABLE_OLDER: &[i64] = &[7, 8, 10];
+/// 11: the same tables, before CR3, RAF, ORF and RW2 were typed as photos.
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -910,20 +911,22 @@ mod tests {
 
     #[test]
     fn an_older_index_with_tags_is_read_with_its_tags() {
-        let dir = crate::store::tests::temp_dir("db-v10");
-        let path = dir.join("index.sqlite");
-        let conn = create(&path).unwrap();
-        put_blob(&conn, H, 3, &analysis("text/plain", Some("fox")), 1).unwrap();
-        conn.execute(
-            "INSERT INTO tags (hash, tag, tag_key) VALUES (?1, 'Trip', 'trip')",
-            [H],
-        )
-        .unwrap();
-        conn.pragma_update(None, "user_version", 10).unwrap();
-        drop(conn);
-        assert_eq!(state(&path).unwrap(), State::Stale);
-        let conn = open_read_only(&path).unwrap();
-        assert_eq!(tags_of(&conn, H).unwrap(), ["Trip"]);
+        for version in [10, 11] {
+            let dir = crate::store::tests::temp_dir(&format!("db-v{version}"));
+            let path = dir.join("index.sqlite");
+            let conn = create(&path).unwrap();
+            put_blob(&conn, H, 3, &analysis("text/plain", Some("fox")), 1).unwrap();
+            conn.execute(
+                "INSERT INTO tags (hash, tag, tag_key) VALUES (?1, 'Trip', 'trip')",
+                [H],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+            assert_eq!(state(&path).unwrap(), State::Stale, "{version}");
+            let conn = open_read_only(&path).unwrap();
+            assert_eq!(tags_of(&conn, H).unwrap(), ["Trip"]);
+        }
     }
 
     #[test]

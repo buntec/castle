@@ -137,7 +137,7 @@ fn camera_raw(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(b"FUJIFILMCCD-RAW") {
         return Some("image/x-fuji-raf");
     }
-    if head.get(4..12)? == b"ftypcrx " {
+    if head.get(4..12) == Some(b"ftypcrx ") {
         return Some("image/x-canon-cr3");
     }
     match head.get(..4)? {
@@ -464,6 +464,10 @@ mod tests {
             assert_eq!(sniff(&pad(start)).as_deref(), Some(mime));
             assert_eq!(kind_of(Some(mime)), "image");
         }
+        // Signatures alone, too short for the CR3 check before them.
+        assert_eq!(camera_raw(b"IIRO"), Some("image/x-olympus-orf"));
+        assert_eq!(camera_raw(b"IIU\0"), Some("image/x-panasonic-rw2"));
+        assert_eq!(camera_raw(b"II"), None);
         // NEF, ARW, DNG: TIFF files.
         assert_eq!(
             sniff(&pad(b"II*\0\x08\0\0\0")).as_deref(),
