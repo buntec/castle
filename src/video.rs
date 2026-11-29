@@ -378,7 +378,7 @@ pub mod tests {
             panic!("ffmpeg must be installed in CI");
         }
         if !found {
-            eprintln!("ffmpeg/ffprobe not installed; skipping");
+            say!("ffmpeg/ffprobe not installed; skipping");
         }
         found
     }

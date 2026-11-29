@@ -413,11 +413,11 @@ pub fn tag_cmd(
     } else {
         ("untagged", "did not have it")
     };
-    eprint!("{verb} {} blob(s) {name:?}", records.len());
+    let mut msg = format!("{verb} {} blob(s) {name:?}", records.len());
     if unchanged > 0 {
-        eprint!("; {unchanged} {already}");
+        msg.push_str(&format!("; {unchanged} {already}"));
     }
-    eprintln!();
+    say!("{msg}");
     Ok(())
 }
 
@@ -425,7 +425,7 @@ pub fn tag_cmd(
 pub fn tags_cmd(conn: &Connection) -> Result<()> {
     let tags = db::tag_counts(conn)?;
     if tags.is_empty() {
-        eprintln!("no tags yet (`castle tag NAME HASH...` adds one)");
+        say!("no tags yet (`castle tag NAME HASH...` adds one)");
     }
     for t in tags {
         println!("{:>8}  {}", t.count, t.tag);
@@ -448,9 +448,9 @@ pub fn correct_cmd(
     let records = correct_records(conn, &hash, corrections)?;
     record(store, conn, device, &records)?;
     if records.is_empty() {
-        eprintln!("{}: nothing changed", &hash[..12]);
+        say!("{}: nothing changed", &hash[..12]);
     } else {
-        eprintln!("{}: {} correction(s) recorded", &hash[..12], records.len());
+        say!("{}: {} correction(s) recorded", &hash[..12], records.len());
     }
     Ok(())
 }

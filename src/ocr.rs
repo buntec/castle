@@ -128,12 +128,12 @@ impl Options {
         };
         if !r.complete {
             INCOMPLETE.fetch_add(1, Ordering::Relaxed);
-            eprintln!("ocr: {}: {found}, but OCR failed in part", &hash[..12]);
+            say!("ocr: {}: {found}, but OCR failed in part", &hash[..12]);
             return r.text;
         }
-        eprintln!("ocr: {}: {found}", &hash[..12]);
+        say!("ocr: {}: {found}", &hash[..12]);
         if let Err(e) = store.write_ocr(hash, &r.text) {
-            eprintln!("warn: {e:#}; OCR will run again next time");
+            say!("warn: {e:#}; OCR will run again next time");
         }
         r.text
     }
@@ -142,7 +142,7 @@ impl Options {
     /// pages go to the store's private `tmp/`.
     pub fn pdf_text(&self, store: &Store, pdf: &Path, limit: u64) -> Recognized {
         let Some((pages, sizes)) = self.page_info(pdf) else {
-            eprintln!("warn: {}: pdfinfo cannot read it; not OCRed", pdf.display());
+            say!("warn: {}: pdfinfo cannot read it; not OCRed", pdf.display());
             return Recognized {
                 text: String::new(),
                 complete: false,
@@ -168,7 +168,7 @@ impl Options {
             }
         }
         if pages > MAX_PAGES {
-            eprintln!(
+            say!(
                 "note: {}: OCR read the first {MAX_PAGES} of {pages} pages",
                 pdf.display()
             );
@@ -202,7 +202,7 @@ impl Options {
         let rendered =
             tools::capture(render, "pdftoppm", pdf, 0, PAGE_TIMEOUT).is_some_and(|o| o.success);
         let result = if !rendered || !png.is_file() {
-            eprintln!("warn: {}: could not render page {page}", pdf.display());
+            say!("warn: {}: could not render page {page}", pdf.display());
             None
         } else {
             let mut read = Command::new(&self.tools.tesseract);
@@ -213,7 +213,7 @@ impl Options {
             match tools::capture(read, "tesseract", pdf, limit, PAGE_TIMEOUT) {
                 Some(out) if out.success || out.truncated => Some(out.stdout),
                 _ => {
-                    eprintln!("warn: {}: could not read page {page}", pdf.display());
+                    say!("warn: {}: could not read page {page}", pdf.display());
                     None
                 }
             }
@@ -241,7 +241,7 @@ impl Options {
 pub fn report_incomplete(then: &str) {
     let n = INCOMPLETE.swap(0, Ordering::Relaxed);
     if n > 0 {
-        eprintln!(
+        say!(
             "warning: OCR failed on {n} PDFs, entirely or on some pages (see above); \
              what was read is searchable but not kept; {then} to try again"
         );
@@ -307,7 +307,7 @@ mod tests {
                 panic!("OCR tools must be installed in CI: {e:#}")
             }
             Err(_) => {
-                eprintln!("OCR tools not installed; skipping");
+                say!("OCR tools not installed; skipping");
                 None
             }
         }

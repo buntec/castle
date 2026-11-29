@@ -39,6 +39,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/export.rs`     | `export`, `open`                                        |
 | `src/web.rs`        | `serve`                                                 |
 | `src/thumb.rs`      | in-memory photo previews                                |
+| `src/progress.rs`   | progress bars on stderr, `say!`                         |
 | `frontend/`         | web UI; follow [`frontend/AGENTS.md`](frontend/AGENTS.md) |
 
 ## Invariants
@@ -56,6 +57,14 @@ Guidance for AI coding agents working on castle. Human docs are in
 - Writes follow: copy, make read-only, sync, hash, link, then log + sync, then index.
   Read [docs/store.md](docs/store.md) before changing this.
 - A new store format must be refused by older castle versions, not misread.
+
+## Output
+
+- Print to stderr with `say!`, not `eprintln!` or `eprint!`: it prints above
+  a progress bar (`src/progress.rs`) instead of garbling it. Print whole
+  lines; only prompts that wait for input, with no bar running, use `eprint!`.
+- Create a `Progress` before starting threads that may print, and drop it
+  after joining them.
 
 ## Docs
 

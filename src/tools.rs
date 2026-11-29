@@ -106,7 +106,7 @@ pub fn capture(
     {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("warn: {}: running {name}: {e}", file.display());
+            say!("warn: {}: running {name}: {e}", file.display());
             return None;
         }
     };
@@ -123,7 +123,7 @@ pub fn capture(
     let success = match child.wait_timeout(timeout) {
         Ok(Some(status)) => status.success(),
         Ok(None) => {
-            eprintln!(
+            say!(
                 "warn: {}: {name} timed out after {}s; keeping partial output",
                 file.display(),
                 timeout.as_secs()
@@ -160,9 +160,11 @@ pub fn report_skipped(then: &str) {
     for tool in ALL {
         let n = tool.skipped.swap(0, Ordering::Relaxed);
         if n > 0 {
-            eprintln!(
+            say!(
                 "note: {n} files indexed without {}: `{}` not found (install {}), then {then}",
-                tool.without, tool.name, tool.package
+                tool.without,
+                tool.name,
+                tool.package
             );
         }
     }
@@ -227,7 +229,7 @@ pub mod tests {
     #[test]
     fn pdf_text_when_pdftotext_is_installed() {
         if PDFTOTEXT.path().is_none() {
-            eprintln!("pdftotext not installed; skipping");
+            say!("pdftotext not installed; skipping");
             return;
         }
         let dir = std::env::temp_dir().join(format!("castle-pdf-{}", std::process::id()));
@@ -247,7 +249,7 @@ pub mod tests {
     fn djvu_text_when_djvulibre_is_installed() {
         let dir = std::env::temp_dir().join(format!("castle-djvu-{}", std::process::id()));
         let Some(djvu) = minimal_djvu(&dir, "Pachtvertrag Hofgut") else {
-            eprintln!("djvulibre not installed; skipping");
+            say!("djvulibre not installed; skipping");
             return;
         };
         let text = extract_text(&DJVUTXT, &djvu, 1024).unwrap();

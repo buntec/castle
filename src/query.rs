@@ -348,7 +348,7 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
 pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
     // A name can mean several places: say which one was searched.
     if let Some(at) = a.near.filter(|at| at.place.is_some()) {
-        eprintln!("near {at}, within {} km", a.radius);
+        say!("near {at}, within {} km", a.radius);
     }
     let (hits, truncated) = search(conn, a)?;
     if let Some(dir) = &a.export
@@ -356,7 +356,7 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
     {
         let hashes: Vec<String> = hits.iter().map(|h| h.hash.clone()).collect();
         let exported = crate::export::export_hashes(store, conn, &hashes, dir)?;
-        eprintln!("exported {} files to {}", exported.len(), dir.display());
+        say!("exported {} files to {}", exported.len(), dir.display());
     }
     for hit in hits.iter().filter(|_| a.export.is_none()) {
         if a.paths {
@@ -380,7 +380,7 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
         );
     }
     if hits.is_empty() && !a.paths && !a.hashes {
-        eprintln!("no matches");
+        say!("no matches");
     }
     if truncated {
         let verb = if a.export.is_some() {
@@ -388,7 +388,7 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
         } else {
             "showing"
         };
-        eprintln!(
+        say!(
             "note: {verb} the first {} matches; use --limit for more",
             a.limit()
         );

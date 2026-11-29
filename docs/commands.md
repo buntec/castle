@@ -2,6 +2,14 @@
 
 See the [README](../README.md#usage) for a quick tour.
 
+## Progress
+
+- `ingest`, `reindex` and `verify --full` show a progress bar on stderr when it
+  is a terminal.
+- Piped or redirected, there is no bar. `ingest` prints a count every 500
+  files instead; `reindex` prints only its start and summary, `verify` only
+  its report.
+
 ## Store location
 
 `--store` or `CASTLE_STORE`. Default: `$XDG_DATA_HOME/castle/store`, or

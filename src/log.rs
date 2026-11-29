@@ -300,7 +300,7 @@ fn repair_tail(path: &Path) -> Result<()> {
     if parse_line(&tail).is_ok() {
         file.seek(SeekFrom::End(0))?;
         file.write_all(b"\n")?;
-        eprintln!(
+        say!(
             "note: {}: completed a record missing its newline",
             path.display()
         );
@@ -312,7 +312,7 @@ fn repair_tail(path: &Path) -> Result<()> {
         ));
         store::write_private(&aside, &tail)?;
         file.set_len(start)?;
-        eprintln!(
+        say!(
             "warn: {}: moved an incomplete last record (interrupted write) to {}",
             path.display(),
             aside.display()
@@ -422,7 +422,7 @@ fn read_placed(files: &[PathBuf], warn: bool) -> Result<(Vec<Placed>, Vec<Torn>)
                 Ok(r) => records.push((r.seq(), r.at(), file_no, n, r)),
                 Err(e) if !terminated => {
                     if warn {
-                        eprintln!(
+                        say!(
                             "warn: {}:{n}: skipping incomplete last record (interrupted write): {e}",
                             path.display()
                         );

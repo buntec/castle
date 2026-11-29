@@ -17,6 +17,7 @@ use crate::db;
 use crate::extract;
 use crate::ingest::unix_secs;
 use crate::log::{self, LogWriter, Record};
+use crate::progress::Progress;
 use crate::query::human_bytes;
 use crate::store::{self, Store};
 use crate::{ocr, tools};
@@ -175,7 +176,7 @@ pub fn rebuild_before_reading(store: &Store) -> Result<bool> {
 /// be written to (`rebuild_before_reading` said no).
 pub fn note_stale(store: &Store) -> Result<()> {
     if is_stale(store)? {
-        eprintln!(
+        say!(
             "note: the index lacks newer metadata (it was built by an older castle) \
              or the latest changes in the log; the store is read-only, so it is used \
              as it is. Run `castle reindex` where the store can be written to update it"
@@ -220,7 +221,7 @@ impl ReindexSummary {
 
 fn report_forgotten(f: &log::Forgotten) {
     if f.records + f.torn > 0 {
-        eprintln!(
+        say!(
             "forgot {} log record(s) of removed content",
             f.records + f.torn
         );
@@ -247,7 +248,8 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
     let mut summary = ReindexSummary::default();
     let mut conn = db::create(&new_path)?;
     let hashes: Vec<String> = replayed.sources.keys().cloned().collect();
-    eprintln!("reindexing {} blobs", hashes.len());
+    let total = hashes.len() as u64;
+    say!("reindexing {total} blobs");
 
     let tx = conn.transaction()?;
     db::set_applied(&tx, replayed.max_seq)?;
@@ -256,6 +258,8 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
     }
     let mut without_text = 0;
     let (sender, receiver) = mpsc::sync_channel(256);
+    // Outlives the workers, which may `say!` something (OCR does).
+    let bar = Progress::bar(total, "reindexing");
     std::thread::scope(|scope| -> Result<()> {
         scope.spawn(move || {
             hashes.into_par_iter().for_each_with(sender, |s, h| {
@@ -286,20 +290,22 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
                     summary.sources += srcs.len() as u64;
                 }
                 Ok(None) => {
-                    eprintln!(
+                    say!(
                         "error: blob {} is in the log but missing from the store",
                         &hash[..12]
                     );
                     summary.missing += 1;
                 }
                 Err(e) => {
-                    eprintln!("error: blob {}: {e:#}", &hash[..12]);
+                    say!("error: blob {}: {e:#}", &hash[..12]);
                     summary.errors += 1;
                 }
             }
+            bar.inc(1);
         }
         Ok(())
     })?;
+    drop(bar);
     tx.commit()?;
     drop(conn);
     tools::report_skipped("run `castle reindex` again");
@@ -320,7 +326,7 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
             let _ = fs::remove_file(f);
         }
         summary.kept_old = true;
-        eprintln!(
+        say!(
             "{} blobs could not be read; kept the previous index (run `castle verify --full`)",
             summary.errors
         );
@@ -340,9 +346,12 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
     fs::remove_file(&marker)?;
     store::sync_dir(root)?;
 
-    eprintln!(
+    say!(
         "reindexed {} blobs from {} sources; {} missing, {} errors",
-        summary.blobs, summary.sources, summary.missing, summary.errors
+        summary.blobs,
+        summary.sources,
+        summary.missing,
+        summary.errors
     );
     Ok(summary)
 }
@@ -393,7 +402,7 @@ pub fn remove(
                 None => fs::metadata(store.blob_path(h)).map_or(0, |m| m.len() as i64),
             };
             total += size;
-            eprintln!("{}  {}", &h[..12], human_bytes(size));
+            say!("{}  {}", &h[..12], human_bytes(size));
             if indexed.is_none() {
                 let why = if removed.contains(h) {
                     "removed before, but still on disk"
@@ -402,10 +411,10 @@ pub fn remove(
                 } else {
                     "on disk, but never logged"
                 };
-                eprintln!("    ({why})");
+                say!("    ({why})");
             }
             for p in paths.query_map([h], |r| r.get::<_, String>(0))? {
-                eprintln!("    ingested from {}", p?);
+                say!("    ingested from {}", p?);
             }
         }
     }
@@ -423,7 +432,7 @@ pub fn remove(
         let mut answer = String::new();
         std::io::stdin().lock().read_line(&mut answer)?;
         if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            eprintln!("nothing removed");
+            say!("nothing removed");
             return Ok(());
         }
     }
@@ -469,10 +478,10 @@ pub fn remove(
     for h in &hashes {
         store.delete(h)?;
     }
-    eprintln!("removed {} blob(s), {}", hashes.len(), human_bytes(total));
+    say!("removed {} blob(s), {}", hashes.len(), human_bytes(total));
     match forgotten {
         Ok(f) => report_forgotten(&f),
-        Err(e) => eprintln!(
+        Err(e) => say!(
             "warn: the log still has the history of removed content \
              (source paths, tags): {e:#}. `castle reindex` tries again"
         ),
@@ -627,11 +636,17 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
         unreadable: Vec::new(),
     };
     if full {
+        let bar = Progress::bar(listing.blobs.len() as u64, "verifying");
         let results: Vec<(String, Result<String>)> = listing
             .blobs
             .par_iter()
-            .map(|h| (h.clone(), store::hash_file(&store.blob_path(h))))
+            .map(|h| {
+                let r = store::hash_file(&store.blob_path(h));
+                bar.inc(1);
+                (h.clone(), r)
+            })
             .collect();
+        drop(bar);
         for (h, r) in results {
             match r {
                 Ok(actual) if actual == h => {}
@@ -645,10 +660,10 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
 
     let report = |what: &str, items: Vec<String>, fix: &str| {
         for i in &items {
-            eprintln!("{what}: {i}");
+            say!("{what}: {i}");
         }
         if !items.is_empty() {
-            eprintln!("  -> {fix}");
+            say!("  -> {fix}");
         }
     };
     report(
@@ -700,7 +715,7 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
             .collect(),
         "check permissions and the disk; this is not necessarily corruption",
     );
-    eprintln!(
+    say!(
         "checked {} blobs{} against the log: {} problems",
         s.checked,
         if full { " (full re-hash)" } else { "" },

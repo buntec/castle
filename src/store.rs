@@ -135,7 +135,7 @@ impl Store {
             format!("{{\"castle_store\": {FORMAT}}}\n").as_bytes(),
         )?;
         sync_dir(root)?;
-        eprintln!("created store at {}", root.display());
+        say!("created store at {}", root.display());
         Store::open_writable(root)
     }
 
@@ -254,7 +254,7 @@ impl Store {
             Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => {
-                eprintln!("warn: {}: {e}; ignoring it", path.display());
+                say!("warn: {}: {e}; ignoring it", path.display());
                 None
             }
         }
@@ -425,7 +425,7 @@ pub fn upgrade_format(root: &Path, format: u64) -> Result<()> {
     fs::rename(&tmp, root.join(MARKER))
         .with_context(|| format!("upgrading the store format of {}", root.display()))?;
     sync_dir(root)?;
-    eprintln!(
+    say!(
         "note: upgraded the store to format {format}; castle versions before tags and \
          corrections can no longer open it"
     );
@@ -453,7 +453,7 @@ fn acquire(file: File, exclusive: bool) -> Result<StoreLock> {
     match attempt {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
-            eprintln!("waiting for another castle process using this store to finish...");
+            say!("waiting for another castle process using this store to finish...");
             if exclusive {
                 file.lock()?
             } else {
