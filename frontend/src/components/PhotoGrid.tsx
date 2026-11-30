@@ -28,6 +28,11 @@ export function PhotoGrid({hits, onSelect, picked, onPick}: Props) {
             key={hit.hash}
             label={name}
             variant={isPicked ? 'blue' : 'default'}
+            // Shift-click picks a range; it must not select text too, or the
+            // card ignores clicks while the selection lasts.
+            onMouseDown={e => {
+              if (e.shiftKey) e.preventDefault();
+            }}
             onClick={e => {
               if (e.shiftKey || e.metaKey || e.ctrlKey) onPick(hit, !isPicked);
               else onSelect(hit.hash);

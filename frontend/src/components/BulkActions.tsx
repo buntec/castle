@@ -5,10 +5,10 @@ import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {HStack, Layout, LayoutContent, LayoutFooter, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
-import {TableSelectionToolbar} from '@astryxdesign/core/Table';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {Tokenizer} from '@astryxdesign/core/Tokenizer';
+import {Toolbar} from '@astryxdesign/core/Toolbar';
 import type {SearchSource} from '@astryxdesign/core/Typeahead';
 import {ApiError, batch, SignedOut} from '../api';
 import type {BatchChange, BatchReply, Hit} from '../api';
@@ -27,19 +27,21 @@ type Props = {
   /** Results are shown: the toolbar stays, so that picking moves nothing. */
   hasResults: boolean;
   onClearSelection: () => void;
-  /** Files changed: the results and details are out of date. */
-  onChanged: () => void;
+  /** These files changed: the results and their details are out of date. */
+  onChanged: (hashes: string[]) => void;
   onSignedOut: () => void;
 };
+
+type UndoStep = {hashes: string[]; change: BatchChange};
 
 /** What was done, as the server reports it. */
 type Outcome = {
   title: string;
   description: string | null;
+  /** Each file once. */
   errors: BatchReply['errors'];
   /** The change back, for tags only: one request per tag. */
-  undo: {hashes: string[]; change: BatchChange}[] | null;
-  isUndo: boolean;
+  undo: UndoStep[] | null;
 };
 
 function files(n: number): string {
@@ -57,101 +59,152 @@ function messageOf(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-function outcomeOf(action: Action, tags: string[], reply: BatchReply, isUndo: boolean): Outcome {
+/** Tags as the server takes them: equal ignoring case and spacing are one. */
+function distinctTags(tags: string[]): string[] {
+  const seen = new Set<string>();
+  return tags.filter(t => {
+    const key = t.trim().replace(/\s+/g, ' ').toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function distinctErrors(errors: BatchReply['errors']): BatchReply['errors'] {
+  const seen = new Set<string>();
+  return errors.filter(e => !seen.has(e.hash) && seen.add(e.hash) != null);
+}
+
+function failedText(errors: BatchReply['errors']): string {
+  return errors.length > 0 ? `${files(errors.length)} could not be changed.` : '';
+}
+
+type Done = {action: Action; tags: string[]; isReset: boolean; reply: BatchReply};
+
+function outcomeOf({action, tags, isReset, reply}: Done): Outcome {
   const changed = reply.changed.length;
   const same = reply.files - changed;
+  // The tags as the store spells them, where any changed.
+  const shown =
+    reply.tag_changes.length > 0
+      ? distinctTags(reply.tag_changes.map(c => c.tag))
+      : distinctTags(tags);
+  const them = shown.length === 1 ? 'it' : 'them';
   let title: string;
-  let rest: string;
-  if (isUndo) {
-    title = `Undone: ${files(changed)} changed back`;
-    rest = '';
-  } else if (action === 'add') {
-    title = `Added ${tagNames(tags)} to ${files(changed)}`;
-    rest = same > 0 ? `${files(same)} already had ${tags.length === 1 ? 'it' : 'them'}.` : '';
+  let rest = '';
+  if (action === 'add') {
+    title = `Added ${tagNames(shown)} to ${files(changed)}`;
+    if (same > 0) rest = `${files(same)} already had ${them}.`;
   } else if (action === 'remove') {
-    title = `Removed ${tagNames(tags)} from ${files(changed)}`;
-    rest = same > 0 ? `${files(same)} did not have ${tags.length === 1 ? 'it' : 'them'}.` : '';
+    title = `Removed ${tagNames(shown)} from ${files(changed)}`;
+    if (same > 0) rest = `${files(same)} did not have ${them}.`;
+  } else if (isReset) {
+    title = `Undid the corrections of ${files(changed)}`;
+    if (same > 0) rest = `${files(same)} had none.`;
   } else {
     title = `Corrected ${files(changed)}`;
-    rest = same > 0 ? `${files(same)} already were so.` : '';
+    if (same > 0) rest = `${files(same)} already were so.`;
   }
   const place = reply.place != null ? `Location taken to be ${reply.place}.` : '';
-  const description = [rest, place].filter(s => s !== '').join(' ');
+  const errors = distinctErrors(reply.errors);
+  const description = [rest, place, failedText(errors)].filter(s => s !== '').join(' ');
   const undo =
-    isUndo || action === 'correct' || reply.tag_changes.length === 0
+    action === 'correct' || reply.tag_changes.length === 0
       ? null
       : reply.tag_changes.map(c => ({
           hashes: c.hashes,
           change: c.added ? {remove_tags: [c.tag]} : {add_tags: [c.tag]},
         }));
-  return {title, description: description || null, errors: reply.errors, undo, isUndo};
+  return {title, description: description || null, errors, undo};
 }
 
 /**
  * What can be done to the selected files at once: add or remove tags, or
  * correct the capture time or location. Each is one request, so one write.
  */
-export function BulkActions({selected, hasResults, onClearSelection, onChanged, onSignedOut}: Props) {
+export function BulkActions({
+  selected,
+  hasResults,
+  onClearSelection,
+  onChanged,
+  onSignedOut,
+}: Props) {
   const [action, setAction] = useState<Action | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [undoError, setUndoError] = useState<string | null>(null);
   const [isUndoing, setIsUndoing] = useState(false);
 
-  const selection = useMemo(
-    () => ({
-      selectedKeys: new Set(selected.map(h => h.hash)) as ReadonlySet<string>,
-      selectedCount: selected.length,
-      // The toolbar hides itself without a selection; it stays, so that
-      // picking the first file moves nothing.
-      hasSelection: hasResults,
-      clearSelection: onClearSelection,
-    }),
-    [selected, hasResults, onClearSelection],
-  );
-
-  const undo = async (steps: NonNullable<Outcome['undo']>) => {
+  // One request per tag. What was undone stays undone if a later step
+  // fails; the steps left can be tried again.
+  const undo = async (steps: UndoStep[]) => {
     setIsUndoing(true);
     setUndoError(null);
+    const changed = new Set<string>();
+    let errors: BatchReply['errors'] = [];
+    let done = 0;
     try {
-      let last: BatchReply | null = null;
-      const changed = new Set<string>();
       for (const step of steps) {
-        last = await batch(step.hashes, step.change);
-        last.changed.forEach(h => changed.add(h));
+        const reply = await batch(step.hashes, step.change);
+        reply.changed.forEach(h => changed.add(h));
+        errors = distinctErrors([...errors, ...reply.errors]);
+        done += 1;
       }
-      if (last != null) {
-        setOutcome(
-          outcomeOf('add', [], {...last, changed: [...changed], files: changed.size}, true),
-        );
-      }
-      onChanged();
+      setOutcome({
+        title: `Undone: ${files(changed.size)} changed back`,
+        description: failedText(errors) || null,
+        errors,
+        undo: null,
+      });
     } catch (e) {
       if (e instanceof SignedOut) onSignedOut();
-      else setUndoError(messageOf(e));
+      else {
+        setUndoError(messageOf(e));
+        setOutcome(o => (o == null ? o : {...o, undo: steps.slice(done)}));
+      }
     } finally {
       setIsUndoing(false);
+      if (changed.size > 0) onChanged([...changed]);
     }
   };
 
+  const status = undoError != null ? 'error' : outcome?.errors.length ? 'warning' : 'success';
+
   return (
     <VStack gap={2}>
+      {/* Shown while there are results, so that picking the first file
+          moves nothing. */}
       {hasResults && (
-        <TableSelectionToolbar
-          selection={selection}
-          renderSelectionLabel={n =>
-            n === 0 ? 'Pick files to change many at once' : `${files(n)} selected`
-          }
-          clearLabel="Unselect all"
+        <Toolbar
+          label="Change the selected files"
+          size="sm"
+          variant="muted"
           startContent={
             <HStack gap={1}>
-              <Button label="Add tags" size="sm" isDisabled={selected.length === 0}
-                onClick={() => setAction('add')}
-              />
-              <Button label="Remove tags" size="sm" isDisabled={selected.length === 0}
-                onClick={() => setAction('remove')}
-              />
-              <Button label="Correct" size="sm" isDisabled={selected.length === 0}
-                onClick={() => setAction('correct')}
+              {(['add', 'remove', 'correct'] as const).map(a => (
+                <Button
+                  key={a}
+                  label={TITLES[a]}
+                  size="sm"
+                  isDisabled={selected.length === 0}
+                  onClick={() => setAction(a)}
+                />
+              ))}
+            </HStack>
+          }
+          endContent={
+            <HStack gap={1} vAlign="center">
+              <Text type="supporting" color="secondary">
+                {selected.length === 0
+                  ? 'Pick files to change many at once'
+                  : `${files(selected.length)} selected`}
+              </Text>
+              <Button
+                label="Unselect all"
+                size="sm"
+                variant="ghost"
+                isDisabled={selected.length === 0}
+                onClick={onClearSelection}
               />
             </HStack>
           }
@@ -159,21 +212,19 @@ export function BulkActions({selected, hasResults, onClearSelection, onChanged, 
       )}
       {outcome != null && (
         <Banner
-          status={outcome.errors.length > 0 ? 'warning' : 'success'}
-          title={outcome.title}
-          description={
-            undoError ??
-            outcome.description ??
-            (outcome.errors.length > 0
-              ? `${files(outcome.errors.length)} could not be changed.`
-              : undefined)
-          }
+          status={status}
+          title={undoError != null ? 'Undo not finished' : outcome.title}
+          description={undoError ?? outcome.description ?? undefined}
           isDismissable
-          onDismiss={() => setOutcome(null)}
+          onDismiss={() => {
+            setOutcome(null);
+            setUndoError(null);
+          }}
           endContent={
-            outcome.undo != null && (
+            outcome.undo != null &&
+            outcome.undo.length > 0 && (
               <Button
-                label="Undo"
+                label={undoError != null ? 'Try undo again' : 'Undo'}
                 size="sm"
                 isLoading={isUndoing}
                 onClick={() => outcome.undo != null && void undo(outcome.undo)}
@@ -191,19 +242,22 @@ export function BulkActions({selected, hasResults, onClearSelection, onChanged, 
       )}
       <Dialog
         isOpen={action != null}
-        onOpenChange={open => !open && setAction(null)}
+        // Stays open while it saves: its reply belongs to it.
+        onOpenChange={open => !open && !isSaving && setAction(null)}
         width={480}
         purpose="form">
         {action != null && (
           <BulkForm
             action={action}
             selected={selected}
+            isSaving={isSaving}
+            onSavingChange={setIsSaving}
             onClose={() => setAction(null)}
-            onDone={(tags, reply) => {
+            onDone={done => {
               setAction(null);
               setUndoError(null);
-              setOutcome(outcomeOf(action, tags, reply, false));
-              onChanged();
+              setOutcome(outcomeOf(done));
+              onChanged(done.reply.changed);
             }}
             onSignedOut={onSignedOut}
           />
@@ -216,8 +270,10 @@ export function BulkActions({selected, hasResults, onClearSelection, onChanged, 
 type FormProps = {
   action: Action;
   selected: Hit[];
+  isSaving: boolean;
+  onSavingChange: (isSaving: boolean) => void;
   onClose: () => void;
-  onDone: (tags: string[], reply: BatchReply) => void;
+  onDone: (done: Done) => void;
   onSignedOut: () => void;
 };
 
@@ -245,13 +301,20 @@ function selectionTags(selected: Hit[]): SearchSource<TagItem> {
   };
 }
 
-function BulkForm({action, selected, onClose, onDone, onSignedOut}: FormProps) {
+function BulkForm({
+  action,
+  selected,
+  isSaving,
+  onSavingChange,
+  onClose,
+  onDone,
+  onSignedOut,
+}: FormProps) {
   const [tags, setTags] = useState<TagItem[]>([]);
   const [taken, setTaken] = useState('');
   const [location, setLocation] = useState('');
   const [isReset, setIsReset] = useState(false);
   const [isConfirming, setIsConfirming] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const removable = useMemo(() => selectionTags(selected), [selected]);
 
@@ -281,21 +344,23 @@ function BulkForm({action, selected, onClose, onDone, onSignedOut}: FormProps) {
       ? `Add ${names.length > 0 ? tagNames(names) : 'tags'} to ${files(n)}`
       : action === 'remove'
         ? `Remove ${names.length > 0 ? tagNames(names) : 'tags'} from ${files(n)}`
-        : `Correct ${files(n)}`;
+        : isReset
+          ? `Undo the corrections of ${files(n)}`
+          : `Correct ${files(n)}`;
 
   const save = () => {
-    if (!hasChange) return;
+    if (!hasChange || isSaving) return;
     if (needsConfirm && !isConfirming) {
       setIsConfirming(true);
       return;
     }
-    setIsSaving(true);
+    onSavingChange(true);
     setError(null);
     batch(
       selected.map(h => h.hash),
       change,
     )
-      .then(reply => onDone(names, reply))
+      .then(reply => onDone({action, tags: names, isReset, reply}))
       .catch((e: unknown) => {
         if (e instanceof SignedOut) onSignedOut();
         else {
@@ -303,7 +368,7 @@ function BulkForm({action, selected, onClose, onDone, onSignedOut}: FormProps) {
           setIsConfirming(false);
         }
       })
-      .finally(() => setIsSaving(false));
+      .finally(() => onSavingChange(false));
   };
 
   const confirmText =
@@ -328,7 +393,7 @@ function BulkForm({action, selected, onClose, onDone, onSignedOut}: FormProps) {
           value={taken}
           onChange={setTaken}
           onEnter={save}
-          isDisabled={isReset || isConfirming}
+          isDisabled={isReset || isConfirming || isSaving}
           hasAutoFocus
           hasClear
         />
@@ -339,7 +404,7 @@ function BulkForm({action, selected, onClose, onDone, onSignedOut}: FormProps) {
           value={location}
           onChange={setLocation}
           onEnter={save}
-          isDisabled={isReset || isConfirming}
+          isDisabled={isReset || isConfirming || isSaving}
           hasClear
         />
         <CheckboxInput
@@ -347,7 +412,7 @@ function BulkForm({action, selected, onClose, onDone, onSignedOut}: FormProps) {
           description="Back to the capture time and location each file itself says"
           value={isReset}
           onChange={setIsReset}
-          isDisabled={isConfirming}
+          isDisabled={isConfirming || isSaving}
         />
       </VStack>
     ) : (
@@ -363,14 +428,20 @@ function BulkForm({action, selected, onClose, onDone, onSignedOut}: FormProps) {
         emptySearchText={
           action === 'add' ? 'Type a new tag and press Enter' : 'The selected files have no such tag'
         }
-        isDisabled={isConfirming}
+        isDisabled={isConfirming || isSaving}
         width="100%"
       />
     );
 
   return (
     <Layout
-      header={<DialogHeader title={TITLES[action]} subtitle={files(n)} onOpenChange={onClose} />}
+      header={
+        <DialogHeader
+          title={TITLES[action]}
+          subtitle={files(n)}
+          onOpenChange={isSaving ? undefined : onClose}
+        />
+      }
       content={
         <LayoutContent>
           <VStack gap={3}>
@@ -391,6 +462,7 @@ function BulkForm({action, selected, onClose, onDone, onSignedOut}: FormProps) {
             <Button
               label={isConfirming ? 'Back' : 'Cancel'}
               variant="secondary"
+              isDisabled={isSaving}
               onClick={isConfirming ? () => setIsConfirming(false) : onClose}
             />
             <Button

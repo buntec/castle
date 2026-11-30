@@ -720,20 +720,23 @@ async fn batch(
         )));
     }
     let (corrections, place) = parse_corrections(req.taken_at, req.location).await?;
-    let change = annotate::BatchChange {
-        add_tags: req.add_tags,
-        remove_tags: req.remove_tags,
-        corrections,
-    };
+    // Checked before taking the lock: a bad request waits for nothing.
+    let change = annotate::BatchChange::new(&req.add_tags, &req.remove_tags, corrections)
+        .map_err(bad_request)?;
     if change.is_empty() {
         return Err(bad_request("nothing to change"));
     }
     let prefixes = req.hashes;
     let reply = with_index_mut(&app, move |store, conn, device| {
+        let mut given = std::collections::HashSet::new();
         let mut seen = std::collections::HashSet::new();
         let mut hashes = Vec::new();
         let mut errors = Vec::new();
         for p in prefixes {
+            // Each file and each error once.
+            if !given.insert(p.to_ascii_lowercase()) {
+                continue;
+            }
             match db::resolve(conn, &p) {
                 Ok(h) => {
                     if seen.insert(h.clone()) {
@@ -746,7 +749,8 @@ async fn batch(
                 }),
             }
         }
-        let records = annotate::batch_records(conn, &hashes, &change).map_err(bad_request)?;
+        // Its errors are the store's, not the request's: checked above.
+        let records = annotate::batch_records(conn, &hashes, &change)?;
         annotate::record(store, conn, device, &records)?;
         let touched: std::collections::HashSet<&str> = records.iter().map(|r| r.hash()).collect();
         let changed = hashes
@@ -1372,11 +1376,28 @@ mod tests {
             serde_json::json!({"hashes": [fox], "add_tags": ["a,b"]}),
             serde_json::json!({"hashes": [fox], "add_tags": ["X"], "remove_tags": ["x"]}),
             serde_json::json!({"hashes": [fox], "taken_at": "soon"}),
+            serde_json::json!({"hashes": [fox], "location": "Xyzzyville"}),
+            serde_json::json!({"hashes": [fox], "remove_tags": ["a,b"]}),
             serde_json::json!({"hashes": vec![fox.clone(); MAX_LIMIT + 1], "add_tags": ["x"]}),
         ] {
             let (status, _, body) = call(&app, post(bad.clone(), own)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
         }
+        assert_eq!(log_lines(), 0);
+
+        // No file found: nothing written, each error once.
+        let req = post(
+            serde_json::json!({"hashes": ["ffffffff", "eeeeeeee", "FFFFFFFF"], "add_tags": ["x"]}),
+            own,
+        );
+        let (status, _, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply = json(&body);
+        assert_eq!(
+            (reply["files"].as_i64(), reply["records"].as_i64()),
+            (Some(0), Some(0))
+        );
+        assert_eq!(reply["errors"].as_array().unwrap().len(), 2, "{body}");
         assert_eq!(log_lines(), 0);
 
         // Two tags for both files, named twice; a file that is not there.
@@ -1454,12 +1475,49 @@ mod tests {
         assert!(json(&body)["taken_at"].is_null());
         assert_eq!(log_lines(), 9);
 
+        // Only the files that lack a tag gain it, in the store's spelling:
+        // what an undo takes back.
+        let req = post(
+            serde_json::json!({"hashes": [fox], "add_tags": ["SEA"]}),
+            own,
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::OK);
+        let req = post(
+            serde_json::json!({"hashes": [fox, other], "add_tags": ["sea"]}),
+            own,
+        );
+        let (_, _, body) = call(&app, req).await;
+        assert_eq!(
+            json(&body)["tag_changes"],
+            serde_json::json!([{"tag": "SEA", "added": true, "hashes": [other]}])
+        );
+        // A correction that stays, to be found again after a rebuild.
+        let req = post(
+            serde_json::json!({"hashes": [fox], "taken_at": "2001-02-03 04:05"}),
+            own,
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::OK);
+
+        // While another command holds the store, a batch gives up with 503.
+        {
+            let _exclusive = store.lock_exclusive().unwrap();
+            let req = post(serde_json::json!({"hashes": [fox], "add_tags": ["y"]}), own);
+            assert_eq!(call(&app, req).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        }
+
         // All in the log: a rebuilt index has the same tags.
         let store = Store::open_writable(store.root()).unwrap();
         crate::maintenance::reindex(&store, None).unwrap();
         let conn = db::open(&store.index_path()).unwrap();
-        assert_eq!(db::tags_of(&conn, &other).unwrap(), ["Lisbon 2019"]);
-        assert_eq!(db::tags_of(&conn, &fox).unwrap().len(), 2);
+        assert_eq!(db::tags_of(&conn, &other).unwrap(), ["Lisbon 2019", "SEA"]);
+        assert_eq!(
+            db::tags_of(&conn, &fox).unwrap(),
+            ["Beach", "Lisbon 2019", "SEA"]
+        );
+        assert_eq!(
+            db::annotations_of(&conn, &fox).unwrap().taken_at.as_deref(),
+            Some("2001-02-03T04:05:00")
+        );
     }
 
     #[test]

@@ -81,11 +81,15 @@ function useShiftHeld(): React.RefObject<boolean> {
     const note = (e: PointerEvent | KeyboardEvent) => {
       held.current = e.shiftKey;
     };
-    window.addEventListener('pointerdown', note, true);
-    window.addEventListener('keydown', note, true);
+    const release = () => {
+      held.current = false;
+    };
+    const events = ['pointerdown', 'keydown', 'keyup'] as const;
+    events.forEach(e => window.addEventListener(e, note, true));
+    window.addEventListener('blur', release);
     return () => {
-      window.removeEventListener('pointerdown', note, true);
-      window.removeEventListener('keydown', note, true);
+      events.forEach(e => window.removeEventListener(e, note, true));
+      window.removeEventListener('blur', release);
     };
   }, []);
   return held;
@@ -446,9 +450,10 @@ export function SearchPage({
           selected={pickedHits}
           hasResults={hits.length > 0}
           onClearSelection={clearPicked}
-          onChanged={() => {
+          onChanged={changed => {
             setRetry(r => r + 1);
-            setRevision(r => r + 1);
+            // Open details load again only if their file changed.
+            if (selected != null && changed.includes(selected)) setRevision(r => r + 1);
           }}
           onSignedOut={onSignedOut}
         />

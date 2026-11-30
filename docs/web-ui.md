@@ -31,11 +31,12 @@ Like `castle find ... --hashes | castle tag X -`, for the files picked in the re
 - One request, one write: all records under one lock, with one log sync.
 - The UI says how many files changed, how many already were as asked, and
   which could not be found (such as one removed meanwhile).
-- Tag changes offer Undo, which changes back only the files that changed.
+- Tag changes offer Undo, which changes back only the files that changed:
+  one request per tag. If one fails, Undo can be tried again for the rest.
 - Corrections of several files, and any change to 50 or more, ask once more first.
 - At most 10,000 files per change.
 
-
+## Previews
 
 | type                            | preview                               | needs         |
 |---------------------------------|---------------------------------------|---------------|

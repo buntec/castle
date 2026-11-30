@@ -345,43 +345,48 @@ pub fn correct_records(
     Ok(records)
 }
 
-/// One change to many blobs at once.
+/// One change to many blobs at once, checked: each tag normalized, once,
+/// and either added or removed.
 #[derive(Debug, Default)]
 pub struct BatchChange {
-    pub add_tags: Vec<String>,
-    pub remove_tags: Vec<String>,
-    pub corrections: Vec<Correction>,
+    /// Tags with whether they are added (or else removed).
+    tags: Vec<(String, bool)>,
+    corrections: Vec<Correction>,
 }
 
 impl BatchChange {
+    /// Fails on a tag that cannot be one or that is both added and removed.
+    pub fn new(add: &[String], remove: &[String], corrections: Vec<Correction>) -> Result<Self> {
+        // Each tag once: `A` and `a` would otherwise both be added.
+        let mut keys = std::collections::HashMap::new();
+        let mut tags = Vec::new();
+        for (list, add) in [(add, true), (remove, false)] {
+            for raw in list {
+                let tag = normalize_tag(raw)?;
+                match keys.insert(tag_key(&tag), add) {
+                    None => tags.push((tag, add)),
+                    Some(was) if was != add => bail!("{tag:?} is both added and removed"),
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(BatchChange { tags, corrections })
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.add_tags.is_empty() && self.remove_tags.is_empty() && self.corrections.is_empty()
+        self.tags.is_empty() && self.corrections.is_empty()
     }
 }
 
 /// The records that make `change` to each of `hashes` (full hashes of
-/// indexed blobs), leaving out what changes nothing. Fails, before anything
-/// is made, on a tag that cannot be one or that is both added and removed.
+/// indexed blobs), leaving out what changes nothing.
 pub fn batch_records(
     conn: &Connection,
     hashes: &[String],
     change: &BatchChange,
 ) -> Result<Vec<Record>> {
-    // Each tag once: `A` and `a` would otherwise both be added.
-    let mut keys = std::collections::HashMap::new();
-    let mut tags = Vec::new();
-    for (list, add) in [(&change.add_tags, true), (&change.remove_tags, false)] {
-        for raw in list {
-            let tag = normalize_tag(raw)?;
-            match keys.insert(tag_key(&tag), add) {
-                None => tags.push((tag, add)),
-                Some(was) if was != add => bail!("{tag:?} is both added and removed"),
-                Some(_) => {}
-            }
-        }
-    }
     let mut records = Vec::new();
-    for (tag, add) in &tags {
+    for (tag, add) in &change.tags {
         records.extend(tag_records(conn, tag, hashes, *add)?);
     }
     if !change.corrections.is_empty() {
@@ -525,6 +530,24 @@ mod tests {
         for bad in ["", " x", "x ", "a,b", "a\nb", &"x".repeat(1601)] {
             assert!(!is_plausible_tag(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn batch_changes_are_checked() {
+        let tags = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let c =
+            BatchChange::new(&tags(&["Beach", " beach ", "Sea"]), &tags(&["old"]), vec![]).unwrap();
+        assert_eq!(
+            c.tags,
+            [
+                ("Beach".to_string(), true),
+                ("Sea".to_string(), true),
+                ("old".to_string(), false)
+            ]
+        );
+        assert!(BatchChange::new(&tags(&["Straße"]), &tags(&["STRASSE"]), vec![]).is_err());
+        assert!(BatchChange::new(&tags(&["a,b"]), &[], vec![]).is_err());
+        assert!(BatchChange::new(&[], &[], vec![]).unwrap().is_empty());
     }
 
     #[test]
