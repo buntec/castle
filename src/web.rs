@@ -160,6 +160,7 @@ fn router(app: Shared) -> Router {
         .route("/tags", get(tags))
         .route("/blobs/{hash}/content", get(content))
         .route("/blobs/{hash}/thumbnail", get(thumbnail))
+        .route("/timeline", get(timeline))
         .route("/stats", get(stats))
         .route("/dups", get(dups))
         .layer(middleware::from_fn_with_state(app.clone(), require_session))
@@ -448,6 +449,8 @@ struct FindQuery {
     /// asc (the default) or desc
     order: Option<String>,
     limit: Option<usize>,
+    /// `/timeline` only: year (the default), month or day.
+    unit: Option<String>,
 }
 
 impl FindQuery {
@@ -544,6 +547,30 @@ async fn find(State(app): State<Shared>, Query(q): Query<FindQuery>) -> Result<R
     })
     .await?;
     // Paths, dates and locations from the files: never kept by the browser.
+    Ok(([(header::CACHE_CONTROL, NO_STORE)], axum::Json(reply)).into_response())
+}
+
+/// How the files a search finds spread over time: counts per year, month or
+/// day, counted in the index. Takes the filters of `/find`; `sort`, `order`
+/// and `limit` do not matter.
+async fn timeline(
+    State(app): State<Shared>,
+    Query(mut q): Query<FindQuery>,
+) -> Result<Response, ApiError> {
+    let unit = match q.unit.take().as_deref().map(str::trim) {
+        None | Some("") => query::Unit::Year,
+        Some(u) => query::Unit::parse(u).ok_or_else(|| bad_request(format!("unknown unit {u}")))?,
+    };
+    // They do not matter here, so a value `/find` would refuse is no error.
+    (q.sort, q.order, q.limit) = (None, None, None);
+    let args = tokio::task::spawn_blocking(move || q.into_args())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))??;
+    let reply = with_index(&app, move |_, conn| {
+        query::timeline(conn, &args, unit).map_err(|e| bad_request(format!("{e:#}")))
+    })
+    .await?;
+    // Counts of the user's files by date: never kept by the browser either.
     Ok(([(header::CACHE_CONTROL, NO_STORE)], axum::Json(reply)).into_response())
 }
 
@@ -1379,6 +1406,100 @@ mod tests {
         let _shared = store.lock_exclusive().unwrap();
         let req = send("PUT", &tags_uri, r#"{"tags":["x"]}"#, own);
         assert_eq!(call(&app, req).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn timeline_of_the_results() {
+        let (dir, store, mut conn) = crate::ingest::tests::setup("timeline");
+        // Each file's capture time, corrected; `undated.txt` has none.
+        let times = [
+            ("late.txt", "2019-12-31 23:30-05:00"),
+            ("eve.txt", "2019-12-31 23:59"),
+            ("new.txt", "2020-01-01 00:15+14:00"),
+            ("leap.txt", "2020-02-29"),
+            ("year.txt", "2020"),
+        ];
+        for (name, _) in times {
+            std::fs::write(dir.join("src/a").join(name), name).unwrap();
+        }
+        std::fs::write(dir.join("src/a/undated.txt"), "no date").unwrap();
+        crate::ingest::ingest(
+            &store,
+            &mut conn,
+            &[dir.join("src")],
+            &crate::ingest::tests::opts(),
+        )
+        .unwrap();
+        let hashes: Vec<String> = times
+            .iter()
+            .map(|(name, _)| crate::maintenance::tests::hash_of(&conn, name))
+            .collect();
+        drop(conn);
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "web".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
+        let c = Some("castle_session_1=secret");
+        for (hash, (_, taken)) in hashes.iter().zip(times) {
+            let req = Request::post(format!("/api/blobs/{hash}/corrections"))
+                .header(header::HOST, "localhost:1")
+                .header(header::ORIGIN, "http://localhost:1")
+                .header(header::COOKIE, "castle_session_1=secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"taken_at":"{taken}"}}"#)))
+                .unwrap();
+            let (status, _, body) = call(&app, req).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let timeline = async |q: &str| {
+            let (status, headers, body) = call(&app, get(&format!("/api/timeline?{q}"), c)).await;
+            assert_eq!(status, StatusCode::OK, "{q}: {body}");
+            assert_eq!(headers[header::CACHE_CONTROL], NO_STORE);
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        let bucket =
+            |period: &str, count: u64| serde_json::json!({"period": period, "count": count});
+
+        // Periods by the local time each file was taken at, whatever its
+        // offset: as --after and --before compare them.
+        let t = timeline("").await;
+        assert_eq!(t["unit"], "year");
+        assert_eq!(
+            t["buckets"],
+            serde_json::json!([bucket("2019", 2), bucket("2020", 3)])
+        );
+        // note.txt and copy.txt are one file; other.txt and undated.txt.
+        assert_eq!(t["undated"], 3);
+        assert_eq!(t["imprecise"], 0);
+
+        let t = timeline("unit=month&after=2020&before=2021").await;
+        assert_eq!(
+            t["buckets"],
+            serde_json::json!([bucket("2020-01", 1), bucket("2020-02", 1)])
+        );
+        assert_eq!((&t["undated"], &t["imprecise"]), (&0.into(), &1.into()));
+        let t = timeline("unit=day&after=2019-12-31&before=2020-01-02").await;
+        assert_eq!(
+            t["buckets"],
+            serde_json::json!([bucket("2019-12-31", 2), bucket("2020-01-01", 1)])
+        );
+        // The map's: only files with a location, which none of these has.
+        let t = timeline("located=true").await;
+        assert_eq!(t["buckets"], serde_json::json!([]));
+        assert_eq!((&t["undated"], &t["imprecise"]), (&0.into(), &0.into()));
+        // The other filters apply as in /find; sort, order and limit do not matter.
+        let t = timeline("text=fox&limit=1&sort=bogus&order=newest").await;
+        assert_eq!(t["buckets"], serde_json::json!([]));
+        assert_eq!(t["undated"], 1);
+
+        let (status, _, _) = call(&app, get("/api/timeline?unit=week", c)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(&app, get("/api/timeline?kind=nonsense", c)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(&app, get("/api/timeline", None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

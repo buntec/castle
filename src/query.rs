@@ -247,12 +247,26 @@ impl FindArgs {
 
 /// The SQL of a search and its parameters.
 fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
+    let (from, args) = filter_sql(a);
     let mut sql = format!(
         "SELECT b.hash, b.size, b.kind, b.mime, {TAKEN}, {LAT}, {LON},
                 {sort} AS sort_key
-         FROM blobs b {MEDIA_JOIN} WHERE 1",
+         {from}",
         sort = a.sort.sql(),
     );
+    // The hash breaks ties, so a longer page of the same search starts the same.
+    let dir = if a.desc { "DESC" } else { "ASC" };
+    sql.push_str(&format!(
+        " ORDER BY sort_key IS NULL, sort_key {dir}, b.hash {dir}"
+    ));
+    (sql, args)
+}
+
+/// `FROM … WHERE …` of the blobs a search's filters match, and its
+/// parameters. `near` is only a bounding box here: the exact distance is
+/// up to the caller.
+fn filter_sql(a: &FindArgs) -> (String, Vec<Value>) {
+    let mut sql = format!("FROM blobs b {MEDIA_JOIN} WHERE 1");
     if a.no_text {
         sql.push_str(" AND NOT EXISTS (SELECT 1 FROM text_fts t WHERE t.rowid = b.id)");
     }
@@ -357,11 +371,6 @@ fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
         let cond = "lat IS NOT NULL AND lon IS NOT NULL";
         sql.push_str(&candidates(cond, cond, "lat"));
     }
-    // The hash breaks ties, so a longer page of the same search starts the same.
-    let dir = if a.desc { "DESC" } else { "ASC" };
-    sql.push_str(&format!(
-        " ORDER BY sort_key IS NULL, sort_key {dir}, b.hash {dir}"
-    ));
     (sql, args)
 }
 
@@ -404,6 +413,100 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
         hits.push(hit);
     }
     Ok((hits, false))
+}
+
+/// A period of a timeline: years, months or days.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Unit {
+    Year,
+    Month,
+    Day,
+}
+
+impl Unit {
+    pub fn parse(s: &str) -> Option<Unit> {
+        match s {
+            "year" => Some(Unit::Year),
+            "month" => Some(Unit::Month),
+            "day" => Some(Unit::Day),
+            _ => None,
+        }
+    }
+
+    /// Characters of a capture time that name the period: `2019`,
+    /// `2019-06`, `2019-06-14`.
+    fn len(self) -> i64 {
+        match self {
+            Unit::Year => 4,
+            Unit::Month => 7,
+            Unit::Day => 10,
+        }
+    }
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct Bucket {
+    /// `2019`, `2019-06` or `2019-06-14`: a prefix `--after` and `--before` take.
+    pub period: String,
+    pub count: u64,
+}
+
+/// How a search's results spread over time.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct Timeline {
+    pub unit: Unit,
+    /// Periods with results, in order. Periods without are left out.
+    pub buckets: Vec<Bucket>,
+    /// Results without a capture time.
+    pub undated: u64,
+    /// Results whose capture time is less precise than `unit`, such as a
+    /// correction to just a year on a timeline of months.
+    pub imprecise: u64,
+}
+
+/// Count a search's results per year, month or day of their capture time,
+/// in SQLite: the same files `search` finds (whatever its limit), by the
+/// capture time it shows. A time is local, as the camera had it, so its
+/// period is the one its digits say, whatever its offset: that is what
+/// `--after` and `--before` compare too.
+pub fn timeline(conn: &Connection, a: &FindArgs, unit: Unit) -> Result<Timeline> {
+    let (from, mut args) = filter_sql(a);
+    // `search` drops what the bounding box of `near` lets in but is farther.
+    let near = match a.near {
+        Some(c) => {
+            args.extend([c.lat, c.lon, a.radius].map(Value::Real));
+            "AND NOT (lat IS NOT NULL AND lon IS NOT NULL \
+             AND distance_km(?, ?, lat, lon) > ?)"
+        }
+        None => "",
+    };
+    let n = unit.len();
+    let sql = format!(
+        "SELECT CASE WHEN t IS NULL THEN NULL WHEN length(t) < {n} THEN '' \
+                ELSE substr(t, 1, {n}) END AS period, count(*)
+         FROM (SELECT {TAKEN} AS t, {LAT} AS lat, {LON} AS lon {from})
+         WHERE 1 {near}
+         GROUP BY period ORDER BY period"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), |r| {
+        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? as u64))
+    })?;
+    let mut t = Timeline {
+        unit,
+        buckets: Vec::new(),
+        undated: 0,
+        imprecise: 0,
+    };
+    for row in rows {
+        match row? {
+            (None, count) => t.undated = count,
+            (Some(p), count) if p.is_empty() => t.imprecise = count,
+            (Some(period), count) => t.buckets.push(Bucket { period, count }),
+        }
+    }
+    Ok(t)
 }
 
 pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
@@ -1076,7 +1179,7 @@ fn bounding_box(lat: f64, lon: f64, radius_km: f64) -> BoundingBox {
     }
 }
 
-fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+pub(crate) fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
     let dp = p2 - p1;
     let dl = (lon2 - lon1).to_radians();
@@ -1488,6 +1591,209 @@ mod tests {
             }
             assert!(!p.contains("SCAN b"), "no scan of all blobs: {p}");
         }
+    }
+
+    /// An index of files with these capture times as the files say
+    /// (`media`), and these corrections, located at (0, 0).
+    fn index_taken(found: &[Option<&str>], corrected: &[(usize, &str)]) -> Connection {
+        let files: Vec<(String, Option<(f64, f64)>)> = (0..found.len())
+            .map(|i| (format!("/f/{i}.jpg"), Some((0.0, 0.0))))
+            .collect();
+        let fixtures: Vec<Fixture> = files
+            .iter()
+            .map(|(p, g)| (p.as_str(), "image/jpeg", *g))
+            .collect();
+        let conn = index_with(&fixtures);
+        for (i, t) in found.iter().enumerate() {
+            let hash = format!("{:064x}", i + 1);
+            conn.execute(
+                "UPDATE media SET taken_at = ?2 WHERE hash = ?1",
+                params![hash, t],
+            )
+            .unwrap();
+        }
+        for (i, t) in corrected {
+            let hash = format!("{:064x}", i + 1);
+            conn.execute(
+                "INSERT INTO corrections (hash, taken_at) VALUES (?1, ?2)",
+                params![hash, t],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn buckets(t: &Timeline) -> Vec<(&str, u64)> {
+        t.buckets
+            .iter()
+            .map(|b| (b.period.as_str(), b.count))
+            .collect()
+    }
+
+    #[test]
+    fn timeline_counts_by_local_time_as_after_and_before_do() {
+        let conn = index_taken(
+            &[
+                // The last moment of a year, and the first of the next: by
+                // their own digits, whatever their offset says in UTC.
+                Some("2019-12-31T23:59:59"),
+                Some("2019-12-31T23:30:00-05:00"),
+                Some("2020-01-01T00:00:00"),
+                Some("2020-01-01T00:30:00+14:00"),
+                Some("2020-02-29T12:00:00Z"),
+                // No date, as the file says, unless corrected.
+                None,
+                None,
+                // A file's date, corrected to just a year.
+                Some("2018-05-01T10:00:00"),
+            ],
+            &[(6, "2021-03-04T05:06:07"), (7, "2019")],
+        );
+        let all = FindArgs::default();
+        let years = timeline(&conn, &all, Unit::Year).unwrap();
+        assert_eq!(buckets(&years), [("2019", 3), ("2020", 3), ("2021", 1)]);
+        assert_eq!((years.undated, years.imprecise), (1, 0));
+
+        let months = timeline(&conn, &all, Unit::Month).unwrap();
+        assert_eq!(
+            buckets(&months),
+            [
+                ("2019-12", 2),
+                ("2020-01", 2),
+                ("2020-02", 1),
+                ("2021-03", 1)
+            ]
+        );
+        // Corrected to 2019: not a month of it.
+        assert_eq!((months.undated, months.imprecise), (1, 1));
+
+        // A period's bars add up to what --after and --before find.
+        let in_2020 = FindArgs {
+            after: Some("2020".into()),
+            before: Some("2021".into()),
+            ..Default::default()
+        };
+        let days = timeline(&conn, &in_2020, Unit::Day).unwrap();
+        assert_eq!(buckets(&days), [("2020-01-01", 2), ("2020-02-29", 1)]);
+        assert_eq!((days.undated, days.imprecise), (0, 0));
+        assert_eq!(found(&conn, in_2020).len(), 3);
+        let december = FindArgs {
+            after: Some("2019-12".into()),
+            before: Some("2020-01".into()),
+            ..Default::default()
+        };
+        let days = timeline(&conn, &december, Unit::Day).unwrap();
+        assert_eq!(buckets(&days), [("2019-12-31", 2)]);
+        // Corrected to 2019: it overlaps December 2019, so a search finds it.
+        assert_eq!(days.imprecise, 1);
+        assert_eq!(found(&conn, december).len(), 3);
+    }
+
+    #[test]
+    fn timeline_counts_what_search_finds_whatever_its_limit() {
+        let conn = index_with(&[
+            ("/a/near.jpg", "image/jpeg", Some((38.72, -9.14))),
+            // In the bounding box of 5 km around it, but farther.
+            ("/a/corner.jpg", "image/jpeg", Some((38.76, -9.09))),
+            ("/a/far.jpg", "image/jpeg", Some((48.85, 2.35))),
+            ("/a/notes.txt", "text/plain", None),
+        ]);
+        let near = || FindArgs {
+            near: Some(parse_near("38.72,-9.14").unwrap()),
+            radius: 5.0,
+            ..Default::default()
+        };
+        assert_eq!(found(&conn, near()), ["/a/near.jpg"]);
+        let t = timeline(&conn, &near(), Unit::Year).unwrap();
+        assert_eq!(buckets(&t), [("2020", 1)]);
+
+        let all = FindArgs {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let t = timeline(&conn, &all, Unit::Year).unwrap();
+        assert_eq!(buckets(&t), [("2020", 3)]);
+        assert_eq!(t.undated, 1);
+        let images = FindArgs {
+            kind: Some("image".into()),
+            ..Default::default()
+        };
+        assert_eq!(timeline(&conn, &images, Unit::Year).unwrap().undated, 0);
+    }
+
+    #[test]
+    fn timeline_takes_the_map_filters_and_corrected_places() {
+        let conn = index_with(&[
+            ("/a/lisbon.jpg", "image/jpeg", Some((38.72, -9.14))),
+            ("/a/paris.jpg", "image/jpeg", Some((48.85, 2.35))),
+            // Taken in Paris, as the file says, but corrected to Lisbon.
+            ("/a/moved.jpg", "image/jpeg", Some((48.85, 2.35))),
+            ("/a/notes.txt", "text/plain", None),
+        ]);
+        conn.execute(
+            "INSERT INTO corrections (hash, taken_at, lat, lon) VALUES (?1, '2019-06', 38.72, -9.14)",
+            [format!("{:064x}", 3)],
+        )
+        .unwrap();
+        let count = |a: FindArgs, unit| {
+            let t = timeline(&conn, &a, unit).unwrap();
+            (
+                buckets(&t)
+                    .into_iter()
+                    .map(|(p, n)| (p.to_string(), n))
+                    .collect::<Vec<_>>(),
+                t.undated,
+                t.imprecise,
+            )
+        };
+        let periods = |ps: &[(&str, u64)]| -> Vec<(String, u64)> {
+            ps.iter().map(|(p, n)| (p.to_string(), *n)).collect()
+        };
+
+        // The map counts only files with a location.
+        let located = FindArgs {
+            located: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            count(located, Unit::Year),
+            (periods(&[("2019", 1), ("2020", 2)]), 0, 0)
+        );
+        // A box around Lisbon: the corrected place counts, the file's does not.
+        let within = FindArgs {
+            within: Some(parse_area("38,-10,39,-9").unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            count(within, Unit::Year),
+            (periods(&[("2019", 1), ("2020", 1)]), 0, 0)
+        );
+        let near = FindArgs {
+            near: Some(parse_near("38.72,-9.14").unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(count(near, Unit::Year).0.len(), 2);
+        let near_paris = FindArgs {
+            near: Some(parse_near("48.85,2.35").unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            count(near_paris, Unit::Year),
+            (periods(&[("2020", 1)]), 0, 0)
+        );
+
+        // Corrected to a month: one of the months, but no day of it.
+        let june = || FindArgs {
+            after: Some("2019-06".into()),
+            before: Some("2019-07".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            count(june(), Unit::Month),
+            (periods(&[("2019-06", 1)]), 0, 0)
+        );
+        assert_eq!(count(june(), Unit::Day), (vec![], 0, 1));
+        assert_eq!(found(&conn, june()), ["/a/moved.jpg"]);
     }
 
     #[test]
