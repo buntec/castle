@@ -74,8 +74,14 @@ printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$tmp/cert.p12"
 security create-keychain -p "$kc_pass" "$keychain"
 security set-keychain-settings -lut 3600 "$keychain"
 security unlock-keychain -p "$kc_pass" "$keychain"
-security import "$tmp/cert.p12" -k "$keychain" -f pkcs12 \
-  -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign >/dev/null
+# macOS's own import, which also reads .p12 files with legacy (RC2/3DES)
+# encryption that OpenSSL 3 opens only with -legacy.
+if ! security import "$tmp/cert.p12" -k "$keychain" -f pkcs12 \
+  -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign >/dev/null; then
+  echo "macos-sign: cannot import MACOS_CERTIFICATE: not a base64 .p12, or" \
+    "MACOS_CERTIFICATE_PASSWORD is wrong" >&2
+  exit 1
+fi
 rm -f "$tmp/cert.p12"
 # Apple's Developer ID intermediates (G2 since 2021, and the original), so
 # the identity's chain is complete wherever this runs.
