@@ -1,0 +1,376 @@
+import {useState} from 'react';
+import {Banner} from '@astryxdesign/core/Banner';
+import {Button} from '@astryxdesign/core/Button';
+import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
+import {DialogHeader} from '@astryxdesign/core/Dialog';
+import {HStack, Layout, LayoutContent, LayoutFooter, VStack} from '@astryxdesign/core/Layout';
+import {Link} from '@astryxdesign/core/Link';
+import {List, ListItem} from '@astryxdesign/core/List';
+import {MultiSelector} from '@astryxdesign/core/MultiSelector';
+import {Section} from '@astryxdesign/core/Section';
+import {Heading, Text} from '@astryxdesign/core/Text';
+import {ApiError, isOcrPhoto, SignedOut} from '../api';
+import type {Blob, Hit, OcrLanguages, OcrReply} from '../api';
+import {count} from '../format';
+import {isActive, statusText, useOcr} from '../ocr';
+
+function messageOf(e: unknown): string {
+  if (e instanceof ApiError && e.status === 503) {
+    return 'The store is busy with another castle command. Try again when it has finished.';
+  }
+  return e instanceof Error ? e.message : String(e);
+}
+
+function files(n: number): string {
+  return `${count(n)} ${n === 1 ? 'file' : 'files'}`;
+}
+
+/** The languages to OCR with: the default (`ocr.languages`) unless changed. */
+function useLangs(languages: OcrLanguages | null): [string[], (l: string[]) => void] {
+  const [langs, setLangs] = useState<string[] | null>(null);
+  const fallback = languages?.default.split('+') ?? [];
+  return [langs ?? fallback, setLangs];
+}
+
+function LanguagePicker({
+  languages,
+  value,
+  onChange,
+  isDisabled,
+}: {
+  languages: OcrLanguages;
+  value: string[];
+  onChange: (l: string[]) => void;
+  isDisabled?: boolean;
+}) {
+  return (
+    <MultiSelector
+      label="Languages"
+      size="sm"
+      description="Of the text, as tesseract has them installed"
+      options={languages.languages}
+      value={value}
+      onChange={onChange}
+      triggerDisplay="labels"
+      hasSearch
+      isDisabled={isDisabled}
+      status={value.length === 0 ? {type: 'error', message: 'Pick at least one'} : undefined}
+    />
+  );
+}
+
+/**
+ * OCR in a file's details: a scanned PDF or a photo never OCRed can be,
+ * once. Shows how its job is doing; the details load again when it is done.
+ */
+export function OcrSection({blob, onSignedOut}: {blob: Blob; onSignedOut: () => void}) {
+  const ocr = useOcr();
+  const [langs, setLangs] = useLangs(ocr?.languages ?? null);
+  const [isStarting, setIsStarting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (ocr == null || blob.ocr == null) return null;
+
+  const what = blob.ocr.source === 'pdf' ? 'this scan' : 'this photo';
+  let body;
+  if (blob.ocr.kept) {
+    if (blob.text != null) return null;
+    body = (
+      <Text type="supporting" color="secondary">
+        OCR found no text in {what}. Files are OCRed only once.
+      </Text>
+    );
+  } else {
+    const job = ocr.jobFor(blob.hash);
+    const languages = ocr.languages;
+    const start = () => {
+      setIsStarting(true);
+      setError(null);
+      ocr
+        .start([blob.hash], langs.join('+'), true)
+        .then(reply => {
+          if (reply.jobs.length === 0) setError(reply.errors[0]?.error ?? 'Not queued');
+        })
+        .catch((e: unknown) => {
+          if (e instanceof SignedOut) onSignedOut();
+          else setError(messageOf(e));
+        })
+        .finally(() => setIsStarting(false));
+    };
+    if (job != null && isActive(job.status)) {
+      body = (
+        <HStack gap={2} vAlign="center">
+          <Text>
+            {job.status === 'running' ? 'Reading the text…' : 'Waiting for other OCR to finish…'}
+          </Text>
+          <Button
+            label="Cancel"
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              ocr.cancel(job.id).catch((e: unknown) => {
+                if (e instanceof SignedOut) onSignedOut();
+                else setError(messageOf(e));
+              });
+            }}
+          />
+        </HStack>
+      );
+    } else if (languages == null) {
+      body = <Text type="supporting">Asking what OCR can do…</Text>;
+    } else if (!languages.available) {
+      body = (
+        <Text type="supporting" color="secondary">
+          OCR is not available: {languages.error}
+        </Text>
+      );
+    } else {
+      body = (
+        <VStack gap={2}>
+          <Text type="supporting" color="secondary">
+            {blob.ocr.source === 'pdf'
+              ? 'This PDF has no text layer, probably a scan. OCR reads its text and makes it searchable.'
+              : 'If this photo shows a document, OCR reads its text and makes it searchable.'}{' '}
+            Each file is OCRed only once.
+          </Text>
+          {job != null && (job.status === 'failed' || job.status === 'cancelled') && (
+            <Banner status={job.status === 'failed' ? 'error' : 'info'} title={statusText(job)} />
+          )}
+          <LanguagePicker languages={languages} value={langs} onChange={setLangs} />
+          <HStack gap={2}>
+            <Button
+              label="OCR"
+              size="sm"
+              variant="primary"
+              isLoading={isStarting}
+              isDisabled={langs.length === 0}
+              onClick={start}
+            />
+          </HStack>
+        </VStack>
+      );
+    }
+    if (error != null) {
+      body = (
+        <VStack gap={2}>
+          {body}
+          <Banner status="error" title="Not OCRed" description={error} />
+        </VStack>
+      );
+    }
+  }
+
+  return (
+    <Section variant="transparent" padding={4} dividers={['top']}>
+      <VStack gap={2}>
+        <Heading level={3}>OCR</Heading>
+        {body}
+      </VStack>
+    </Section>
+  );
+}
+
+/** What was queued, as BulkActions shows it. */
+export type OcrOutcome = {reply: OcrReply; files: number};
+
+/** OCR the selected files: scans, and photos if asked for. */
+export function OcrForm({
+  selected,
+  isSaving,
+  onSavingChange,
+  onClose,
+  onDone,
+  onSignedOut,
+}: {
+  selected: Hit[];
+  isSaving: boolean;
+  onSavingChange: (isSaving: boolean) => void;
+  onClose: () => void;
+  onDone: (outcome: OcrOutcome) => void;
+  onSignedOut: () => void;
+}) {
+  const ocr = useOcr();
+  const [langs, setLangs] = useLangs(ocr?.languages ?? null);
+  const [images, setImages] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const n = selected.length;
+  const pdfs = selected.filter(h => h.mime === 'application/pdf').length;
+  const photos = selected.filter(h => isOcrPhoto(h.mime)).length;
+  const languages = ocr?.languages ?? null;
+  const asked = pdfs + (images ? photos : 0);
+
+  const save = () => {
+    if (ocr == null || isSaving || asked === 0 || langs.length === 0) return;
+    onSavingChange(true);
+    setError(null);
+    ocr
+      .start(
+        selected.map(h => h.hash),
+        langs.join('+'),
+        images,
+      )
+      .then(reply => onDone({reply, files: n}))
+      .catch((e: unknown) => {
+        if (e instanceof SignedOut) onSignedOut();
+        else setError(messageOf(e));
+      })
+      .finally(() => onSavingChange(false));
+  };
+
+  return (
+    <Layout
+      header={
+        <DialogHeader title="OCR" subtitle={files(n)} onOpenChange={isSaving ? undefined : onClose} />
+      }
+      content={
+        <LayoutContent>
+          <VStack gap={3}>
+            <Text type="supporting" color="secondary">
+              Reads the text of scanned PDFs, and of photos of documents if included, and makes it
+              searchable. Only files never OCRed are: PDFs with a text layer and files OCRed before
+              are skipped. Runs in the background, a file or two at a time.
+            </Text>
+            {languages == null ? (
+              <Text type="supporting">Asking what OCR can do…</Text>
+            ) : !languages.available ? (
+              <Banner status="error" title="OCR is not available" description={languages.error ?? undefined} />
+            ) : (
+              <LanguagePicker
+                languages={languages}
+                value={langs}
+                onChange={setLangs}
+                isDisabled={isSaving}
+              />
+            )}
+            {photos > 0 && (
+              <CheckboxInput
+                label={`Include ${count(photos)} ${photos === 1 ? 'photo' : 'photos'}`}
+                description="Photos are OCRed only when asked for: most show no text."
+                value={images}
+                onChange={setImages}
+                isDisabled={isSaving}
+              />
+            )}
+            {asked === 0 && (
+              <Text type="supporting" color="secondary">
+                {photos > 0
+                  ? 'No PDFs are selected; include the photos to OCR them.'
+                  : 'None of the selected files is a PDF or a photo.'}
+              </Text>
+            )}
+            {error != null && <Banner status="error" title="Not queued" description={error} />}
+          </VStack>
+        </LayoutContent>
+      }
+      footer={
+        <LayoutFooter>
+          <HStack gap={2} hAlign="end">
+            <Button label="Cancel" variant="secondary" isDisabled={isSaving} onClick={onClose} />
+            <Button
+              label="Start OCR"
+              variant="primary"
+              isDisabled={asked === 0 || langs.length === 0 || languages?.available !== true}
+              isLoading={isSaving}
+              onClick={save}
+            />
+          </HStack>
+        </LayoutFooter>
+      }
+    />
+  );
+}
+
+/** Jobs shown at most; the rest are counted. */
+const JOBS_SHOWN = 50;
+
+/**
+ * The server's OCR jobs, while any wait or run and after, until put away:
+ * what each is doing, and Cancel.
+ */
+export function OcrJobList({
+  onSelect,
+  onSignedOut,
+}: {
+  onSelect: (hash: string) => void;
+  onSignedOut: () => void;
+}) {
+  const ocr = useOcr();
+  /** Jobs up to this id are put away. */
+  const [hiddenUpTo, setHiddenUpTo] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  if (ocr == null) return null;
+  const jobs = ocr.jobs.filter(j => j.id > hiddenUpTo);
+  if (jobs.length === 0) return null;
+
+  const running = jobs.filter(j => j.status === 'running').length;
+  const waiting = jobs.filter(j => j.status === 'queued').length;
+  const done = jobs.filter(j => j.status === 'done' || j.status === 'no_text').length;
+  const failed = jobs.filter(j => j.status === 'failed').length;
+  const parts = [
+    running > 0 ? `${count(running)} running` : null,
+    waiting > 0 ? `${count(waiting)} waiting` : null,
+    done > 0 ? `${count(done)} done` : null,
+    failed > 0 ? `${count(failed)} failed` : null,
+  ].filter(p => p != null);
+  const isBusy = running + waiting > 0;
+  const fail = (e: unknown) => {
+    if (e instanceof SignedOut) onSignedOut();
+    else setError(messageOf(e));
+  };
+  // Newest first: what was just started is on top.
+  const shown = [...jobs].reverse().slice(0, JOBS_SHOWN);
+
+  return (
+    <Banner
+      status={isBusy ? 'info' : failed > 0 ? 'warning' : 'success'}
+      title={`OCR: ${parts.join(', ') || 'cancelled'}`}
+      description={error ?? undefined}
+      isDismissable={!isBusy}
+      onDismiss={() => {
+        setHiddenUpTo(Math.max(...jobs.map(j => j.id)));
+        setError(null);
+      }}
+      endContent={
+        waiting > 0 && (
+          <Button
+            label="Cancel waiting"
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              Promise.all(
+                jobs.filter(j => j.status === 'queued').map(j => ocr.cancel(j.id)),
+              ).catch(fail);
+            }}
+          />
+        )
+      }>
+      <VStack gap={1}>
+        <List density="compact">
+          {shown.map(j => (
+            <ListItem
+              key={j.id}
+              label={<Link onClick={() => onSelect(j.hash)}>{j.name}</Link>}
+              description={<Text type="supporting">{statusText(j)}</Text>}
+              endContent={
+                isActive(j.status) ? (
+                  <Button
+                    label="Cancel"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      ocr.cancel(j.id).catch(fail);
+                    }}
+                  />
+                ) : undefined
+              }
+            />
+          ))}
+        </List>
+        {jobs.length > JOBS_SHOWN && (
+          <Text type="supporting" color="secondary">
+            and {count(jobs.length - JOBS_SHOWN)} more
+          </Text>
+        )}
+      </VStack>
+    </Banner>
+  );
+}

@@ -44,12 +44,19 @@ const JPEG_EXIF_WINDOW: u64 = 256 << 10;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
 /// ffprobe's JSON listing a file's stream groups is small.
 const FFPROBE_OUTPUT_LIMIT: u64 = 1 << 20;
-/// ffmpeg's frame, already scaled to a preview: a PPM of at most
-/// `MAX_EDGE` × `MAX_EDGE` RGB pixels and a short header.
-const FFMPEG_FRAME_LIMIT: u64 = 1 << 20;
-/// Scales ffmpeg's frame to fit `MAX_EDGE` × `MAX_EDGE`, never enlarging it.
-const FFMPEG_SCALE: &str = "scale=w='min(320,iw)':h='min(320,ih)':\
-                            force_original_aspect_ratio=decrease:flags=area";
+/// ffmpeg's frame, already scaled to fit `edge` × `edge`: a PPM of at most
+/// that many RGB pixels and a short header.
+fn ffmpeg_frame_limit(edge: u32) -> u64 {
+    u64::from(edge) * u64::from(edge) * 3 + 1024
+}
+
+/// Scales ffmpeg's frame to fit `edge` × `edge`, never enlarging it.
+fn ffmpeg_scale(edge: u32) -> String {
+    format!(
+        "scale=w='min({edge},iw)':h='min({edge},ih)':\
+         force_original_aspect_ratio=decrease:flags=area"
+    )
+}
 /// Embedded JPEGs tried, largest first, before giving up on a RAW file.
 const MAX_EMBEDDED_TRIES: usize = 4;
 
@@ -146,6 +153,49 @@ pub fn photo_preview(path: &Path, mime: &str) -> Option<Result<DynamicImage>> {
     has_photo_preview(mime).then(|| preview(path, mime, tools::TIMEOUT))
 }
 
+/// Photo types `document_picture` reads: photos of documents, scans. HEIC
+/// needs ffmpeg (8.1 for tiled photos, as phones take them).
+pub const DOCUMENT_TYPES: [&str; 6] = [
+    "image/jpeg",
+    "image/png",
+    "image/tiff",
+    "image/webp",
+    "image/bmp",
+    "image/heif",
+];
+
+/// The whole picture of a photo of a document at `path`, of type `mime` (one
+/// of `DOCUMENT_TYPES`), for OCR: upright, at most `edge` on each side,
+/// without transparency (on white). Decoded within the same memory bound as
+/// previews; HEIC by ffmpeg, which may take `timeout`.
+pub fn document_picture(
+    path: &Path,
+    mime: &str,
+    edge: u32,
+    timeout: Duration,
+) -> Result<DynamicImage> {
+    if !DOCUMENT_TYPES.contains(&mime) {
+        bail!("not a photo castle can OCR ({mime})");
+    }
+    let (img, orientation) = if mime == "image/heif" {
+        // ffmpeg applies the rotation the file asks for.
+        (ffmpeg_frame(path, "mov", false, edge, timeout)?, None)
+    } else {
+        let size = std::fs::metadata(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .len();
+        if size > MAX_DECODE_BYTES {
+            bail!("too large to decode ({size} bytes)");
+        }
+        decode_full(path)?
+    };
+    let mut img = shrink(img, edge);
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+    }
+    Ok(img)
+}
+
 /// `timeout`: how long ffmpeg and ffprobe may take, where they are used.
 fn preview(path: &Path, mime: &str, timeout: Duration) -> Result<DynamicImage> {
     let Some(source) = source(mime) else {
@@ -154,7 +204,9 @@ fn preview(path: &Path, mime: &str, timeout: Duration) -> Result<DynamicImage> {
     let (img, orientation) = match source {
         // ffmpeg reads the file as it goes and scales its frame down: no
         // size limit.
-        &Source::Ffmpeg { demuxer, video } => (ffmpeg_frame(path, demuxer, video, timeout)?, None),
+        &Source::Ffmpeg { demuxer, video } => {
+            (ffmpeg_frame(path, demuxer, video, MAX_EDGE, timeout)?, None)
+        }
         _ => {
             let size = std::fs::metadata(path)
                 .with_context(|| format!("reading {}", path.display()))?
@@ -175,7 +227,7 @@ fn preview(path: &Path, mime: &str, timeout: Duration) -> Result<DynamicImage> {
             }
         }
     };
-    let mut img = shrink(img);
+    let mut img = shrink(img, MAX_EDGE);
     if let Some(o) = orientation {
         img.apply_orientation(o);
     }
@@ -311,8 +363,10 @@ fn ffmpeg_frame(
     path: &Path,
     demuxer: &str,
     video: bool,
+    edge: u32,
     timeout: Duration,
 ) -> Result<DynamicImage> {
+    let scale = ffmpeg_scale(edge);
     let exe = FFMPEG.path().context("needs ffmpeg")?;
     // Phones tile their photos. Since 8.1, ffmpeg puts the tiles together,
     // as the output of their stream group; older versions see every tile on
@@ -339,10 +393,10 @@ fn ffmpeg_frame(
             // The tiles put together, by the group's index (`0:g:#<id>`
             // would be the group's first tile).
             cmd.arg("-filter_complex")
-                .arg(format!("[0:g:{group}]{FFMPEG_SCALE}[out]"))
+                .arg(format!("[0:g:{group}]{scale}[out]"))
                 .args(["-map", "[out]"]);
         } else {
-            cmd.args(["-vf", FFMPEG_SCALE]);
+            cmd.args(["-vf", &scale]);
         }
         cmd.args([
             "-an",
@@ -358,13 +412,13 @@ fn ffmpeg_frame(
             "ppm",
             "-",
         ]);
-        let out = tools::capture_bytes(cmd, "ffmpeg", path, FFMPEG_FRAME_LIMIT, timeout)
+        let out = tools::capture_bytes(cmd, "ffmpeg", path, ffmpeg_frame_limit(edge), timeout)
             .context("could not run ffmpeg")?;
         if out.timed_out {
             bail!("ffmpeg took longer than {}s", timeout.as_secs());
         }
         if out.truncated {
-            bail!("ffmpeg's frame is larger than a preview");
+            bail!("ffmpeg's frame is larger than asked for");
         }
         if !out.success {
             bail!("ffmpeg could not decode it");
@@ -571,18 +625,14 @@ fn decode_jpeg_full(jpeg: &[u8]) -> Result<DynamicImage> {
     Ok(reader.decode()?)
 }
 
-/// At most `MAX_EDGE` on each side (never enlarged), without transparency.
+/// At most `edge` on each side (never enlarged), without transparency.
 /// Transparent pixels are composited onto white. Their colors must not bleed
 /// into visible edges while resizing, so the resize works on premultiplied
 /// values, in place: no second full-size copy.
-fn shrink(img: DynamicImage) -> DynamicImage {
-    let fits = img.width() <= MAX_EDGE && img.height() <= MAX_EDGE;
+fn shrink(img: DynamicImage, edge: u32) -> DynamicImage {
+    let fits = img.width() <= edge && img.height() <= edge;
     if !img.color().has_alpha() {
-        return if fits {
-            img
-        } else {
-            img.thumbnail(MAX_EDGE, MAX_EDGE)
-        };
+        return if fits { img } else { img.thumbnail(edge, edge) };
     }
     let mut rgba = img.into_rgba8();
     for px in rgba.pixels_mut() {
@@ -594,7 +644,7 @@ fn shrink(img: DynamicImage) -> DynamicImage {
     let rgba: RgbaImage = if fits {
         rgba
     } else {
-        let (w, h) = fit(rgba.width(), rgba.height());
+        let (w, h) = fit(rgba.width(), rgba.height(), edge);
         image::imageops::thumbnail(&rgba, w, h)
     };
     // Premultiplied over white: color + (1 - alpha) * white.
@@ -607,10 +657,10 @@ fn shrink(img: DynamicImage) -> DynamicImage {
     DynamicImage::from(rgb)
 }
 
-/// The size within `MAX_EDGE` × `MAX_EDGE` with the same aspect ratio.
-fn fit(w: u32, h: u32) -> (u32, u32) {
+/// The size within `edge` × `edge` with the same aspect ratio.
+fn fit(w: u32, h: u32, edge: u32) -> (u32, u32) {
     let (w, h) = (u64::from(w), u64::from(h));
-    let edge = u64::from(MAX_EDGE);
+    let edge = u64::from(edge);
     let (nw, nh) = if w >= h {
         (edge, (h * edge + w / 2) / w)
     } else {
@@ -722,9 +772,9 @@ mod tests {
 
     #[test]
     fn fitting() {
-        assert_eq!(fit(2000, 1000), (320, 160));
-        assert_eq!(fit(1000, 2000), (160, 320));
-        assert_eq!(fit(10000, 1), (320, 1));
+        assert_eq!(fit(2000, 1000, MAX_EDGE), (320, 160));
+        assert_eq!(fit(1000, 2000, MAX_EDGE), (160, 320));
+        assert_eq!(fit(10000, 1, MAX_EDGE), (320, 1));
     }
 
     #[test]
@@ -737,6 +787,11 @@ mod tests {
             Some(Orientation::Rotate90)
         );
         assert_eq!(size_of(&thumbnail(&path).unwrap()), (160, 320));
+        // For OCR too: upright, at full size or within the bound asked for.
+        let doc = |edge| document_picture(&path, "image/jpeg", edge, tools::TIMEOUT).unwrap();
+        assert_eq!((doc(6000).width(), doc(6000).height()), (500, 1000));
+        assert_eq!((doc(400).width(), doc(400).height()), (200, 400));
+        assert!(document_picture(&path, "image/gif", 6000, tools::TIMEOUT).is_err());
     }
 
     #[test]
@@ -990,10 +1045,11 @@ mod tests {
 
     #[test]
     fn ffmpeg_scales_to_a_preview() {
+        let scale = ffmpeg_scale(MAX_EDGE);
         let edge = format!("min({MAX_EDGE},");
-        assert_eq!(FFMPEG_SCALE.matches(&edge).count(), 2, "{FFMPEG_SCALE}");
-        assert!(FFMPEG_SCALE.contains(":force_original"), "{FFMPEG_SCALE}");
-        assert!(FFMPEG_FRAME_LIMIT > u64::from(MAX_EDGE * MAX_EDGE * 3) + 32);
+        assert_eq!(scale.matches(&edge).count(), 2, "{scale}");
+        assert!(scale.contains(":force_original"), "{scale}");
+        assert!(ffmpeg_frame_limit(MAX_EDGE) > u64::from(MAX_EDGE * MAX_EDGE * 3) + 32);
     }
 
     /// An ISO media box.

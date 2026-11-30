@@ -43,6 +43,7 @@ import {
 import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
 import {BulkActions} from '../components/BulkActions';
 import {DetailFrame} from '../components/DetailFrame';
+import {OcrJobList} from '../components/Ocr';
 import {MapView} from '../components/MapView';
 import type {Area} from '../components/MapView';
 import {PhotoGrid} from '../components/PhotoGrid';
@@ -50,6 +51,7 @@ import {Timeline} from '../components/Timeline';
 import {Preview} from '../components/Preview';
 import {bytes, count, splitPath, takenAt} from '../format';
 import {boxParam, nearParam, parseBox, parseCircle, radiusParam} from '../map/geo';
+import {useOcr} from '../ocr';
 import {tagItem, tagSource} from '../tagSource';
 
 const PAGE = 100;
@@ -213,6 +215,20 @@ export function SearchPage({
   // A new search closes the files picked at one spot; a change made in a
   // file's details (retry) does not.
   useEffect(() => setSpot(null), [filters, sort, isMap]);
+
+  // Files whose OCR finished have text now: search again, and show it.
+  const ocr = useOcr();
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  useEffect(
+    () =>
+      ocr?.onFinished(hashes => {
+        setRetry(r => r + 1);
+        const open = selectedRef.current;
+        if (open != null && hashes.includes(open)) setRevision(r => r + 1);
+      }),
+    [ocr],
+  );
 
   // The place Near named, unless that search failed: then the one shown
   // is an earlier search's.
@@ -512,6 +528,7 @@ export function SearchPage({
           }}
           onSignedOut={onSignedOut}
         />
+        <OcrJobList onSelect={onSelect} onSignedOut={onSignedOut} />
         {error != null && (
           <Banner
             status={error.status === 503 ? 'warning' : 'error'}

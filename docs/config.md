@@ -31,6 +31,7 @@ store = "~/archive/castle"   # --store, CASTLE_STORE [default: ~/.local/share/ca
 [ocr]
 languages = ["deu", "eng"]   # --ocr-lang deu+eng [default: ["eng"]]
 on_ingest = true             # ingest OCRs as with --ocr; --no-ocr turns it off [default: false]
+jobs = 2                     # OCR jobs the web UI runs at once, 1 to 4 [default: 1]
 
 [serve]
 port = 8080                  # --port [default: 8071, or any free port if taken]
@@ -48,7 +49,9 @@ ffmpeg = "/opt/ffmpeg/bin/ffmpeg"
   command (but `config`) stops with an error. Tools are run directly, never
   through a shell.
 - OCR languages are checked against tesseract's installed language data when
-  OCR runs: `tesseract --list-langs` lists them.
+  OCR runs: `tesseract --list-langs` lists them. They are the default of
+  `castle ocr --lang` and of the web UI's OCR.
+- `ocr.jobs`: each job keeps a core busy (tesseract runs single-threaded).
 - `find.limit` does not apply to `--export`, `--paths` and `--hashes`, which
   give all matches.
 

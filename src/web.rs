@@ -2,7 +2,9 @@
 //!
 //! The UI (`frontend/`, built into `frontend/dist` by `build.rs`) is embedded
 //! in the binary. It talks to a small JSON API under `/api`, which reads the
-//! store and changes only tags and corrections (`annotate`): never its files.
+//! store and changes only tags and corrections (`annotate`) and, by OCR jobs
+//! (`ocr_jobs`), adds OCR text of files never OCRed: it never changes or
+//! deletes stored files.
 //!
 //! The store is private, so is the server: it listens on 127.0.0.1 only,
 //! answers only requests addressed to a loopback host name (no DNS
@@ -15,8 +17,9 @@
 //! enough to do so, without waiting for it: while an ingest or removal holds
 //! the store, the API answers 503 and the UI says so. A tag or correction
 //! takes the exclusive lock the same way, waiting a moment for readers to
-//! finish. Previews read only the blob, which needs no lock. Requests
-//! that change something must come from the UI's own origin.
+//! finish. Previews read only the blob, which needs no lock, as does OCR
+//! until it keeps its result. Requests that change something must come from
+//! the UI's own origin.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -39,7 +42,7 @@ use tower::ServiceExt;
 use crate::log::{Correction, Record};
 use crate::query::{self, FindArgs, SortKey};
 use crate::store::{Busy, Store};
-use crate::{annotate, db, export, maintenance, thumb};
+use crate::{annotate, db, export, maintenance, ocr, ocr_jobs, thumb};
 
 #[derive(Embed)]
 #[folder = "frontend/dist"]
@@ -63,6 +66,10 @@ pub struct Options {
     pub open: bool,
     /// Recorded with the tags and corrections made in the UI.
     pub device: String,
+    /// OCR languages when a request names none, as `deu+eng`.
+    pub ocr_langs: String,
+    /// OCR jobs run at once.
+    pub ocr_jobs: usize,
 }
 
 struct App {
@@ -73,18 +80,32 @@ struct App {
     cookie: String,
     /// Previews are made one per core at a time; a page asks for many at once.
     previews: Arc<tokio::sync::Semaphore>,
+    ocr: Arc<ocr_jobs::Queue>,
+    ocr_langs: String,
+    /// Languages tesseract has data for, asked once; why not, if it cannot say.
+    ocr_installed: std::sync::OnceLock<Result<Vec<String>, String>>,
 }
 
 impl App {
     fn new(root: PathBuf, device: String, token: String, cookie: String) -> App {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         App {
+            ocr: ocr_jobs::Queue::new(root.clone(), crate::config::DEFAULT_OCR_JOBS),
             root,
             device,
             token,
             cookie,
             previews: Arc::new(tokio::sync::Semaphore::new(cores)),
+            ocr_langs: crate::config::DEFAULT_OCR_LANG.to_string(),
+            ocr_installed: std::sync::OnceLock::new(),
         }
+    }
+
+    /// With these OCR settings: `jobs` at once, `langs` by default.
+    fn with_ocr(mut self, langs: String, jobs: usize) -> App {
+        self.ocr = ocr_jobs::Queue::new(self.root.clone(), jobs);
+        self.ocr_langs = langs;
+        self
     }
 }
 
@@ -115,12 +136,15 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
     runtime.block_on(async move {
         let listener = bind(opts.port).await?;
         let port = listener.local_addr()?.port();
-        let app = Arc::new(App::new(
-            root.clone(),
-            opts.device,
-            token,
-            format!("castle_session_{port}"),
-        ));
+        let app = Arc::new(
+            App::new(
+                root.clone(),
+                opts.device,
+                token,
+                format!("castle_session_{port}"),
+            )
+            .with_ocr(opts.ocr_langs, opts.ocr_jobs),
+        );
         let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
         say!("serving {} at", root.display());
         println!("{url}");
@@ -163,6 +187,9 @@ fn router(app: Shared) -> Router {
         .route("/timeline", get(timeline))
         .route("/stats", get(stats))
         .route("/dups", get(dups))
+        .route("/ocr", get(ocr_list).post(ocr_start))
+        .route("/ocr/languages", get(ocr_languages))
+        .route("/ocr/{id}/cancel", post(ocr_cancel))
         .layer(middleware::from_fn_with_state(app.clone(), require_session))
         .layer(middleware::from_fn(require_same_origin_for_changes))
         // The one API route a browser without the cookie may use.
@@ -582,6 +609,39 @@ struct BlobReply {
     name: String,
     /// Photos that look like it, closest first (`castle dups --similar`).
     similar: Vec<query::SimilarPhoto>,
+    /// Whether OCR could read it; None for files it never reads (types it
+    /// does not know, PDFs with a text layer).
+    ocr: Option<OcrState>,
+}
+
+#[derive(Serialize)]
+struct OcrState {
+    /// `pdf` or `image`.
+    source: &'static str,
+    /// OCRed before: its text is kept, and it is not OCRed again.
+    kept: bool,
+}
+
+fn ocr_state(
+    store: &Store,
+    conn: &Connection,
+    hash: &str,
+    mime: Option<&str>,
+) -> Result<Option<OcrState>> {
+    let Some(source) = mime.and_then(ocr::source_of) else {
+        return Ok(None);
+    };
+    let kept = store.ocr_path(hash).exists();
+    if source == ocr::Source::Pdf && !kept && db::has_text(conn, hash)? {
+        return Ok(None);
+    }
+    Ok(Some(OcrState {
+        source: match source {
+            ocr::Source::Pdf => "pdf",
+            ocr::Source::Image => "image",
+        },
+        kept,
+    }))
 }
 
 /// Similar photos shown with a blob's details.
@@ -592,10 +652,12 @@ fn blob_reply(store: &Store, conn: &Connection, hash: &str) -> Result<BlobReply,
     let (name, _) = export::export_name(store, conn, hash)?;
     let name = name.to_string_lossy().into_owned();
     let similar = query::similar_to(conn, hash, crate::phash::DEFAULT_THRESHOLD, SIMILAR_SHOWN)?;
+    let ocr = ocr_state(store, conn, hash, info.mime.as_deref())?;
     Ok(BlobReply {
         info,
         name,
         similar,
+        ocr,
     })
 }
 
@@ -846,6 +908,146 @@ async fn batch(
     })
     .await?;
     Ok(axum::Json(reply).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// OCR jobs
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct OcrLanguages {
+    /// Whether OCR can run: its tools are installed.
+    available: bool,
+    /// Why not, if it cannot.
+    error: Option<String>,
+    /// Languages tesseract has data for.
+    languages: Vec<String>,
+    /// Used when a request names none (`ocr.languages`), as `deu+eng`.
+    default: String,
+}
+
+/// The languages tesseract has, asked once.
+async fn installed_langs(app: &Shared) -> Result<Vec<String>, String> {
+    if let Some(l) = app.ocr_installed.get() {
+        return l.clone();
+    }
+    let found =
+        tokio::task::spawn_blocking(|| ocr::installed_languages().map_err(|e| format!("{e:#}")))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+    app.ocr_installed.get_or_init(|| found).clone()
+}
+
+async fn ocr_languages(State(app): State<Shared>) -> Result<Response, ApiError> {
+    let (languages, error) = match installed_langs(&app).await {
+        Ok(l) => (l, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    Ok(axum::Json(OcrLanguages {
+        available: error.is_none(),
+        error,
+        languages,
+        default: app.ocr_langs.clone(),
+    })
+    .into_response())
+}
+
+#[derive(Serialize)]
+struct OcrJobs {
+    jobs: Vec<ocr_jobs::JobInfo>,
+}
+
+async fn ocr_list(State(app): State<Shared>) -> Result<Response, ApiError> {
+    Ok(axum::Json(OcrJobs {
+        jobs: app.ocr.list(),
+    })
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct OcrRequest {
+    /// Hashes or prefixes of them.
+    hashes: Vec<String>,
+    /// Tesseract languages, as `deu+eng`; else the default.
+    lang: Option<String>,
+    /// Photos are OCRed too: they were asked for, one by one or as picked.
+    #[serde(default)]
+    images: bool,
+}
+
+#[derive(Serialize)]
+struct OcrReply {
+    /// A job for each file queued, or one already queued or running for it.
+    jobs: Vec<ocr_jobs::JobInfo>,
+    /// The files not queued, and why.
+    errors: Vec<BatchError>,
+}
+
+/// Queue OCR of files never OCRed. Replies at once; `GET /api/ocr` tells
+/// how the jobs are doing.
+async fn ocr_start(
+    State(app): State<Shared>,
+    axum::Json(req): axum::Json<OcrRequest>,
+) -> Result<Response, ApiError> {
+    if req.hashes.is_empty() {
+        return Err(bad_request("no files given"));
+    }
+    if req.hashes.len() > MAX_LIMIT {
+        return Err(bad_request(format!(
+            "at most {MAX_LIMIT} files can be OCRed at once"
+        )));
+    }
+    // Only languages tesseract has: the value goes to it as an argument.
+    let installed = installed_langs(&app).await.map_err(bad_request)?;
+    let lang = req.lang.unwrap_or_else(|| app.ocr_langs.clone());
+    let lang = ocr::check_langs(&lang, &installed, "the languages asked for")
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let options =
+        tokio::task::spawn_blocking(move || ocr::Options::new(&lang, "the languages asked for"))
+            .await
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+    let images = req.images;
+    let prefixes = req.hashes;
+    let (targets, mut errors) = with_index(&app, move |store, conn| {
+        let mut seen = std::collections::HashSet::new();
+        let mut targets = Vec::new();
+        let mut errors = Vec::new();
+        for p in prefixes {
+            match ocr_jobs::check(store, conn, &p, images) {
+                Ok(t) => {
+                    if seen.insert(t.hash.clone()) {
+                        targets.push(t);
+                    }
+                }
+                Err(error) => {
+                    if seen.insert(p.to_ascii_lowercase()) {
+                        errors.push(BatchError { hash: p, error });
+                    }
+                }
+            }
+        }
+        Ok((targets, errors))
+    })
+    .await?;
+    let (jobs, refused) = app.ocr.submit(targets, Arc::new(options));
+    errors.extend(
+        refused
+            .into_iter()
+            .map(|(hash, error)| BatchError { hash, error }),
+    );
+    Ok(axum::Json(OcrReply { jobs, errors }).into_response())
+}
+
+/// Cancel an OCR job: one waiting does not run, one running stops.
+async fn ocr_cancel(
+    State(app): State<Shared>,
+    UrlPath(id): UrlPath<u64>,
+) -> Result<Response, ApiError> {
+    match app.ocr.cancel(id) {
+        Some(job) => Ok(axum::Json(job).into_response()),
+        None => Err(not_found(format!("no OCR job {id}"))),
+    }
 }
 
 async fn tags(State(app): State<Shared>) -> Result<Response, ApiError> {
@@ -1406,6 +1608,158 @@ mod tests {
         let _shared = store.lock_exclusive().unwrap();
         let req = send("PUT", &tags_uri, r#"{"tags":["x"]}"#, own);
         assert_eq!(call(&app, req).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ocr_jobs_from_the_ui() {
+        if crate::ocr::tests::real().is_none() {
+            return;
+        }
+        let (dir, store, mut conn) = crate::ingest::tests::setup("web-ocr");
+        let work = dir.join("work");
+        let scan = crate::tools::tests::scanned_pdf(&work, "Hofgut").unwrap();
+        std::fs::write(dir.join("src/scan.pdf"), scan).unwrap();
+        let png = crate::tools::tests::scanned_png(&work, "Pachtvertrag").unwrap();
+        std::fs::write(dir.join("src/photo.png"), png).unwrap();
+        let opts = crate::ingest::tests::opts();
+        crate::ingest::ingest(&store, &mut conn, &[dir.join("src")], &opts).unwrap();
+        let hash = |p: &str| crate::maintenance::tests::hash_of(&conn, p);
+        let (scan, photo, note) = (hash("scan.pdf"), hash("photo.png"), hash("note.txt"));
+        drop(conn);
+        let app = router(Arc::new(
+            App::new(
+                store.root().to_path_buf(),
+                "web".into(),
+                "secret".into(),
+                "castle_session_1".into(),
+            )
+            .with_ocr("eng".into(), 2),
+        ));
+        let c = Some("castle_session_1=secret");
+        let post = |uri: &str, body: serde_json::Value, origin: &str| {
+            Request::post(uri)
+                .header(header::HOST, "localhost:1")
+                .header(header::COOKIE, "castle_session_1=secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, origin)
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let own = "http://localhost:1";
+        let json = |body: &str| -> serde_json::Value { serde_json::from_str(body).unwrap() };
+        let start = |body: serde_json::Value| post("/api/ocr", body, own);
+
+        let (status, _, body) = call(&app, get("/api/ocr/languages", c)).await;
+        assert_eq!(status, StatusCode::OK);
+        let langs = json(&body);
+        assert_eq!(langs["available"], true, "{body}");
+        assert_eq!(langs["default"], "eng");
+        assert!(
+            langs["languages"]
+                .as_array()
+                .unwrap()
+                .contains(&"eng".into())
+        );
+
+        // Same rules as other changes: signed in, from the UI's own page.
+        let req = post(
+            "/api/ocr",
+            serde_json::json!({"hashes": [scan]}),
+            "http://evil.example",
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::FORBIDDEN);
+        let req = Request::post("/api/ocr")
+            .header(header::HOST, "localhost:1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"hashes": [scan]}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(call(&app, req).await.0, StatusCode::UNAUTHORIZED);
+
+        // Only languages tesseract has.
+        for lang in ["xx_nope", "eng+", "-l", "eng --tessdata-dir /tmp", ""] {
+            let req = start(serde_json::json!({"hashes": [scan], "lang": lang}));
+            let (status, _, body) = call(&app, req).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{lang}: {body}");
+        }
+        assert!(
+            json(&call(&app, get("/api/ocr", c)).await.2)["jobs"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Many at once: the scan is queued; the photo only when photos are
+        // asked for; a text file never.
+        let req = start(serde_json::json!({"hashes": [scan, photo, note, "ffff"]}));
+        let (status, _, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply = json(&body);
+        assert_eq!(reply["jobs"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(reply["jobs"][0]["hash"], scan);
+        assert_eq!(reply["jobs"][0]["lang"], "eng");
+        let errors = reply["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 3, "{body}");
+        assert_eq!(errors[0]["hash"], photo);
+        assert_eq!(errors[0]["error"], crate::ocr_jobs::PHOTO_NOT_ASKED);
+
+        let req = start(serde_json::json!({"hashes": [photo], "images": true}));
+        let (_, _, body) = call(&app, req).await;
+        assert_eq!(json(&body)["jobs"].as_array().unwrap().len(), 1, "{body}");
+
+        // The requests returned at once; the jobs finish in the background.
+        let started = std::time::Instant::now();
+        loop {
+            let (_, _, body) = call(&app, get("/api/ocr", c)).await;
+            let jobs = json(&body)["jobs"].as_array().unwrap().clone();
+            if jobs.iter().all(|j| j["status"] == "done") {
+                break;
+            }
+            assert!(
+                jobs.iter().all(|j| ["queued", "running", "done"].contains(&j["status"].as_str().unwrap())),
+                "{body}"
+            );
+            assert!(started.elapsed().as_secs() < 120, "{body}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        for word in ["Hofgut", "Pachtvertrag"] {
+            let (_, _, body) = call(&app, get(&format!("/api/find?text={word}"), c)).await;
+            assert_eq!(
+                json(&body)["hits"].as_array().unwrap().len(),
+                1,
+                "{word}: {body}"
+            );
+        }
+        let (_, _, body) = call(&app, get(&format!("/api/blobs/{photo}"), c)).await;
+        let blob = json(&body);
+        assert_eq!(blob["ocr"]["kept"], true, "{body}");
+        assert_eq!(blob["ocr"]["source"], "image");
+        assert!(blob["text"].as_str().unwrap().contains("Pachtvertrag"));
+        let (_, _, body) = call(&app, get(&format!("/api/blobs/{note}"), c)).await;
+        assert!(json(&body)["ocr"].is_null());
+
+        // Never twice.
+        let req = start(serde_json::json!({"hashes": [scan, photo], "images": true}));
+        let (_, _, body) = call(&app, req).await;
+        let reply = json(&body);
+        assert!(reply["jobs"].as_array().unwrap().is_empty(), "{body}");
+        assert!(
+            reply["errors"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("already OCRed")
+        );
+
+        let req = post("/api/ocr/999/cancel", serde_json::json!({}), own);
+        assert_eq!(call(&app, req).await.0, StatusCode::NOT_FOUND);
+        // The index is as `reindex` builds it.
+        let conn = db::open(&store.index_path()).unwrap();
+        let before = crate::maintenance::tests::snapshot(&conn);
+        drop(conn);
+        crate::maintenance::reindex(&store, None).unwrap();
+        let conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(before, crate::maintenance::tests::snapshot(&conn));
     }
 
     #[tokio::test]

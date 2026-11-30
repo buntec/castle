@@ -40,6 +40,7 @@ castle dups --similar                       # photos that look alike: resized, r
 castle find --near Lisbon --after 2019 --before 2020 --hashes | castle tag 'Lisbon 2019' -
 castle find --tag 'lisbon 2019'             # tags ignore case; `tags` lists them
 castle correct 6d941b40 --taken '2019-06-14 12:30' --location Lisbon
+castle find --mime application/pdf --no-text --hashes | castle ocr -   # OCR scans
 
 castle open 6d941b40                        # open with the default app
 castle find --tag 'lisbon 2019' --export ~/Desktop/lisbon

@@ -74,13 +74,39 @@ source filename like `IMG_20150614_123045.jpg` or `VID_20150614_123045.mp4`.
 Scanned PDFs have no text layer. `ingest` and `reindex` report how many they
 found; `find --mime application/pdf --no-text` lists them.
 
-- `castle reindex --ocr` OCRs them with poppler (`pdfinfo`, `pdftoppm`) and `tesseract`,
-  first 100 pages each. `ingest --ocr` does the same for new content.
-- Languages: `--ocr-lang deu+eng`, or `ocr.languages` in the
-  [config file](config.md) (default `eng`).
+OCR uses poppler (`pdfinfo`, `pdftoppm`) and `tesseract`, first 100 pages
+of a PDF. Three ways to run it:
+
+| how                                   | reads                                   |
+|---------------------------------------|-----------------------------------------|
+| `castle reindex --ocr`, `ingest --ocr` | every scanned PDF never OCRed           |
+| [`castle ocr HASH...`](commands.md#ocr) | the scans and photos named              |
+| the [web UI](web-ui.md#ocr)           | a file's details, or the files picked   |
+
+- What is read: scanned PDFs (no text layer), and photos of documents:
+  JPEG, PNG, TIFF, WebP, BMP, and HEIC (needs `ffmpeg`, 8.1+ for photos
+  phones take, which are tiled). Photos are upright as their EXIF says, and
+  at most 6000 pixels on each side, as a page is.
+- Photos only when asked for: named on the command line, `castle ocr
+  --images`, a photo's details, or *Include photos* for files picked in the
+  UI. Never by `--ocr`: most photos show no text, and each takes seconds.
+- Not read: PDFs with a text layer, DjVu, camera RAW, GIF, AVIF, other types.
+- Languages: `--ocr-lang deu+eng` (`castle ocr --lang`, or a choice in the UI),
+  else `ocr.languages` in the [config file](config.md) (default `eng`).
 - OCR takes seconds per page, so results are kept in the store under `ocr/`.
-  Later rebuilds reuse them, with or without `--ocr`.
-- To redo a file: delete its file under `ocr/`, then `castle reindex --ocr`.
+  Later rebuilds reuse them, with or without `--ocr`. A result without text
+  is kept too, so the file is not OCRed again.
 - If a page fails, what was read is searchable but not kept; the next `--ocr`
-  run retries.
-- DjVu scans are not OCRed yet.
+  run retries. `castle ocr` and the UI keep nothing then.
+- Pages and photos go to tesseract through a pipe, never through a file.
+
+### OCR only once
+
+A file is OCRed at most once: `castle ocr` and the UI refuse files with kept
+OCR text.
+
+- Known limitation: re-OCR (with other languages, say) is not supported.
+  `replicate` copies kept OCR text only to stores that have none for that
+  file, so a replica would keep the old text.
+- To redo one by hand, in every store: delete its file under `ocr/`, then
+  `castle ocr HASH` (or `castle reindex --ocr` for a scan).

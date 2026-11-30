@@ -16,8 +16,9 @@ defaults for `--port` and `--no-open`; `--open` overrides the latter.
 - A [timeline](#timeline) shows when the files found were taken; a period
   picked on it narrows the search.
 - Shows photos, videos, audio and PDFs; downloads files under their original names.
-- Its only changes to the store are tags and corrections, made in a file's
-  details or to many files at once. It never changes or deletes files.
+- It changes the store in three ways only, in a file's details or for many
+  files at once: tags, corrections, and [OCR](#ocr) of files never OCRed.
+  It never changes or deletes files.
 - Tags and corrections are logged under the device name of the machine running `serve`.
 - Once running, while another castle command changes the store, the UI says so
   instead of waiting. Previews keep coming.
@@ -62,6 +63,32 @@ and on the map only those with a location.
 - Only the *Map* link in a file's details goes to OpenStreetMap, and only
   when clicked.
 
+## OCR
+
+Reads the text of scanned PDFs and photos of documents, and makes it
+searchable, as [`castle ocr`](commands.md#ocr) does.
+
+- In a file's details: *OCR*, with the languages to read. Shown for PDFs
+  without a text layer and photos (JPEG, PNG, TIFF, WebP, BMP, HEIC) never
+  OCRed.
+- For files picked in the results: *OCR*. Photos only if *Include photos*
+  is ticked; PDFs with a text layer and files OCRed before are skipped, and
+  the UI says which and why.
+- Languages: those tesseract has installed (`tesseract --list-langs`); the
+  default is `ocr.languages`. The server accepts no others.
+- Requests return at once. Jobs run in the background, `ocr.jobs` at a time
+  (default 1, see [config](config.md)); at most 500 wait, more are refused
+  until some have run.
+- A banner lists the jobs: waiting, running, done (text found or none),
+  failed or cancelled. Cancel stops one; *Cancel waiting* all that wait.
+- When a job is done, the search runs again and the file's details show its text.
+- Each file is OCRed once: no re-OCR, see [metadata](metadata.md#ocr-only-once).
+- Jobs run without the store lock, while other commands change the store,
+  and keep their result under it, waiting up to 10 minutes for it. A file
+  removed meanwhile is left alone.
+- Jobs live in the server's memory: stopping `serve` stops them; nothing is
+  kept of a job that did not finish.
+
 ## Changing many files at once
 
 Like `castle find ... --hashes | castle tag X -`, for the files picked in the results.
@@ -73,7 +100,8 @@ Like `castle find ... --hashes | castle tag X -`, for the files picked in the re
 | everything shown     | the header checkbox      | Select all                           |
 
 - On the map: the files of a spot, listed below it, are picked as in the grid.
-- Then: Add tags, Remove tags, or Correct (taken time, location, or undo corrections).
+- Then: Add tags, Remove tags, Correct (taken time, location, or undo
+  corrections), or [OCR](#ocr).
 - A new search unpicks everything. Only files shown stay picked.
 - One request, one write: all records under one lock, with one log sync.
 - The UI says how many files changed, how many already were as asked, and
@@ -116,6 +144,11 @@ Like `castle find ... --hashes | castle tag X -`, for the files picked in the re
 - The printed link carries a random token that signs a browser in until the
   server stops. Only signed-in browsers get the API.
 - Changes, one file's or many at once, must also come from the UI's own page.
+  That covers all three kinds: tags, corrections and starting or cancelling OCR.
+- OCR runs `pdftoppm` and `tesseract` as other commands do: directly, never
+  through a shell, each file read as the type castle found (HEIC by ffmpeg,
+  local files only, no network). Languages must be ones tesseract has
+  installed: they are passed to it as an argument.
 - Files are shown inline only if they are images (not SVG), video, audio or
   PDF. Everything else is a download.
 - The UI's own CSP allows requests only to castle itself (`default-src 'self'`).

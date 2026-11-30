@@ -116,6 +116,30 @@ Tags and corrections:
 - Are dropped when a file is removed.
 - Are part of [store format 1](store-format.md).
 
+## ocr
+
+OCRs files never OCRed: scanned PDFs, and photos of documents. Their text is
+kept in the store and searchable (see [metadata](metadata.md#ocr)).
+
+```sh
+castle ocr 6d941b40 a2c4                   # these files, photos too
+castle find --mime application/pdf --no-text --hashes | castle ocr -
+castle find --path receipts --kind image --hashes | castle ocr --images -
+castle ocr --lang deu+eng 6d941b40
+```
+
+- `-` reads hashes from stdin, one per line, as `find --hashes` prints them.
+  Photos among them only with `--images`; photos named on the command line
+  always.
+- `--lang`: tesseract languages [default: `ocr.languages`, else `eng`].
+- Refused, and said why: files OCRed before (no re-OCR), PDFs with a text
+  layer, types OCR does not read.
+- A progress bar, then a line per file: text found, no text found, or failed.
+- Exits non-zero if any file given was not OCRed.
+- Runs without the store lock: other commands, and `serve`, go on meanwhile.
+  Each result is kept under the exclusive lock, waiting for it. A file
+  removed or OCRed by another command meanwhile is left alone.
+
 ## show, stats, dups
 
 - `show HASH`: everything known about one blob (a hash prefix is enough).

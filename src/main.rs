@@ -12,6 +12,7 @@ mod ingest;
 mod log;
 mod maintenance;
 mod ocr;
+mod ocr_jobs;
 mod phash;
 mod places;
 mod query;
@@ -169,6 +170,21 @@ enum Cmd {
         to: PathBuf,
         #[arg(long)]
         dry_run: bool,
+    },
+    /// OCR scanned PDFs and photos of documents never OCRed before (hash
+    /// prefixes are enough; `-` reads hashes from stdin). The text is kept and
+    /// searchable; files already OCRed are refused
+    Ocr {
+        #[arg(required = true)]
+        hashes: Vec<String>,
+        /// Tesseract languages, e.g. `deu+eng` [default: `ocr.languages` in
+        /// the config file, else eng]
+        #[arg(long)]
+        lang: Option<String>,
+        /// Also OCR photos among the hashes read from stdin (photos named on
+        /// the command line always are)
+        #[arg(long)]
+        images: bool,
     },
     /// Rebuild the index from the store's blobs and log
     Reindex {
@@ -417,6 +433,30 @@ fn main() -> Result<()> {
         return replicate_cmd(&root, to, *dry_run);
     }
 
+    if let Cmd::Ocr {
+        hashes,
+        lang,
+        images,
+    } = &cli.cmd
+    {
+        // Hashes from stdin before any lock, as for `tag`.
+        let (piped, named): (Vec<String>, Vec<String>) = if hashes.iter().any(|h| h == "-") {
+            let named: Vec<String> = hashes.iter().filter(|h| *h != "-").cloned().collect();
+            let piped = annotate::read_stdin_hashes(vec!["-".to_string()])?;
+            (piped, named)
+        } else {
+            (Vec::new(), hashes.clone())
+        };
+        let options = match lang {
+            Some(l) => ocr::Options::new(l, "--lang")?,
+            None => ocr::Options::new(
+                &config.ocr_languages.value.join("+"),
+                &config.ocr_languages_origin(),
+            )?,
+        };
+        return ocr_jobs::command(&root, &named, &piped, *images, &options);
+    }
+
     if let Cmd::Serve {
         port,
         no_open,
@@ -430,6 +470,8 @@ fn main() -> Result<()> {
                 port: port.value,
                 open: open.value,
                 device: hostname,
+                ocr_langs: config.ocr_languages.value.join("+"),
+                ocr_jobs: config.ocr_jobs.value,
             },
         );
     }
@@ -754,6 +796,7 @@ fn run(
         Cmd::Reindex { .. }
         | Cmd::Locked { .. }
         | Cmd::Serve { .. }
+        | Cmd::Ocr { .. }
         | Cmd::Replicate { .. }
         | Cmd::ReplicateReceive { .. }
         | Cmd::Config { .. } => {

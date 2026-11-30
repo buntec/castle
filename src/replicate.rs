@@ -35,6 +35,7 @@ use crate::db;
 use crate::extract::{self, Analysis};
 use crate::log::{self, Record};
 use crate::maintenance;
+use crate::ocr;
 use crate::progress::Progress;
 use crate::query::human_bytes;
 use crate::store::Store;
@@ -425,14 +426,15 @@ fn apply(
         return Ok(());
     }
     let tx = conn.transaction()?;
-    // Kept OCR text counts only for PDFs without a text layer.
+    // Kept OCR text counts only for PDFs without a text layer and photos
+    // OCR reads.
     let mut pdfs = Vec::new();
     for (h, text) in ocr {
         let mime: Option<Option<String>> = tx
             .prepare_cached("SELECT mime FROM blobs WHERE hash = ?1")?
             .query_row([h], |r| r.get(0))
             .optional()?;
-        if mime.flatten().as_deref() == Some("application/pdf") {
+        if mime.flatten().as_deref().and_then(ocr::source_of).is_some() {
             pdfs.push((h, text));
         }
     }
@@ -489,15 +491,14 @@ fn apply(
     }
 
     for chunk in pdfs.chunks(CHUNK) {
-        let analysed: Vec<(&String, Result<Analysis>)> = chunk
+        let analysed: Vec<(&String, Result<Option<String>>)> = chunk
             .par_iter()
-            .map(|(h, text)| (*h, extract::analyze_with_scanned(dest, h, text)))
+            .map(|(h, text)| (*h, extract::text_with_kept(dest, h, text)))
             .collect();
-        for (h, a) in analysed {
-            let a = a.with_context(|| format!("analysing blob {}", &h[..12]))?;
-            let stored = fs::metadata(dest.blob_path(h))?.len();
-            // `first_seen` is kept: the blob is indexed.
-            db::put_blob(&tx, h, stored, &a, 0)?;
+        for (h, text) in analysed {
+            let text = text.with_context(|| format!("analysing blob {}", &h[..12]))?;
+            // Only the text: nothing else depends on OCR text.
+            db::set_text(&tx, h, text.as_deref())?;
             bar.inc(1);
         }
     }
@@ -791,6 +792,50 @@ mod tests {
         assert_eq!((s.blobs, s.ocr), (3, 1));
         assert_eq!(found(&cc), 1);
         rebuilt(&c, cc);
+    }
+
+    #[test]
+    fn ocr_text_of_photos_kept_on_demand_is_copied() {
+        let (dir, a, mut ca) = setup("replicate-ocr-photo");
+        // Its capture time comes from its name, which OCR must not lose.
+        image::GrayImage::from_pixel(64, 48, image::Luma([250]))
+            .save(dir.join("src/a/IMG_20150614_123045.png"))
+            .unwrap();
+        ingest(&a, &mut ca, &[dir.join("src")], &opts()).unwrap();
+        let photo = hash_of(&ca, "045.png");
+        let b = Store::open_or_create(&dir.join("b")).unwrap();
+        let mut cb = open(&b);
+        run(&a, &b, &mut cb).unwrap();
+
+        // OCRed on demand (`castle ocr`, the web UI) after b got the photo.
+        drop(ca);
+        let kept = crate::ocr_jobs::keep(&a, &photo, "Pachtvertrag Hofgut", || a.lock_exclusive());
+        assert_eq!(kept.unwrap(), crate::ocr_jobs::Kept::Text);
+        let found = |conn: &Connection| {
+            count(
+                conn,
+                "SELECT count(*) FROM text_fts WHERE text_fts MATCH 'pachtvertrag'",
+            )
+        };
+        let (ca, _) = rebuilt(&a, open(&a));
+        assert_eq!(found(&ca), 1);
+
+        let s = run(&a, &b, &mut cb).unwrap();
+        assert_eq!((s.records, s.ocr), (0, 1));
+        assert_eq!(b.read_ocr(&photo).as_deref(), Some("Pachtvertrag Hofgut"));
+        assert_eq!(found(&cb), 1);
+        let taken: String = cb
+            .query_row(
+                "SELECT taken_source FROM media WHERE hash = ?1",
+                [&photo],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(taken, "filename");
+        let (cb, _) = rebuilt(&b, cb);
+        // Nothing more to copy.
+        let mut cb = cb;
+        assert_eq!(run(&a, &b, &mut cb).unwrap().ocr, 0);
     }
 
     #[test]
