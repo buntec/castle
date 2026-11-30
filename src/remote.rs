@@ -27,6 +27,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -60,6 +62,10 @@ impl Target {
             return Ok(None);
         };
         if host.is_empty() || host.contains('/') {
+            return Ok(None);
+        }
+        // A drive letter (`C:\castle`, `D:/castle`), as scp has it there.
+        if cfg!(windows) && host.len() == 1 && host.as_bytes()[0].is_ascii_alphabetic() {
             return Ok(None);
         }
         // `[` before the first colon: an IPv6 address up to `]:`, which ssh
@@ -413,13 +419,16 @@ impl Source for Peer {
             };
             // A blob cut short (the connection broke) or damaged on the way
             // does not hash right, so it never gets into the store.
-            dest.put_from(&mut body, h)
-                .with_context(|| format!("copying blob {}", &h[..12]))?;
-            // Whatever `put_from` did not read (the store had it already).
-            io::copy(&mut body, &mut io::sink())?;
+            let put = dest.put_from(&mut body, h);
+            // Whatever `put_from` did not read (the store had it already, or
+            // it failed). A blob cut short is told as the connection lost,
+            // not as damage.
+            let drained = io::copy(&mut body, &mut io::sink());
             if body.inner.limit() > 0 {
                 bail!("lost the connection to the source");
             }
+            put.with_context(|| format!("copying blob {}", &h[..12]))?;
+            drained?;
         }
         Ok(())
     }
@@ -463,16 +472,23 @@ pub fn push(source: &Store, target: &Target, castle: &str, dry_run: bool) -> Res
         .context("running ssh")?;
     let stderr = child.stderr.take().expect("piped");
     // Prints what castle there says, and draws its bars; keeps the messages.
-    let printer = std::thread::spawn(move || {
-        let mut remote = progress::Remote::default();
-        let mut kept = Vec::new();
-        for line in BufReader::new(stderr).split(b'\n') {
-            let Ok(line) = line else { break };
-            if let Some(line) = remote.line(&String::from_utf8_lossy(&line)) {
-                kept.push(line.to_string());
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let (finished, printed) = mpsc::channel::<()>();
+    let printer = std::thread::spawn({
+        let kept = Arc::clone(&kept);
+        move || {
+            let mut remote = progress::Remote::default();
+            for line in BufReader::new(stderr).split(b'\n') {
+                let Ok(line) = line else { break };
+                if let Some(line) = remote.line(&String::from_utf8_lossy(&line)) {
+                    kept.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(line.to_string());
+                }
             }
+            drop(remote);
+            let _ = finished.send(());
         }
-        kept
     });
     let mut input = BufReader::new(child.stdout.take().expect("piped"));
     let mut output = BufWriter::new(child.stdin.take().expect("piped"));
@@ -481,7 +497,13 @@ pub fn push(source: &Store, target: &Target, castle: &str, dry_run: bool) -> Res
     drop(output);
     drop(input);
     let status = child.wait().context("waiting for ssh")?;
-    let said = printer.join().unwrap_or_default();
+    // Its stderr normally ends with it. A `ControlPersist` master that this
+    // ssh started in the background can keep it open, though (older OpenSSH,
+    // or with debug logging), so wait only briefly for the end.
+    if printed.recv_timeout(Duration::from_secs(2)).is_ok() {
+        let _ = printer.join();
+    }
+    let said = std::mem::take(&mut *kept.lock().unwrap_or_else(|e| e.into_inner()));
     let served = match served {
         // It went away while being answered.
         Err(e) if is_broken_pipe(&e) => Served::Disconnected,

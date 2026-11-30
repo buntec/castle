@@ -113,7 +113,7 @@ impl Progress {
         if FORWARD.load(Ordering::Relaxed) {
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let len = len.map_or("-".to_string(), |n| n.to_string());
-            eprintln!("{FORWARDED}new {id} {} {len} {what}", kind.name());
+            say!("{FORWARDED}new {id} {} {len} {what}", kind.name());
             return Progress {
                 bar: ProgressBar::hidden(),
                 id: None,
@@ -187,7 +187,7 @@ impl Progress {
                 *sent = Instant::now();
                 // Read under the lock, so positions sent never go back.
                 let pos = f.pos.load(Ordering::Relaxed);
-                eprintln!("{FORWARDED}pos {} {pos}", f.id);
+                say!("{FORWARDED}pos {} {pos}", f.id);
             }
         }
     }
@@ -219,7 +219,7 @@ impl Drop for Progress {
             active().retain(|(other, _)| *other != id);
         }
         if let Some(f) = &self.forwarded {
-            eprintln!("{FORWARDED}end {}", f.id);
+            say!("{FORWARDED}end {}", f.id);
         }
     }
 }
