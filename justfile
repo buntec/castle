@@ -29,7 +29,7 @@ lint:
     cargo clippy --all-targets --locked -- -D warnings
 
 # Everything CI checks: lint and tests
-ci: lint check-frontend
+ci: lint check-frontend docs-build
     cargo test --locked
 
 # Run castle against the dev store, e.g. `just run find --mime image/`
@@ -56,6 +56,14 @@ dev:
 # Type-check the web UI and check it against the Astryx conventions
 check-frontend:
     cd frontend && bunx tsc && bunx astryx doctor --built .
+
+# Serve the docs website (site/, rendered from docs/ and the README) with live reload
+docs:
+    cd site && bun install --frozen-lockfile && bunx astro dev --open
+
+# Build the docs website into site/dist and check its links and anchors
+docs-build:
+    cd site && bun install --frozen-lockfile && bun run build
 
 # Regenerate the place names for `--near` from GeoNames (downloads them)
 places:

@@ -11,6 +11,8 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
 | `just serve`          | web UI for the dev store                                    |
 | `just dev`            | web UI with hot reload against the dev store                |
 | `just check-frontend` | type-check the frontend and run `astryx doctor`             |
+| `just docs`           | the docs website with live reload                           |
+| `just docs-build`     | build the docs website, check its links and anchors         |
 | `just places`         | regenerate `data/places.tsv` and `data/countries.tsv`       |
 | `just basemap`        | regenerate the web UI's world map                           |
 | `just reset`          | delete the dev store                                        |
@@ -25,6 +27,20 @@ Packaging and releases: [Installing](install.md).
 - Conventions are in [`frontend/AGENTS.md`](../frontend/AGENTS.md).
 - `build.rs` builds it into `frontend/dist` with Bun; the binary embeds it.
 - `CASTLE_WEB_TOKEN` fixes the sign-in token. For development only.
+
+## Docs website
+
+- [buntec.github.io/castle](https://buntec.github.io/castle/), built by
+  [`site/`](../site) with Astro Starlight and Bun.
+- Renders `docs/*.md` and the README in place: the page title is the `# `
+  heading, links to other docs become site pages, links to other repo files
+  go to GitHub. Nothing is copied, so editing a doc is enough.
+- Sidebar groups are in `site/astro.config.ts`; a doc not listed there shows
+  under "More".
+- The build fails on a broken link or anchor, or anything loaded from another
+  host (`site/scripts/check-site.ts`).
+- The Docs workflow builds it on pull requests and deploys it to GitHub
+  Pages from `main`.
 
 ## Place names
 
