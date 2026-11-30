@@ -129,7 +129,7 @@ jobs:
         run: |
           if [ "$DEVELOPER_ID" = true ]; then dir=dist args=(--notarized); else dir=adhoc args=(--signed); fi
           if [ "${{ matrix.target }}" = x86_64-apple-darwin ]; then args+=(--link-only); fi
-          shasum -a 256 -c "$dir"/castle-*.tar.gz.sha256
+          (cd "$dir" && shasum -a 256 -c castle-*.tar.gz.sha256)
           tar -C "$dir" -xzf "$dir"/castle-*.tar.gz
           scripts/release-smoke.sh "$dir"/castle-*-"${{ matrix.target }}"/castle "${args[@]}"
           rm -r "$dir"/castle-*-"${{ matrix.target }}"
