@@ -68,7 +68,7 @@ format 1 refuse the store ("not a valid castle store marker").
 ## Blobs
 
 - A blob's content MUST hash to its name. Blobs never change.
-- A blob is written to `tmp/`, synced, made read-only and hashed again, then
+- A blob is written to `tmp/`, made read-only, synced and hashed again, then
   linked to its path; the new directory entries are synced. Only then is its
   `ingest` record written.
 - A blob without an `ingest` record (a crash in between) is not live: `verify`
@@ -126,7 +126,7 @@ Common members:
 
 | member | type          | required | meaning                                            |
 |--------|---------------|----------|----------------------------------------------------|
-| `seq`  | integer ≥ 0   | no       | sequence number; absent means 0, see [replay](#replay) |
+| `seq`  | integer (u64) | no       | sequence number; absent means 0, see [replay](#replay) |
 | `hash` | 64 lowercase hex digits | yes | the content the record is about          |
 | `at`   | integer (i64) | yes      | when it was written: seconds since 1970-01-01 UTC  |
 
@@ -140,7 +140,7 @@ Common members:
 | `device`   | string          | yes      | the device it was on (castle: the hostname, or `ingest --device`) |
 | `path`     | string          | yes      | its path, as text (below)                 |
 | `path_hex` | string          | no       | its path's exact bytes, if `path` is not  |
-| `mtime`    | integer or null | no       | its modification time, whole seconds since the epoch |
+| `mtime`    | integer (i64) or null | no | its modification time, whole seconds since the epoch |
 | `mtime_ns` | integer (i64)   | no       | the same in nanoseconds since the epoch   |
 
 Source paths:
@@ -149,14 +149,17 @@ Source paths:
   other byte as `\xNN` (uppercase hex). This is how Rust's `utf8_chunks`
   splits bytes.
 - `path_hex` is present exactly when `path`'s UTF-8 bytes are not the path's
-  bytes. Then it is the bytes as lowercase hex, an even number of digits, not
+  bytes; a record with a `path_hex` that `path` already says is invalid.
+  `path_hex` is the bytes as lowercase hex, an even number of digits, not
   empty, and `path` MUST be their text as above. The exact bytes are
   `path_hex` if present, else `path`'s UTF-8 bytes.
 - Prototype castles wrote some paths lossily (`U+FFFD` for invalid bytes)
   and without `path_hex`. They are read as they are.
-- Writers always write `mtime` (null if unknown or before 1970) and write
-  `mtime_ns` when known (negative before 1970). Where both are given,
-  `mtime_ns` counts.
+- Writers always write `mtime` (null if unknown) and write `mtime_ns` when
+  known. Both are negative before 1970; `mtime` is `mtime_ns` divided by
+  10⁹, rounded down. Where both are given, `mtime_ns` counts.
+- `path_hex` and `mtime_ns` are left out when there is none; they MUST NOT be
+  null.
 
 #### `remove`: content was deleted for good
 
@@ -240,7 +243,7 @@ The log is appended to, with one exception: removed content's history.
 ### Identity
 
 Two records are the same if they are equal apart from `seq` (an absent
-optional member equal to null). Replication copies records a store lacks by
+`mtime` counts as null). Replication copies records a store lacks by
 this and numbers them itself.
 
 ## Lock

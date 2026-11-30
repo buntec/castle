@@ -36,8 +36,6 @@ On Unix a path is bytes and need not be valid UTF-8. Each one is kept exactly:
 | index `provenance`     | `path` (text) and `raw` (exact bytes, the key)       |
 
 - Skipping unchanged files, `verify` and `export` go by the exact bytes.
-- An older castle ignores `path_hex` and reads `path`, which still tells
-  different paths apart.
 - Records from older versions have only a lossy `path` (`�` for each invalid
   byte). Ingesting such a file again hashes it once more and logs its exact path.
 

@@ -138,13 +138,14 @@ pub fn parse_taken(raw: &str) -> Result<String> {
     match offset {
         None => {}
         Some("Z") => out.push('Z'),
-        Some(o) => {
+        Some(o) if o.starts_with(['+', '-']) => {
             let (sign, rest) = o.split_at(1);
             let (h, m) = rest.split_once(':').ok_or_else(bad)?;
             let h = num(h, 2).filter(|h| *h <= 14).ok_or_else(bad)?;
             let m = num(m, 2).filter(|m| *m <= 59).ok_or_else(bad)?;
             out.push_str(&format!("{sign}{h:02}:{m:02}"));
         }
+        Some(_) => return Err(bad()),
     }
     Ok(out)
 }
@@ -509,6 +510,8 @@ mod tests {
             "2019-06 12:00",
             "2019-06-14 12:30:61",
             "2019-06-14 12:30+2",
+            "2019-06-14T12:30:00Z01:00",
+            "2019-06-14T12:30:00Zulu",
             "2019/06/14",
             "2019-06-14-01",
             "yesterday",

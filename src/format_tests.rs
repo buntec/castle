@@ -187,6 +187,55 @@ fn opens_replays_reindexes_and_verifies() {
         Some("Straße".into())
     );
     assert!(db::removed_set(&conn).unwrap().contains(REMOVED));
+    // The kept OCR text is the scan's text, with or without pdftotext.
+    let ocr_hits: Vec<String> = conn
+        .prepare(
+            "SELECT b.hash FROM text_fts t JOIN blobs b ON b.id = t.rowid \
+             WHERE text_fts MATCH 'recognised'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(ocr_hits, [SCAN]);
+}
+
+#[test]
+fn replicates_into_a_new_store_and_back_without_duplicates() {
+    let (dir, root) = copy("format-replicate");
+    let source = Store::open_writable(&root).unwrap();
+    maintenance::reindex(&source, None).unwrap();
+    let mut source_conn = db::open(&source.index_path()).unwrap();
+    let dest = Store::open_or_create(&dir.join("replica")).unwrap();
+    let mut conn = db::open(&dest.index_path()).unwrap();
+
+    let s = crate::replicate::run(&source, &dest, &mut conn).unwrap();
+    assert_eq!((s.records, s.blobs, s.ocr, s.skipped), (19, 5, 1, 0));
+    drop(conn);
+    assert!(maintenance::reindex(&dest, None).unwrap().complete());
+    let mut conn = db::open(&dest.index_path()).unwrap();
+    assert_eq!(
+        maintenance::verify(&dest, &conn, true).unwrap().problems(),
+        0
+    );
+    let (a, b) = (
+        maintenance::replay(&source).unwrap(),
+        maintenance::replay(&dest).unwrap(),
+    );
+    assert_eq!(a.annotations, b.annotations);
+    assert_eq!(a.removed, b.removed);
+
+    // Every record has the same identity in both stores: nothing more to copy.
+    let none = crate::replicate::Summary::default();
+    assert_eq!(
+        crate::replicate::run(&source, &dest, &mut conn).unwrap(),
+        none
+    );
+    assert_eq!(
+        crate::replicate::run(&dest, &source, &mut source_conn).unwrap(),
+        none
+    );
 }
 
 #[test]
@@ -214,22 +263,32 @@ fn appending_continues_the_sequence_and_keeps_the_format() {
 
 #[test]
 fn a_store_from_before_format_1_reads_the_same_and_is_upgraded_on_writing() {
-    let (_dir, root) = copy("format-prototype");
-    let marker = root.join("castle-store.json");
-    fs::write(&marker, "{\"castle_store\": 2}\n").unwrap();
-    let store = Store::open_writable(&root).unwrap();
-    assert_eq!(store.format().unwrap(), store::PROTOTYPE);
-    let max = maintenance::replay(&store).unwrap().max_seq;
-    assert_eq!(max, 18);
-    let mut w = LogWriter::open(&store, "laptop").unwrap();
-    w.append(Record::Remove {
-        seq: 0,
-        hash: BACK.into(),
-        at: 1700000050,
-    })
-    .unwrap();
-    drop(w);
-    assert_eq!(fs::read_to_string(&marker).unwrap(), store::marker_text());
+    let want = maintenance::replay(&Store::open(&fixture()).unwrap()).unwrap();
+    for (n, prototype) in ["{\"castle_store\": 1}\n", "{\"castle_store\": 2}\n"]
+        .iter()
+        .enumerate()
+    {
+        let (_dir, root) = copy(&format!("format-prototype-{n}"));
+        let marker = root.join("castle-store.json");
+        fs::write(&marker, prototype).unwrap();
+        let store = Store::open_writable(&root).unwrap();
+        assert_eq!(store.format().unwrap(), store::PROTOTYPE);
+        let r = maintenance::replay(&store).unwrap();
+        assert_eq!(
+            (r.max_seq, &r.annotations, &r.removed),
+            (want.max_seq, &want.annotations, &want.removed)
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), *prototype);
+        let mut w = LogWriter::open(&store, "laptop").unwrap();
+        w.append(Record::Remove {
+            seq: 0,
+            hash: BACK.into(),
+            at: 1700000050,
+        })
+        .unwrap();
+        drop(w);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), store::marker_text());
+    }
 }
 
 #[test]

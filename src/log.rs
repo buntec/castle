@@ -45,7 +45,7 @@ pub enum Record {
         /// As text, see `source_path::text`.
         path: String,
         /// The path's exact bytes in hex, if `path` does not say them exactly
-        /// (it is not valid UTF-8). Older readers ignore it and take `path`.
+        /// (it is not valid UTF-8).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path_hex: Option<String>,
         /// Whole seconds; kept for older readers.
@@ -219,6 +219,9 @@ impl Record {
                 path_hex: Some(hex),
                 ..
             } => match crate::source_path::from_hex(hex) {
+                Some(raw) if raw == path.as_bytes() => {
+                    bail!("path_hex {hex:?} where path {path:?} says the bytes already")
+                }
                 Some(raw) if !raw.is_empty() && crate::source_path::text(&raw) == *path => {}
                 Some(raw) if !raw.is_empty() => {
                     bail!("path {path:?} does not match its path_hex {hex:?}")
@@ -416,6 +419,8 @@ fn repair_tail(path: &Path) -> Result<()> {
 }
 
 /// The highest sequence number in any log file, read from each file's tail.
+/// A complete line there that is not a record is an error, as in replay:
+/// numbering past it could reuse its number.
 pub fn max_seq(store: &Store) -> Result<u64> {
     let mut max = 0;
     for path in log_files(store)? {
@@ -427,10 +432,34 @@ pub fn max_seq(store: &Store) -> Result<u64> {
             file.seek(SeekFrom::Start(from))?;
             let mut buf = Vec::new();
             Read::by_ref(&mut file).take(window).read_to_end(&mut buf)?;
-            // Complete lines only: skip a partial first line unless we read from 0.
+            // Skip a partial first line unless we read from 0. The last piece
+            // has no newline: a record, or an interrupted write, which is
+            // skipped as replay skips it.
             let lines: Vec<&[u8]> = buf.split(|&b| b == b'\n').collect();
-            let complete = if from == 0 { &lines[..] } else { &lines[1..] };
-            let found = complete.iter().rev().find_map(|l| parse_line(l).ok());
+            let whole = if from == 0 { &lines[..] } else { &lines[1..] };
+            let mut found = None;
+            if let Some((tail, terminated)) = whole.split_last() {
+                found = parse_line(tail).ok();
+                if found.is_none() {
+                    for line in terminated.iter().rev() {
+                        if line.iter().all(u8::is_ascii_whitespace) {
+                            continue;
+                        }
+                        match parse_line(line) {
+                            Ok(r) => {
+                                found = Some(r);
+                                break;
+                            }
+                            Err(e) => bail!(
+                                "{}: unreadable log record near its end: {e:#}. The log is the \
+                             source of truth, so castle stops here; repair or remove this \
+                             line by hand.",
+                                path.display()
+                            ),
+                        }
+                    }
+                }
+            }
             match found {
                 Some(r) => {
                     max = max.max(r.seq());
@@ -489,6 +518,13 @@ pub fn parse_line(line: &[u8]) -> Result<Record> {
     }
     if let Some(key) = required.iter().find(|k| !object.contains_key(**k)) {
         bail!("missing field {key:?}");
+    }
+    // Castle leaves these out when it has none; null is not one of their values.
+    if let Some(key) = ["path_hex", "mtime_ns"]
+        .iter()
+        .find(|k| object.get(**k).is_some_and(serde_json::Value::is_null))
+    {
+        bail!("{key:?} must not be null");
     }
     record.check()?;
     Ok(record)
@@ -799,6 +835,20 @@ pub mod tests {
         let other = line.replace(r#""/\\xFF""#, r#""/\\xFE""#);
         assert_ne!(other, line);
         assert!(parse_line(other.as_bytes()).is_err(), "{other}");
+        // Only where the text does not say the bytes already.
+        let redundant = serde_json::to_string(&ingest_record(&h('a'), "d", "/a.txt", 1))
+            .unwrap()
+            .replace(
+                r#""path":"/a.txt","#,
+                r#""path":"/a.txt","path_hex":"2f612e747874","#,
+            );
+        assert!(redundant.contains("path_hex"), "{redundant}");
+        assert!(parse_line(redundant.as_bytes()).is_err(), "{redundant}");
+        for null in [r#""path_hex":null,"#, r#""mtime_ns":null,"#] {
+            let line = line.replace(r#""mtime":1,"#, &format!(r#""mtime":1,{null}"#));
+            assert!(line.contains(null), "{line}");
+            assert!(parse_line(line.as_bytes()).is_err(), "{line}");
+        }
         for bad in ["\"2fFF\"", "\"2ff\"", "\"\"", "7"] {
             let line = line.replace("\"2fff\"", bad);
             assert!(parse_line(line.as_bytes()).is_err(), "{line}");
@@ -929,6 +979,14 @@ pub mod tests {
             // A reset says so: `value` is null, not missing.
             format!(
                 r#"{{"op":"correct","hash":"{}","field":"location","at":1}}"#,
+                h('a')
+            ),
+            format!(
+                r#"{{"op":"correct","hash":"{}","field":"taken_at","at":1}}"#,
+                h('a')
+            ),
+            format!(
+                r#"{{"op":"correct","hash":"{}","field":"taken_at","value":"2019-06-14T12:30:00Z01:00","at":1}}"#,
                 h('a')
             ),
             format!(
@@ -1165,6 +1223,35 @@ pub mod tests {
         assert!(is_torn_aside("a.jsonl.torn-12-345"));
         assert!(!is_torn_aside("x.jsonl.torn-1-1.jsonl"));
         assert!(!is_torn_aside("a.jsonl.torn-1"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_complete_unreadable_last_line_stops_numbering() {
+        let dir = temp_dir("log-max-seq");
+        let store = Store::open_or_create(&dir.join("store")).unwrap();
+        {
+            let mut w = LogWriter::open(&store, "d").unwrap();
+            w.append(ingest_record(&h('a'), "d", "/a", 1)).unwrap();
+        }
+        let path = store.log_dir().join("d.jsonl");
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        // A record of an op format 1 lacks, its newline written.
+        writeln!(f, r#"{{"op":"rename","seq":2,"hash":"{}","at":1}}"#, h('a')).unwrap();
+        drop(f);
+        let err = format!("{:#}", max_seq(&store).unwrap_err());
+        assert!(err.contains("d.jsonl"), "{err}");
+        assert!(
+            LogWriter::open(&store, "d").is_err(),
+            "no seq 2 a second time"
+        );
+        // Without its newline, it is an interrupted write: skipped.
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.trim_end()).unwrap();
+        assert_eq!(max_seq(&store).unwrap(), 1);
+        // Blank lines after the last record do not matter.
+        fs::write(&path, format!("{}\n\n  \n", text.lines().next().unwrap())).unwrap();
+        assert_eq!(max_seq(&store).unwrap(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 

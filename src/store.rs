@@ -420,20 +420,46 @@ impl Store {
 /// the marker of a store from before format 1. None if it is not a marker:
 /// not a JSON object with exactly one of these keys, as a positive integer.
 fn parse_marker(text: &str) -> Option<u64> {
-    let serde_json::Value::Object(map) = serde_json::from_str(text).ok()? else {
-        return None;
-    };
-    if map.len() != 1 {
-        return None;
+    let OneMember(key, value) = serde_json::from_str(text).ok()?;
+    match key.as_str() {
+        MARKER_KEY => value.as_u64().filter(|v| *v >= 1),
+        // Prototype formats: 1 without tags and corrections, 2 with them.
+        "castle_store" => value
+            .as_u64()
+            .filter(|v| matches!(v, 1 | 2))
+            .map(|_| PROTOTYPE),
+        _ => None,
     }
-    if let Some(v) = map.get(MARKER_KEY) {
-        return v.as_u64().filter(|v| *v >= 1);
+}
+
+/// A JSON object with exactly one member. Read entry by entry rather than
+/// as a map, which would keep only the last of repeated keys.
+struct OneMember(String, serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for OneMember {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = OneMember;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object with exactly one member")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<OneMember, A::Error> {
+                use serde::de::Error;
+                let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? else {
+                    return Err(A::Error::custom("no member"));
+                };
+                if map.next_entry::<String, serde_json::Value>()?.is_some() {
+                    return Err(A::Error::custom("more than one member"));
+                }
+                Ok(OneMember(k, v))
+            }
+        }
+        d.deserialize_map(Visitor)
     }
-    // Prototype formats: 1 without tags and corrections, 2 with them.
-    map.get("castle_store")?
-        .as_u64()
-        .filter(|v| matches!(v, 1 | 2))
-        .map(|_| PROTOTYPE)
 }
 
 /// Give a store from before format 1 a format 1 marker: replaces the marker
@@ -748,6 +774,10 @@ pub mod tests {
             "{\"castle_store_format\": \"1\"}",
             "{\"castle_store_format\": 1, \"castle_store\": 2}",
             "{\"castle_store_format\": 1, \"x\": 1}",
+            "{\"castle_store_format\": 2, \"castle_store_format\": 1}",
+            "{\"castle_store\": 99, \"castle_store\": 1}",
+            "{\"castle_store\": 1, \"castle_store\": 2}",
+            "{}",
             "{\"castle_store\": 3}",
             "[1]",
         ] {
