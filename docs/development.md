@@ -65,3 +65,6 @@ rounded to 0.01° (about 1 km): some 550 KB in the binary.
 - [x] Non-UTF-8 paths are kept exactly
 - [x] Web UI: previews of HEIC and RAW photos and of videos
 - [x] Web UI: a map of results with an offline basemap, and area search
+- [x] Similar photos: `dups --similar` and in the web UI, by perceptual hash
+- [x] Web UI: tag and correct many files at once
+- [x] Packaging: release workflow, Homebrew formula, Nix flake (no release yet)

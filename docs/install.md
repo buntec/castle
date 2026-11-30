@@ -2,10 +2,13 @@
 
 | option            | needs                 | command                                          |
 |-------------------|-----------------------|--------------------------------------------------|
-| release binary    | nothing               | download from [releases], see below              |
-| Homebrew          | the tap (see below)   | `brew install buntec/tap/castle`                 |
-| Nix               | flakes enabled        | `nix profile add github:buntec/castle`           |
 | from source       | Rust, [Bun]           | `cargo install --path . --locked`                |
+| Nix               | flakes enabled        | `nix profile add github:buntec/castle`           |
+| release binary    | nothing               | from [releases], with the first release          |
+| Homebrew          | the tap (see below)   | `brew install buntec/tap/castle`, with the first release |
+
+There is no release yet, so release binaries and Homebrew do not work yet.
+The sections below describe them as they will be.
 
 [releases]: https://github.com/buntec/castle/releases
 [Bun]: https://bun.sh
@@ -13,8 +16,8 @@
 Every option includes the web UI (`castle serve`): it is embedded in the binary.
 
 `castle replicate HOST:PATH` needs castle on that host too
-([Commands](commands.md#to-another-machine)); a static Linux binary is the easiest
-way to get it there.
+([Commands](commands.md#to-another-machine)). Once there is a release, a
+static Linux binary is the easiest way to get it there.
 
 ## Release binaries
 
@@ -43,8 +46,9 @@ do not quarantine.
 
 ## Homebrew
 
-Each release has a `castle.rb` formula for its binaries (macOS and Linux).
-It lives in a tap, the repository `buntec/homebrew-tap`:
+Each release will have a `castle.rb` formula for its binaries (macOS and Linux).
+It lives in a tap, the repository `buntec/homebrew-tap` (empty until the
+first release):
 
 ```sh
 brew install buntec/tap/castle
