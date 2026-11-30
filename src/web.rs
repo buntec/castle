@@ -434,6 +434,11 @@ struct FindQuery {
     near: Option<String>,
     /// km
     radius: Option<String>,
+    /// `SOUTH,WEST,NORTH,EAST`: captured within this box.
+    within: Option<String>,
+    /// Only blobs with a location.
+    #[serde(default)]
+    located: bool,
     /// taken (the default), name, size, type or added
     sort: Option<String>,
     /// asc (the default) or desc
@@ -452,6 +457,10 @@ impl FindQuery {
         }
         let near = given(self.near)
             .map(|s| query::parse_near(&s))
+            .transpose()
+            .map_err(bad_request)?;
+        let within = given(self.within)
+            .map(|s| query::parse_area(&s))
             .transpose()
             .map_err(bad_request)?;
         let text = given(self.text);
@@ -491,6 +500,8 @@ impl FindQuery {
                 .unwrap_or_default(),
             near,
             radius,
+            within,
+            located: self.located,
             sort,
             desc,
             limit: Some(self.limit.unwrap_or(50).min(MAX_LIMIT)),
@@ -999,7 +1010,22 @@ mod tests {
         let (_, _, body) = call(&app, get("/api/find?near=38.72,-9.14", c)).await;
         let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(reply["near_place"].is_null(), "{body}");
-        for bad in ["sort=nonsense", "order=sideways", "near=Xyzzyville"] {
+        // The map asks only for files with a location; these have none.
+        let (status, _, body) = call(
+            &app,
+            get("/api/find?located=true&within=-90,-180,90,180", c),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(reply["hits"].as_array().unwrap().is_empty(), "{body}");
+        for bad in [
+            "sort=nonsense",
+            "order=sideways",
+            "near=Xyzzyville",
+            "within=1,2,3",
+            "within=10,0,0,10",
+        ] {
             let (status, _, _) = call(&app, get(&format!("/api/find?{bad}"), c)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
         }

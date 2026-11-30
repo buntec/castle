@@ -12,6 +12,7 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
 | `just dev`            | web UI with hot reload against the dev store                |
 | `just check-frontend` | type-check the frontend and run `astryx doctor`             |
 | `just places`         | regenerate `data/places.tsv` and `data/countries.tsv`       |
+| `just basemap`        | regenerate the web UI's world map                           |
 | `just reset`          | delete the dev store                                        |
 
 ## Frontend
@@ -26,6 +27,12 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
 
 `data/places.tsv` and `data/countries.tsv` are generated from GeoNames by
 `scripts/places.py`, which downloads the current data.
+
+## World map
+
+`frontend/src/map/world.json`, the web UI's map, is generated from Natural
+Earth's 1:50m countries (public domain) by `scripts/basemap.py`. Outlines are
+rounded to 0.01° (about 1 km): some 550 KB in the binary.
 
 ## Optional tools in tests
 

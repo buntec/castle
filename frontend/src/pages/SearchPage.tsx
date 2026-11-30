@@ -4,13 +4,7 @@ import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
-import {
-  HStack,
-  LayoutContent,
-  LayoutHeader,
-  StackItem,
-  VStack,
-} from '@astryxdesign/core/Layout';
+import {HStack, LayoutContent, LayoutHeader, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Section} from '@astryxdesign/core/Section';
@@ -27,6 +21,7 @@ import {
   ArrowUpNarrowWide,
   LayoutGrid,
   List as ListIcon,
+  Map as MapIcon,
   Search as SearchIcon,
 } from 'lucide-react';
 import {
@@ -41,12 +36,17 @@ import {
 } from '../api';
 import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
 import {DetailFrame} from '../components/DetailFrame';
+import {MapView} from '../components/MapView';
+import type {Area} from '../components/MapView';
 import {PhotoGrid} from '../components/PhotoGrid';
 import {Preview} from '../components/Preview';
 import {bytes, count, splitPath, takenAt} from '../format';
+import {boxParam, nearParam, parseBox, parseCircle, radiusParam} from '../map/geo';
 import {tagItem, tagSource} from '../tagSource';
 
 const PAGE = 100;
+/** The most points the map shows: the server's limit. */
+const MAP_LIMIT = 10_000;
 /** Typing pauses this long before a search runs. */
 const DEBOUNCE_MS = 250;
 
@@ -62,7 +62,7 @@ type Props = {
   onSignedOut: () => void;
 };
 
-export type ResultView = 'list' | 'grid';
+export type ResultView = 'list' | 'grid' | 'map';
 
 export function SearchPage({
   filters,
@@ -78,8 +78,12 @@ export function SearchPage({
   const [limit, setLimit] = useState(PAGE);
   // The rows on screen and the sort the server applied to them. Until a
   // request for a new sort succeeds, the headers keep describing these rows.
-  const [shown, setShown] = useState<{reply: FindReply; sort: Sort} | null>(null);
-  const reply = shown?.reply ?? null;
+  // The map asks only for files with a location: its replies are not the list's.
+  const isMap = view === 'map';
+  const [shown, setShown] = useState<{reply: FindReply; sort: Sort; isMap: boolean} | null>(null);
+  const reply = shown != null && shown.isMap === isMap ? shown.reply : null;
+  // Files at one spot of the map, picked by clicking them.
+  const [picked, setPicked] = useState<Hit[] | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -139,9 +143,10 @@ export function SearchPage({
     const abort = new AbortController();
     setIsLoading(true);
     const timer = window.setTimeout(() => {
-      find(filters, sort, limit, abort.signal)
+      find(filters, sort, isMap ? MAP_LIMIT : limit, abort.signal, isMap)
         .then(r => {
-          setShown({reply: r, sort});
+          setShown({reply: r, sort, isMap});
+          setPicked(null);
           setError(null);
         })
         .catch((e: unknown) => {
@@ -157,7 +162,31 @@ export function SearchPage({
       window.clearTimeout(timer);
       abort.abort();
     };
-  }, [filters, sort, limit, retry, onSignedOut]);
+  }, [filters, sort, limit, isMap, retry, onSignedOut]);
+
+  const area = useMemo<Area | null>(() => {
+    const box = parseBox(filters.within);
+    if (box != null) return {box};
+    const circle = parseCircle(filters.near, filters.radius, reply?.near_place ?? null);
+    return circle != null ? {circle} : null;
+  }, [filters.within, filters.near, filters.radius, reply?.near_place]);
+
+  // An area drawn on the map replaces the one searched before.
+  const searchArea = useCallback(
+    (a: Area) => {
+      onFiltersChange(
+        'box' in a
+          ? {...filters, within: boxParam(a.box), near: '', radius: ''}
+          : {
+              ...filters,
+              within: '',
+              near: nearParam(a.circle),
+              radius: radiusParam(a.circle),
+            },
+      );
+    },
+    [filters, onFiltersChange],
+  );
 
   const hasFilters = hasAnyFilter(filters);
   const hits = reply?.hits ?? [];
@@ -300,7 +329,12 @@ export function SearchPage({
                 placeholder="Any"
                 searchSource={tagSource}
                 value={filters.tags.map(t => tagItem(t))}
-                onChange={items => set('tags', items.map(i => i.label))}
+                onChange={items =>
+                  set(
+                    'tags',
+                    items.map(i => i.label),
+                  )
+                }
                 hasEntriesOnFocus
                 emptySearchText="No such tag"
                 width={220}
@@ -342,6 +376,15 @@ export function SearchPage({
                 isDisabled={filters.near.trim() === ''}
                 width={100}
               />
+              <TextInput
+                label="Within"
+                size="sm"
+                labelTooltip="Taken within this box: south,west,north,east in degrees, e.g. 36,-10,44,4. Draw one on the map."
+                value={filters.within}
+                onChange={v => set('within', v)}
+                hasClear
+                width={180}
+              />
               {hasFilters && (
                 <Button
                   label="Clear all"
@@ -375,14 +418,22 @@ export function SearchPage({
         {reply != null && hits.length === 0 ? (
           <EmptyState
             icon={<Icon icon={SearchIcon} size="lg" />}
-            title={hasFilters ? 'No files match' : 'The store is empty'}
+            title={
+              isMap
+                ? 'No files with a location match'
+                : hasFilters
+                  ? 'No files match'
+                  : 'The store is empty'
+            }
             description={
-              hasFilters
-                ? reply.near_place != null && error == null
-                  ? // A name can mean several places: say which one was searched.
-                    `Searched near ${reply.near_place}. Try a larger radius, fewer words or clear a filter.`
-                  : 'Try fewer words or clear a filter.'
-                : 'Add files with `castle ingest <folder>`, then reload this page.'
+              isMap && !hasFilters
+                ? 'Photos and videos get a location from their GPS metadata, or from a correction in their details.'
+                : hasFilters
+                  ? reply.near_place != null && error == null
+                    ? // A name can mean several places: say which one was searched.
+                      `Searched near ${reply.near_place}. Try a larger radius, fewer words or clear a filter.`
+                    : 'Try fewer words or clear a filter.'
+                  : 'Add files with `castle ingest <folder>`, then reload this page.'
             }
             actions={
               hasFilters ? (
@@ -398,37 +449,41 @@ export function SearchPage({
                 <StackItem size="fill">
                   <Heading level={1}>
                     {reply.truncated
-                      ? `First ${count(hits.length)} matches`
-                      : `${count(hits.length)} ${hits.length === 1 ? 'file' : 'files'}`}
+                      ? `First ${count(hits.length)} matches${isMap ? ' with a location' : ''}`
+                      : `${count(hits.length)} ${hits.length === 1 ? 'file' : 'files'}${isMap ? ' with a location' : ''}`}
                   </Heading>
                 </StackItem>
-                <HStack gap={1} vAlign="center">
-                  <Selector
-                    label="Sort by"
-                    isLabelHidden
-                    size="sm"
-                    options={SORT_KEYS}
-                    value={sort.key}
-                    onChange={v => {
-                      if (v != null) changeSort({...sort, key: v as SortKey});
-                    }}
-                    width={140}
-                  />
-                  <Button
-                    label={`Reverse sort order, now ${sort.isDescending ? 'descending' : 'ascending'}`}
-                    tooltip={sort.isDescending ? 'Descending: reverse it' : 'Ascending: reverse it'}
-                    isIconOnly
-                    icon={
-                      <Icon
-                        icon={sort.isDescending ? ArrowDownWideNarrow : ArrowUpNarrowWide}
-                        size="sm"
-                      />
-                    }
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => changeSort({...sort, isDescending: !sort.isDescending})}
-                  />
-                </HStack>
+                {!isMap && (
+                  <HStack gap={1} vAlign="center">
+                    <Selector
+                      label="Sort by"
+                      isLabelHidden
+                      size="sm"
+                      options={SORT_KEYS}
+                      value={sort.key}
+                      onChange={v => {
+                        if (v != null) changeSort({...sort, key: v as SortKey});
+                      }}
+                      width={140}
+                    />
+                    <Button
+                      label={`Reverse sort order, now ${sort.isDescending ? 'descending' : 'ascending'}`}
+                      tooltip={
+                        sort.isDescending ? 'Descending: reverse it' : 'Ascending: reverse it'
+                      }
+                      isIconOnly
+                      icon={
+                        <Icon
+                          icon={sort.isDescending ? ArrowDownWideNarrow : ArrowUpNarrowWide}
+                          size="sm"
+                        />
+                      }
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => changeSort({...sort, isDescending: !sort.isDescending})}
+                    />
+                  </HStack>
+                )}
                 <SegmentedControl
                   label="Show results as"
                   size="sm"
@@ -444,6 +499,11 @@ export function SearchPage({
                     label="Grid"
                     icon={<Icon icon={LayoutGrid} size="sm" />}
                   />
+                  <SegmentedControlItem
+                    value="map"
+                    label="Map"
+                    icon={<Icon icon={MapIcon} size="sm" />}
+                  />
                 </SegmentedControl>
               </HStack>
               {/* A name can mean several places: say which one was searched,
@@ -453,7 +513,34 @@ export function SearchPage({
                   Near {reply.near_place}
                 </Text>
               )}
-              {view === 'grid' ? (
+              {isMap ? (
+                <VStack gap={4}>
+                  <MapView
+                    hits={hits}
+                    area={area}
+                    onAreaChange={searchArea}
+                    selected={selected}
+                    onSelect={onSelect}
+                    onPick={setPicked}
+                  />
+                  {picked != null && (
+                    <VStack gap={2}>
+                      <HStack gap={2} vAlign="center">
+                        <StackItem size="fill">
+                          <Heading level={2}>{count(picked.length)} files at this spot</Heading>
+                        </StackItem>
+                        <Button
+                          label="Close"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setPicked(null)}
+                        />
+                      </HStack>
+                      <PhotoGrid hits={picked} onSelect={onSelect} />
+                    </VStack>
+                  )}
+                </VStack>
+              ) : view === 'grid' ? (
                 <PhotoGrid hits={hits} onSelect={onSelect} />
               ) : (
                 <Table<Hit>
@@ -467,7 +554,7 @@ export function SearchPage({
                   verticalAlign="top"
                 />
               )}
-              {reply.truncated && (
+              {reply.truncated && !isMap && (
                 <HStack hAlign="center" paddingBlock={2}>
                   <Button
                     label={`Show ${PAGE} more`}

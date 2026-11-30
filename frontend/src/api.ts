@@ -28,6 +28,9 @@ export type Hit = {
   paths: string[];
   /** Sorted, ignoring case. */
   tags: string[];
+  /** Where it was taken: as corrected, else as the file says. */
+  lat: number | null;
+  lon: number | null;
 };
 
 export type FindReply = {
@@ -129,6 +132,8 @@ export type Filters = {
   before: string;
   near: string;
   radius: string;
+  /** SOUTH,WEST,NORTH,EAST: taken within this box (drawn on the map). */
+  within: string;
   /** Files that have all of these tags. */
   tags: string[];
 };
@@ -143,6 +148,7 @@ export const NO_FILTERS: Filters = {
   before: '',
   near: '',
   radius: '',
+  within: '',
   tags: [],
 };
 
@@ -232,6 +238,8 @@ export function find(
   sort: Sort,
   limit: number,
   signal?: AbortSignal,
+  /** Only files with a location, for the map. */
+  located = false,
 ): Promise<FindReply> {
   const {noText, tags, ...rest} = filters;
   const params = new URLSearchParams();
@@ -246,6 +254,9 @@ export function find(
   }
   if (noText) {
     params.set('no_text', 'true');
+  }
+  if (located) {
+    params.set('located', 'true');
   }
   params.set('sort', sort.key);
   params.set('order', sort.isDescending ? 'desc' : 'asc');
