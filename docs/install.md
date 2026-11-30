@@ -39,7 +39,7 @@ mkdir -p ~/.local/bin && install castle-$v-$t/castle ~/.local/bin/
 
 macOS binaries are signed with a Developer ID and notarized by Apple, once
 the maintainer has set up [signing](#signing-and-notarizing-macos-binaries);
-v0.1.1 is not.
+v0.1.0 is not.
 
 - Downloaded with a browser, macOS quarantines the archive and what it
   unpacks. A notarized `castle` runs anyway; macOS checks with Apple online
