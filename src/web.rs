@@ -561,6 +561,8 @@ async fn timeline(
         None | Some("") => query::Unit::Year,
         Some(u) => query::Unit::parse(u).ok_or_else(|| bad_request(format!("unknown unit {u}")))?,
     };
+    // They do not matter here, so a value `/find` would refuse is no error.
+    (q.sort, q.order, q.limit) = (None, None, None);
     let args = tokio::task::spawn_blocking(move || q.into_args())
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))??;
@@ -1487,8 +1489,8 @@ mod tests {
         let t = timeline("located=true").await;
         assert_eq!(t["buckets"], serde_json::json!([]));
         assert_eq!((&t["undated"], &t["imprecise"]), (&0.into(), &0.into()));
-        // The other filters apply as in /find.
-        let t = timeline("text=fox&limit=1&sort=size").await;
+        // The other filters apply as in /find; sort, order and limit do not matter.
+        let t = timeline("text=fox&limit=1&sort=bogus&order=newest").await;
         assert_eq!(t["buckets"], serde_json::json!([]));
         assert_eq!(t["undated"], 1);
 

@@ -50,7 +50,9 @@ export function Timeline({filters, located, onRangeChange, onSignedOut, revision
   const [shown, setShown] = useState<{reply: TimelineReply; after: string; before: string} | null>(
     null,
   );
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ApiError | null>(null);
+  // Bumped by the timeline's own Retry: it can fail while the search does not.
+  const [retry, setRetry] = useState(0);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [width, setWidth] = useState(0);
   // The bar hovered and the one with the keyboard focus.
@@ -80,14 +82,14 @@ export function Timeline({filters, located, onRangeChange, onSignedOut, revision
           if (abort.signal.aborted) return;
           if (e instanceof SignedOut) onSignedOut();
           // The search above says why it failed, such as a bad query.
-          else setError(e instanceof ApiError ? e.message : String(e));
+          else setError(e instanceof ApiError ? e : new ApiError(0, String(e)));
         });
     }, DEBOUNCE_MS);
     return () => {
       window.clearTimeout(timer);
       abort.abort();
     };
-  }, [filters, unit, located, onSignedOut, revision]);
+  }, [filters, unit, located, onSignedOut, revision, retry]);
 
   const bars = useMemo(() => {
     if (shown == null) return [];
@@ -112,8 +114,11 @@ export function Timeline({filters, located, onRangeChange, onSignedOut, revision
   }, [isDrawn]);
 
   const wider = widerRange(filters.after, filters.before);
-  if (shown == null) return null;
-  const {undated, imprecise, unit: shownUnit} = shown.reply;
+  // A first load that failed says so too.
+  if (shown == null && error == null) return null;
+  const undated = shown?.reply.undated ?? 0;
+  const imprecise = shown?.reply.imprecise ?? 0;
+  const shownUnit = shown?.reply.unit ?? unit;
   if (error == null && bars.length === 0 && undated === 0 && imprecise === 0 && wider == null) {
     return null;
   }
@@ -280,6 +285,10 @@ export function Timeline({filters, located, onRangeChange, onSignedOut, revision
                     : null))}
           </Text>
         </StackItem>
+        {/* A bad query fails again: the search above says why. */}
+        {error != null && error.status !== 400 && (
+          <Button label="Retry" variant="ghost" size="sm" onClick={() => setRetry(r => r + 1)} />
+        )}
         {error == null && notes.length > 0 && (
           <Text type="supporting" color="secondary" hasTabularNumbers>
             {notes.join(' · ')}
