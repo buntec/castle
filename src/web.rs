@@ -36,7 +36,7 @@ use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 
-use crate::log::Correction;
+use crate::log::{Correction, Record};
 use crate::query::{self, FindArgs, SortKey};
 use crate::store::{Busy, Store};
 use crate::{annotate, db, export, maintenance, thumb};
@@ -50,6 +50,9 @@ const DEFAULT_PORT: u16 = 8071;
 /// Characters of extracted text sent with a blob's details.
 const TEXT_CHARS: usize = 20_000;
 const MAX_LIMIT: usize = 10_000;
+/// Tags added and removed in one change to many files: each is a pass over
+/// all of them, under the exclusive lock.
+const MAX_BATCH_TAGS: usize = 100;
 const KINDS: [&str; 7] = [
     "image", "video", "audio", "document", "text", "archive", "other",
 ];
@@ -153,6 +156,7 @@ fn router(app: Shared) -> Router {
         .route("/blobs/{hash}", get(blob))
         .route("/blobs/{hash}/tags", put(set_tags))
         .route("/blobs/{hash}/corrections", post(correct))
+        .route("/batch", post(batch))
         .route("/tags", get(tags))
         .route("/blobs/{hash}/content", get(content))
         .route("/blobs/{hash}/thumbnail", get(thumbnail))
@@ -619,42 +623,44 @@ struct CorrectionReply {
     place: Option<String>,
 }
 
+/// The corrections a request asks for, and the place a location name was
+/// taken to be. Off the async threads: a place name loads the gazetteer.
+async fn parse_corrections(
+    taken_at: Option<Option<String>>,
+    location: Option<Option<String>>,
+) -> Result<(Vec<Correction>, Option<String>), ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let mut changes = Vec::new();
+        let mut place = None;
+        let given = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+        if let Some(t) = taken_at {
+            let t = t
+                .and_then(given)
+                .map(|t| annotate::parse_taken(&t))
+                .transpose();
+            changes.push(Correction::TakenAt(t.map_err(bad_request)?));
+        }
+        if let Some(l) = location {
+            let at = l
+                .and_then(given)
+                .map(|l| query::parse_near(&l))
+                .transpose()
+                .map_err(bad_request)?;
+            place = at.filter(|at| at.place.is_some()).map(|at| at.to_string());
+            changes.push(Correction::Location(at.map(|at| at.location())));
+        }
+        Ok::<_, ApiError>((changes, place))
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
+}
+
 async fn correct(
     State(app): State<Shared>,
     UrlPath(hash): UrlPath<String>,
     axum::Json(req): axum::Json<CorrectionRequest>,
 ) -> Result<Response, ApiError> {
-    // Off the async threads: a place name loads the gazetteer.
-    let (changes, place) = tokio::task::spawn_blocking(move || {
-        let mut changes = Vec::new();
-        let mut place = None;
-        let given = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty());
-        match req.taken_at {
-            None => {}
-            Some(t) => {
-                let t = t
-                    .and_then(given)
-                    .map(|t| annotate::parse_taken(&t))
-                    .transpose();
-                changes.push(Correction::TakenAt(t.map_err(bad_request)?));
-            }
-        }
-        match req.location {
-            None => {}
-            Some(l) => {
-                let at = l
-                    .and_then(given)
-                    .map(|l| query::parse_near(&l))
-                    .transpose()
-                    .map_err(bad_request)?;
-                place = at.filter(|at| at.place.is_some()).map(|at| at.to_string());
-                changes.push(Correction::Location(at.map(|at| at.location())));
-            }
-        }
-        Ok::<_, ApiError>((changes, place))
-    })
-    .await
-    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))??;
+    let (changes, place) = parse_corrections(req.taken_at, req.location).await?;
     let blob = with_index_mut(&app, move |store, conn, device| {
         let hash = db::resolve(conn, &hash).map_err(not_found)?;
         let records = annotate::correct_records(conn, &hash, &changes)?;
@@ -663,6 +669,144 @@ async fn correct(
     })
     .await?;
     Ok(axum::Json(CorrectionReply { blob, place }).into_response())
+}
+
+/// One change to many files: tags added and removed, and corrections as
+/// for one file (absent leaves a field, null undoes its correction).
+#[derive(Deserialize)]
+struct BatchRequest {
+    /// Hashes or prefixes of them, as `find` lists them.
+    hashes: Vec<String>,
+    #[serde(default)]
+    add_tags: Vec<String>,
+    #[serde(default)]
+    remove_tags: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    taken_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    location: Option<Option<String>>,
+}
+
+#[derive(Serialize)]
+struct BatchReply {
+    /// Files found, of those named.
+    files: usize,
+    /// The full hashes of the files that changed. The others already were
+    /// as asked.
+    changed: Vec<String>,
+    /// Records written to the log.
+    records: usize,
+    /// For each tag added or removed, the files that gained or lost it: what
+    /// an undo changes back.
+    tag_changes: Vec<TagChange>,
+    /// The files that were not found, such as one removed meanwhile.
+    errors: Vec<BatchError>,
+    /// The place a location name was taken to be, with its coordinates.
+    place: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TagChange {
+    tag: String,
+    added: bool,
+    hashes: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct BatchError {
+    hash: String,
+    error: String,
+}
+
+/// Change many files in one write: one lock, one log sync. Files that are
+/// not found are listed in the reply; the others change all the same.
+async fn batch(
+    State(app): State<Shared>,
+    axum::Json(req): axum::Json<BatchRequest>,
+) -> Result<Response, ApiError> {
+    if req.hashes.is_empty() {
+        return Err(bad_request("no files given"));
+    }
+    if req.hashes.len() > MAX_LIMIT {
+        return Err(bad_request(format!(
+            "at most {MAX_LIMIT} files can be changed at once"
+        )));
+    }
+    if req.add_tags.len() + req.remove_tags.len() > MAX_BATCH_TAGS {
+        return Err(bad_request(format!(
+            "at most {MAX_BATCH_TAGS} tags can be added or removed at once"
+        )));
+    }
+    let (corrections, place) = parse_corrections(req.taken_at, req.location).await?;
+    // Checked before taking the lock: a bad request waits for nothing.
+    let change = annotate::BatchChange::new(&req.add_tags, &req.remove_tags, corrections)
+        .map_err(bad_request)?;
+    if change.is_empty() {
+        return Err(bad_request("nothing to change"));
+    }
+    let prefixes = req.hashes;
+    let reply = with_index_mut(&app, move |store, conn, device| {
+        let mut given = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut hashes = Vec::new();
+        let mut errors = Vec::new();
+        for p in prefixes {
+            // Each file and each error once.
+            if !given.insert(p.to_ascii_lowercase()) {
+                continue;
+            }
+            match db::resolve(conn, &p) {
+                Ok(h) => {
+                    if seen.insert(h.clone()) {
+                        hashes.push(h);
+                    }
+                }
+                Err(e) => errors.push(BatchError {
+                    hash: p,
+                    error: format!("{e:#}"),
+                }),
+            }
+        }
+        // Its errors are the store's, not the request's: checked above.
+        let records = annotate::batch_records(conn, &hashes, &change)?;
+        annotate::record(store, conn, device, &records)?;
+        let touched: std::collections::HashSet<&str> = records.iter().map(|r| r.hash()).collect();
+        let changed = hashes
+            .iter()
+            .filter(|h| touched.contains(h.as_str()))
+            .cloned()
+            .collect();
+        let mut tag_changes: Vec<TagChange> = Vec::new();
+        for r in &records {
+            let (tag, added) = match r {
+                Record::Tag { tag, .. } => (tag, true),
+                Record::Untag { tag, .. } => (tag, false),
+                _ => continue,
+            };
+            let hash = r.hash().to_string();
+            match tag_changes
+                .iter_mut()
+                .find(|c| c.added == added && &c.tag == tag)
+            {
+                Some(c) => c.hashes.push(hash),
+                None => tag_changes.push(TagChange {
+                    tag: tag.clone(),
+                    added,
+                    hashes: vec![hash],
+                }),
+            }
+        }
+        Ok(BatchReply {
+            files: hashes.len(),
+            changed,
+            records: records.len(),
+            tag_changes,
+            errors,
+            place,
+        })
+    })
+    .await?;
+    Ok(axum::Json(reply).into_response())
 }
 
 async fn tags(State(app): State<Shared>) -> Result<Response, ApiError> {
@@ -1193,6 +1337,210 @@ mod tests {
         let _shared = store.lock_exclusive().unwrap();
         let req = send("PUT", &tags_uri, r#"{"tags":["x"]}"#, own);
         assert_eq!(call(&app, req).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn batch_changes_from_the_ui() {
+        let (dir, store, mut conn) = crate::ingest::tests::setup("web-batch");
+        crate::ingest::ingest(
+            &store,
+            &mut conn,
+            &[dir.join("src")],
+            &crate::ingest::tests::opts(),
+        )
+        .unwrap();
+        let fox = crate::maintenance::tests::hash_of(&conn, "note.txt");
+        let other = crate::maintenance::tests::hash_of(&conn, "other.txt");
+        drop(conn);
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "web".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
+        let c = Some("castle_session_1=secret");
+        let post = |body: serde_json::Value, origin: &str| {
+            Request::post("/api/batch")
+                .header(header::HOST, "localhost:1")
+                .header(header::COOKIE, "castle_session_1=secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, origin)
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let own = "http://localhost:1";
+        let json = |body: &str| -> serde_json::Value { serde_json::from_str(body).unwrap() };
+        let log_lines = || {
+            std::fs::read_to_string(store.log_dir().join("web.jsonl"))
+                .map_or(0, |l| l.lines().count())
+        };
+
+        // Same rules as the other changes: the UI's own page, signed in.
+        let req = post(
+            serde_json::json!({"hashes": [fox], "add_tags": ["x"]}),
+            "http://evil.example",
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::FORBIDDEN);
+        let req = Request::post("/api/batch")
+            .header(header::HOST, "localhost:1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"hashes":[],"add_tags":["x"]}"#))
+            .unwrap();
+        assert_eq!(call(&app, req).await.0, StatusCode::UNAUTHORIZED);
+
+        // Requests that cannot be carried out change nothing.
+        for bad in [
+            serde_json::json!({"hashes": [], "add_tags": ["x"]}),
+            serde_json::json!({"hashes": [fox]}),
+            serde_json::json!({"hashes": [fox], "add_tags": ["a,b"]}),
+            serde_json::json!({"hashes": [fox], "add_tags": ["X"], "remove_tags": ["x"]}),
+            serde_json::json!({"hashes": [fox], "taken_at": "soon"}),
+            serde_json::json!({"hashes": [fox], "location": "Xyzzyville"}),
+            serde_json::json!({"hashes": [fox], "remove_tags": ["a,b"]}),
+            serde_json::json!({"hashes": vec![fox.clone(); MAX_LIMIT + 1], "add_tags": ["x"]}),
+            serde_json::json!({
+                "hashes": [fox],
+                "add_tags": (0..=MAX_BATCH_TAGS).map(|i| format!("t{i}")).collect::<Vec<_>>(),
+            }),
+        ] {
+            let (status, _, body) = call(&app, post(bad.clone(), own)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        }
+        assert_eq!(log_lines(), 0);
+
+        // No file found: nothing written, each error once.
+        let req = post(
+            serde_json::json!({"hashes": ["ffffffff", "eeeeeeee", "FFFFFFFF"], "add_tags": ["x"]}),
+            own,
+        );
+        let (status, _, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply = json(&body);
+        assert_eq!(
+            (reply["files"].as_i64(), reply["records"].as_i64()),
+            (Some(0), Some(0))
+        );
+        assert_eq!(reply["errors"].as_array().unwrap().len(), 2, "{body}");
+        assert_eq!(log_lines(), 0);
+
+        // Two tags for both files, named twice; a file that is not there.
+        let req = post(
+            serde_json::json!({
+                "hashes": [fox, &other[..8], fox, "ffffffff"],
+                "add_tags": ["Beach", " Lisbon  2019 ", "beach"],
+            }),
+            own,
+        );
+        let (status, _, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply = json(&body);
+        assert_eq!(reply["files"], 2);
+        assert_eq!(reply["records"], 4);
+        assert_eq!(reply["changed"], serde_json::json!([fox, other]));
+        assert_eq!(
+            reply["tag_changes"],
+            serde_json::json!([
+                {"tag": "Beach", "added": true, "hashes": [fox, other]},
+                {"tag": "Lisbon 2019", "added": true, "hashes": [fox, other]},
+            ])
+        );
+        assert_eq!(reply["errors"][0]["hash"], "ffffffff");
+        assert!(reply["errors"][0]["error"].as_str().unwrap() != "");
+        assert_eq!(log_lines(), 4);
+        let (_, _, body) = call(&app, get("/api/tags", c)).await;
+        assert_eq!(
+            json(&body),
+            serde_json::json!([{"tag": "Beach", "count": 2}, {"tag": "Lisbon 2019", "count": 2}])
+        );
+
+        // Files that already are as asked do not change.
+        let req = post(
+            serde_json::json!({"hashes": [fox, other], "add_tags": ["BEACH"], "remove_tags": ["nope"]}),
+            own,
+        );
+        let (_, _, body) = call(&app, req).await;
+        let reply = json(&body);
+        assert_eq!(reply["records"], 0, "{body}");
+        assert_eq!(reply["changed"], serde_json::json!([]));
+
+        // A tag removed and a correction, together; undone again.
+        let req = post(
+            serde_json::json!({
+                "hashes": [other],
+                "remove_tags": ["beach"],
+                "taken_at": "1987-03-01",
+                "location": "Lisbon",
+            }),
+            own,
+        );
+        let (status, _, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply = json(&body);
+        assert_eq!(reply["records"], 3);
+        assert_eq!(
+            reply["tag_changes"],
+            serde_json::json!([{"tag": "Beach", "added": false, "hashes": [other]}])
+        );
+        assert!(reply["place"].as_str().unwrap().starts_with("Lisbon"));
+        let (_, _, body) = call(&app, get(&format!("/api/blobs/{other}"), c)).await;
+        let blob = json(&body);
+        assert_eq!(blob["tags"], serde_json::json!(["Lisbon 2019"]));
+        assert_eq!(blob["taken_at"], "1987-03-01");
+        assert_eq!(blob["location_corrected"], true);
+        let req = post(
+            serde_json::json!({"hashes": [fox, other], "taken_at": null, "location": null}),
+            own,
+        );
+        let (_, _, body) = call(&app, req).await;
+        let reply = json(&body);
+        assert_eq!(reply["changed"], serde_json::json!([other]), "{body}");
+        let (_, _, body) = call(&app, get(&format!("/api/blobs/{other}"), c)).await;
+        assert!(json(&body)["taken_at"].is_null());
+        assert_eq!(log_lines(), 9);
+
+        // Only the files that lack a tag gain it, in the store's spelling:
+        // what an undo takes back.
+        let req = post(
+            serde_json::json!({"hashes": [fox], "add_tags": ["SEA"]}),
+            own,
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::OK);
+        let req = post(
+            serde_json::json!({"hashes": [fox, other], "add_tags": ["sea"]}),
+            own,
+        );
+        let (_, _, body) = call(&app, req).await;
+        assert_eq!(
+            json(&body)["tag_changes"],
+            serde_json::json!([{"tag": "SEA", "added": true, "hashes": [other]}])
+        );
+        // A correction that stays, to be found again after a rebuild.
+        let req = post(
+            serde_json::json!({"hashes": [fox], "taken_at": "2001-02-03 04:05"}),
+            own,
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::OK);
+
+        // While another command holds the store, a batch gives up with 503.
+        {
+            let _exclusive = store.lock_exclusive().unwrap();
+            let req = post(serde_json::json!({"hashes": [fox], "add_tags": ["y"]}), own);
+            assert_eq!(call(&app, req).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        // All in the log: a rebuilt index has the same tags.
+        let store = Store::open_writable(store.root()).unwrap();
+        crate::maintenance::reindex(&store, None).unwrap();
+        let conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(db::tags_of(&conn, &other).unwrap(), ["Lisbon 2019", "SEA"]);
+        assert_eq!(
+            db::tags_of(&conn, &fox).unwrap(),
+            ["Beach", "Lisbon 2019", "SEA"]
+        );
+        assert_eq!(
+            db::annotations_of(&conn, &fox).unwrap().taken_at.as_deref(),
+            Some("2001-02-03T04:05:00")
+        );
     }
 
     #[test]

@@ -277,6 +277,32 @@ export function correct(hash: string, change: CorrectionChange): Promise<Correct
   return send('POST', `/api/blobs/${hash}/corrections`, change);
 }
 
+/** One change to many files. Tags are added or removed; corrections as in `CorrectionChange`. */
+export type BatchChange = CorrectionChange & {
+  add_tags?: string[];
+  remove_tags?: string[];
+};
+
+export type BatchReply = {
+  /** Files found, of those named. */
+  files: number;
+  /** Full hashes of the files that changed; the others already were as asked. */
+  changed: string[];
+  /** Changes written to the log. */
+  records: number;
+  /** For each tag added or removed, the files that gained or lost it. */
+  tag_changes: {tag: string; added: boolean; hashes: string[]}[];
+  /** Files not found, such as one removed meanwhile. */
+  errors: {hash: string; error: string}[];
+  /** The place a location name was taken to be, with its coordinates. */
+  place: string | null;
+};
+
+/** Make one change to all of these files, in one write. */
+export function batch(hashes: string[], change: BatchChange): Promise<BatchReply> {
+  return send('POST', '/api/batch', {hashes, ...change});
+}
+
 /** Every tag in the store, by name, with how many files have it. */
 export function tags(signal?: AbortSignal): Promise<TagCount[]> {
   return get('/api/tags', signal);

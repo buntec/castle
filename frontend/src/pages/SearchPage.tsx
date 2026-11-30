@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useMemo, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
@@ -16,7 +16,13 @@ import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Section} from '@astryxdesign/core/Section';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Selector} from '@astryxdesign/core/Selector';
-import {Table, pixel, proportional, useTableSortable} from '@astryxdesign/core/Table';
+import {
+  Table,
+  pixel,
+  proportional,
+  useTableSelection,
+  useTableSortable,
+} from '@astryxdesign/core/Table';
 import type {TableColumn, TableSortState} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
@@ -40,6 +46,7 @@ import {
   SORT_KEYS,
 } from '../api';
 import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
+import {BulkActions} from '../components/BulkActions';
 import {DetailFrame} from '../components/DetailFrame';
 import {PhotoGrid} from '../components/PhotoGrid';
 import {Preview} from '../components/Preview';
@@ -64,6 +71,30 @@ type Props = {
 
 export type ResultView = 'list' | 'grid';
 
+/**
+ * Whether Shift was held for the latest click or key press. A checkbox's
+ * change event does not say, so a range selection asks this instead.
+ */
+function useShiftHeld(): React.RefObject<boolean> {
+  const held = useRef(false);
+  useEffect(() => {
+    const note = (e: PointerEvent | KeyboardEvent) => {
+      held.current = e.shiftKey;
+    };
+    const release = () => {
+      held.current = false;
+    };
+    const events = ['pointerdown', 'keydown', 'keyup'] as const;
+    events.forEach(e => window.addEventListener(e, note, true));
+    window.addEventListener('blur', release);
+    return () => {
+      events.forEach(e => window.removeEventListener(e, note, true));
+      window.removeEventListener('blur', release);
+    };
+  }, []);
+  return held;
+}
+
 export function SearchPage({
   filters,
   onFiltersChange,
@@ -83,6 +114,19 @@ export function SearchPage({
   const [error, setError] = useState<ApiError | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [retry, setRetry] = useState(0);
+  // Files picked for a change to many at once, and the last one picked or
+  // unpicked, where a Shift-click range starts.
+  const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set());
+  const [anchor, setAnchor] = useState<string | null>(null);
+  const isShiftHeld = useShiftHeld();
+  // Bumped when files changed, so that open details are loaded again.
+  const [revision, setRevision] = useState(0);
+
+  // Another search: the picked files may not be in it.
+  useEffect(() => {
+    setPicked(new Set());
+    setAnchor(null);
+  }, [filters]);
 
   const set = <K extends keyof Filters>(key: K, value: Filters[K]) => {
     setLimit(PAGE);
@@ -143,6 +187,9 @@ export function SearchPage({
         .then(r => {
           setShown({reply: r, sort});
           setError(null);
+          // Only files on screen stay picked: a change goes to what is seen.
+          const onScreen = new Set(r.hits.map(h => h.hash));
+          setPicked(p => (p.size === 0 ? p : new Set([...p].filter(h => onScreen.has(h)))));
         })
         .catch((e: unknown) => {
           if (abort.signal.aborted) return;
@@ -160,7 +207,46 @@ export function SearchPage({
   }, [filters, sort, limit, retry, onSignedOut]);
 
   const hasFilters = hasAnyFilter(filters);
-  const hits = reply?.hits ?? [];
+  const hits = useMemo(() => reply?.hits ?? [], [reply]);
+
+  const pick = useCallback(
+    (hit: Hit, isPicked: boolean) => {
+      const from = anchor == null ? -1 : hits.findIndex(h => h.hash === anchor);
+      const to = hits.findIndex(h => h.hash === hit.hash);
+      const range =
+        isShiftHeld.current && from >= 0 && to >= 0
+          ? hits.slice(Math.min(from, to), Math.max(from, to) + 1)
+          : [hit];
+      setPicked(p => {
+        const next = new Set(p);
+        for (const h of range) {
+          if (isPicked) next.add(h.hash);
+          else next.delete(h.hash);
+        }
+        return next;
+      });
+      setAnchor(hit.hash);
+    },
+    [anchor, hits, isShiftHeld],
+  );
+  const pickAll = (isPicked: boolean) => {
+    setPicked(isPicked ? new Set(hits.map(h => h.hash)) : new Set());
+    setAnchor(null);
+  };
+  const clearPicked = useCallback(() => {
+    setPicked(new Set());
+    setAnchor(null);
+  }, []);
+  const pickedHits = useMemo(() => hits.filter(h => picked.has(h.hash)), [hits, picked]);
+  const isAllPicked = hits.length > 0 && pickedHits.length === hits.length;
+  const selectionPlugin = useTableSelection<Hit>({
+    getIsItemSelected: hit => picked.has(hit.hash),
+    onSelectItem: ({item, isSelected}) => pick(item, isSelected),
+    onSelectAll: ({isAllSelected}) => pickAll(isAllSelected),
+    getIsAllSelected: () => isAllPicked,
+    getIsIndeterminate: () => pickedHits.length > 0 && !isAllPicked,
+    getRowLabel: hit => splitPath(hit.paths[0] ?? hit.hash)[0],
+  });
 
   const columns = useMemo<TableColumn<Hit>[]>(
     () => [
@@ -360,6 +446,17 @@ export function SearchPage({
   const content = (
     <LayoutContent role="main" padding={4} label="Results">
       <VStack gap={4}>
+        <BulkActions
+          selected={pickedHits}
+          hasResults={hits.length > 0}
+          onClearSelection={clearPicked}
+          onChanged={changed => {
+            setRetry(r => r + 1);
+            // Open details load again only if their file changed.
+            if (selected != null && changed.includes(selected)) setRevision(r => r + 1);
+          }}
+          onSignedOut={onSignedOut}
+        />
         {error != null && (
           <Banner
             status={error.status === 503 ? 'warning' : 'error'}
@@ -429,6 +526,14 @@ export function SearchPage({
                     onClick={() => changeSort({...sort, isDescending: !sort.isDescending})}
                   />
                 </HStack>
+                {view === 'grid' && (
+                  <CheckboxInput
+                    label="Select all"
+                    size="sm"
+                    value={isAllPicked ? true : pickedHits.length > 0 ? 'indeterminate' : false}
+                    onChange={pickAll}
+                  />
+                )}
                 <SegmentedControl
                   label="Show results as"
                   size="sm"
@@ -454,13 +559,13 @@ export function SearchPage({
                 </Text>
               )}
               {view === 'grid' ? (
-                <PhotoGrid hits={hits} onSelect={onSelect} />
+                <PhotoGrid hits={hits} onSelect={onSelect} picked={picked} onPick={pick} />
               ) : (
                 <Table<Hit>
                   data={hits}
                   columns={columns}
                   idKey="hash"
-                  plugins={{sort: sortPlugin}}
+                  plugins={{sort: sortPlugin, selection: selectionPlugin}}
                   density="balanced"
                   dividers="rows"
                   hasHover
@@ -488,6 +593,7 @@ export function SearchPage({
       header={header}
       content={content}
       selected={selected}
+      revision={revision}
       onSelect={onSelect}
       onFindNearby={latlon => {
         onSelect(null);
