@@ -345,6 +345,53 @@ pub fn correct_records(
     Ok(records)
 }
 
+/// One change to many blobs at once.
+#[derive(Debug, Default)]
+pub struct BatchChange {
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
+    pub corrections: Vec<Correction>,
+}
+
+impl BatchChange {
+    pub fn is_empty(&self) -> bool {
+        self.add_tags.is_empty() && self.remove_tags.is_empty() && self.corrections.is_empty()
+    }
+}
+
+/// The records that make `change` to each of `hashes` (full hashes of
+/// indexed blobs), leaving out what changes nothing. Fails, before anything
+/// is made, on a tag that cannot be one or that is both added and removed.
+pub fn batch_records(
+    conn: &Connection,
+    hashes: &[String],
+    change: &BatchChange,
+) -> Result<Vec<Record>> {
+    // Each tag once: `A` and `a` would otherwise both be added.
+    let mut keys = std::collections::HashMap::new();
+    let mut tags = Vec::new();
+    for (list, add) in [(&change.add_tags, true), (&change.remove_tags, false)] {
+        for raw in list {
+            let tag = normalize_tag(raw)?;
+            match keys.insert(tag_key(&tag), add) {
+                None => tags.push((tag, add)),
+                Some(was) if was != add => bail!("{tag:?} is both added and removed"),
+                Some(_) => {}
+            }
+        }
+    }
+    let mut records = Vec::new();
+    for (tag, add) in &tags {
+        records.extend(tag_records(conn, tag, hashes, *add)?);
+    }
+    if !change.corrections.is_empty() {
+        for hash in hashes {
+            records.extend(correct_records(conn, hash, &change.corrections)?);
+        }
+    }
+    Ok(records)
+}
+
 /// Hash prefixes from the command line, with `-` replaced by those read from
 /// standard input, one per line (as `castle find --hashes` prints them).
 /// Call before taking the store lock: in `castle find --hashes | castle tag

@@ -14,6 +14,8 @@ type Props = {
   content: ReactNode;
   /** The blob whose details are open. */
   selected: string | null;
+  /** Changes when files changed elsewhere, such as many at once: details load again. */
+  revision?: number;
   onSelect: (hash: string | null) => void;
   onFindNearby?: (latlon: string) => void;
   /** The selected blob's tags or corrections changed. */
@@ -29,6 +31,7 @@ export function DetailFrame({
   header,
   content,
   selected,
+  revision = 0,
   onSelect,
   onFindNearby,
   onChanged,
@@ -46,7 +49,7 @@ export function DetailFrame({
     selected == null ? null : (
       // Keyed by the file: replies to edits of another file never land here.
       <BlobDetail
-        key={selected}
+        key={`${selected}:${revision}`}
         hash={selected}
         onClose={() => onSelect(null)}
         onFindNearby={onFindNearby}
