@@ -27,6 +27,7 @@ fmt:
 lint:
     cargo fmt --check
     cargo clippy --all-targets --locked -- -D warnings
+    @if command -v shellcheck >/dev/null; then shellcheck scripts/*.sh packaging/homebrew/render.sh; else echo "shellcheck not found: shell scripts not checked (CI checks them)"; fi
 
 # Everything CI checks: lint and tests
 ci: lint check-frontend
@@ -53,9 +54,9 @@ dev:
     trap 'kill $! 2>/dev/null' EXIT INT TERM
     cd frontend && bunx vite --open '/#token=dev'
 
-# Type-check the web UI and check it against the Astryx conventions
+# Type-check and test the web UI, and check it against the Astryx conventions
 check-frontend:
-    cd frontend && bunx tsc && bunx astryx doctor --built .
+    cd frontend && bunx tsc && bun test && bunx astryx doctor --built .
 
 # Scale test: time commands on a made-up corpus of N files (default 100000) in a temporary directory, e.g. `just scale 20000`
 scale *args:

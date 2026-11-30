@@ -73,4 +73,5 @@ of files, measured with `just scale`, and how to measure it again.
 - [x] Web UI: a map of results with an offline basemap, and area search
 - [x] Similar photos: `dups --similar` and in the web UI, by perceptual hash
 - [x] Web UI: tag and correct many files at once
+- [x] Web UI: a timeline of the results, to narrow a search by date
 - [x] Packaging: release workflow, Homebrew formula, Nix flake

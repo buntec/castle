@@ -1,14 +1,33 @@
 #!/usr/bin/env bash
 # Check a castle binary as the release workflow does:
 #
-#   scripts/release-smoke.sh <castle-binary> [--link-only]
+#   scripts/release-smoke.sh <castle-binary> [--link-only] [--signed | --notarized]
 #
 # Checks it links only system libraries (macOS) or nothing at all (Linux:
 # static), then, unless --link-only, runs it against a temporary store:
 # ingest, full-text find, verify, remove, and the embedded web UI.
+#
+# macOS only: --signed checks the signature (strict) and the hardened
+# runtime; --notarized also checks it is signed with a Developer ID and a
+# secure timestamp, and that Apple has a notarization ticket for it (online).
 set -euo pipefail
 
-bin=${1:?usage: release-smoke.sh <castle-binary> [--link-only]}
+usage="usage: release-smoke.sh <castle-binary> [--link-only] [--signed | --notarized]"
+bin=${1:?$usage}
+shift
+link_only='' signed=''
+for arg; do
+  case "$arg" in
+    --link-only) link_only=1 ;;
+    --signed) signed=${signed:-signed} ;;
+    --notarized) signed=notarized ;;
+    *) echo "$usage" >&2; exit 2 ;;
+  esac
+done
+if [ -n "$signed" ] && [ "$(uname -s)" != Darwin ]; then
+  echo "release-smoke: --$signed needs macOS" >&2
+  exit 2
+fi
 
 case "$(uname -s)" in
   Darwin)
@@ -27,11 +46,46 @@ case "$(uname -s)" in
     ;;
 esac
 echo "linkage ok"
-[ "${2:-}" = --link-only ] && exit 0
+
+if [ -n "$signed" ]; then
+  codesign --verify --strict --verbose=2 "$bin"
+  info=$(codesign --display --verbose=4 "$bin" 2>&1)
+  if ! grep -qE '^CodeDirectory .*flags=.*\(.*runtime.*\)' <<<"$info"; then
+    echo "$info" >&2
+    echo "release-smoke: $bin lacks the hardened runtime" >&2
+    exit 1
+  fi
+  if [ "$signed" = notarized ]; then
+    if ! grep -q '^Authority=Developer ID Application: ' <<<"$info" ||
+      ! grep -q '^Timestamp=' <<<"$info"; then
+      echo "$info" >&2
+      echo "release-smoke: $bin is not signed with a Developer ID and a secure timestamp" >&2
+      exit 1
+    fi
+    # A bare binary has no stapled ticket: look it up with Apple, as
+    # Gatekeeper does on first run. Retried: a new ticket can take a moment.
+    for try in 1 2 3 4 5 6; do
+      if codesign --verify --strict --check-notarization -R=notarized "$bin"; then
+        break
+      fi
+      if [ "$try" = 6 ]; then
+        echo "release-smoke: Apple has no notarization ticket for $bin" >&2
+        exit 1
+      fi
+      sleep 10
+    done
+    # Gatekeeper's verdict, for the log: hosted runners may have it disabled.
+    spctl --status || true
+    spctl --assess --type install --verbose=2 "$bin" || true
+  fi
+  echo "signature ok ($signed)"
+fi
+[ -n "$link_only" ] && exit 0
 
 tmp=$(mktemp -d)
 trap 'kill "${server:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 export CASTLE_STORE="$tmp/store"
+export CASTLE_CONFIG=/dev/null  # no config file of the user's applies
 mkdir "$tmp/in"
 echo "a made-up lease agreement" > "$tmp/in/note.txt"
 

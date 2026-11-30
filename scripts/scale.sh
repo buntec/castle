@@ -42,6 +42,10 @@ touch "$DIR/.castle-scale"
 # Absolute paths: the script runs from the repository.
 DIR=$(cd "$DIR" && pwd)
 case ${CASTLE_BIN:-/} in /*) ;; *) CASTLE_BIN=$PWD/$CASTLE_BIN ;; esac
+# Built-in defaults, whatever the user's config file says (OCR on ingest,
+# say): an empty one of the run's own.
+: >"$DIR/config.toml"
+export CASTLE_CONFIG=$DIR/config.toml
 
 # The web server, while it runs: /usr/bin/time's pid and castle's.
 TIME_PID=
@@ -239,6 +243,7 @@ api() {
 api "GET /api/find (first page)" "$URL/find?sort=taken&order=asc&limit=200"
 api "GET /api/find text=invoice" "$URL/find?text=invoice&sort=taken&order=asc&limit=200"
 api "GET /api/find located (map, 10k)" "$URL/find?located=true&sort=taken&order=asc&limit=10000"
+api "GET /api/timeline (by month)" "$URL/timeline?unit=month"
 api "GET /api/find tags=trip" "$URL/find?tags=trip&sort=taken&order=asc&limit=200"
 api "GET /api/blobs/HASH (details)" "$URL/blobs/$(head -1 "$DIR/photos.txt")"
 api "GET /api/stats" "$URL/stats"

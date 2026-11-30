@@ -76,7 +76,8 @@ found; `find --mime application/pdf --no-text` lists them.
 
 - `castle reindex --ocr` OCRs them with poppler (`pdfinfo`, `pdftoppm`) and `tesseract`,
   first 100 pages each. `ingest --ocr` does the same for new content.
-- Languages: `--ocr-lang deu+eng` (default `eng`).
+- Languages: `--ocr-lang deu+eng`, or `ocr.languages` in the
+  [config file](config.md) (default `eng`).
 - OCR takes seconds per page, so results are kept in the store under `ocr/`.
   Later rebuilds reuse them, with or without `--ocr`.
 - To redo a file: delete its file under `ocr/`, then `castle reindex --ocr`.

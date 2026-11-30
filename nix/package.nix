@@ -103,6 +103,7 @@ rustPlatform.buildRustPackage {
   installCheckPhase = ''
     runHook preInstallCheck
     export CASTLE_STORE=$TMPDIR/store
+    export CASTLE_CONFIG=/dev/null
     mkdir $TMPDIR/in
     echo "a made-up lease agreement" > $TMPDIR/in/note.txt
     $out/bin/castle --version

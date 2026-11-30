@@ -15,14 +15,16 @@ just scale 20000 /tmp/castle-20k   # in a directory of your own, kept
   seed: small JPEGs with EXIF dates (2000–2024) and GPS near a dozen cities,
   near-duplicates (resized, re-encoded), exact copies, text notes, PDFs.
 - `scripts/scale.sh` ingests it into a new store in the same directory and
-  times each command, the web API's search, map and bulk tagging calls, and
-  re-ingest, `reindex` and `verify`. It prints a table: wall time, CPU (user
-  + system time, as a share of one core) and peak memory. Peak memory is
-  at least the timeout wrapper's (Perl, 5–8 MiB).
-- It never uses a real store. A temporary directory is deleted at the end
-  unless `KEEP=1`; a directory you name is kept, and must be empty or one
-  from an earlier run (it has a `.castle-scale` marker). Disk use is about 10 KB per file (500k files: 5 GB); the run
-  refuses to start beyond `MAX_GB` (default 20) or half the free space.
+  times each command, re-ingest, `reindex`, `verify`, and the web API's
+  search, timeline, map and bulk tagging calls. It prints a table: wall
+  time, CPU (user + system time, as a share of one core) and peak memory.
+  Peak memory is at least the timeout wrapper's (Perl, 5–8 MiB).
+- It never uses a real store, nor your config file: castle runs with its
+  defaults. A temporary directory is deleted at the end unless `KEEP=1`; a
+  directory you name is kept, and must be empty or one from an earlier run
+  (it has a `.castle-scale` marker).
+- Disk use is about 10 KB per file (500k files: 5 GB); the run refuses to
+  start beyond `MAX_GB` (default 20) or half the free space.
 - `STEP_TIMEOUT` (seconds, default 3600) bounds every step, so a hang is
   reported as a failed step instead of waited on.
 - `CASTLE_BIN=path` measures another build; `REUSE_STORE=1` on a kept
