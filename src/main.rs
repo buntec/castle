@@ -182,7 +182,8 @@ enum Cmd {
     },
     /// Serve a web UI for searching and viewing the store on localhost
     Serve {
-        /// Port on 127.0.0.1 [default: 8071, or any free port if it is taken]
+        /// Port on 127.0.0.1 [default: `serve.port` in the config file, else
+        /// 8071, or any free port if it is taken]
         #[arg(long)]
         port: Option<u16>,
         /// Do not open the UI in the default browser
@@ -230,12 +231,19 @@ struct OcrArgs {
 }
 
 impl OcrArgs {
+    /// Whether OCR is on: with `--ocr`, or `on` without it. `--ocr-lang` with
+    /// OCR off is an error.
+    fn enabled(&self, on: bool) -> Result<bool> {
+        let enabled = self.ocr || on;
+        if !enabled && self.ocr_lang.is_some() {
+            anyhow::bail!("--ocr-lang is for OCR, which is off: add --ocr");
+        }
+        Ok(enabled)
+    }
+
     /// OCR settings, if OCR is on: with `--ocr`, or `on` without it.
     fn options(&self, on: bool, config: &Config) -> Result<Option<ocr::Options>> {
-        if !(self.ocr || on) {
-            if self.ocr_lang.is_some() {
-                anyhow::bail!("--ocr-lang is for OCR, which is off: add --ocr");
-            }
+        if !self.enabled(on)? {
             return Ok(None);
         }
         let options = match &self.ocr_lang {
@@ -250,16 +258,45 @@ impl OcrArgs {
 }
 
 /// Whether `ingest` OCRs: `--ocr`, else `ocr.on_ingest` unless `--no-ocr`.
-fn ingest_ocr(ocr: &OcrArgs, no_ocr: bool, config: &Config) -> Result<Option<ocr::Options>> {
-    ocr.options(config.ocr_on_ingest.value && !no_ocr, config)
+/// A dry run never does, but its flags are checked all the same.
+fn ingest_ocr(
+    ocr: &OcrArgs,
+    no_ocr: bool,
+    dry_run: bool,
+    config: &Config,
+) -> Result<Option<ocr::Options>> {
+    let on = config.ocr_on_ingest.value && !no_ocr;
+    if dry_run {
+        ocr.enabled(on)?;
+        return Ok(None);
+    }
+    ocr.options(on, config)
+}
+
+/// `serve`'s port and whether it opens a browser: flags over the config.
+fn serve_settings(
+    config: &Config,
+    port: Option<u16>,
+    no_open: bool,
+    open: bool,
+) -> (config::Setting<Option<u16>>, config::Setting<bool>) {
+    let port = config.serve_port.clone().flag("--port", port.map(Some));
+    let open = if no_open {
+        config
+            .serve_open_browser
+            .clone()
+            .flag("--no-open", Some(false))
+    } else {
+        config
+            .serve_open_browser
+            .clone()
+            .flag("--open", open.then_some(true))
+    };
+    (port, open)
 }
 
 fn main() -> Result<()> {
     let mut cli = Cli::parse();
-    // Before any lock is taken: see `annotate::read_stdin_hashes`.
-    if let Cmd::Tag { hashes, .. } | Cmd::Untag { hashes, .. } = &mut cli.cmd {
-        *hashes = annotate::read_stdin_hashes(std::mem::take(hashes))?;
-    }
     // The other end of `replicate HOST:PATH` is given its store, and reads
     // no config file: a config there must not redirect or break it.
     if let Cmd::ReplicateReceive { to, dry_run } = &cli.cmd {
@@ -267,20 +304,27 @@ fn main() -> Result<()> {
     }
 
     let env = config::Env::from_process();
-    let config = Config::load(cli.config.as_deref(), cli.store.as_deref(), &env)?;
-    if let Cmd::Config { action } = &cli.cmd {
-        return match action {
-            None | Some(ConfigCmd::Show) => {
-                print!("{}", config.show());
-                Ok(())
-            }
-            Some(ConfigCmd::Init) => match &config.file {
-                Some(f) => config::init(&f.path),
-                None => anyhow::bail!("HOME is not set; name the file with --config"),
-            },
+    // Before loading: the file need not exist, and one that does (valid or
+    // not) is left alone.
+    if let Cmd::Config {
+        action: Some(ConfigCmd::Init),
+    } = &cli.cmd
+    {
+        return match config::locate(cli.config.as_deref(), &env) {
+            Some(f) => config::init(&f.path),
+            None => anyhow::bail!("HOME is not set; name the file with --config"),
         };
     }
+    let config = Config::load(cli.config.as_deref(), cli.store.as_deref(), &env)?;
+    if let Cmd::Config { .. } = &cli.cmd {
+        print!("{}", config.show());
+        return Ok(());
+    }
     config.apply_tools()?;
+    // Before any lock is taken: see `annotate::read_stdin_hashes`.
+    if let Cmd::Tag { hashes, .. } | Cmd::Untag { hashes, .. } = &mut cli.cmd {
+        *hashes = annotate::read_stdin_hashes(std::mem::take(hashes))?;
+    }
     let root = config.store.value.clone();
     let hostname = gethostname::gethostname()
         .to_string_lossy()
@@ -303,11 +347,11 @@ fn main() -> Result<()> {
     if let Cmd::Ingest {
         ocr,
         no_ocr,
-        dry_run: false,
+        dry_run,
         ..
     } = &cli.cmd
     {
-        ingest_ocr(ocr, *no_ocr, &config)?;
+        ingest_ocr(ocr, *no_ocr, *dry_run, &config)?;
     }
     if let Cmd::Reindex { ocr } = &cli.cmd {
         ocr.options(false, &config)?;
@@ -368,15 +412,7 @@ fn main() -> Result<()> {
         open,
     } = cli.cmd
     {
-        let port = config.serve_port.clone().flag("--port", port.map(Some));
-        let open = config.serve_open_browser.clone().flag(
-            "--open",
-            if no_open {
-                Some(false)
-            } else {
-                open.then_some(true)
-            },
-        );
+        let (port, open) = serve_settings(&config, port, no_open, open);
         return web::serve(
             root,
             web::Options {
@@ -651,11 +687,7 @@ fn run(
                 exclude,
                 dry_run,
                 allow_removed,
-                ocr: if dry_run {
-                    None
-                } else {
-                    ingest_ocr(&ocr, no_ocr, config)?
-                },
+                ocr: ingest_ocr(&ocr, no_ocr, dry_run, config)?,
             };
             ingest::run(store, conn, &paths, &opts)
         }
@@ -730,6 +762,58 @@ fn run(
 mod tests {
     use super::*;
     use crate::ingest::tests::{opts, setup};
+
+    #[test]
+    fn serve_flags_override_the_config() {
+        let mut c = Config::defaults(&config::Env::default());
+        let (port, open) = serve_settings(&c, None, false, false);
+        assert_eq!((port.value, open.value), (None, true));
+        c.serve_port.value = Some(9000);
+        c.serve_open_browser.value = false;
+        let (port, open) = serve_settings(&c, None, false, false);
+        assert_eq!((port.value, open.value), (Some(9000), false));
+        let (port, open) = serve_settings(&c, Some(9001), false, true);
+        assert_eq!((port.value, open.value), (Some(9001), true));
+        assert_eq!(open.source, config::Source::Flag("--open"));
+        c.serve_open_browser.value = true;
+        let (_, open) = serve_settings(&c, None, true, false);
+        assert_eq!(
+            (open.value, open.source),
+            (false, config::Source::Flag("--no-open"))
+        );
+    }
+
+    #[test]
+    fn ocr_lang_needs_ocr_on() {
+        let mut c = Config::defaults(&config::Env::default());
+        let args = |ocr, lang: Option<&str>| OcrArgs {
+            ocr,
+            ocr_lang: lang.map(String::from),
+        };
+        // Also on a dry run, which never OCRs.
+        assert!(ingest_ocr(&args(false, Some("deu")), false, true, &c).is_err());
+        assert!(
+            ingest_ocr(&args(false, None), false, true, &c)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ingest_ocr(&args(true, Some("deu")), false, true, &c)
+                .unwrap()
+                .is_none()
+        );
+        // ocr.on_ingest turns it on, --no-ocr off again.
+        c.ocr_on_ingest.value = true;
+        assert!(ingest_ocr(&args(false, Some("deu")), false, true, &c).is_ok());
+        assert!(ingest_ocr(&args(false, Some("deu")), true, true, &c).is_err());
+        assert!(
+            ingest_ocr(&args(false, None), true, false, &c)
+                .unwrap()
+                .is_none()
+        );
+        // reindex: only --ocr.
+        assert!(args(false, Some("deu")).options(false, &c).is_err());
+    }
 
     #[test]
     fn replicate_checks_before_writing_anything() {

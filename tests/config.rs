@@ -57,8 +57,150 @@ fn index_of(config: &Path, store: &Path) -> String {
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|d| d.is_absolute())
         .map(|d| d.join(name))
-        .find(|p| p.is_file())
+        .find(|p| is_executable(p))
+}
+
+fn is_executable(p: &Path) -> bool {
+    let Ok(md) = fs::metadata(p) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        md.is_file() && md.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    md.is_file()
+}
+
+/// Runs castle with no config but what `env` and `args` name; (success,
+/// stdout, stderr).
+fn run(args: &[&str], env: &[(&str, &Path)]) -> (bool, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_castle"));
+    cmd.args(args)
+        .env_remove("CASTLE_STORE")
+        .env_remove("CASTLE_CONFIG")
+        .env_remove("XDG_CONFIG_HOME");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn config_init_and_show() {
+    let dir = temp("init");
+    // --config and CASTLE_CONFIG may name a file that does not exist yet.
+    let a = dir.join("a/config.toml");
+    let (ok, _, err) = run(&["--config", a.to_str().unwrap(), "config", "init"], &[]);
+    assert!(ok && a.exists(), "{err}");
+    let b = dir.join("b.toml");
+    let (ok, _, err) = run(&["config", "init"], &[("CASTLE_CONFIG", &b)]);
+    assert!(ok && b.exists(), "{err}");
+    // The default location.
+    let xdg = dir.join("xdg");
+    let (ok, _, err) = run(&["config", "init"], &[("XDG_CONFIG_HOME", &xdg)]);
+    assert!(ok && xdg.join("castle/config.toml").exists(), "{err}");
+
+    // Never replaced, even if it does not parse.
+    fs::write(&b, "[serve\n").unwrap();
+    let (ok, _, err) = run(&["config", "init"], &[("CASTLE_CONFIG", &b)]);
+    assert!(!ok && err.contains("already exists"), "{err}");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "[serve\n");
+    // But showing it names the error.
+    let (ok, _, err) = run(&["config"], &[("CASTLE_CONFIG", &b)]);
+    assert!(!ok && err.contains(&format!("{}:1:", b.display())), "{err}");
+
+    fs::write(
+        &b,
+        "[find]\nlimit = 3\n[tools]\nffmpeg = \"/nonexistent/ffmpeg\"\n",
+    )
+    .unwrap();
+    // `show` works with a bad tool path; other commands stop on it.
+    let (ok, out, err) = run(&["config", "show"], &[("CASTLE_CONFIG", &b)]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains(&format!(
+            "# config file: {} (env CASTLE_CONFIG)",
+            b.display()
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains("find.limit         = 3  # file, line 2"),
+        "{out}"
+    );
+    let (ok, _, err) = run(
+        &["--store", dir.join("s").to_str().unwrap(), "stats"],
+        &[("CASTLE_CONFIG", &b)],
+    );
+    assert!(
+        !ok && err.contains(&format!("{}:4: tools.ffmpeg: ", b.display())),
+        "{err}"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A configured tool is run instead of the one on PATH; `ocr.on_ingest`
+/// needs the OCR tools, and `--no-ocr` turns it off.
+#[cfg(unix)]
+#[test]
+fn configured_tools_and_ocr_on_ingest() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp("tools");
+    // No tools on the PATH at all.
+    let empty = dir.join("empty-path");
+    fs::create_dir_all(&empty).unwrap();
+    let fake = dir.join("bin/pdftotext");
+    fs::create_dir_all(fake.parent().unwrap()).unwrap();
+    fs::write(&fake, "#!/bin/sh\necho zebracorn\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(dir.join("in")).unwrap();
+    fs::write(dir.join("in/scan.pdf"), "%PDF-1.4\n%%EOF\n").unwrap();
+    let config = dir.join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "store = {:?}\n[tools]\npdftotext = {:?}\n[ocr]\non_ingest = true\n",
+            dir.join("store").to_str().unwrap(),
+            fake.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let env = [
+        ("CASTLE_CONFIG", config.as_path()),
+        ("PATH", empty.as_path()),
+    ];
+    let input = dir.join("in");
+    let input = input.to_str().unwrap();
+
+    let (ok, _, err) = run(&["ingest", input], &env);
+    assert!(!ok && err.contains("OCR needs"), "{err}");
+    assert!(!dir.join("store").exists());
+    let (ok, _, err) = run(
+        &[
+            "ingest",
+            "--dry-run",
+            "--no-ocr",
+            "--ocr-lang",
+            "deu",
+            input,
+        ],
+        &env,
+    );
+    assert!(!ok && err.contains("--ocr-lang"), "{err}");
+    let (ok, _, err) = run(&["ingest", "--no-ocr", input], &env);
+    assert!(ok, "{err}");
+    let (ok, out, err) = run(&["find", "zebracorn", "--hashes"], &env);
+    assert!(ok && out.lines().count() == 1, "{out}{err}");
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

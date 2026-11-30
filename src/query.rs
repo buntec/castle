@@ -240,7 +240,7 @@ impl FindArgs {
             .unwrap_or(if self.export.is_some() || self.paths || self.hashes {
                 usize::MAX
             } else {
-                50
+                crate::config::DEFAULT_FIND_LIMIT
             })
     }
 }

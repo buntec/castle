@@ -124,15 +124,19 @@ pub struct Env {
 
 impl Env {
     pub fn from_process() -> Env {
+        Env::from_vars(|name| std::env::var_os(name))
+    }
+
+    fn from_vars(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Env {
         // Empty is unset, as is a relative XDG directory (the XDG spec).
-        let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+        let var = |name: &str| get(name).filter(|v| !v.is_empty());
         let absolute = |name: &str| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
         Env {
             home: var("HOME").map(PathBuf::from),
             xdg_config_home: absolute("XDG_CONFIG_HOME"),
             xdg_data_home: absolute("XDG_DATA_HOME"),
             castle_config: var(ENV).map(PathBuf::from),
-            castle_store: std::env::var_os("CASTLE_STORE").map(PathBuf::from),
+            castle_store: var("CASTLE_STORE").map(PathBuf::from),
         }
     }
 
@@ -154,7 +158,7 @@ impl Env {
 }
 
 /// The config file to read: `--config`, else `CASTLE_CONFIG`, else the
-/// default location.
+/// default location. `exists` is false until `Config::load` reads it.
 pub fn locate(flag: Option<&Path>, env: &Env) -> Option<FileInfo> {
     let (path, source) = if let Some(p) = flag {
         (p.to_path_buf(), Source::Flag("--config"))
@@ -164,7 +168,7 @@ pub fn locate(flag: Option<&Path>, env: &Env) -> Option<FileInfo> {
         (env.default_config()?, Source::Default)
     };
     Some(FileInfo {
-        exists: path.exists(),
+        exists: false,
         path,
         source,
     })
@@ -201,18 +205,35 @@ impl Config {
         env: &Env,
     ) -> Result<Config> {
         let mut config = Config::defaults(env);
-        let file = locate(config_flag, env);
-        if let Some(f) = &file {
-            if f.exists {
-                let text = std::fs::read_to_string(&f.path)
-                    .with_context(|| format!("reading config file {}", f.path.display()))?;
-                config.read(&f.path, &text, env)?;
-            } else if f.source != Source::Default {
-                bail!(
-                    "config file {} (from {}) does not exist",
-                    f.path.display(),
-                    f.source
-                );
+        let mut file = locate(config_flag, env);
+        if let Some(f) = &mut file {
+            // Only a file that is not there means defaults: a file castle
+            // cannot read (permissions, a dangling symlink) is an error, not
+            // a silent switch to another store.
+            match std::fs::read_to_string(&f.path) {
+                Ok(text) => {
+                    config.read(&f.path, &text, env)?;
+                    f.exists = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if f.path.symlink_metadata().is_ok() {
+                        bail!(
+                            "config file {} is a symbolic link to a file that does not exist",
+                            f.path.display()
+                        );
+                    }
+                    if f.source != Source::Default {
+                        bail!(
+                            "config file {} (from {}) does not exist",
+                            f.path.display(),
+                            f.source
+                        );
+                    }
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("reading config file {}", f.path.display()));
+                }
             }
         }
         config.file = file;
@@ -369,6 +390,17 @@ impl Config {
     /// Point the tools at the paths `[tools]` gives. Fails if one is not an
     /// executable file. Call before any tool is used.
     pub fn apply_tools(&self) -> Result<()> {
+        self.check_tools()?;
+        for (tool, setting) in TOOLS.iter().zip(&self.tools) {
+            if let Some(path) = &setting.value {
+                tool.set_path(path.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails if a path `[tools]` gives is not an executable file.
+    fn check_tools(&self) -> Result<()> {
         for (tool, setting) in TOOLS.iter().zip(&self.tools) {
             let Some(path) = &setting.value else { continue };
             if !tools::is_executable(path) {
@@ -379,7 +411,6 @@ impl Config {
                     path.display()
                 );
             }
-            tool.set_path(path.clone());
         }
         Ok(())
     }
@@ -832,6 +863,79 @@ mod tests {
             Path::new("/home/u/.config/castle/config.toml")
         );
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn empty_variables_are_unset() {
+        let e = Env::from_vars(|name| match name {
+            "HOME" => Some("/home/u".into()),
+            "XDG_CONFIG_HOME" => Some("relative".into()),
+            _ => Some("".into()),
+        });
+        assert_eq!(e.home, Some(PathBuf::from("/home/u")));
+        assert_eq!((e.castle_store, e.castle_config), (None, None));
+        assert_eq!((e.xdg_config_home, e.xdg_data_home), (None, None));
+        let e = Env::from_vars(|name| (name == "CASTLE_STORE").then(|| "/s".into()));
+        assert_eq!(e.castle_store, Some(PathBuf::from("/s")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_files_are_errors_not_defaults() {
+        let dir = std::env::temp_dir().join(format!("castle-config-bad-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("castle")).unwrap();
+        let mut e = env();
+        e.xdg_config_home = Some(dir.clone());
+        // A dangling symlink at the default location.
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join("castle/config.toml")).unwrap();
+        let err = format!("{:#}", Config::load(None, None, &e).unwrap_err());
+        assert!(
+            err.contains("symbolic link to a file that does not exist"),
+            "{err}"
+        );
+        // A directory where the file should be.
+        let d = dir.join("d.toml");
+        std::fs::create_dir(&d).unwrap();
+        let err = format!("{:#}", Config::load(Some(&d), None, &e).unwrap_err());
+        assert!(err.contains("reading config file"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tools_must_be_executable_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("castle-config-tools-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain");
+        std::fs::write(&plain, "").unwrap();
+        let exe = dir.join("exe");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (path, ok) in [
+            (&exe, true),
+            (&plain, false),
+            (&dir, false),
+            (&dir.join("none"), false),
+        ] {
+            let c = parse(&format!(
+                "\n[tools]\nffprobe = {:?}\n",
+                path.to_str().unwrap()
+            ))
+            .unwrap();
+            match c.check_tools() {
+                Ok(()) => assert!(ok, "{}", path.display()),
+                Err(e) => {
+                    assert!(!ok, "{}", path.display());
+                    let e = format!("{e:#}");
+                    assert!(
+                        e.contains("line 3: tools.ffprobe: ") && e.contains("not an executable"),
+                        "{e}"
+                    );
+                }
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

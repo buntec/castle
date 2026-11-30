@@ -6,12 +6,14 @@ Optional. Sets defaults for flags so you need not repeat them.
 
 | how                    | file                                      |
 |------------------------|-------------------------------------------|
-| `--config PATH`        | `PATH` (must exist)                       |
-| `CASTLE_CONFIG=PATH`   | `PATH` (must exist)                       |
+| `--config PATH`        | `PATH` (must exist, but for `config init`) |
+| `CASTLE_CONFIG=PATH`   | `PATH` (must exist, but for `config init`) |
 | default                | `$XDG_CONFIG_HOME/castle/config.toml`, else `~/.config/castle/config.toml` |
 
 - The same on macOS and Linux (not `~/Library/Application Support`).
-- A missing file at the default location means all defaults.
+- A missing file at the default location means all defaults. One that cannot
+  be read (permissions, a dangling symlink) is an error.
+- An empty `CASTLE_CONFIG` or `CASTLE_STORE` counts as unset.
 - `castle config init` writes a commented example there; it never replaces
   an existing file.
 - `castle config` (or `config show`) prints each setting in effect, where it

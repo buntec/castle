@@ -32,6 +32,7 @@ echo "linkage ok"
 tmp=$(mktemp -d)
 trap 'kill "${server:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 export CASTLE_STORE="$tmp/store"
+export CASTLE_CONFIG=/dev/null  # no config file of the user's applies
 mkdir "$tmp/in"
 echo "a made-up lease agreement" > "$tmp/in/note.txt"
 

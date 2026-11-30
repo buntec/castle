@@ -73,7 +73,7 @@ impl Options {
                 .iter()
                 .map(|t| format!("`{}` ({})", t.name, t.package))
                 .collect();
-            bail!("--ocr needs {}; install it and try again", names.join(", "));
+            bail!("OCR needs {}; install it and try again", names.join(", "));
         }
         let path = |t: &Tool| t.path().expect("checked above").to_path_buf();
         Options::with_tools(
