@@ -86,8 +86,7 @@ Tags and corrections:
 - Are log records, so they survive `reindex` and travel with every copy or backup of
   the store.
 - Are dropped when a file is removed.
-- The first one upgrades the store to format 2. Castle versions without tags
-  refuse to open it rather than misread it.
+- Are part of [store format 1](store-format.md).
 
 ## show, stats, dups
 

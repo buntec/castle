@@ -4,6 +4,8 @@ mod annotate;
 mod db;
 mod export;
 mod extract;
+#[cfg(test)]
+mod format_tests;
 mod ingest;
 mod log;
 mod maintenance;
@@ -326,6 +328,13 @@ fn main() -> Result<()> {
     // first is rebuilt under the exclusive lock, which is then given up again.
     let store = Store::open(&root)?;
     let mut lock = store.lock_shared()?;
+    // `verify` reports a damaged log, which every other command stops on.
+    if let Cmd::Verify { .. } = cli.cmd {
+        let damaged = maintenance::check_log(&store)?.len();
+        if damaged > 0 {
+            anyhow::bail!("verify found {damaged} problems");
+        }
+    }
     if maintenance::rebuild_before_reading(&store)? {
         drop(lock);
         rebuild_for_reading(&root, true)?;

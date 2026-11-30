@@ -299,12 +299,13 @@ impl Peer {
                 hello.protocol
             );
         }
-        if hello.format > store::FORMAT_MAX {
+        // A prototype store (`store::PROTOTYPE`) is format 1 but for its marker.
+        if hello.format > store::FORMAT {
             bail!(
-                "the source store uses format {}; castle {VERSION} here supports formats up to {}. \
+                "the source store uses format {}; castle {VERSION} here reads only format {}. \
                  Upgrade castle here",
                 hello.format,
-                store::FORMAT_MAX
+                store::FORMAT
             );
         }
         peer.name = hello.name;
@@ -348,14 +349,18 @@ impl Source for Peer {
         if let Some(records) = &*self.records.borrow() {
             return Ok(records.clone());
         }
-        let records: Vec<(String, Record)> = self.call(&Request::Records)?;
-        // Checked as a log read here would check them, before anything is
-        // written: they are copied into the log as they are.
-        for (file, r) in &records {
-            if !log::is_log_name(file) {
+        let received: Vec<(String, serde_json::Value)> = self.call(&Request::Records)?;
+        // Checked as a log read here would check them (`log::parse_line`:
+        // unknown or null fields too), before anything is written: they are
+        // copied into the log as they are.
+        let mut records = Vec::with_capacity(received.len());
+        for (file, value) in received {
+            if !log::is_log_name(&file) {
                 bail!("the source sent a record of log file {file:?}, which is not a log name");
             }
-            r.check().context("the source sent a damaged log record")?;
+            let r = log::parse_line(value.to_string().as_bytes())
+                .context("the source sent a damaged log record")?;
+            records.push((file, r));
         }
         *self.records.borrow_mut() = Some(records.clone());
         Ok(records)
@@ -751,7 +756,7 @@ mod tests {
     #[test]
     fn damaged_records_from_the_source_are_refused() {
         let hello = serde_json::json!({
-            "protocol": PROTOCOL, "version": VERSION, "format": 2, "name": "x"
+            "protocol": PROTOCOL, "version": VERSION, "format": store::FORMAT, "name": "x"
         });
         let good = crate::log::tests::ingest_record(&"a".repeat(64), "d", "/x", 1);
         let bad_hash = crate::log::tests::ingest_record("../x", "d", "/x", 1);
@@ -760,6 +765,14 @@ mod tests {
             ("../d.jsonl", &good, "not a log name"),
         ] {
             let records = serde_json::to_string(&[(file, record)]).unwrap();
+            check(&hello, records, expected);
+        }
+        // A field a log here would refuse.
+        let mut odd = serde_json::to_value(&good).unwrap();
+        odd["extra"] = serde_json::json!(1);
+        let records = serde_json::to_string(&[("d.jsonl", odd)]).unwrap();
+        check(&hello, records, "damaged log record");
+        fn check(hello: &serde_json::Value, records: String, expected: &str) {
             let input = format!("{hello}\n{records}\n");
             let peer =
                 Peer::connect(Box::new(io::Cursor::new(input)), Box::new(io::sink())).unwrap();
@@ -776,7 +789,7 @@ mod tests {
     fn replicates_over_the_protocol_as_locally() {
         let (dir, a, mut ca) = setup("remote-protocol");
         ingest(&a, &mut ca, &[dir.join("src")], &opts()).unwrap();
-        // Tags (store format 2) and kept OCR text go too.
+        // Tags and kept OCR text go too.
         let fox = crate::maintenance::tests::hash_of(&ca, "note.txt");
         let tags =
             crate::annotate::tag_records(&ca, "trip", std::slice::from_ref(&fox), true).unwrap();
@@ -787,7 +800,7 @@ mod tests {
         result.unwrap();
         assert_eq!(served.unwrap(), Served::Done);
         assert_eq!(b.list_blobs().unwrap().blobs, a.list_blobs().unwrap().blobs);
-        assert_eq!(b.format().unwrap(), store::FORMAT_ANNOTATIONS);
+        assert_eq!(b.format().unwrap(), store::FORMAT);
         assert_eq!(b.read_ocr(&fox).as_deref(), Some("kept text"));
         let c = Store::open_or_create(&dir.join("c")).unwrap();
         let mut cc = db::open(&c.index_path()).unwrap();

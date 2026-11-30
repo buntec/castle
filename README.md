@@ -7,7 +7,7 @@ A self-hosted, content-addressed archive for immutable personal files: photos,
 videos, PDFs, scans, exported documents. Files are stored under their BLAKE3
 hash and found by their metadata, not by folder.
 
-**Status: early prototype.** The store format may still change.
+**Status: early.** The [store format](docs/store-format.md) is stable: later castles read it.
 
 ## Install
 
@@ -78,18 +78,9 @@ Good to know:
 - [Commands](docs/commands.md): ingest, find, `--near`, tags, corrections, export, replicate
 - [Metadata and OCR](docs/metadata.md): what gets indexed and how
 - [Web UI](docs/web-ui.md): `castle serve` and its security model
-- [Store](docs/store.md): layout, crash safety, log, index, verify, remove
+- [Store](docs/store.md): layout, crash safety, log, index, verify, remove; [format 1](docs/store-format.md)
 - [Backups](docs/backups.md): backing up and restoring with restic
-- [Development](docs/development.md): building, testing, the frontend
-
-## Known gaps / next steps
-
-- [x] Tags and corrections as log records
-- [x] Replication: copy missing blobs and log records to a second store, also over SSH
-- [x] `castle remove` leaves no source paths in the log
-- [x] EXIF inside camera RAW files (CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, …)
-- [x] Non-UTF-8 paths are kept exactly
-- [x] Web UI: previews of HEIC and RAW photos and of videos
+- [Development](docs/development.md): building, testing, the frontend, [done so far](docs/development.md#done-so-far)
 
 ## License
 
