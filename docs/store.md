@@ -62,8 +62,11 @@ Crash safety:
 - Every record has a sequence number, assigned under the store lock and
   increasing across all devices' logs. Rebuilds replay in that order.
 - Records from before sequence numbers are replayed first, by timestamp.
-- Any other unreadable line stops a rebuild with its file and line number; the
-  previous index stays.
+- Any other unreadable line is damage, not an interrupted write. Every
+  command that reads the log there stops with its file and line number and
+  what to do (see [backups](backups.md#a-damaged-log)); the previous index
+  stays. A damaged last line also stops commands that only read an index
+  that is up to date (`find`, `serve`): they check it against the log's end.
 
 ## reindex
 
@@ -80,6 +83,8 @@ Crash safety:
 
 Checks the store against the log, not just the index:
 
+- damaged log lines, each with file and line (then nothing else is checked:
+  that needs a readable log)
 - logged blobs missing from disk
 - blobs on disk that were never logged
 - removed blobs still on disk

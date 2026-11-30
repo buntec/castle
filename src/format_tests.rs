@@ -327,3 +327,35 @@ fn a_newer_format_is_refused_not_misread() {
         assert!(err.contains("laptop.jsonl:4"), "{err}");
     }
 }
+
+#[test]
+fn a_damaged_last_line_stops_reads_and_writes_alike_and_verify_lists_it() {
+    let (_dir, root) = copy("format-damaged");
+    let store = Store::open_writable(&root).unwrap();
+    maintenance::reindex(&store, None).unwrap();
+    let log = root.join("log/laptop.jsonl");
+    let mut text = fs::read_to_string(&log).unwrap();
+    text.push_str("{\"op\":\"ingest\",\"seq\":19,\"hash\":\"damaged\"}\n");
+    fs::write(&log, text).unwrap();
+
+    let log = store.root().join("log/laptop.jsonl");
+    let want = format!("{}:4: damaged log record", log.display());
+    // Reading (find, serve) checks whether the index is behind the log...
+    let read = format!(
+        "{:#}",
+        maintenance::rebuild_before_reading(&store).unwrap_err()
+    );
+    // ...writing numbers the next record, and a rebuild replays the log.
+    let write = format!("{:#}", LogWriter::open(&store, "laptop").err().unwrap());
+    let rebuild = format!("{:#}", maintenance::reindex(&store, None).unwrap_err());
+    assert!(read.starts_with(&want), "{read}");
+    assert_eq!(read, write);
+    assert_eq!(read, rebuild);
+    assert!(read.contains(log::DAMAGED_FIX), "{read}");
+
+    // verify lists it as a problem rather than failing.
+    let conn = db::open_read_only(&store.index_path()).unwrap();
+    let s = maintenance::verify(&store, &conn, false).unwrap();
+    assert_eq!(s.problems(), 1);
+    assert_eq!((s.damaged[0].path.clone(), s.damaged[0].line), (log, 4));
+}

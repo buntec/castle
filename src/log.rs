@@ -469,9 +469,7 @@ pub fn max_seq(store: &Store) -> Result<u64> {
                                 // Reading the whole file names the line, as replay does.
                                 read_placed(std::slice::from_ref(&path), false)?;
                                 bail!(
-                                    "{}: unreadable log record near its end: {e:#}. The log is \
-                                     the source of truth, so castle stops here; repair or \
-                                     remove this line by hand.",
+                                    "{}: damaged log record near its end: {e:#}. {DAMAGED_FIX}.",
                                     path.display()
                                 )
                             }
@@ -555,12 +553,66 @@ type Placed = (u64, i64, usize, usize, Record);
 /// An incomplete last line: (file, line, bytes).
 type Torn = (usize, usize, Vec<u8>);
 
+/// A complete log line that is not a record: damage (or a record of a format
+/// this castle does not know), not an interrupted write. Every command stops
+/// with this error, rather than build a wrong index or number past it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Damaged {
+    pub path: PathBuf,
+    /// From 1, blank lines included.
+    pub line: usize,
+    /// Why it is not a record.
+    pub reason: String,
+}
+
+/// What to do about a damaged line; `castle verify` says it too.
+pub const DAMAGED_FIX: &str = "a complete line that is not a record is damage, not an \
+     interrupted write. Keep a copy of the log file, then restore it from a backup, or \
+     delete the line and replicate from a replica into this store (see \
+     docs/backups.md#a-damaged-log)";
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}: damaged log record: {}. The log is the source of truth, so castle \
+             stops here: {DAMAGED_FIX}. `castle verify` lists every damaged line.",
+            self.path.display(),
+            self.line,
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for Damaged {}
+
+/// Every damaged line in the store's logs (see `Damaged`).
+pub fn damaged_lines(store: &Store) -> Result<Vec<Damaged>> {
+    let mut damaged = Vec::new();
+    scan(&log_files(store)?, false, &mut damaged)?;
+    Ok(damaged)
+}
+
 /// Every record of every log file, in replay order, and the incomplete last
 /// lines (traces of interrupted writes), which are skipped (with a warning,
-/// if `warn`). Any other
-/// unreadable line is an error, so that a damaged log never produces a
-/// silently incomplete index. Lines are numbered from 1, blank ones included.
+/// if `warn`). Any other unreadable line is an error (`Damaged`, the first
+/// of them), so that a damaged log never produces a silently incomplete
+/// index. Lines are numbered from 1, blank ones included.
 fn read_placed(files: &[PathBuf], warn: bool) -> Result<(Vec<Placed>, Vec<Torn>)> {
+    let mut damaged = Vec::new();
+    let found = scan(files, warn, &mut damaged)?;
+    match damaged.into_iter().next() {
+        Some(d) => Err(d.into()),
+        None => Ok(found),
+    }
+}
+
+/// `read_placed`, collecting damaged lines in `damaged` instead of failing.
+fn scan(
+    files: &[PathBuf],
+    warn: bool,
+    damaged: &mut Vec<Damaged>,
+) -> Result<(Vec<Placed>, Vec<Torn>)> {
     let mut records = Vec::new();
     let mut torn = Vec::new();
     for (file_no, path) in files.iter().enumerate() {
@@ -589,11 +641,12 @@ fn read_placed(files: &[PathBuf], warn: bool) -> Result<(Vec<Placed>, Vec<Torn>)
                     }
                     torn.push((file_no, n, content.to_vec()));
                 }
-                Err(e) => bail!(
-                    "{}:{n}: unreadable log record: {e:#}. The log is the source of truth, \
-                     so castle stops here; repair or remove this line by hand.",
-                    path.display()
-                ),
+                Err(e) => damaged.push(Damaged {
+                    path: path.clone(),
+                    line: n,
+                    // serde counts lines within the record, which is one.
+                    reason: format!("{e:#}").replace(" at line 1 column ", " at column "),
+                }),
             }
         }
     }
@@ -1276,7 +1329,13 @@ pub mod tests {
         writeln!(f, r#"{{"op":"rename","seq":2,"hash":"{}","at":1}}"#, h('a')).unwrap();
         drop(f);
         let err = format!("{:#}", max_seq(&store).unwrap_err());
-        assert!(err.contains("d.jsonl:2"), "{err}");
+        assert!(
+            err.contains("d.jsonl:2: damaged log record")
+                && err.contains("not an interrupted write")
+                && err.contains("docs/backups.md")
+                && err.contains("castle verify"),
+            "{err}"
+        );
         assert!(
             LogWriter::open(&store, "d").is_err(),
             "no seq 2 a second time"
