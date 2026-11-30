@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 use anyhow::Result;
 
 use crate::store::Store;
-use crate::{ocr, raw, tools, video};
+use crate::{ocr, phash, raw, tools, video};
 
 /// Bytes read for type sniffing.
 pub const SNIFF_LEN: u64 = 8 * 1024;
@@ -24,6 +24,8 @@ pub struct Analysis {
     pub kind: &'static str,
     pub media: Option<Media>,
     pub text: Option<String>,
+    /// Perceptual hash of a photo (`phash`), for finding similar ones.
+    pub phash: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -102,6 +104,11 @@ fn analyze_file(path: &Path, scanned: impl FnOnce() -> Option<String>) -> Result
         _ => None,
     };
 
+    let phash = match (kind, mime.as_deref()) {
+        ("image", Some(m)) => phash::of_file(path, m),
+        _ => None,
+    };
+
     let text = match mime.as_deref() {
         _ if kind == "text" => {
             let mut buf = Vec::new();
@@ -120,6 +127,7 @@ fn analyze_file(path: &Path, scanned: impl FnOnce() -> Option<String>) -> Result
         kind,
         media,
         text,
+        phash,
     })
 }
 

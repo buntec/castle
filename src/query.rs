@@ -3,9 +3,9 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 
-use crate::db;
 use crate::places::{self, Place};
 use crate::store::Store;
+use crate::{db, phash};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LatLon {
@@ -811,6 +811,143 @@ pub fn dups(conn: &Connection, limit: usize) -> Result<()> {
     Ok(())
 }
 
+/// A photo like others, from `similar_of` or `similar_to`.
+#[derive(Serialize)]
+pub struct SimilarPhoto {
+    pub hash: String,
+    pub size: i64,
+    pub mime: Option<String>,
+    /// Bits in which its perceptual hash differs from the first photo's of
+    /// its group (or from the photo it is like).
+    pub distance: u32,
+    /// Sorted by device, then path.
+    pub sources: Vec<SourceRef>,
+}
+
+/// Every photo with a perceptual hash: (hash, phash, size).
+fn phashes(conn: &Connection) -> Result<Vec<(String, u64, i64)>> {
+    let mut stmt =
+        conn.prepare("SELECT p.hash, p.phash, b.size FROM phash p JOIN blobs b USING (hash)")?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+fn sources_of(conn: &Connection, hash: &str) -> Result<Vec<SourceRef>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT device, path FROM provenance WHERE hash = ?1 ORDER BY device, path",
+    )?;
+    let rows = stmt
+        .query_map([hash], |r| {
+            Ok(SourceRef {
+                device: r.get(0)?,
+                path: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+fn similar_photo(conn: &Connection, row: &(String, u64, i64), to: u64) -> Result<SimilarPhoto> {
+    let mime = conn
+        .prepare_cached("SELECT mime FROM blobs WHERE hash = ?1")?
+        .query_row([&row.0], |r| r.get(0))?;
+    Ok(SimilarPhoto {
+        hash: row.0.clone(),
+        size: row.2,
+        mime,
+        distance: phash::distance(row.1, to),
+        sources: sources_of(conn, &row.0)?,
+    })
+}
+
+/// Up to `limit` groups of photos whose perceptual hashes are within
+/// `threshold` bits of each other (`phash::groups`), largest groups first.
+/// In a group, the largest file comes first.
+pub fn similar_of(
+    conn: &Connection,
+    threshold: u32,
+    limit: usize,
+) -> Result<Vec<Vec<SimilarPhoto>>> {
+    let rows = phashes(conn)?;
+    let hashes: Vec<u64> = rows.iter().map(|r| r.1).collect();
+    let mut groups = phash::groups(&hashes, threshold);
+    for g in &mut groups {
+        g.sort_by(|&a, &b| rows[b].2.cmp(&rows[a].2).then(rows[a].0.cmp(&rows[b].0)));
+    }
+    groups.sort_by(|a, b| {
+        let bytes = |g: &[usize]| g.iter().map(|&i| rows[i].2).sum::<i64>();
+        b.len()
+            .cmp(&a.len())
+            .then(bytes(b).cmp(&bytes(a)))
+            .then(rows[a[0]].0.cmp(&rows[b[0]].0))
+    });
+    groups.truncate(limit);
+    groups
+        .into_iter()
+        .map(|g| {
+            let first = rows[g[0]].1;
+            g.iter()
+                .map(|&i| similar_photo(conn, &rows[i], first))
+                .collect()
+        })
+        .collect()
+}
+
+/// The photos within `threshold` bits of the one with hash `hash`, closest
+/// first; empty for a blob without a perceptual hash.
+pub fn similar_to(conn: &Connection, hash: &str, threshold: u32) -> Result<Vec<SimilarPhoto>> {
+    let own: Option<i64> = conn
+        .prepare_cached("SELECT phash FROM phash WHERE hash = ?1")?
+        .query_row([hash], |r| r.get(0))
+        .optional()?;
+    let Some(own) = own.map(|p| p as u64) else {
+        return Ok(Vec::new());
+    };
+    let mut close: Vec<_> = phashes(conn)?
+        .into_iter()
+        .filter(|r| r.0 != hash && phash::distance(r.1, own) <= threshold)
+        .collect();
+    close.sort_by(|a, b| {
+        phash::distance(a.1, own)
+            .cmp(&phash::distance(b.1, own))
+            .then(b.2.cmp(&a.2))
+            .then(a.0.cmp(&b.0))
+    });
+    close.iter().map(|r| similar_photo(conn, r, own)).collect()
+}
+
+pub fn similar(conn: &Connection, threshold: u32, limit: usize) -> Result<()> {
+    let groups = similar_of(conn, threshold, limit)?;
+    if groups.is_empty() {
+        println!("no similar photos");
+    }
+    for g in groups {
+        println!("{} similar photos", g.len());
+        for p in &g {
+            let source = p
+                .sources
+                .first()
+                .map(|s| format!("{}:{}", s.device, s.path))
+                .unwrap_or_default();
+            let more = match p.sources.len() {
+                0 | 1 => String::new(),
+                n => format!("  (+{} more)", n - 1),
+            };
+            println!(
+                "    {}  {:>2} bits  {:>9}  {source}{more}",
+                &p.hash[..12],
+                p.distance,
+                human_bytes(p.size),
+            );
+        }
+    }
+    Ok(())
+}
+
 const EARTH_RADIUS_KM: f64 = 6371.0;
 
 struct BoundingBox {
@@ -902,6 +1039,7 @@ mod tests {
                 kind: crate::extract::kind_of(Some(mime)),
                 media,
                 text: None,
+                phash: None,
             };
             db::put_blob(&conn, &hash, 1, &a, 1).unwrap();
             db::add_provenance(

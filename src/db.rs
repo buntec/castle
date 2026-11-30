@@ -34,7 +34,8 @@ use crate::store;
 /// 12: CR3, RAF, ORF and RW2 files are typed as photos.
 /// 13: NEF, ARW, DNG, PEF and SRW typed as RAW, and EXIF read from RAW files.
 /// 14: `provenance.raw`, the exact bytes of source paths that are not UTF-8.
-const SCHEMA_VERSION: i64 = 14;
+/// 15: `phash`, perceptual hashes of photos.
+const SCHEMA_VERSION: i64 = 15;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -49,7 +50,9 @@ const SCHEMA_VERSION: i64 = 14;
 ///     and EXIF was read from RAW files.
 /// 13: the same tables, before `provenance.raw` (all of these lack it; a
 ///     view stands in).
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13];
+/// 14: the same tables, before `phash` (all of these lack it; an empty one
+///     stands in).
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -106,6 +109,12 @@ CREATE TABLE IF NOT EXISTS media (
 );
 CREATE INDEX IF NOT EXISTS media_taken ON media(taken_at);
 CREATE INDEX IF NOT EXISTS media_geo   ON media(lat, lon);
+
+-- Perceptual hashes of photos (`phash`), for finding similar ones.
+CREATE TABLE IF NOT EXISTS phash (
+    hash   TEXT PRIMARY KEY,
+    phash  INTEGER NOT NULL            -- 64 bits, as a signed integer
+);
 
 -- Tags, from the log. One row per blob and tag key (the tag in lowercase).
 CREATE TABLE IF NOT EXISTS tags (
@@ -262,6 +271,15 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
     if !has_tags {
         conn.execute_batch(ADDED_TABLES)?;
     }
+    // Before version 15, there were no perceptual hashes.
+    let has_phash: bool = conn.query_row(
+        "SELECT count(*) > 0 FROM main.sqlite_master WHERE type = 'table' AND name = 'phash'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_phash {
+        conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS phash (hash TEXT, phash INTEGER);")?;
+    }
     // Before version 14, paths were stored lossily as text, so their bytes are
     // the text's. A temporary view hides the table of its name.
     let has_raw: bool = conn.query_row(
@@ -365,6 +383,13 @@ pub fn put_blob(conn: &Connection, hash: &str, size: u64, a: &Analysis, at: i64)
         .execute([hash])?;
     if let Some(m) = &a.media {
         write_media(conn, hash, m)?;
+    }
+
+    conn.prepare_cached("DELETE FROM phash WHERE hash = ?1")?
+        .execute([hash])?;
+    if let Some(p) = a.phash {
+        conn.prepare_cached("INSERT INTO phash (hash, phash) VALUES (?1, ?2)")?
+            .execute(params![hash, p as i64])?;
     }
 
     conn.prepare_cached("DELETE FROM text_fts WHERE rowid = ?1")?
@@ -538,7 +563,14 @@ pub fn remove_blob(conn: &Connection, hash: &str, at: i64) -> Result<()> {
         "DELETE FROM text_fts WHERE rowid = (SELECT id FROM blobs WHERE hash = ?1)",
         [hash],
     )?;
-    for table in ["media", "tags", "corrections", "provenance", "blobs"] {
+    for table in [
+        "media",
+        "phash",
+        "tags",
+        "corrections",
+        "provenance",
+        "blobs",
+    ] {
         conn.execute(&format!("DELETE FROM {table} WHERE hash = ?1"), [hash])?;
     }
     mark_removed(conn, hash, at)
@@ -739,6 +771,7 @@ pub mod tests {
             kind: extract::kind_of(Some(mime)),
             media: None,
             text: text.map(Into::into),
+            phash: None,
         }
     }
 
@@ -983,6 +1016,23 @@ pub mod tests {
         )));
         let info = crate::query::blob_info(&conn, H, 10).unwrap();
         assert_eq!(info.sources.len(), 1);
+        drop(conn);
+        assert_eq!(state(&path).unwrap(), State::Stale, "nothing was written");
+    }
+
+    #[test]
+    fn an_index_from_before_phash_is_read_with_a_stand_in() {
+        let dir = crate::store::tests::temp_dir("db-v14");
+        let path = dir.join("index.sqlite");
+        let conn = create(&path).unwrap();
+        put_blob(&conn, H, 3, &analysis("image/png", None), 1).unwrap();
+        conn.execute_batch("DROP TABLE phash; PRAGMA user_version = 14;")
+            .unwrap();
+        drop(conn);
+        assert_eq!(state(&path).unwrap(), State::Stale);
+        let conn = open_read_only(&path).unwrap();
+        assert!(crate::query::similar_of(&conn, 8, 10).unwrap().is_empty());
+        assert!(crate::query::similar_to(&conn, H, 8).unwrap().is_empty());
         drop(conn);
         assert_eq!(state(&path).unwrap(), State::Stale, "nothing was written");
     }

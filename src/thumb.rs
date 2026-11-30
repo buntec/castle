@@ -120,7 +120,27 @@ pub fn thumbnail(path: &Path) -> Result<Vec<u8>> {
         .take(extract::SNIFF_LEN)
         .read_to_end(&mut head)?;
     let mime = extract::sniff(&head).unwrap_or_else(|| "unknown".into());
-    let Some(source) = source(&mime) else {
+    encode(&preview(path, &mime)?)
+}
+
+/// Whether `photo_preview` knows photos of type `mime`: every preview type
+/// but videos.
+pub fn has_photo_preview(mime: &str) -> bool {
+    matches!(
+        source(mime),
+        Some(Source::Image | Source::Tiff | Source::Raw | Source::Ffmpeg { video: false, .. })
+    )
+}
+
+/// The picture a preview of the photo at `path`, of type `mime`, shows:
+/// upright, without transparency, at most `MAX_EDGE` on each side. None for
+/// types `has_photo_preview` does not know.
+pub fn photo_preview(path: &Path, mime: &str) -> Option<Result<DynamicImage>> {
+    has_photo_preview(mime).then(|| preview(path, mime))
+}
+
+fn preview(path: &Path, mime: &str) -> Result<DynamicImage> {
+    let Some(source) = source(mime) else {
         bail!("no preview for {mime}");
     };
     let (img, orientation) = match source {
@@ -151,7 +171,7 @@ pub fn thumbnail(path: &Path) -> Result<Vec<u8>> {
     if let Some(o) = orientation {
         img.apply_orientation(o);
     }
-    encode(&img)
+    Ok(img)
 }
 
 fn open(path: &Path) -> Result<BufReader<File>> {
