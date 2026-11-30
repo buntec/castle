@@ -69,6 +69,7 @@ Good to know:
 - [Metadata and OCR](docs/metadata.md): what gets indexed,
   [similar photos](docs/metadata.md#similar-photos)
 - [Web UI](docs/web-ui.md): `castle serve`, the [map](docs/web-ui.md#map),
+  [timeline](docs/web-ui.md#timeline),
   [bulk changes](docs/web-ui.md#changing-many-files-at-once), security
 - [Store](docs/store.md): layout, crash safety, log, index, verify, remove;
   the frozen [format 1](docs/store-format.md)

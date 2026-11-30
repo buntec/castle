@@ -339,13 +339,15 @@ fn prepare(conn: &Connection) -> Result<()> {
         "distance_km",
         4,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        // NULL if any coordinate is.
         |ctx| {
-            Ok(crate::query::haversine_km(
-                ctx.get(0)?,
-                ctx.get(1)?,
-                ctx.get(2)?,
-                ctx.get(3)?,
-            ))
+            let at = |i| ctx.get::<Option<f64>>(i);
+            Ok(match (at(0)?, at(1)?, at(2)?, at(3)?) {
+                (Some(lat1), Some(lon1), Some(lat2), Some(lon2)) => {
+                    Some(crate::query::haversine_km(lat1, lon1, lat2, lon2))
+                }
+                _ => None,
+            })
         },
     )?;
     Ok(())
@@ -1115,6 +1117,19 @@ pub mod tests {
         let conn = open(&path).unwrap();
         put_blob(&conn, H, 3, &analysis("text/plain", None), 1).unwrap();
         assert_eq!(state(&path).unwrap(), State::Current);
+    }
+
+    #[test]
+    fn distance_km_is_null_without_a_coordinate() {
+        let conn = memory().unwrap();
+        let km: Option<f64> = conn
+            .query_row("SELECT distance_km(0, 0, 0, 1)", [], |r| r.get(0))
+            .unwrap();
+        assert!((km.unwrap() - 111.19).abs() < 0.01, "{km:?}");
+        let km: Option<f64> = conn
+            .query_row("SELECT distance_km(0, 0, NULL, 1)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(km, None);
     }
 
     #[test]

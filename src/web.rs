@@ -1483,6 +1483,10 @@ mod tests {
             t["buckets"],
             serde_json::json!([bucket("2019-12-31", 2), bucket("2020-01-01", 1)])
         );
+        // The map's: only files with a location, which none of these has.
+        let t = timeline("located=true").await;
+        assert_eq!(t["buckets"], serde_json::json!([]));
+        assert_eq!((&t["undated"], &t["imprecise"]), (&0.into(), &0.into()));
         // The other filters apply as in /find.
         let t = timeline("text=fox&limit=1&sort=size").await;
         assert_eq!(t["buckets"], serde_json::json!([]));

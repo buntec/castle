@@ -30,15 +30,16 @@ and on the map only those with a location.
 - Click a bar to search that period, or drag across several: it fills
   *Taken from* and *Taken before*, as `find --after/--before`. The list,
   grid and map show only those files.
-- *Show 2019* (or *All time*), or −, widens the dates searched again.
+- *Show 2019* (or *All time*) widens the dates searched again.
 - Keyboard: Tab to the bars, ← → pick one (Home, End), Shift with ← → several,
-  Enter or Space searches them, Esc lets go.
+  Enter or Space searches them, Esc lets go, − widens.
 - A capture time counts in the period its own digits say: local time, as the
   camera had it, whatever its UTC offset. `2019-12-31T23:30-05:00` is 2019.
 - Files without a capture time are counted apart (*N without a date*), as are
   those whose time is less precise than the bars, such as a correction to
   just a year among months.
 - Counted in the index, per request; only the counts reach the browser.
+  They load again after a change to files or a Retry.
 
 ## Map
 

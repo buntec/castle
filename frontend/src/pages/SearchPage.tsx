@@ -607,6 +607,7 @@ export function SearchPage({
               onFiltersChange({...filters, after, before});
             }}
             onSignedOut={onSignedOut}
+            revision={retry}
           />
           {/* A name can mean several places: say which one was searched,
               unless the search shown is not the one in the filters. */}

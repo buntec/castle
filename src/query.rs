@@ -1721,6 +1721,81 @@ mod tests {
     }
 
     #[test]
+    fn timeline_takes_the_map_filters_and_corrected_places() {
+        let conn = index_with(&[
+            ("/a/lisbon.jpg", "image/jpeg", Some((38.72, -9.14))),
+            ("/a/paris.jpg", "image/jpeg", Some((48.85, 2.35))),
+            // Taken in Paris, as the file says, but corrected to Lisbon.
+            ("/a/moved.jpg", "image/jpeg", Some((48.85, 2.35))),
+            ("/a/notes.txt", "text/plain", None),
+        ]);
+        conn.execute(
+            "INSERT INTO corrections (hash, taken_at, lat, lon) VALUES (?1, '2019-06', 38.72, -9.14)",
+            [format!("{:064x}", 3)],
+        )
+        .unwrap();
+        let count = |a: FindArgs, unit| {
+            let t = timeline(&conn, &a, unit).unwrap();
+            (
+                buckets(&t)
+                    .into_iter()
+                    .map(|(p, n)| (p.to_string(), n))
+                    .collect::<Vec<_>>(),
+                t.undated,
+                t.imprecise,
+            )
+        };
+        let periods = |ps: &[(&str, u64)]| -> Vec<(String, u64)> {
+            ps.iter().map(|(p, n)| (p.to_string(), *n)).collect()
+        };
+
+        // The map counts only files with a location.
+        let located = FindArgs {
+            located: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            count(located, Unit::Year),
+            (periods(&[("2019", 1), ("2020", 2)]), 0, 0)
+        );
+        // A box around Lisbon: the corrected place counts, the file's does not.
+        let within = FindArgs {
+            within: Some(parse_area("38,-10,39,-9").unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            count(within, Unit::Year),
+            (periods(&[("2019", 1), ("2020", 1)]), 0, 0)
+        );
+        let near = FindArgs {
+            near: Some(parse_near("38.72,-9.14").unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(count(near, Unit::Year).0.len(), 2);
+        let near_paris = FindArgs {
+            near: Some(parse_near("48.85,2.35").unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            count(near_paris, Unit::Year),
+            (periods(&[("2020", 1)]), 0, 0)
+        );
+
+        // Corrected to a month: one of the months, but no day of it.
+        let june = || FindArgs {
+            after: Some("2019-06".into()),
+            before: Some("2019-07".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            count(june(), Unit::Month),
+            (periods(&[("2019-06", 1)]), 0, 0)
+        );
+        assert_eq!(count(june(), Unit::Day), (vec![], 0, 1));
+        assert_eq!(found(&conn, june()), ["/a/moved.jpg"]);
+    }
+
+    #[test]
     fn similar_photos_in_order() {
         let conn = db::memory().unwrap();
         // (name, size, phash): two groups, linked through `c` only, and one

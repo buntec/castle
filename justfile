@@ -53,9 +53,9 @@ dev:
     trap 'kill $! 2>/dev/null' EXIT INT TERM
     cd frontend && bunx vite --open '/#token=dev'
 
-# Type-check the web UI and check it against the Astryx conventions
+# Type-check and test the web UI, and check it against the Astryx conventions
 check-frontend:
-    cd frontend && bunx tsc && bunx astryx doctor --built .
+    cd frontend && bunx tsc && bun test && bunx astryx doctor --built .
 
 # Regenerate the place names for `--near` from GeoNames (downloads them)
 places:

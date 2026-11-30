@@ -31,6 +31,8 @@ type Props = {
   /** Narrow the search to [after, before), or widen it ('' for no bound). */
   onRangeChange: (after: string, before: string) => void;
   onSignedOut: () => void;
+  /** Bumped when files changed or a search is retried: load the counts again. */
+  revision: number;
 };
 
 /** A range of bars, by index, in either order. */
@@ -41,7 +43,7 @@ type Span = {from: number; to: number};
  * or day: the finer, the narrower the range searched. Clicking a bar, or
  * dragging across several, searches that period.
  */
-export function Timeline({filters, located, onRangeChange, onSignedOut}: Props) {
+export function Timeline({filters, located, onRangeChange, onSignedOut, revision}: Props) {
   const unit = unitFor(filters.after, filters.before);
   // The latest reply and the range it was asked for: drawn until the next
   // one comes, so the chart does not blink while a click drills down.
@@ -66,6 +68,11 @@ export function Timeline({filters, located, onRangeChange, onSignedOut}: Props) 
     const timer = window.setTimeout(() => {
       timeline(filters, unit, abort.signal, located)
         .then(r => {
+          // New bars: the focus, a hover and a half-made pick are not theirs.
+          dragging.current = null;
+          setSpan(null);
+          setHover(null);
+          setFocus(0);
           setShown({reply: r, after: filters.after, before: filters.before});
           setError(null);
         })
@@ -80,7 +87,7 @@ export function Timeline({filters, located, onRangeChange, onSignedOut}: Props) 
       window.clearTimeout(timer);
       abort.abort();
     };
-  }, [filters, unit, located, onSignedOut]);
+  }, [filters, unit, located, onSignedOut, revision]);
 
   const bars = useMemo(() => {
     if (shown == null) return [];
@@ -94,32 +101,37 @@ export function Timeline({filters, located, onRangeChange, onSignedOut}: Props) 
     ).map(period => ({period, count: counts.get(period) ?? 0}));
   }, [shown]);
 
-  const hasBars = bars.length > 0;
+  // The bars of an earlier search are not shown next to this one's error.
+  const isDrawn = error == null && bars.length > 0;
   useEffect(() => {
     const svg = svgRef.current;
     if (svg == null) return;
     const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
     observer.observe(svg);
     return () => observer.disconnect();
-  }, [hasBars]);
-
-  // A new set of bars: the focus and a half-made pick are not theirs.
-  useEffect(() => {
-    setSpan(null);
-    setHover(null);
-    setFocus(0);
-  }, [bars]);
+  }, [isDrawn]);
 
   const wider = widerRange(filters.after, filters.before);
   if (shown == null) return null;
   const {undated, imprecise, unit: shownUnit} = shown.reply;
-  if (bars.length === 0 && undated === 0 && imprecise === 0 && wider == null) return null;
-
+  if (error == null && bars.length === 0 && undated === 0 && imprecise === 0 && wider == null) {
+    return null;
+  }
   const max = Math.max(1, ...bars.map(b => b.count));
   const slot = bars.length > 0 ? width / bars.length : 0;
   const barWidth = Math.max(1, slot - GAP);
-  const longest = Math.max(0, ...bars.map((b, i) => tickLabel(b.period, i === 0).length));
+  const longest = Math.max(0, ...bars.map(b => tickLabel(b.period, null).length));
   const labelEvery = Math.max(1, Math.ceil((longest * CHAR_WIDTH + LABEL_GAP) / Math.max(slot, 1)));
+  // Every labelEvery-th bar is labeled, if its label fits; each says the
+  // month or year when it differs from the label before it.
+  const ticks = new Map<number, string>();
+  let previous: string | null = null;
+  for (let i = 0; i < bars.length; i += labelEvery) {
+    const label = tickLabel(bars[i].period, previous);
+    if (i * slot + label.length * CHAR_WIDTH > width) break;
+    ticks.set(i, label);
+    previous = bars[i].period;
+  }
   const color = {
     bar: token('--color-data-categorical-blue'),
     // Bars outside a pick being made.
@@ -136,17 +148,20 @@ export function Timeline({filters, located, onRangeChange, onSignedOut}: Props) 
     const hi = bars[Math.max(s.from, s.to)];
     if (lo == null || hi == null) return;
     setSpan(null);
-    onRangeChange(lo.period, nextPeriod(hi.period));
+    // After 9999 there is no period to end with: no upper bound.
+    onRangeChange(lo.period, nextPeriod(hi.period) ?? '');
   };
   const barAt = (clientX: number) => {
     const svg = svgRef.current;
-    if (svg == null || bars.length === 0) return null;
+    // Not laid out yet: no bar is anywhere.
+    if (svg == null || bars.length === 0 || slot <= 0) return null;
     const x = clientX - svg.getBoundingClientRect().left;
     return Math.min(bars.length - 1, Math.max(0, Math.floor(x / slot)));
   };
 
   const onPointerDown = (e: ReactPointerEvent<SVGSVGElement>) => {
-    if (e.button !== 0) return;
+    // One pointer drags; others are ignored meanwhile.
+    if (e.button !== 0 || dragging.current != null) return;
     const i = barAt(e.clientX);
     if (i == null) return;
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -168,12 +183,22 @@ export function Timeline({filters, located, onRangeChange, onSignedOut}: Props) 
     if (to != null) search({from: drag.from, to});
   };
 
+  /** Let go of a drag or a pick, searching nothing. */
+  const cancel = () => {
+    const drag = dragging.current;
+    if (drag != null && svgRef.current?.hasPointerCapture(drag.pointerId)) {
+      svgRef.current.releasePointerCapture(drag.pointerId);
+    }
+    dragging.current = null;
+    setSpan(null);
+  };
+
   const onKeyDown = (e: KeyboardEvent<SVGSVGElement>) => {
     if (bars.length === 0) return;
-    setHasFocus(true);
     const move = (to: number) => {
       const i = Math.min(bars.length - 1, Math.max(0, to));
       e.preventDefault();
+      setHasFocus(true);
       setFocus(i);
       // Shift extends a pick from where it, or the focus, was.
       setSpan(s => (e.shiftKey ? {from: s?.from ?? focus, to: i} : null));
@@ -190,14 +215,16 @@ export function Timeline({filters, located, onRangeChange, onSignedOut}: Props) 
       case 'Enter':
       case ' ':
         e.preventDefault();
+        if (dragging.current != null) return;
         return search(span ?? {from: focus, to: focus});
       case 'Escape':
-        if (span != null) {
+        if (span != null || dragging.current != null) {
           e.preventDefault();
-          setSpan(null);
+          cancel();
         }
         return;
       case '-':
+      case '−':
         if (wider != null) {
           e.preventDefault();
           onRangeChange(wider.after, wider.before);
@@ -206,20 +233,23 @@ export function Timeline({filters, located, onRangeChange, onSignedOut}: Props) 
     }
   };
 
-  const pointed = hover ?? (hasFocus ? focus : null);
-  const readout = (() => {
+  const files = (n: number) => `${count(n)} ${n === 1 ? 'file' : 'files'}`;
+  /** The bars picked, or the one at `i`, in words. */
+  const describe = (i: number | null): string | null => {
     if (span != null && span.from !== span.to) {
-      const lo = Math.min(span.from, span.to);
-      const hi = Math.max(span.from, span.to);
-      const n = bars.slice(lo, hi + 1).reduce((sum, b) => sum + b.count, 0);
-      return `${periodName(bars[lo].period)} – ${periodName(bars[hi].period)} · ${count(n)} ${n === 1 ? 'file' : 'files'}`;
+      const lo = bars[Math.min(span.from, span.to)];
+      const hi = bars[Math.max(span.from, span.to)];
+      if (lo != null && hi != null) {
+        const n = bars
+          .slice(Math.min(span.from, span.to), Math.max(span.from, span.to) + 1)
+          .reduce((sum, b) => sum + b.count, 0);
+        return `${periodName(lo.period)} – ${periodName(hi.period)} · ${files(n)}`;
+      }
     }
-    if (pointed != null && bars[pointed] != null) {
-      const b = bars[pointed];
-      return `${periodName(b.period)} · ${count(b.count)} ${b.count === 1 ? 'file' : 'files'}`;
-    }
-    return null;
-  })();
+    const b = i == null ? null : bars[i];
+    return b == null ? null : `${periodName(b.period)} · ${files(b.count)}`;
+  };
+  const readout = describe(hover ?? (hasFocus ? focus : null));
 
   const notes = [
     undated > 0 ? `${count(undated)} without a date` : null,
@@ -245,10 +275,12 @@ export function Timeline({filters, located, onRangeChange, onSignedOut}: Props) 
               : (readout ??
                 (bars.length > 0
                   ? `Taken, by ${shownUnit}. Click a bar or drag across several to search them.`
-                  : 'No file found has a capture time.'))}
+                  : undated > 0 && imprecise === 0
+                    ? 'No file found has a capture time.'
+                    : null))}
           </Text>
         </StackItem>
-        {notes.length > 0 && (
+        {error == null && notes.length > 0 && (
           <Text type="supporting" color="secondary" hasTabularNumbers>
             {notes.join(' · ')}
           </Text>
@@ -264,7 +296,7 @@ export function Timeline({filters, located, onRangeChange, onSignedOut}: Props) 
           />
         )}
       </HStack>
-      {bars.length > 0 && (
+      {isDrawn && (
         <svg
           ref={svgRef}
           width="100%"
@@ -275,18 +307,15 @@ export function Timeline({filters, located, onRangeChange, onSignedOut}: Props) 
           aria-valuemin={0}
           aria-valuemax={bars.length - 1}
           aria-valuenow={focus}
-          aria-valuetext={
-            bars[focus] != null
-              ? `${periodName(bars[focus].period)}: ${count(bars[focus].count)} files`
-              : undefined
-          }
+          aria-valuetext={describe(focus) ?? undefined}
           // A sideways drag picks bars, on a touch screen too, and selects no
           // label text; scrolling up and down still scrolls. No prop or token says this.
           style={{touchAction: 'pan-y', cursor: 'pointer', outline: 'none', userSelect: 'none'}}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
-          onPointerCancel={() => {
+          onPointerCancel={e => {
+            if (dragging.current?.pointerId !== e.pointerId) return;
             dragging.current = null;
             setSpan(null);
           }}
@@ -296,10 +325,11 @@ export function Timeline({filters, located, onRangeChange, onSignedOut}: Props) 
           onFocus={e => setHasFocus(e.currentTarget.matches(':focus-visible'))}
           onBlur={() => {
             setHasFocus(false);
-            setSpan(null);
+            cancel();
           }}>
-          <line x1={0} x2={width} y1={PLOT_HEIGHT + 0.5} y2={PLOT_HEIGHT + 0.5} stroke={color.axis} />
-          {bars.map((b, i) => {
+          {/* Drawn once laid out: until then every bar would be at the left. */}
+          {width > 0 && <line x1={0} x2={width} y1={PLOT_HEIGHT + 0.5} y2={PLOT_HEIGHT + 0.5} stroke={color.axis} />}
+          {width > 0 && bars.map((b, i) => {
             const x = i * slot + GAP / 2;
             // Any file at all shows: at least a sliver.
             const h = b.count === 0 ? 0 : Math.max(2, (b.count / max) * (PLOT_HEIGHT - RADIUS));
@@ -325,15 +355,14 @@ export function Timeline({filters, located, onRangeChange, onSignedOut}: Props) 
                     strokeWidth={2}
                   />
                 )}
-                {i % labelEvery === 0 &&
-                  x + tickLabel(b.period, i === 0).length * CHAR_WIDTH <= width && (
+                {ticks.has(i) && (
                   <text
                     x={x}
                     y={PLOT_HEIGHT + AXIS_HEIGHT - 4}
                     fill={color.label}
                     fontSize="0.75rem"
                     fontVariant="tabular-nums">
-                    {tickLabel(b.period, i === 0)}
+                    {ticks.get(i)}
                   </text>
                 )}
               </g>
