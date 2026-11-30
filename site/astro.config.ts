@@ -8,7 +8,7 @@ import { BASE, REPO_URL, SITE, docFiles } from './src/sources';
 const groups: [string, string[]][] = [
 	['Getting started', ['install', 'commands']],
 	['Using', ['web-ui', 'metadata', 'config', 'backups']],
-	['Internals', ['store', 'store-format', 'development']],
+	['Internals', ['store', 'store-format', 'performance', 'development']],
 ];
 
 function sidebar() {
