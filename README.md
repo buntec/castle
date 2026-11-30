@@ -30,14 +30,14 @@ castle stats                                # sources, blobs, duplication, metad
 
 castle find 'lease AND 2019'                # full text (SQLite FTS5 syntax)
 castle find --kind image --after 2019-06 --before 2019-07
-castle find --near 'Paris, Texas'           # near a place (5 km), or LAT,LON --radius 10
+castle find --near 'Paris, Texas'           # a place or LAT,LON; within 5 km or --radius
 castle find --mime application/pdf --no-text  # PDFs without text: usually scans
 castle show 6d941b40                        # everything known about one blob
 
 castle dups                                 # same content from several paths
 castle dups --similar                       # photos that look alike: resized, re-encoded
 
-castle find --near Lisbon --after 2019 --hashes | castle tag 'Lisbon 2019' -
+castle find --near Lisbon --after 2019 --before 2020 --hashes | castle tag 'Lisbon 2019' -
 castle find --tag 'lisbon 2019'             # tags ignore case; `tags` lists them
 castle correct 6d941b40 --taken '2019-06-14 12:30' --location Lisbon
 
@@ -64,8 +64,8 @@ Good to know:
 ## Docs
 
 - [Installing](docs/install.md): binaries, Homebrew, Nix, from source, optional tools
-- [Commands](docs/commands.md): every command and flag, [`--near`](docs/commands.md#--near),
-  [replicate over SSH](docs/commands.md#to-another-machine)
+- [Commands](docs/commands.md): ingest, find, tags, corrections, export,
+  [`--near`](docs/commands.md#--near), [replicate over SSH](docs/commands.md#to-another-machine)
 - [Metadata and OCR](docs/metadata.md): what gets indexed,
   [similar photos](docs/metadata.md#similar-photos)
 - [Web UI](docs/web-ui.md): `castle serve`, the [map](docs/web-ui.md#map),

@@ -1,6 +1,7 @@
 # Commands
 
-See the [README](../README.md#usage) for a quick tour.
+See the [README](../README.md#usage) for a quick tour. `castle <command> --help`
+lists every flag. `reindex` and `verify` are covered in [store](store.md#reindex).
 
 ## Progress
 
@@ -36,6 +37,22 @@ See the [README](../README.md#usage) for a quick tour.
   [store](store.md#source-paths)). They show with each invalid byte as `\xNN`.
 
 ## find
+
+Filters combine (all must match):
+
+| filter                    | matches                                                   |
+|---------------------------|-----------------------------------------------------------|
+| `TEXT`                    | full text, [FTS5 syntax](https://sqlite.org/fts5.html#full_text_query_syntax): `lease AND 2019`, `"exact phrase"` |
+| `--path S`                | a source path containing `S` (literal, ignoring case)    |
+| `--kind K`                | `image`, `video`, `audio`, `document`, `text`, `archive`, `other` |
+| `--mime P`                | a MIME type starting with `P`: `image/`, `application/pdf` |
+| `--no-text`               | no indexed text, e.g. scans                               |
+| `--after` / `--before`    | capture time, ISO prefix: `2019`, `2019-06`, `2019-06-01` |
+| `--tag T`                 | has tag `T`                                               |
+| `--near P` / `--radius KM`| within `KM` (default 5) of a place or `LAT,LON`           |
+
+Output: a table, or `--paths` (stored files), `--hashes` (full hashes, for
+`castle tag NAME -`) or `--export DIR`.
 
 - Shows 50 results unless you pass `--limit`. `--export`, `--paths` and
   `--hashes` give all matches unless you pass one.
@@ -151,6 +168,7 @@ Tags and corrections:
 
 ## export, open
 
+- `castle export HASH... -o DIR` (default: the current directory).
 - Files get the name they were last ingested with, plus an extension detected
   from the content if the name had none, and their original mtime.
 - A name that is not valid UTF-8 is recreated byte for byte. Where the
