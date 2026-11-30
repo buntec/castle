@@ -604,17 +604,44 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
             .symmetric_difference(&db::removed_set(conn)?)
             .map(|h| format!("{h} (tombstone)")),
     );
-    let logged_sources: HashSet<db::SourceKey> = replayed
-        .sources
-        .iter()
-        .flat_map(|(h, srcs)| {
-            srcs.iter()
-                .map(|s| (s.device.clone(), s.path.clone(), s.raw.clone(), h.clone()))
-        })
-        .collect();
+    // Borrowed from the replay, and the index's streamed against them: an
+    // archive's sources are too many to hold three times. Found by their
+    // hash, then compared exactly.
+    let seed = std::collections::hash_map::RandomState::new();
+    let fingerprint = |s: &db::SourceRef| {
+        use std::hash::BuildHasher;
+        seed.hash_one(s)
+    };
+    let mut logged_sources: HashMap<u64, Vec<db::SourceRef>> = HashMap::new();
+    for (h, srcs) in &replayed.sources {
+        for s in srcs {
+            let key = (
+                s.device.as_str(),
+                s.path.as_str(),
+                s.raw.as_slice(),
+                h.as_str(),
+            );
+            let same = logged_sources.entry(fingerprint(&key)).or_default();
+            if !same.contains(&key) {
+                same.push(key);
+            }
+        }
+    }
+    db::for_each_source(conn, |s| {
+        let found = logged_sources.get_mut(&fingerprint(&s)).and_then(|same| {
+            same.iter()
+                .position(|x| *x == s)
+                .map(|i| same.swap_remove(i))
+        });
+        if found.is_none() {
+            let (d, p, _, h) = s;
+            index_mismatch.push(format!("{h} (source {d}:{p})"));
+        }
+    })?;
     index_mismatch.extend(
         logged_sources
-            .symmetric_difference(&db::source_set(conn)?)
+            .into_values()
+            .flatten()
             .map(|(d, p, _, h)| format!("{h} (source {d}:{p})")),
     );
     // Tags as stored, key included: search goes by the stored key.
@@ -1614,13 +1641,35 @@ pub mod tests {
     fn verify_compares_tombstones_and_sources_with_the_log() {
         let (dir, store, mut conn) = setup("verify-index");
         ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        // The same sources logged twice are still one each.
+        let again = Options {
+            rehash: true,
+            ..opts()
+        };
+        ingest(&store, &mut conn, &[dir.join("src")], &again).unwrap();
         assert_eq!(verify(&store, &conn, false).unwrap().problems(), 0);
         conn.execute("DELETE FROM provenance WHERE path LIKE '%copy.txt'", [])
             .unwrap();
         conn.execute("INSERT INTO removed VALUES (?1, 1)", [&"e".repeat(64)])
             .unwrap();
+        // A source only the index has.
+        conn.execute(
+            "INSERT INTO provenance (device, path, raw, hash, size, first_at, last_at, last_seq)
+             SELECT device, '/elsewhere.txt', CAST('/elsewhere.txt' AS BLOB), hash, size,
+                    first_at, last_at, last_seq
+             FROM provenance LIMIT 1",
+            [],
+        )
+        .unwrap();
         let s = verify(&store, &conn, false).unwrap();
-        assert_eq!(s.index_mismatch.len(), 2, "{:?}", s.index_mismatch);
+        assert_eq!(s.index_mismatch.len(), 3, "{:?}", s.index_mismatch);
+        assert!(
+            s.index_mismatch
+                .iter()
+                .any(|m| m.ends_with(":/elsewhere.txt)")),
+            "{:?}",
+            s.index_mismatch
+        );
     }
 
     #[cfg(unix)]

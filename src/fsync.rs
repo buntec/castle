@@ -14,6 +14,12 @@
 //! still syncs its own files at the same point as before, so the order of
 //! writes in the store does not change; only threads that sync at once share
 //! a flush instead of waiting for one each.
+//!
+//! - A failed `fsync` or flush is the caller's error, as with `sync_all`. A
+//!   failed flush covers no one: the threads waiting for it each flush
+//!   themselves, and see an error if theirs fails too.
+//! - Flushes are shared per device (`st_dev`). APFS volumes of one drive
+//!   are separate devices: they do not share, which is merely slower.
 
 use std::fs::File;
 use std::io;

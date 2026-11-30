@@ -48,6 +48,12 @@ On Unix a path is bytes and need not be valid UTF-8. Each one is kept exactly:
 3. Files are read, not memory-mapped: a truncated file or failing disk gives an
    error, not a crash.
 4. Only then is the log record written and synced, then the index updated.
+   Records are synced, and the index committed, every 5000 files.
+
+Every sync makes the file durable before castle goes on. On macOS that takes
+`F_FULLFSYNC`, which flushes the drive's whole cache; threads syncing at the
+same moment share one flush (`src/fsync.rs`), so ingest workers do not wait
+for one each. The order of writes is the same.
 
 Crash safety:
 

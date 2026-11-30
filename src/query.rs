@@ -361,6 +361,16 @@ fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
     sql.push_str(&format!(
         " ORDER BY sort_key IS NULL, sort_key {dir}, b.hash {dir}"
     ));
+    // One more than the limit, to tell whether there are more. With a limit,
+    // SQLite keeps only that many rows while sorting, instead of sorting
+    // every match (in a large store, in temporary files). Not with `near`,
+    // whose exact distance is checked afterwards.
+    if a.near.is_none()
+        && let Ok(n) = i64::try_from(a.limit().saturating_add(1))
+    {
+        sql.push_str(" LIMIT ?");
+        args.push(Value::Integer(n));
+    }
     (sql, args)
 }
 

@@ -35,7 +35,10 @@ use crate::store;
 /// 13: NEF, ARW, DNG, PEF and SRW typed as RAW, and EXIF read from RAW files.
 /// 14: `provenance.raw`, the exact bytes of source paths that are not UTF-8.
 /// 15: `phash`, perceptual hashes of photos.
-const SCHEMA_VERSION: i64 = 15;
+/// 16: tables keyed by hash without rowids, `provenance_hash` on (hash,
+/// path) and `blobs_kind` on (kind, hash): searches and stats of large
+/// stores join and sort faster.
+const SCHEMA_VERSION: i64 = 16;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -52,7 +55,8 @@ const SCHEMA_VERSION: i64 = 15;
 ///     view stands in).
 /// 14: the same tables, before `phash` (all of these lack it; an empty one
 ///     stands in).
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14];
+/// 15: the same tables, with rowids and narrower indexes.
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -71,7 +75,9 @@ CREATE TABLE IF NOT EXISTS blobs (
     kind        TEXT NOT NULL,         -- image | video | audio | document | text | archive | other
     first_seen  INTEGER NOT NULL       -- unix seconds of the first ingest
 );
-CREATE INDEX IF NOT EXISTS blobs_kind ON blobs(kind);
+-- With the hash: blobs of a kind come in hash order, as the tables joined
+-- to them are keyed.
+CREATE INDEX IF NOT EXISTS blobs_kind ON blobs(kind, hash);
 
 -- Where content was ingested from. History: the same path can appear with
 -- different content, and the source may no longer exist.
@@ -88,13 +94,14 @@ CREATE TABLE IF NOT EXISTS provenance (
     last_seq  INTEGER NOT NULL,        -- log sequence number of the latest ingest
     PRIMARY KEY (device, raw, hash)
 );
-CREATE INDEX IF NOT EXISTS provenance_hash ON provenance(hash);
+-- The path too: sorting by name reads each blob's first path from it.
+CREATE INDEX IF NOT EXISTS provenance_hash ON provenance(hash, path);
 
 -- Deliberately deleted content; not ingested again unless allowed.
 CREATE TABLE IF NOT EXISTS removed (
     hash        TEXT PRIMARY KEY,
     removed_at  INTEGER NOT NULL
-);
+) WITHOUT ROWID;
 
 -- Capture metadata of photos (EXIF) and videos (container tags, via ffprobe):
 -- what the files say. Corrections, where there are any, take precedence.
@@ -106,7 +113,7 @@ CREATE TABLE IF NOT EXISTS media (
     lon           REAL,
     make          TEXT,
     model         TEXT
-);
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS media_taken ON media(taken_at);
 CREATE INDEX IF NOT EXISTS media_geo   ON media(lat, lon);
 
@@ -114,7 +121,7 @@ CREATE INDEX IF NOT EXISTS media_geo   ON media(lat, lon);
 CREATE TABLE IF NOT EXISTS phash (
     hash   TEXT PRIMARY KEY,
     phash  INTEGER NOT NULL            -- 64 bits, as a signed integer
-);
+) WITHOUT ROWID;
 
 -- Tags, from the log. One row per blob and tag key (the tag in lowercase).
 CREATE TABLE IF NOT EXISTS tags (
@@ -122,7 +129,7 @@ CREATE TABLE IF NOT EXISTS tags (
     tag      TEXT NOT NULL,            -- as written
     tag_key  TEXT NOT NULL,            -- annotate::tag_key
     PRIMARY KEY (hash, tag_key)
-);
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS tags_key ON tags(tag_key);
 
 -- Capture time and location set by hand, from the log. NULL: not corrected.
@@ -131,7 +138,7 @@ CREATE TABLE IF NOT EXISTS corrections (
     taken_at  TEXT,                    -- same form as media.taken_at
     lat       REAL,                    -- lat and lon: both or neither
     lon       REAL
-);
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS corrections_taken ON corrections(taken_at);
 CREATE INDEX IF NOT EXISTS corrections_geo   ON corrections(lat, lon);
 
@@ -346,6 +353,10 @@ fn prepare(conn: &Connection) -> Result<()> {
 fn name_key(path: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
     let name = path.rsplit('/').next().unwrap_or_default();
+    // Most names: nothing to decompose (the same result, much faster).
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
     name.nfd()
         .filter(|c| !is_combining_mark(*c))
         .collect::<String>()
@@ -532,14 +543,23 @@ pub fn removed_set(conn: &Connection) -> Result<HashSet<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// A source: (device, path as text, its exact bytes, hash).
-pub type SourceKey = (String, String, Vec<u8>, String);
+/// A source, borrowed: (device, path as text, its exact bytes, hash).
+pub type SourceRef<'a> = (&'a str, &'a str, &'a [u8], &'a str);
 
-/// Every source in the index.
-pub fn source_set(conn: &Connection) -> Result<HashSet<SourceKey>> {
+/// Call `f` with every source in the index, one at a time (an archive has
+/// too many to hold twice in memory).
+pub fn for_each_source(conn: &Connection, mut f: impl FnMut(SourceRef)) -> Result<()> {
     let mut stmt = conn.prepare("SELECT device, path, raw, hash FROM provenance")?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        f((
+            r.get_ref(0)?.as_str()?,
+            r.get_ref(1)?.as_str()?,
+            r.get_ref(2)?.as_bytes_or_null()?.unwrap_or_default(),
+            r.get_ref(3)?.as_str()?,
+        ));
+    }
+    Ok(())
 }
 
 pub fn indexed_set(conn: &Connection) -> Result<HashSet<String>> {
@@ -1013,13 +1033,20 @@ pub mod tests {
         assert_eq!(state(&path).unwrap(), State::Stale);
         let conn = open_read_only(&path).unwrap();
         assert_eq!(last_ingest(&conn, "d", b"/a/x.txt").unwrap().unwrap().2, H);
-        let sources = source_set(&conn).unwrap();
-        assert!(sources.contains(&(
-            "d".into(),
-            "/a/x.txt".into(),
-            b"/a/x.txt".to_vec(),
-            H.into()
-        )));
+        let mut sources = Vec::new();
+        for_each_source(&conn, |(d, p, raw, h)| {
+            sources.push((d.to_string(), p.to_string(), raw.to_vec(), h.to_string()))
+        })
+        .unwrap();
+        assert_eq!(
+            sources,
+            [(
+                "d".to_string(),
+                "/a/x.txt".to_string(),
+                b"/a/x.txt".to_vec(),
+                H.to_string()
+            )]
+        );
         let info = crate::query::blob_info(&conn, H, 10).unwrap();
         assert_eq!(info.sources.len(), 1);
         drop(conn);

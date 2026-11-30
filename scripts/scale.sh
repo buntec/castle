@@ -14,7 +14,8 @@
 # STEP_TIMEOUT (seconds, default 3600) bounds each step; a step that runs
 # longer fails the run.
 #
-# Prints a Markdown table: step, wall time, peak resident memory.
+# Prints a Markdown table: step, wall time, CPU (user + system time as a
+# share of one core), peak resident memory.
 set -euo pipefail
 
 N=${1:-100000}
@@ -77,10 +78,15 @@ timed() {
     if [ "$(uname)" = Darwin ]; then
         /usr/bin/time -l -p -o "$TIMES" "$@"
     else
-        /usr/bin/time -f 'real %e\n%M maximum resident set size' -o "$TIMES" "$@"
+        /usr/bin/time -f 'real %e\nuser %U\nsys %S\n%M maximum resident set size' -o "$TIMES" "$@"
     fi
 }
 wall() { awk '/^real/ {print $2}' "$TIMES"; }
+# CPU time (user + system) as a share of one core: 100% is one core busy.
+cpu() {
+    awk '/^real/ {r = $2} /^user/ {u = $2} /^sys/ {s = $2}
+         END {if (r > 0) printf "%d%%", 100 * (u + s) / r}' "$TIMES"
+}
 peak_mib() {
     local rss
     rss=$(awk '/maximum resident set size/ {print $1}' "$TIMES")
@@ -91,7 +97,7 @@ peak_mib() {
         echo $((rss / 1024))
     fi
 }
-row() { printf '| %-34s | %8s | %8s |\n' "$1" "$2" "$3"; }
+row() { printf '| %-34s | %8s | %6s | %8s |\n' "$1" "$2" "$3" "$4"; }
 fail() {
     echo "failed: $1 (log: $LOG)" >&2
     tail -5 "$LOG" >&2
@@ -103,7 +109,7 @@ measure() {
     shift
     timed perl -e 'alarm shift; exec @ARGV' "$STEP_TIMEOUT" "$BIN" --store "$STORE" "$@" \
         >>"$LOG" 2>&1 </dev/null || fail "$label"
-    row "$label" "$(wall)" "$(peak_mib)"
+    row "$label" "$(wall)" "$(cpu)" "$(peak_mib)"
 }
 
 if [ -d "$SRC" ]; then
@@ -118,8 +124,8 @@ fi
 echo
 echo "castle $("$BIN" --version | cut -d' ' -f2) ($(basename "$BIN"), tree $(git describe --always --dirty)), N = $N, $(uname -sm)"
 echo
-row step "wall s" "peak MiB"
-row ---------------------------------- -------: -------:
+row step "wall s" CPU "peak MiB"
+row ---------------------------------- -------: -----: -------:
 if [ "${REUSE_STORE:-0}" = 1 ] && [ -d "$STORE" ]; then
     echo "reusing the store in $STORE: no ingests" >&2
 else
@@ -133,7 +139,7 @@ castle find --kind image --limit 10000 --hashes >"$DIR/photos.txt" 2>>"$LOG"
 castle find --kind text --limit 300 --hashes >"$DIR/texts.txt" 2>>"$LOG"
 timed perl -e 'alarm shift; exec @ARGV' "$STEP_TIMEOUT" "$BIN" --store "$STORE" tag trip - \
     <"$DIR/photos.txt" >>"$LOG" 2>&1 || fail "tag"
-row "tag 10k files (CLI, stdin)" "$(wall)" "$(peak_mib)"
+row "tag 10k files (CLI, stdin)" "$(wall)" "$(cpu)" "$(peak_mib)"
 castle tag paperwork - <"$DIR/texts.txt" >>"$LOG" 2>&1 || fail "tag paperwork"
 
 measure "reindex" reindex
@@ -164,7 +170,7 @@ if [ "$(uname)" = Darwin ]; then
     CASTLE_WEB_TOKEN=scale /usr/bin/time -l -p -o "$TIMES" \
         "$BIN" --store "$STORE" serve --no-open --port "$PORT" >>"$LOG" 2>&1 </dev/null &
 else
-    CASTLE_WEB_TOKEN=scale /usr/bin/time -f 'real %e\n%M maximum resident set size' -o "$TIMES" \
+    CASTLE_WEB_TOKEN=scale /usr/bin/time -f 'real %e\nuser %U\nsys %S\n%M maximum resident set size' -o "$TIMES" \
         "$BIN" --store "$STORE" serve --no-open --port "$PORT" >>"$LOG" 2>&1 </dev/null &
 fi
 TIME_PID=$!
@@ -195,7 +201,7 @@ api() {
         cat "$DIR/reply.json" >>"$LOG" 2>/dev/null || true
         fail "$label"
     }
-    row "$label" "$t" ""
+    row "$label" "$t" "" ""
 }
 api "GET /api/find (first page)" "$URL/find?sort=taken&order=asc&limit=200"
 api "GET /api/find text=invoice" "$URL/find?text=invoice&sort=taken&order=asc&limit=200"
@@ -212,7 +218,7 @@ echo "{\"hashes\":[$hashes],\"remove_tags\":[\"album\"]}" >"$DIR/batch.json"
 api "POST /api/batch untag 10k" -H 'Content-Type: application/json' \
     --data-binary @"$DIR/batch.json" "$URL/batch"
 stop_server
-row "serve (whole session)" "" "$(peak_mib)"
+row "serve (whole session)" "" "" "$(peak_mib)"
 
 echo
 echo "corpus $(du -sh "$SRC" | cut -f1), store $(du -sh "$STORE" | cut -f1)" \

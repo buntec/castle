@@ -146,14 +146,33 @@ fn nearest_photo(seed: u64, mut i: u64) -> u64 {
     }
 }
 
-/// The picture of photo `i`: a gradient with a few blocks, different enough
-/// between photos that their perceptual hashes differ.
+/// The picture of photo `i`: a few random low-frequency waves (what a
+/// perceptual hash looks at, so photos differ there as real ones do) with
+/// some blocks on top.
 fn scene(seed: u64, i: u64, w: u32, h: u32) -> RgbImage {
     let mut r = Rng::new(seed, i);
-    let base = [r.below(200) as u8, r.below(200) as u8, r.below(200) as u8];
+    let base = [
+        r.below(256) as f64,
+        r.below(256) as f64,
+        r.below(256) as f64,
+    ];
+    let waves: Vec<(f64, f64, f64, f64)> = (0..4)
+        .map(|_| {
+            let fx = r.below(5) as f64;
+            let fy = r.below(5) as f64;
+            let phase = r.unit() * std::f64::consts::TAU;
+            let amp = 20.0 + r.unit() * 50.0;
+            (fx, fy, phase, amp)
+        })
+        .collect();
     let mut img = RgbImage::from_fn(w, h, |x, y| {
-        let g = (x * 55 / w + y * 55 / h) as u8;
-        Rgb([base[0] + g, base[1] + g / 2, base[2] + 55 - g])
+        let (u, v) = (x as f64 / w as f64, y as f64 / h as f64);
+        let l: f64 = waves
+            .iter()
+            .map(|(fx, fy, p, a)| a * (std::f64::consts::TAU * (fx * u + fy * v) + p).cos())
+            .sum();
+        let c = |b: f64| (b * 0.5 + 64.0 + l).clamp(0.0, 255.0) as u8;
+        Rgb([c(base[0]), c(base[1]), c(base[2])])
     });
     for _ in 0..4 {
         let (bx, by) = (r.unit(), r.unit());

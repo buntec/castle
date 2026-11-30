@@ -57,6 +57,10 @@ dev:
 check-frontend:
     cd frontend && bunx tsc && bunx astryx doctor --built .
 
+# Scale test: time commands on a made-up corpus of N files (default 100000) in a temporary directory, e.g. `just scale 20000`
+scale *args:
+    scripts/scale.sh "$@"
+
 # Regenerate the place names for `--near` from GeoNames (downloads them)
 places:
     python3 scripts/places.py

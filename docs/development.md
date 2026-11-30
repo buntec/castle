@@ -14,6 +14,7 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
 | `just places`         | regenerate `data/places.tsv` and `data/countries.tsv`       |
 | `just basemap`        | regenerate the web UI's world map                           |
 | `just reset`          | delete the dev store                                        |
+| `just scale [N]`      | time castle on a made-up corpus ([performance](performance.md)) |
 
 `nix develop` gives a shell with Rust, Bun, `just` and the optional tools.
 Packaging and releases: [Installing](install.md).
@@ -47,6 +48,11 @@ rounded to 0.01° (about 1 km): some 550 KB in the binary.
   with an older one it checks only that there is no preview. CI installs
   ffmpeg with Homebrew on macOS, so it runs in full there. Its fixtures
   in `testdata/` are generated gradients, made HEIC with macOS `sips`.
+
+## Performance
+
+[Performance](performance.md): how castle scales to hundreds of thousands
+of files, measured with `just scale`, and how to measure it again.
 
 ## Store format fixture
 

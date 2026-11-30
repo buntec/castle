@@ -28,6 +28,9 @@ use crate::{db, ocr, source_path, tools};
 const DEFAULT_EXCLUDES: &[&str] = &[".stfolder", ".stversions", ".stignore", ".DS_Store"];
 /// Index transaction size; the log is synced before each commit.
 const BATCH: u64 = 5000;
+/// Results the workers may hold for the writer. Small in tests, so the channel
+/// fills up quickly.
+const QUEUE: usize = if cfg!(test) { 2 } else { 256 };
 
 pub struct Options {
     pub device: String,
@@ -174,7 +177,7 @@ pub fn ingest(
 
     // Workers: hash, copy, analyse. Writer (this thread): log, then index. If
     // the writer fails (say, the disk is full), workers stop picking up files.
-    let (sender, receiver) = mpsc::sync_channel(256);
+    let (sender, receiver) = mpsc::sync_channel(QUEUE);
     let dry_run = opts.dry_run;
     let cancelled = AtomicBool::new(false);
     // Outlives the workers, which may `say!` something.
@@ -474,6 +477,9 @@ fn walk(
     // Overlapping roots (`~/Photos ~/Photos/2020`) reach the same files twice.
     let mut seen = HashSet::new();
     let scan = Progress::spinner("scanning");
+    // Files are checked in chunks, their metadata and blobs in parallel: in a
+    // large tree and store, each `stat` can wait for the disk.
+    let mut chunk = Vec::new();
     for root in roots {
         let root = root
             .canonicalize()
@@ -504,52 +510,91 @@ fn walk(
             if !entry.file_type().is_file() {
                 continue;
             }
-            let md = match entry.metadata() {
-                Ok(m) => m,
-                Err(e) => {
-                    say!("error: {}: {e}", entry.path().display());
-                    summary.errors += 1;
-                    continue;
-                }
-            };
-            let size = md.len();
-            let mtime_ns = md.modified().ok().and_then(unix_nanos);
             let path = entry.into_path();
             if !seen.insert(path.clone()) {
                 continue;
             }
             scan.inc(1);
-
-            if !opts.rehash && unchanged(store, conn, &opts.device, &path, size, mtime_ns)? {
-                summary.unchanged += 1;
-                continue;
+            chunk.push(path);
+            if chunk.len() == SCAN_CHUNK {
+                check(store, conn, opts, &mut chunk, &mut candidates, summary)?;
+                scan.set_message(|| format!(" ({} to process)", candidates.len()));
             }
-            candidates.push(Candidate { path });
-            scan.set_message(|| format!(" ({} to process)", candidates.len()));
         }
     }
+    check(store, conn, opts, &mut chunk, &mut candidates, summary)?;
     Ok(candidates)
+}
+
+/// Files whose metadata and blobs `walk` checks at once.
+const SCAN_CHUNK: usize = 4096;
+
+/// Move the files of `chunk` that need hashing to `candidates`, in order:
+/// all of them with `--rehash`, else those not `unchanged`.
+fn check(
+    store: &Store,
+    conn: &Connection,
+    opts: &Options,
+    chunk: &mut Vec<PathBuf>,
+    candidates: &mut Vec<Candidate>,
+    summary: &mut Summary,
+) -> Result<()> {
+    // As walkdir reads it: not following a symbolic link.
+    let stats: Vec<std::io::Result<Stat>> = chunk
+        .par_iter()
+        .map(|path| {
+            fs::symlink_metadata(path).map(|md| Stat {
+                size: md.len(),
+                mtime_ns: md.modified().ok().and_then(unix_nanos),
+            })
+        })
+        .collect();
+    // The hash each file had when last ingested, if it has the same size and
+    // mtime now; whether that content is still stored is checked below.
+    let mut known = Vec::with_capacity(chunk.len());
+    for (path, stat) in chunk.iter().zip(stats) {
+        let stat = match stat {
+            Ok(s) => s,
+            Err(e) => {
+                say!("error: {}: {e}", path.display());
+                summary.errors += 1;
+                known.push(Err(()));
+                continue;
+            }
+        };
+        known.push(Ok(if opts.rehash {
+            None
+        } else {
+            last_same(conn, &opts.device, path, stat)?
+        }));
+    }
+    let stored: Vec<bool> = known
+        .par_iter()
+        .map(|k| matches!(k, Ok(Some(hash)) if store.has(hash)))
+        .collect();
+    for ((path, k), stored) in chunk.drain(..).zip(known).zip(stored) {
+        match k {
+            Err(()) => {}
+            Ok(_) if stored => summary.unchanged += 1,
+            Ok(_) => candidates.push(Candidate { path }),
+        }
+    }
+    Ok(())
 }
 
 /// A source can be skipped without hashing only if its last ingest recorded the
 /// same size and the same nanosecond mtime, and that content is still stored.
 /// Ingests without a nanosecond mtime (older castle versions, or filesystems
-/// without timestamps) are never trusted.
-fn unchanged(
-    store: &Store,
-    conn: &Connection,
-    device: &str,
-    path: &Path,
-    size: u64,
-    mtime_ns: Option<i64>,
-) -> Result<bool> {
-    let Some(mtime_ns) = mtime_ns else {
-        return Ok(false);
+/// without timestamps) are never trusted. This is the hash of that content,
+/// if the rest holds.
+fn last_same(conn: &Connection, device: &str, path: &Path, stat: Stat) -> Result<Option<String>> {
+    let Some(mtime_ns) = stat.mtime_ns else {
+        return Ok(None);
     };
     Ok(
         match db::last_ingest(conn, device, &source_path::raw(path))? {
-            Some((s, Some(m), hash)) => s == size as i64 && m == mtime_ns && store.has(&hash),
-            _ => false,
+            Some((s, Some(m), hash)) if s == stat.size as i64 && m == mtime_ns => Some(hash),
+            _ => None,
         },
     )
 }
@@ -621,6 +666,43 @@ pub mod tests {
             .unwrap()
             .set_modified(t)
             .unwrap();
+    }
+
+    #[test]
+    fn writer_decoding_photos_does_not_hang() {
+        // Blobs in the store but not in the index: the writer analyses each
+        // one itself, decoding the photo on rayon's global pool, while the
+        // workers keep the channel full. On the global pool too, the workers
+        // would leave no thread for the decode, and the ingest would hang.
+        let dir = temp_dir("ingest-busy-writer");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        for i in 0..300u32 {
+            let img = image::RgbImage::from_fn(64, 48, |x, y| {
+                image::Rgb([(x * 4 + i) as u8, (y * 5 + i * 7) as u8, (i * 13) as u8])
+            });
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+                .encode_image(&img)
+                .unwrap();
+            fs::write(dir.join(format!("src/{i}.jpg")), jpeg).unwrap();
+        }
+        let store = Store::open_or_create(&dir.join("store")).unwrap();
+        let src = [dir.join("src")];
+        let fresh = dir.join("fresh.sqlite");
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut conn = db::open(&store.index_path()).unwrap();
+            ingest(&store, &mut conn, &src, &opts()).unwrap();
+            let mut conn = db::open(&fresh).unwrap();
+            let _ = done
+                .send(ingest(&store, &mut conn, &src, &opts()).map(|s| (s.processed, s.errors)));
+        });
+        let counts = finished
+            .recv_timeout(Duration::from_secs(120))
+            .expect("ingest hung")
+            .unwrap();
+        assert_eq!(counts, (300, 0));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
