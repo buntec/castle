@@ -8,6 +8,7 @@ castle serve --no-open     # only print the link
 
 `serve.port` and `serve.open_browser` in the [config file](config.md) set
 defaults for `--port` and `--no-open`; `--open` overrides the latter.
+`serve.theme` sets the default [theme](#theme).
 
 ## What it does
 
@@ -22,6 +23,26 @@ defaults for `--port` and `--no-open`; `--open` overrides the latter.
 - Tags and corrections are logged under the device name of the machine running `serve`.
 - Once running, while another castle command changes the store, the UI says so
   instead of waiting. Previews keep coming.
+
+## Theme
+
+The header's switch picks the colors: Light, Dark or System (the operating
+system's setting, followed as it changes). Arrow keys move between them.
+
+| the theme comes from                      | when                                 |
+|-------------------------------------------|--------------------------------------|
+| the choice made in this browser           | once one was made, System included   |
+| `serve.theme` in the [config file](config.md) | until then                       |
+| the system's setting                      | with neither                         |
+
+- The choice is kept in the browser's `localStorage` (`castle-theme`), per
+  browser and per address (`127.0.0.1:8071` and `localhost:8071` differ),
+  beside the list/grid/map view and the sort order. It applies to the
+  browser's other tabs at once.
+- These are UI preferences, not derived from stored files, so keeping them
+  is no exception to `remove` leaving no copies behind.
+- It is applied before the page is first drawn: a dark choice never flashes
+  light while the UI loads.
 
 ## Timeline
 

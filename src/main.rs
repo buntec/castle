@@ -476,6 +476,7 @@ fn main() -> Result<()> {
                 device: hostname,
                 ocr_langs: config.ocr_languages.value.join("+"),
                 ocr_jobs: config.ocr_jobs.value,
+                theme: config.serve_theme.value,
             },
         );
     }

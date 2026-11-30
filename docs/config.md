@@ -36,6 +36,7 @@ jobs = 2                     # OCR jobs the web UI runs at once, 1 to 4 [default
 [serve]
 port = 8080                  # --port [default: 8071, or any free port if taken]
 open_browser = false         # --no-open (and --open) [default: true]
+theme = "dark"               # the web UI's theme: "system", "light" or "dark" [default: "system"]
 
 [find]
 limit = 100                  # --limit for a plain `find` [default: 50]
@@ -51,6 +52,8 @@ ffmpeg = "/opt/ffmpeg/bin/ffmpeg"
 - OCR languages are checked against tesseract's installed language data when
   OCR runs: `tesseract --list-langs` lists them. They are the default of
   `castle ocr --lang` and of the web UI's OCR.
+- `serve.theme` is a default: a theme picked in the web UI's header is kept
+  by that browser and wins over it. See [web UI](web-ui.md#theme).
 - `ocr.jobs`: each job keeps a core busy (tesseract runs single-threaded).
 - `find.limit` does not apply to `--export`, `--paths` and `--hashes`, which
   give all matches.

@@ -39,6 +39,7 @@ use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 
+use crate::config::Theme;
 use crate::log::{Correction, Record};
 use crate::query::{self, FindArgs, SortKey};
 use crate::store::{Busy, Store};
@@ -72,6 +73,8 @@ pub struct Options {
     pub ocr_langs: String,
     /// OCR jobs run at once.
     pub ocr_jobs: usize,
+    /// The UI's theme where the browser has not chosen one.
+    pub theme: Theme,
 }
 
 struct App {
@@ -86,6 +89,8 @@ struct App {
     ocr_langs: String,
     /// Languages tesseract has data for, asked once it can say.
     ocr_installed: std::sync::OnceLock<Vec<String>>,
+    /// The UI's default theme, written into index.html.
+    theme: Theme,
 }
 
 impl App {
@@ -100,6 +105,7 @@ impl App {
             previews: Arc::new(tokio::sync::Semaphore::new(cores)),
             ocr_langs: crate::config::DEFAULT_OCR_LANG.to_string(),
             ocr_installed: std::sync::OnceLock::new(),
+            theme: Theme::System,
         }
     }
 
@@ -107,6 +113,11 @@ impl App {
     fn with_ocr(mut self, langs: String, jobs: usize) -> App {
         self.ocr = ocr_jobs::Queue::new(self.root.clone(), jobs);
         self.ocr_langs = langs;
+        self
+    }
+
+    fn with_theme(mut self, theme: Theme) -> App {
+        self.theme = theme;
         self
     }
 }
@@ -145,7 +156,8 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
                 token,
                 format!("castle_session_{port}"),
             )
-            .with_ocr(opts.ocr_langs, opts.ocr_jobs),
+            .with_ocr(opts.ocr_langs, opts.ocr_jobs)
+            .with_theme(opts.theme),
         );
         let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
         say!("serving {} at", root.display());
@@ -1267,7 +1279,21 @@ const APP_CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src
      style-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-src 'self'; \
      object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
-async fn asset(req: Request) -> Response {
+/// index.html names the default theme in this tag; `theme-init.js` reads it
+/// before the first paint when the browser has no choice stored.
+const THEME_META: &str = r#"<meta name="castle-theme" content="system" />"#;
+
+/// index.html with the configured default theme in its `castle-theme` tag.
+fn with_theme(html: &[u8], theme: Theme) -> Vec<u8> {
+    let html = String::from_utf8_lossy(html);
+    let tag = format!(
+        r#"<meta name="castle-theme" content="{}" />"#,
+        theme.as_str()
+    );
+    html.replacen(THEME_META, &tag, 1).into_bytes()
+}
+
+async fn asset(State(app): State<Shared>, req: Request) -> Response {
     let path = req.uri().path().trim_start_matches('/');
     let (path, file) = match Assets::get(path) {
         Some(file) if !path.is_empty() => (path, file),
@@ -1305,7 +1331,11 @@ async fn asset(req: Request) -> Response {
                 HeaderValue::from_static("no-referrer"),
             ),
         ],
-        Body::from(file.data),
+        if path == "index.html" {
+            Body::from(with_theme(&file.data, app.theme))
+        } else {
+            Body::from(file.data)
+        },
     )
         .into_response()
 }
@@ -1324,6 +1354,39 @@ mod tests {
             parts.headers,
             String::from_utf8_lossy(&body).into_owned(),
         )
+    }
+
+    #[tokio::test]
+    async fn index_names_the_configured_theme() {
+        let app = |theme| {
+            router(Arc::new(
+                App::new(
+                    PathBuf::from("/nonexistent"),
+                    "test".into(),
+                    "secret".into(),
+                    "castle_session_1".into(),
+                )
+                .with_theme(theme),
+            ))
+        };
+        // The built page carries the tag that is replaced, and the script
+        // that reads it before the first paint.
+        let (status, _, body) = call(&app(Theme::System), get("/", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(THEME_META), "{body}");
+        assert!(body.contains("/theme-init.js"), "{body}");
+        let (_, _, body) = call(&app(Theme::Dark), get("/stats", None)).await;
+        assert!(body.contains(r#"<meta name="castle-theme" content="dark" />"#));
+        assert!(!body.contains(THEME_META));
+        let (status, headers, body) = call(&app(Theme::Dark), get("/theme-init.js", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("castle-theme"));
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .contains("javascript")
+        );
     }
 
     fn get(uri: &str, cookie: Option<&str>) -> Request<Body> {
