@@ -36,8 +36,8 @@ let
   # `--os`/`--cpu`/`--libc` fetch every platform's native packages, so the
   # hash is the same on every system.
   nodeModules = stdenvNoCC.mkDerivation {
-    pname = "castle-frontend-node-modules";
-    version = cargoToml.package.version;
+    # No version: a Rust-only release must not re-fetch the packages.
+    name = "castle-frontend-node-modules";
     src = frontendSrc;
     nativeBuildInputs = [ bun ];
     dontConfigure = true;
@@ -96,8 +96,25 @@ rustPlatform.buildRustPackage {
     export HOME=$TMPDIR
   '';
 
-  # The tests run in CI (`cargo test`); skip them here.
+  # The tests run in CI (`cargo test`); skip them here. Instead check the
+  # installed binary works with nixpkgs' SQLite (FTS5, secure-delete).
   doCheck = false;
+  doInstallCheck = true;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    export CASTLE_STORE=$TMPDIR/store
+    mkdir $TMPDIR/in
+    echo "a made-up lease agreement" > $TMPDIR/in/note.txt
+    $out/bin/castle --version
+    $out/bin/castle ingest $TMPDIR/in
+    hash=$($out/bin/castle find lease --hashes)
+    [ -n "$hash" ]
+    $out/bin/castle verify --full
+    $out/bin/castle remove --yes "$hash"
+    [ -z "$($out/bin/castle find lease --hashes)" ]
+    $out/bin/castle verify
+    runHook postInstallCheck
+  '';
 
   passthru = { inherit nodeModules; };
 

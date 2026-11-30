@@ -26,10 +26,11 @@ Every option includes the web UI (`castle serve`): it is embedded in the binary.
 
 ```sh
 v=0.1.0 t=aarch64-apple-darwin
-curl -LO https://github.com/buntec/castle/releases/download/v$v/castle-$v-$t.tar.gz
-curl -LO https://github.com/buntec/castle/releases/download/v$v/castle-$v-$t.tar.gz.sha256
-shasum -a 256 -c castle-$v-$t.tar.gz.sha256
-tar xzf castle-$v-$t.tar.gz && install castle-$v-$t/castle ~/.local/bin/
+curl -fLO https://github.com/buntec/castle/releases/download/v$v/castle-$v-$t.tar.gz
+curl -fLO https://github.com/buntec/castle/releases/download/v$v/castle-$v-$t.tar.gz.sha256
+shasum -a 256 -c castle-$v-$t.tar.gz.sha256     # Linux: sha256sum -c
+tar xzf castle-$v-$t.tar.gz
+mkdir -p ~/.local/bin && install castle-$v-$t/castle ~/.local/bin/
 ```
 
 The binaries are not notarized. Downloaded with a browser, macOS quarantines
@@ -70,6 +71,7 @@ nix develop                                # dev shell, in a checkout
 - The dev shell has Rust, Bun, `just` and all the optional tools below.
 - The package links nixpkgs' SQLite (nixpkgs policy); the other builds use
   the SQLite bundled with rusqlite.
+- `nix build` runs the installed binary against a temporary store.
 - The web UI's npm packages are a fixed-output derivation. After
   `frontend/bun.lock` changes, update `outputHash` in
   [`nix/package.nix`](../nix/package.nix): build, and copy the hash that
@@ -85,7 +87,7 @@ cargo install --path . --locked     # or: just install
 
 ## Optional tools
 
-Used when on `PATH`. Run `castle reindex` after installing one, `--ocr` for OCR.
+Used when on `PATH`. Run `castle reindex` after installing one (`--ocr` for OCR).
 
 | tool                     | for                                 |
 |--------------------------|-------------------------------------|
@@ -106,8 +108,15 @@ sudo apt install poppler-utils djvulibre-bin ffmpeg tesseract-ocr     # Debian, 
 2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
 3. [`release.yml`](../.github/workflows/release.yml) checks the tag matches
    `Cargo.toml`, builds the four archives with
-   [`scripts/release-build.sh`](../scripts/release-build.sh), and publishes
-   them with `SHA256SUMS` and `castle.rb` as a GitHub release.
+   [`scripts/release-build.sh`](../scripts/release-build.sh), checks each
+   binary with [`scripts/release-smoke.sh`](../scripts/release-smoke.sh)
+   (static or system-only linkage; a run against a temporary store), and
+   publishes them with `SHA256SUMS` and `castle.rb` as a GitHub release.
+   It then updates the tap, if it has a token.
+
+- A tag with a `-` (`v0.2.0-rc.1`, with that version in `Cargo.toml`) makes
+  a pre-release and leaves the tap alone.
+- If only the tap update fails, re-run its job: the release stays.
 
 Pull requests that change the release workflow or the packaging run the same
 builds without publishing. `scripts/release-build.sh <target>` builds one

@@ -1,6 +1,7 @@
 name: Nix
 
-# Builds the flake when something it depends on changes. Catches a stale
+# Builds the flake (and runs its install check) when something it depends on
+# changes. Catches a stale
 # node_modules hash in nix/package.nix after frontend/bun.lock changes.
 on:
   push:
@@ -9,18 +10,20 @@ on:
       - flake.nix
       - flake.lock
       - nix/**
+      - Cargo.toml
       - Cargo.lock
-      - frontend/package.json
-      - frontend/bun.lock
+      - build.rs
+      - frontend/**
       - .github/workflows/nix.yml
   pull_request:
     paths:
       - flake.nix
       - flake.lock
       - nix/**
+      - Cargo.toml
       - Cargo.lock
-      - frontend/package.json
-      - frontend/bun.lock
+      - build.rs
+      - frontend/**
       - .github/workflows/nix.yml
   workflow_dispatch:
 

@@ -37,7 +37,7 @@ class Castle < Formula
     <<~EOS
       castle uses these optional tools when they are on PATH:
         brew install poppler djvulibre ffmpeg tesseract
-      Run `castle reindex` after installing one.
+      Run `castle reindex` after installing one (`--ocr` for OCR).
     EOS
   end
 

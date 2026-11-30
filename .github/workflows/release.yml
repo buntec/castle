@@ -2,7 +2,8 @@ name: Release
 
 # Push a version tag (`git tag v0.2.0 && git push origin v0.2.0`) to build
 # release binaries and publish them as a GitHub release. The tag must match
-# the version in Cargo.toml. See docs/install.md.
+# the version in Cargo.toml. A tag with a "-" (v0.2.0-rc.1) is published as
+# a pre-release and leaves the Homebrew tap alone. See docs/install.md.
 #
 # Pull requests that change the packaging, and manual runs, build the
 # binaries and the formula without publishing anything.
@@ -13,6 +14,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/release-build.sh
+      - scripts/release-smoke.sh
       - packaging/**
   workflow_dispatch:
 
@@ -59,17 +61,29 @@ jobs:
       - name: Build
         shell: bash
         run: scripts/release-build.sh "${{ matrix.target }}" dist
+      # Linkage on every target; a run against a temporary store where the
+      # runner can execute the binary (not x86_64 macOS on Apple silicon).
+      - name: Smoke test
+        shell: bash
+        run: |
+          tar -C dist -xzf dist/castle-*.tar.gz
+          bin=$(echo dist/castle-*-"${{ matrix.target }}"/castle)
+          if [ "${{ matrix.target }}" = x86_64-apple-darwin ]; then
+            scripts/release-smoke.sh "$bin" --link-only
+          else
+            scripts/release-smoke.sh "$bin"
+          fi
+          rm -r dist/castle-*-"${{ matrix.target }}"
       - uses: actions/upload-artifact@v7
         with:
           name: castle-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
-  release:
+  # Checksums and the formula; read-only, so it also runs for pull requests.
+  package:
     needs: build
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -81,44 +95,78 @@ jobs:
         run: |
           cd dist
           cat ./*.tar.gz.sha256 > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' ../Cargo.toml | head -1)
           ../packaging/homebrew/render.sh "$version" SHA256SUMS > castle.rb
           ruby -c castle.rb
-      - if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
         with:
-          name: release-metadata
+          name: release-files
           path: |
+            dist/*.tar.gz
+            dist/*.sha256
             dist/SHA256SUMS
             dist/castle.rb
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: dist
       - name: Create the release
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          prerelease=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then prerelease=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            --title "castle $GITHUB_REF_NAME" \
+            --title "castle $GITHUB_REF_NAME" "${prerelease[@]}" \
             dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS dist/castle.rb
-      # Optional: with a HOMEBREW_TAP_TOKEN secret (a token that can push to
-      # the tap repository), update the formula in the tap. The tap defaults
-      # to <owner>/homebrew-tap; set the HOMEBREW_TAP variable to change it.
-      - name: Update the Homebrew tap
-        if: github.ref_type == 'tag'
-        env:
-          TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          TAP: ${{ vars.HOMEBREW_TAP || format('{0}/homebrew-tap', github.repository_owner) }}
+
+  # Optional: with a HOMEBREW_TAP_TOKEN secret (a token that can push to the
+  # tap repository), update the formula in the tap. The tap defaults to
+  # <owner>/homebrew-tap; set the HOMEBREW_TAP variable to change it. Its own
+  # job, so it can be re-run without re-creating the release.
+  tap:
+    needs: [package, publish]
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    env:
+      HAS_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+    steps:
+      - if: env.HAS_TOKEN != 'true'
+        run: echo "No HOMEBREW_TAP_TOKEN secret; copy castle.rb from the release into the tap by hand."
+      - if: env.HAS_TOKEN == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: dist
+      - if: env.HAS_TOKEN == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.HOMEBREW_TAP || format('{0}/homebrew-tap', github.repository_owner) }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - if: env.HAS_TOKEN == 'true'
+        name: Commit and push the formula
+        working-directory: tap
         run: |
-          if [ -z "$TOKEN" ]; then
-            echo "No HOMEBREW_TAP_TOKEN secret: copy castle.rb from the release into the tap by hand."
+          mkdir -p Formula
+          cp ../dist/castle.rb Formula/castle.rb
+          git add Formula/castle.rb
+          if git diff --cached --quiet; then
+            echo "The tap already has this formula."
             exit 0
           fi
-          git clone --depth 1 "https://x-access-token:$TOKEN@github.com/$TAP.git" tap
-          mkdir -p tap/Formula
-          cp dist/castle.rb tap/Formula/castle.rb
-          cd tap
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/castle.rb
           git commit -m "castle ${GITHUB_REF_NAME#v}"
-          git push
+          git push origin HEAD
