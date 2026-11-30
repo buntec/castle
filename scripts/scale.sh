@@ -90,6 +90,7 @@ TIMES=$DIR/time.out
 # Run a command with a time limit: alarm() survives exec, so SIGALRM ends the
 # command itself (not just a wrapper) after STEP_TIMEOUT seconds.
 # LIMIT is the same as a command prefix, for /usr/bin/time to run.
+# shellcheck disable=SC2016 # Perl code, expanded by Perl.
 LIMIT=(perl -e 'alarm shift; exec @ARGV or die "exec $ARGV[0]: $!"' "$STEP_TIMEOUT")
 limited() { "${LIMIT[@]}" "$@"; }
 castle() { limited "$BIN" --store "$STORE" "$@"; }
