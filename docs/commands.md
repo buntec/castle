@@ -13,8 +13,16 @@ lists every flag. `reindex` and `verify` are covered in [store](store.md#reindex
 
 ## Store location
 
-`--store` or `CASTLE_STORE`. Default: `$XDG_DATA_HOME/castle/store`, or
-`~/.local/share/castle/store` if `XDG_DATA_HOME` is unset.
+`--store`, `CASTLE_STORE` or `store` in the [config file](config.md). Default:
+`$XDG_DATA_HOME/castle/store`, or `~/.local/share/castle/store` if
+`XDG_DATA_HOME` is unset.
+
+## config
+
+- `castle config` (or `config show`): the settings in effect, where each comes
+  from, and the config file in use.
+- `castle config init`: writes a commented example config file; never replaces one.
+- Details in [config](config.md).
 
 ## ingest
 
@@ -30,6 +38,8 @@ lists every flag. `reindex` and `verify` are covered in [store](store.md#reindex
 - Skipped by default: `.stfolder`, `.stversions`, `.stignore`, `.DS_Store` and
   Syncthing temp files. Add more with `--exclude NAME`.
 - `--ocr` OCRs new scans as they arrive (see [metadata](metadata.md#ocr)).
+  `ocr.on_ingest` in the [config file](config.md) turns it on by default;
+  `--no-ocr` turns it off.
 - Content that was removed is refused unless you pass `--allow-removed`.
 - `--device NAME` records sources under that device name instead of the
   hostname. Must not be empty. Other commands always log under the hostname.
@@ -54,7 +64,8 @@ Filters combine (all must match):
 Output: a table, or `--paths` (stored files), `--hashes` (full hashes, for
 `castle tag NAME -`) or `--export DIR`.
 
-- Shows 50 results unless you pass `--limit`. `--export`, `--paths` and
+- Shows 50 results (`find.limit` in the [config file](config.md)) unless you
+  pass `--limit`. `--export`, `--paths` and
   `--hashes` give all matches unless you pass one.
 - `--after` / `--before`: a capture time known only to the year or month stands
   for that whole period, and matches if it overlaps the range.
@@ -163,6 +174,9 @@ Tags and corrections:
   fails at once (waiting could deadlock with a replicate the other way). Try
   again later.
 - Progress bars from there are drawn here.
+- castle there reads no config file, nor `CASTLE_CONFIG` or `CASTLE_STORE`:
+  it gets the path explicitly, so a config there cannot redirect or break it
+  (see [config](config.md#replicate-over-ssh)).
 - Write `./a:b` for a local path with a colon before any slash, and an IPv6
   address in brackets: `user@[2001:db8::1]:castle`.
 

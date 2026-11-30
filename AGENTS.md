@@ -24,6 +24,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | file                | role                                                    |
 |---------------------|---------------------------------------------------------|
 | `src/main.rs`       | CLI, locking per command                                |
+| `src/config.rs`     | the user's config file, `castle config`                 |
 | `src/store.rs`      | on-disk layout, permissions, lock                       |
 | `src/log.rs`        | per-device log, the source of truth; `remove` scrubs it |
 | `src/ingest.rs`     | `ingest`                                                |
@@ -67,6 +68,11 @@ Guidance for AI coding agents working on castle. Human docs are in
   value form) is a new format: bump `store::FORMAT`, update the spec, add a
   fixture. Never edit `testdata/store-v1` or loosen its tests to make a change pass.
 - A new store format must be refused by older castle versions, not misread.
+- Config ([docs/config.md](docs/config.md)) may only change what castle does
+  and where, never how existing bytes are interpreted: nothing in it may change
+  what `reindex` derives from the blobs and the log (no knobs for text limits,
+  hashing or extraction). OCR languages are fine: OCR text is kept in the store.
+- `replicate-receive` (the remote end of `replicate HOST:PATH`) reads no config.
 
 ## Output
 

@@ -62,7 +62,8 @@ pub struct Recognized {
 
 impl Options {
     /// Fails unless every tool OCR needs is installed, with the language data.
-    pub fn new(langs: &str) -> Result<Options> {
+    /// `origin` says where `langs` came from, for errors.
+    pub fn new(langs: &str, origin: &str) -> Result<Options> {
         let missing: Vec<&Tool> = [&PDFTOTEXT, &PDFINFO, &PDFTOPPM, &TESSERACT]
             .into_iter()
             .filter(|t| t.path().is_none())
@@ -77,6 +78,7 @@ impl Options {
         let path = |t: &Tool| t.path().expect("checked above").to_path_buf();
         Options::with_tools(
             langs,
+            origin,
             Tools {
                 pdfinfo: path(&PDFINFO),
                 pdftoppm: path(&PDFTOPPM),
@@ -85,10 +87,10 @@ impl Options {
         )
     }
 
-    fn with_tools(langs: &str, tools: Tools) -> Result<Options> {
+    fn with_tools(langs: &str, origin: &str, tools: Tools) -> Result<Options> {
         let langs = langs.trim();
         if langs.is_empty() {
-            bail!("--ocr-lang must not be empty");
+            bail!("{origin} must not be empty");
         }
         let installed = installed_langs(&tools.tesseract)?;
         let unknown: Vec<&str> = langs
@@ -97,8 +99,8 @@ impl Options {
             .collect();
         if !unknown.is_empty() {
             bail!(
-                "tesseract has no language data for {}; `tesseract --list-langs` lists \
-                 what is installed",
+                "tesseract has no language data for {} (from {origin}); \
+                 `tesseract --list-langs` lists what is installed",
                 unknown.join(", ")
             );
         }
@@ -301,7 +303,7 @@ mod tests {
     /// Real OCR options, or None (the test is skipped) where the tools are
     /// missing. CI installs them on Linux, so there they must be present.
     fn real() -> Option<Options> {
-        match Options::new("eng") {
+        match Options::new("eng", "--ocr-lang") {
             Ok(o) => Some(o),
             Err(e) if std::env::var_os("CI").is_some() && cfg!(target_os = "linux") => {
                 panic!("OCR tools must be installed in CI: {e:#}")
@@ -327,6 +329,7 @@ mod tests {
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         Options::with_tools(
             "eng",
+            "--ocr-lang",
             Tools {
                 pdfinfo: PDFINFO.path().unwrap().to_path_buf(),
                 pdftoppm: PDFTOPPM.path().unwrap().to_path_buf(),

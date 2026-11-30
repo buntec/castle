@@ -68,19 +68,27 @@ exec sh -c "$*""#,
     }
 
     fn castle_in(&self, store: &Path, args: &[&str]) -> Output {
+        // No config file of the user's applies.
+        self.castle_env(store, args, &[("CASTLE_CONFIG", "/dev/null".as_ref())])
+    }
+
+    fn castle_env(&self, store: &Path, args: &[&str], env: &[(&str, &Path)]) -> Output {
         let path = format!(
             "{}:{}",
             self.0.join("bin").display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        Command::new(CASTLE)
-            .arg("--store")
+        let mut cmd = Command::new(CASTLE);
+        cmd.arg("--store")
             .arg(store)
             .args(args)
             .env("PATH", path)
             .env_remove("CASTLE_STORE")
-            .output()
-            .unwrap()
+            .env_remove("CASTLE_CONFIG");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
     }
 }
 
@@ -108,6 +116,37 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         }
     }
     files
+}
+
+#[test]
+fn the_remote_end_reads_no_config_file() {
+    let f = Fixture::new("config");
+    // A config file that would break castle, or send it to another store.
+    let broken = f.path("xdg/castle/config.toml");
+    fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    let elsewhere = f.path("elsewhere");
+    fs::write(
+        &broken,
+        format!("store = {:?}\n[serve]\nprot = 1\n", elsewhere),
+    )
+    .unwrap();
+    let fine = f.path("fine.toml");
+    fs::write(&fine, "").unwrap();
+    let b = f.path("b");
+    let to = format!("user@fake:{}", b.display());
+    // Here, --config names a good file; the other end gets the same
+    // environment, with both a broken CASTLE_CONFIG and XDG_CONFIG_HOME.
+    let out = f.castle_env(
+        &f.path("a"),
+        &["--config", fine.to_str().unwrap(), "replicate", &to],
+        &[
+            ("CASTLE_CONFIG", &broken),
+            ("XDG_CONFIG_HOME", &f.path("xdg")),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(blobs(&b), blobs(&f.path("a")));
+    assert!(!elsewhere.exists());
 }
 
 #[test]

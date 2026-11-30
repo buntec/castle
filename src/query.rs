@@ -194,7 +194,8 @@ pub struct FindArgs {
     /// Reverse the order: latest, largest or Z first
     #[arg(long)]
     pub desc: bool,
-    /// Maximum number of results [default: 50, or all with --export, --paths or --hashes]
+    /// Maximum number of results [default: `find.limit` in the config file,
+    /// else 50; all with --export, --paths or --hashes]
     #[arg(long)]
     pub limit: Option<usize>,
     /// Print the stored file of each result and nothing else (for piping)
