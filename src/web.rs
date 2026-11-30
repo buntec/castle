@@ -84,8 +84,8 @@ struct App {
     previews: Arc<tokio::sync::Semaphore>,
     ocr: Arc<ocr_jobs::Queue>,
     ocr_langs: String,
-    /// Languages tesseract has data for, asked once; why not, if it cannot say.
-    ocr_installed: std::sync::OnceLock<Result<Vec<String>, String>>,
+    /// Languages tesseract has data for, asked once it can say.
+    ocr_installed: std::sync::OnceLock<Vec<String>>,
 }
 
 impl App {
@@ -935,16 +935,17 @@ struct OcrLanguages {
     default: String,
 }
 
-/// The languages tesseract has, asked once.
+/// The languages tesseract has, asked once it answers: a failure (tesseract
+/// not installed yet) is asked again next time.
 async fn installed_langs(app: &Shared) -> Result<Vec<String>, String> {
     if let Some(l) = app.ocr_installed.get() {
-        return l.clone();
+        return Ok(l.clone());
     }
     let found =
         tokio::task::spawn_blocking(|| ocr::installed_languages().map_err(|e| format!("{e:#}")))
             .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-    app.ocr_installed.get_or_init(|| found).clone()
+            .unwrap_or_else(|e| Err(e.to_string()))?;
+    Ok(app.ocr_installed.get_or_init(|| found).clone())
 }
 
 async fn ocr_languages(State(app): State<Shared>) -> Result<Response, ApiError> {

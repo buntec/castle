@@ -486,8 +486,6 @@ pub mod tests {
         ])
     }
 
-    /// A one-page PDF with `text` only in an image, like a scan: a large-type
-    /// PDF rendered by pdftoppm. None when pdftoppm is missing.
     /// A PNG of `text` typed on a page, as a photo of a document is: None if
     /// pdftoppm is not installed.
     pub fn scanned_png(dir: &Path, text: &str) -> Option<Vec<u8>> {
@@ -506,6 +504,8 @@ pub mod tests {
         Some(std::fs::read(page.with_extension("png")).unwrap())
     }
 
+    /// A one-page PDF with `text` only in an image, like a scan: a large-type
+    /// PDF rendered by pdftoppm. None when pdftoppm is missing.
     pub fn scanned_pdf(dir: &Path, text: &str) -> Option<Vec<u8>> {
         let pdftoppm = PDFTOPPM.path()?;
         std::fs::create_dir_all(dir).unwrap();

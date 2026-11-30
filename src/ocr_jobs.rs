@@ -262,7 +262,7 @@ pub fn command(
     let results: Vec<Result<Kept>> = targets
         .par_iter()
         .map(|t| {
-            let r = run_one(&store, t, options, None, || store.lock_exclusive());
+            let r = run_one(&store, t, options, None, || lock_among_workers(&store));
             match &r {
                 Ok(k) => say!("ocr: {} ({}): {}", &t.hash[..12], t.name, k.describe()),
                 Err(e) => say!("ocr: {} ({}): failed: {e:#}", &t.hash[..12], t.name),
@@ -304,6 +304,27 @@ pub fn command(
         );
     }
     Ok(())
+}
+
+/// How long a `castle ocr` thread quietly waits for the others to keep
+/// their results before waiting as for another castle process (with a
+/// message saying so).
+const SIBLING_PATIENCE: Duration = Duration::from_secs(5);
+
+/// The exclusive lock, for a thread of `castle ocr`: its siblings take it
+/// too, briefly, and `lock_exclusive` would say another castle process
+/// holds it.
+fn lock_among_workers(store: &Store) -> Result<StoreLock> {
+    let start = Instant::now();
+    loop {
+        match store.try_lock_exclusive() {
+            Err(e) if e.is::<Busy>() && start.elapsed() < SIBLING_PATIENCE => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) if e.is::<Busy>() => return store.lock_exclusive(),
+            r => return r,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -561,7 +582,17 @@ impl Queue {
                 state.running += 1;
                 job
             };
-            let (status, error) = (self.runner)(&target, &options, &cancel);
+            // A panic (a decoder's, say) must not end the worker with its
+            // job left running: the queue would stall for good.
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (self.runner)(&target, &options, &cancel)
+            }));
+            let (status, error) = ran.unwrap_or_else(|_| {
+                (
+                    Status::Failed,
+                    Some("OCR failed unexpectedly (a bug in castle)".to_string()),
+                )
+            });
             let status = if cancel.load(Ordering::Relaxed) && status == Status::Failed {
                 Status::Cancelled
             } else {

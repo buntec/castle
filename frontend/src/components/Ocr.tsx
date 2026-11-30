@@ -28,7 +28,8 @@ function files(n: number): string {
 /** The languages to OCR with: the default (`ocr.languages`) unless changed. */
 function useLangs(languages: OcrLanguages | null): [string[], (l: string[]) => void] {
   const [langs, setLangs] = useState<string[] | null>(null);
-  const fallback = languages?.default.split('+') ?? [];
+  // An empty default (none of `ocr.languages` installed) picks none.
+  const fallback = languages?.default.split('+').filter(l => l !== '') ?? [];
   return [langs ?? fallback, setLangs];
 }
 
