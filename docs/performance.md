@@ -8,7 +8,7 @@ it again. All numbers are from a made-up corpus; no real files were used.
 ```sh
 just scale            # 100000 files in a new temporary directory
 just scale 500000     # larger
-KEEP=1 just scale 20000 /tmp/castle-20k   # keep the corpus and store
+just scale 20000 /tmp/castle-20k   # in a directory of your own, kept
 ```
 
 - `examples/synth_corpus.rs` makes the corpus, the same for the same N and
@@ -17,9 +17,11 @@ KEEP=1 just scale 20000 /tmp/castle-20k   # keep the corpus and store
 - `scripts/scale.sh` ingests it into a new store in the same directory and
   times each command, the web API's search, map and bulk tagging calls, and
   re-ingest, `reindex` and `verify`. It prints a table: wall time, CPU (user
-  + system time, as a share of one core) and peak memory.
-- It never uses a real store. The directory is deleted at the end unless
-  `KEEP=1`. Disk use is about 10 KB per file (500k files: 5 GB); the run
+  + system time, as a share of one core) and peak memory. Peak memory is
+  at least the timeout wrapper's (Perl, 5–8 MiB).
+- It never uses a real store. A temporary directory is deleted at the end
+  unless `KEEP=1`; a directory you name is kept, and must be empty or one
+  from an earlier run (it has a `.castle-scale` marker). Disk use is about 10 KB per file (500k files: 5 GB); the run
   refuses to start beyond `MAX_GB` (default 20) or half the free space.
 - `STEP_TIMEOUT` (seconds, default 3600) bounds every step, so a hang is
   reported as a failed step instead of waited on.
@@ -39,55 +41,57 @@ the same (corpus 391 MB at 100k).
 
 | step | before s | after s | after CPU | before MiB | after MiB |
 |------|---------:|--------:|----------:|-----------:|----------:|
-| ingest | 688.60 | 198.59 | 144% | 71 | 76 |
-| ingest again (all unchanged) | 3.13 | 2.37 | 310% | 31 | 112 |
-| tag 10k files (CLI, stdin) | 0.13 | 0.15 | 80% | 14 | 25 |
-| reindex | 8.44 | 10.43 | 998% | 161 | 163 |
-| verify | 1.96 | 1.66 | 98% | 277 | 223 |
-| verify --full | 3.11 | 2.89 | 733% | 277 | 237 |
+| ingest | 688.60 | 177.80 | 155% | 71 | 158 |
+| ingest again (all unchanged) | 3.13 | 1.87 | 290% | 31 | 112 |
+| tag 10k files (CLI, stdin) | 0.13 | 0.13 | 84% | 14 | 23 |
+| reindex | 8.44 | 7.65 | 1349% | 161 | 238 |
+| verify | 1.96 | 1.62 | 98% | 277 | 210 |
+| verify --full | 3.11 | 2.93 | 676% | 277 | 229 |
 | find invoice (full text) | 0.05 | 0.02 | 50% | 9 | 8 |
-| find zephyrine (rare word) | 0.00 | 0.00 |  | 8 | 8 |
-| find --after 2010 --before 2011 | 0.04 | 0.01 | 0% | 9 | 8 |
-| find --near Paris | 0.12 | 0.12 | 100% | 72 | 73 |
-| find --near Paris, all | 0.13 | 0.12 | 91% | 73 | 73 |
+| find zephyrine (rare word) | 0.00 | 0.01 | 0% | 8 | 8 |
+| find --after 2010 --before 2011 | 0.04 | 0.02 | 50% | 9 | 8 |
+| find --near Paris | 0.12 | 0.13 | 92% | 72 | 72 |
+| find --near Paris, all | 0.13 | 0.13 | 92% | 73 | 73 |
 | find --tag trip | 0.06 | 0.04 | 100% | 9 | 8 |
-| find --tag trip, all | 0.16 | 0.14 | 92% | 17 | 18 |
+| find --tag trip, all | 0.16 | 0.14 | 92% | 17 | 17 |
 | find --path 0042 | 0.16 | 0.16 | 93% | 8 | 8 |
-| find --sort name | 0.44 | 0.20 | 95% | 10 | 8 |
-| find (no filter) |  | 0.10 | 90% |  | 8 |
+| find --sort name | 0.44 | 0.21 | 95% | 10 | 8 |
+| find (no filter) |  | 0.10 | 100% |  | 8 |
 | show (with similar photos) |  | 0.00 |  |  | 5 |
-| stats | 0.13 | 0.14 | 92% | 9 | 10 |
-| dups | 0.10 | 0.10 | 90% | 7 | 8 |
-| dups --similar | 0.44 | 0.22 | 95% | 41 | 37 |
-| GET /api/find (first page) | 0.22 | 0.10 |  |  |  |
+| stats | 0.13 | 0.16 | 93% | 9 | 10 |
+| dups | 0.10 | 0.11 | 90% | 7 | 8 |
+| dups --similar | 0.44 | 0.23 | 95% | 41 | 37 |
+| GET /api/find (first page) | 0.22 | 0.11 |  |  |  |
 | GET /api/find text=invoice | 0.02 | 0.01 |  |  |  |
-| GET /api/find located (map, 10k) | 0.28 | 0.25 |  |  |  |
+| GET /api/find located (map, 10k) | 0.28 | 0.26 |  |  |  |
 | GET /api/find tags=trip | 0.05 | 0.04 |  |  |  |
 | GET /api/blobs/HASH (details) |  | 0.01 |  |  |  |
 | GET /api/stats | 0.14 | 0.14 |  |  |  |
 | GET /api/tags | 0.00 | 0.00 |  |  |  |
-| POST /api/batch tag 10k | 0.16 | 0.15 |  |  |  |
+| POST /api/batch tag 10k | 0.16 | 0.14 |  |  |  |
 | POST /api/batch untag 10k | 0.16 | 0.14 |  |  |  |
-| serve (whole session) |  |  |  | 32 | 40 |
+| serve (whole session) |  |  |  | 32 | 42 |
 
 - CPU is user + system time over wall time: 100% is one core busy. The old
   build's runs did not record it; its ingest used about 40% of one core.
 - `dups --similar` differs mostly because of the corpus: the old generator's
   photos fell into one huge group of "similar" ones.
-- `reindex` measured 8.2–10.4 s across runs of the new build: within the
-  noise of a shared machine, but not looked into further.
+- `reindex` measured 7.7–10.4 s across runs of the new build: within the
+  noise of a shared machine.
 - Store 583 MB (index 161 MB) for a 391 MB corpus.
 
 ### 500k files
 
 "Before" here is the old build's queries on a 500k store built by the new
-build: it never finished a 500k ingest (see below).
+build: it never finished a 500k ingest (see below). These "after" numbers
+were measured before a fix that gives new indexes the 64 MiB page cache
+too (they had SQLite's default, 2 MiB): at 100k files that fix made ingest
+10% faster and `reindex` 25% faster.
 
 | step | before s | after s | after CPU | before MiB | after MiB |
 |------|---------:|--------:|----------:|-----------:|----------:|
 | ingest | — (hangs) | 1866 | 68% | | 288 |
 | ingest again (all unchanged) | 92.2 | 19.3 | 262% | 132 | 208 |
-| tag 10k files (CLI, stdin) | 0.16 | 0.20 | 65% | 13 | 48 |
 | reindex | 44.0 | 63.3 | 758% | 641 | 707 |
 | verify | 10.7 | 10.4 | 57% | 1467 | 855 |
 | find (no filter) | 0.79 | 0.58 | 98% | | 8 |
@@ -156,7 +160,7 @@ of two runs, failing after its 120 s timeout; with the fix it takes a second.
 Tables keyed by hash without rowids, with indexes `provenance(hash, path)`
 and `blobs(kind, hash)`, made `stats` and `find --sort name` on 500k files
 several times faster. But they put every insert at a random place in an
-index of 800 MB, far beyond SQLite's page cache: the 500k ingest took
+index of 800 MB, far beyond SQLite's page cache (2 MiB in those runs): the 500k ingest took
 2671 s at 50% CPU, against 1866 s at 68% with the index as it was. The
 index keeps its schema (version 15).
 
@@ -165,8 +169,8 @@ index keeps its schema (version 15).
 - Ingest is now bound by file system metadata calls (clone, link, chmod,
   mkdir, unlink: APFS serializes them per directory) and by the single
   writer thread (SQLite inserts). CPU use is a little over one core.
-- `verify` keeps the replayed log in memory: about 2.3 KB per file (1.1 GB
-  at 500k files).
+- `verify` keeps the replayed log in memory: 855 MiB peak at 500k files,
+  about 1.7 KB per file.
 - `reindex` and `verify --full` use all cores and are bound by hashing and
   decoding.
 

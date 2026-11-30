@@ -28,6 +28,8 @@ use crate::{db, ocr, source_path, tools};
 const DEFAULT_EXCLUDES: &[&str] = &[".stfolder", ".stversions", ".stignore", ".DS_Store"];
 /// Index transaction size; the log is synced before each commit.
 const BATCH: u64 = 5000;
+/// Piped or redirected, a count is printed every this many files.
+const COUNT_EVERY: u64 = 500;
 /// Results the workers may hold for the writer. Small in tests, so the channel
 /// fills up quickly.
 const QUEUE: usize = if cfg!(test) { 2 } else { 256 };
@@ -371,9 +373,9 @@ fn write_results(
                 }
                 tx.commit()?;
                 tx = conn.transaction()?;
-                if bar.is_hidden() {
-                    say!("  {}/{total}", summary.processed);
-                }
+            }
+            if bar.is_hidden() && summary.processed.is_multiple_of(COUNT_EVERY) {
+                say!("  {}/{total}", summary.processed);
             }
             bar.inc(1);
             bar.set_message(|| progress_message(summary, dry_run));

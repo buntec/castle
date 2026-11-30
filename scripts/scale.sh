@@ -6,7 +6,8 @@
 #   scripts/scale.sh [N] [DIR]      (or `just scale N`)
 #
 # N defaults to 100000. DIR defaults to a new temporary directory, deleted at
-# the end unless KEEP=1. A DIR kept from an earlier run is reused:
+# the end unless KEEP=1; a DIR given is never deleted. It must be empty or
+# one from an earlier run (it has a .castle-scale marker), which is reused:
 #   - its corpus (DIR/src) is not generated again;
 #   - its store (DIR/store) is deleted and ingested again, unless
 #     REUSE_STORE=1, which skips the ingests and measures everything else.
@@ -23,13 +24,23 @@ set -euo pipefail
 N=${1:-100000}
 DIR=${2:-}
 STEP_TIMEOUT=${STEP_TIMEOUT:-3600}
+TEMP_DIR=0
 if [ -z "$DIR" ]; then
     DIR=$(mktemp -d "${TMPDIR:-/tmp}/castle-scale.XXXXXX")
-elif [ -e "$DIR" ] && [ ! -d "$DIR/src" ] && [ -n "$(ls -A "$DIR")" ]; then
-    echo "$DIR is neither empty nor kept from an earlier run" >&2
+    TEMP_DIR=1
+elif [ -e "$DIR" ] && [ ! -e "$DIR/.castle-scale" ] && [ -n "$(ls -A "$DIR")" ]; then
+    echo "$DIR is neither empty nor from an earlier run (no .castle-scale)" >&2
     exit 2
 fi
 mkdir -p "$DIR"
+touch "$DIR/.castle-scale"
+# Absolute paths: the script runs from the repository.
+DIR=$(cd "$DIR" && pwd)
+case ${CASTLE_BIN:-/} in /*) ;; *) CASTLE_BIN=$PWD/$CASTLE_BIN ;; esac
+if [ ! -x /usr/bin/time ]; then
+    echo "needs /usr/bin/time (on Linux, GNU time)" >&2
+    exit 2
+fi
 
 # The web server, while it runs: /usr/bin/time's pid and castle's.
 TIME_PID=
@@ -54,7 +65,7 @@ stop_server() {
 }
 cleanup() {
     stop_server
-    if [ "${KEEP:-0}" != 1 ]; then rm -rf "$DIR"; fi
+    if [ "$TEMP_DIR" = 1 ] && [ "${KEEP:-0}" != 1 ]; then rm -rf "$DIR"; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -65,6 +76,7 @@ if [ -z "${CASTLE_BIN:-}" ]; then
     cargo build --release --quiet
 fi
 BIN=${CASTLE_BIN:-$PWD/target/release/castle}
+[ -x "$BIN" ] || { echo "$BIN is not a program" >&2; exit 2; }
 SRC=$DIR/src
 STORE=$DIR/store
 LOG=$DIR/scale.log
@@ -72,7 +84,9 @@ TIMES=$DIR/time.out
 
 # Run a command with a time limit: alarm() survives exec, so SIGALRM ends the
 # command itself (not just a wrapper) after STEP_TIMEOUT seconds.
-limited() { perl -e 'alarm shift; exec @ARGV or die "exec $ARGV[0]: $!"' "$STEP_TIMEOUT" "$@"; }
+# LIMIT is the same as a command prefix, for /usr/bin/time to run.
+LIMIT=(perl -e 'alarm shift; exec @ARGV or die "exec $ARGV[0]: $!"' "$STEP_TIMEOUT")
+limited() { "${LIMIT[@]}" "$@"; }
 castle() { limited "$BIN" --store "$STORE" "$@"; }
 
 # Wall seconds and peak RSS of a command, from /usr/bin/time.
@@ -109,7 +123,7 @@ fail() {
 measure() {
     local label=$1
     shift
-    timed perl -e 'alarm shift; exec @ARGV' "$STEP_TIMEOUT" "$BIN" --store "$STORE" "$@" \
+    timed "${LIMIT[@]}" "$BIN" --store "$STORE" "$@" \
         >>"$LOG" 2>&1 </dev/null || fail "$label"
     row "$label" "$(wall)" "$(cpu)" "$(peak_mib)"
 }
@@ -147,10 +161,14 @@ fi
 # Tags: up to 10 000 photos get one through the CLI, a few hundred texts another.
 castle find --kind image --limit 10000 --hashes >"$DIR/photos.txt" 2>>"$LOG"
 castle find --kind text --limit 300 --hashes >"$DIR/texts.txt" 2>>"$LOG"
-timed perl -e 'alarm shift; exec @ARGV' "$STEP_TIMEOUT" "$BIN" --store "$STORE" tag trip - \
+# A reused store has them already: untag first, so the timed step writes.
+castle untag trip - <"$DIR/photos.txt" >>"$LOG" 2>&1 || fail "untag"
+timed "${LIMIT[@]}" "$BIN" --store "$STORE" tag trip - \
     <"$DIR/photos.txt" >>"$LOG" 2>&1 || fail "tag"
 row "tag 10k files (CLI, stdin)" "$(wall)" "$(cpu)" "$(peak_mib)"
-castle tag paperwork - <"$DIR/texts.txt" >>"$LOG" 2>&1 || fail "tag paperwork"
+if [ -s "$DIR/texts.txt" ]; then
+    castle tag paperwork - <"$DIR/texts.txt" >>"$LOG" 2>&1 || fail "tag paperwork"
+fi
 
 measure "reindex" reindex
 measure "verify" verify

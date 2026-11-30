@@ -3,7 +3,7 @@
 //! resized and re-encoded variants of some of them (near-duplicates), exact
 //! copies under other names, text files and PDFs with words to search for.
 //!
-//! Deterministic: the same `--seed` and `N` give the same bytes. Nothing in
+//! Deterministic: the same `SEED` and `N` give the same bytes. Nothing in
 //! it comes from real files.
 //!
 //! ```text
@@ -419,10 +419,14 @@ fn path_of(dir: &Path, seed: u64, i: u64) -> PathBuf {
     let folder = i / 500;
     let (top, ext) = match plan(seed, i) {
         Item::Photo | Item::Variant(_) => ("photos", "jpg"),
-        Item::Copy(of) => match plan(seed, of) {
-            Item::Text => ("copies", "txt"),
-            Item::Pdf => ("copies", "pdf"),
-            _ => ("copies", "jpg"),
+        // A copy of a copy: the extension of the original.
+        Item::Copy(mut of) => loop {
+            match plan(seed, of) {
+                Item::Copy(next) => of = next,
+                Item::Text => break ("copies", "txt"),
+                Item::Pdf => break ("copies", "pdf"),
+                Item::Photo | Item::Variant(_) => break ("copies", "jpg"),
+            }
         },
         Item::Text => ("notes", "txt"),
         Item::Pdf => ("papers", "pdf"),
@@ -434,14 +438,14 @@ fn path_of(dir: &Path, seed: u64, i: u64) -> PathBuf {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (Some(dir), Some(n)) = (
+    let (Some(dir), Some(n), Some(seed)) = (
         args.first(),
         args.get(1).and_then(|n| n.parse::<u64>().ok()),
+        args.get(2).map_or(Some(1), |s| s.parse::<u64>().ok()),
     ) else {
         eprintln!("usage: synth_corpus DIR N [SEED]");
         std::process::exit(2);
     };
-    let seed = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
     let dir = Path::new(dir);
     let bytes: u64 = (0..n)
         .into_par_iter()

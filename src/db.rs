@@ -235,14 +235,20 @@ pub fn open(path: &Path) -> Result<Connection> {
         }
     }
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    writable(&conn)?;
+    prepare(&conn)?;
+    Ok(conn)
+}
+
+/// Settings of a connection that changes the index.
+fn writable(conn: &Connection) -> Result<()> {
     // Deleted rows are overwritten, not left in free pages: `remove` must not
     // leave the paths or text of removed content in the index file.
     conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;")?;
     // Large transactions (an ingest's) touch pages all over the index: keep
     // them in memory rather than spilling them mid-transaction (64 MiB).
     conn.pragma_update(None, "cache_size", -65536)?;
-    prepare(&conn)?;
-    Ok(conn)
+    Ok(())
 }
 
 /// Roll back a write that was interrupted, if any, by opening the index for
@@ -312,7 +318,7 @@ pub fn create(path: &Path) -> Result<Connection> {
             .with_context(|| format!("creating {}", path.display()))?;
     }
     let conn = Connection::open(path).with_context(|| format!("creating {}", path.display()))?;
-    conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;")?;
+    writable(&conn)?;
     conn.execute_batch(SCHEMA)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     prepare(&conn)?;
@@ -548,7 +554,7 @@ pub fn for_each_source(conn: &Connection, mut f: impl FnMut(SourceRef)) -> Resul
         f((
             r.get_ref(0)?.as_str()?,
             r.get_ref(1)?.as_str()?,
-            r.get_ref(2)?.as_bytes_or_null()?.unwrap_or_default(),
+            r.get_ref(2)?.as_bytes()?,
             r.get_ref(3)?.as_str()?,
         ));
     }

@@ -1244,6 +1244,59 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_cuts_results_in_sql_and_says_so() {
+        let conn = index_with(&[
+            ("/a.txt", "text/plain", None),
+            ("/b.txt", "text/plain", None),
+            ("/c.txt", "text/plain", None),
+        ]);
+        let page = |limit: Option<usize>, hashes: bool| {
+            let a = FindArgs {
+                limit,
+                hashes,
+                sort: SortKey::Name,
+                ..Default::default()
+            };
+            let (hits, more) = search(&conn, &a).unwrap();
+            (hits.len(), more)
+        };
+        assert_eq!(page(Some(3), false), (3, false));
+        assert_eq!(page(Some(2), false), (2, true));
+        assert_eq!(page(Some(0), false), (0, true));
+        assert_eq!(page(None, true), (3, false));
+        assert!(
+            !search_sql(&FindArgs {
+                hashes: true,
+                ..Default::default()
+            })
+            .0
+            .contains("LIMIT")
+        );
+
+        // With --near, rows inside the bounding box but outside the circle
+        // are dropped after SQL: no LIMIT there, or they would take the page.
+        let conn = index_with(&[
+            ("/1-corner.jpg", "image/jpeg", Some((0.8, 0.8))),
+            ("/2-corner.jpg", "image/jpeg", Some((-0.8, -0.8))),
+            ("/3-centre.jpg", "image/jpeg", Some((0.0, 0.0))),
+        ]);
+        let a = FindArgs {
+            near: Some(LatLon {
+                lat: 0.0,
+                lon: 0.0,
+                place: None,
+            }),
+            radius: 100.0,
+            limit: Some(1),
+            sort: SortKey::Name,
+            ..Default::default()
+        };
+        let (hits, more) = search(&conn, &a).unwrap();
+        assert_eq!(hits[0].paths, ["/3-centre.jpg"]);
+        assert!(!more);
+    }
+
+    #[test]
     fn near_works_across_the_antimeridian_and_at_the_poles() {
         let conn = index_with(&[
             ("/fiji.jpg", "image/jpeg", Some((0.0, -179.99))),

@@ -20,6 +20,8 @@
 //!   themselves, and see an error if theirs fails too.
 //! - Flushes are shared per device (`st_dev`). APFS volumes of one drive
 //!   are separate devices: they do not share, which is merely slower.
+//! - Only on local APFS and HFS+. Elsewhere (SMB, NFS, FUSE) a full flush
+//!   may cover only its own file, so each file gets its own.
 
 use std::fs::File;
 use std::io;
@@ -41,23 +43,14 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use super::group::Group;
     use std::collections::HashMap;
+    use std::ffi::CStr;
     use std::fs::File;
     use std::io;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
-
-    /// Flushes of one device (a flush covers only the drive it is sent to).
-    #[derive(Default)]
-    struct Group {
-        /// Tickets handed out: one per `fsync` that has returned.
-        issued: AtomicU64,
-        /// The highest ticket a completed flush covers. Held during a flush,
-        /// so flushes of a device run one at a time.
-        flushed: Mutex<u64>,
-    }
 
     static GROUPS: LazyLock<Mutex<HashMap<u64, Arc<Group>>>> = LazyLock::new(Default::default);
 
@@ -69,7 +62,23 @@ mod imp {
         }
     }
 
+    /// Whether a full flush through any file of this file system flushes the
+    /// whole drive: local APFS and HFS+. Network and FUSE file systems may
+    /// flush only the file they are given, so their files each flush alone.
+    fn flush_covers_drive(file: &File) -> io::Result<bool> {
+        // SAFETY: `statfs` is plain data; `fstatfs` fills it in.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        check(unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) })?;
+        // SAFETY: the kernel NUL-terminates the type name.
+        let kind = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) };
+        let local = st.f_flags & libc::MNT_LOCAL as u32 != 0;
+        Ok(local && matches!(kind.to_bytes(), b"apfs" | b"hfs"))
+    }
+
     pub fn sync(file: &File) -> io::Result<()> {
+        if !flush_covers_drive(file)? {
+            return file.sync_all();
+        }
         let dev = file.metadata()?.dev();
         let group = GROUPS
             .lock()
@@ -77,21 +86,58 @@ mod imp {
             .entry(dev)
             .or_default()
             .clone();
-        // SAFETY: plain system calls on a file descriptor `file` owns.
-        check(unsafe { libc::fsync(file.as_raw_fd()) })?;
-        let ticket = group.issued.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut flushed = group.flushed.lock().unwrap_or_else(|e| e.into_inner());
-        if *flushed >= ticket {
-            // A flush that started after our fsync has completed.
-            return Ok(());
+        let fsync = || loop {
+            // SAFETY: a plain system call on a file descriptor `file` owns.
+            match check(unsafe { libc::fsync(file.as_raw_fd()) }) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                r => return r,
+            }
+        };
+        // `sync_all` is `F_FULLFSYNC` on macOS.
+        group.sync(fsync, || file.sync_all())
+    }
+}
+
+/// Flushes shared between threads: the part of `sync` that is the same
+/// everywhere, so it is tested everywhere.
+#[cfg(any(target_os = "macos", test))]
+mod group {
+    use std::io;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Flushes of one device (a flush covers only the drive it is sent to).
+    #[derive(Default)]
+    pub struct Group {
+        /// Tickets handed out: one per `fsync` that has returned.
+        pub(super) issued: AtomicU64,
+        /// The highest ticket a completed flush covers. Held during a flush,
+        /// so flushes of a device run one at a time.
+        pub(super) flushed: Mutex<u64>,
+    }
+
+    impl Group {
+        /// `fsync`, then wait for a `flush` that started after it returned:
+        /// run one, or find that another thread's covered it.
+        pub fn sync(
+            &self,
+            fsync: impl FnOnce() -> io::Result<()>,
+            flush: impl FnOnce() -> io::Result<()>,
+        ) -> io::Result<()> {
+            fsync()?;
+            let ticket = self.issued.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut flushed = self.flushed.lock().unwrap_or_else(|e| e.into_inner());
+            if *flushed >= ticket {
+                // A flush that started after our fsync has completed.
+                return Ok(());
+            }
+            // Every ticket up to here was taken after its fsync returned,
+            // which is before this flush starts, so the flush covers them.
+            let covers = self.issued.load(Ordering::SeqCst);
+            flush()?;
+            *flushed = covers;
+            Ok(())
         }
-        // Every ticket up to here was taken after its fsync returned, which
-        // is before this flush starts, so the flush covers all of them.
-        let covers = group.issued.load(Ordering::SeqCst);
-        // SAFETY: as above.
-        check(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) })?;
-        *flushed = covers;
-        Ok(())
     }
 }
 
@@ -99,6 +145,94 @@ mod imp {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    use super::group::Group;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn wait_for(cond: impl Fn() -> bool) {
+        for _ in 0..2000 {
+            if cond() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out");
+    }
+
+    #[test]
+    fn a_flush_that_started_before_an_fsync_returned_does_not_cover_it() {
+        let group = Group::default();
+        let flushes = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            group
+                .sync(
+                    || Ok(()),
+                    || {
+                        flushes.fetch_add(1, Ordering::SeqCst);
+                        // Another thread's fsync returns during this flush.
+                        s.spawn(|| {
+                            group.sync(
+                                || Ok(()),
+                                || {
+                                    flushes.fetch_add(1, Ordering::SeqCst);
+                                    Ok(())
+                                },
+                            )
+                        });
+                        wait_for(|| group.issued.load(Ordering::SeqCst) == 2);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        });
+        assert_eq!(flushes.load(Ordering::SeqCst), 2);
+    }
+
+    /// Two threads whose fsyncs return while the device is busy flushing;
+    /// `fail_first` makes the first flush after that fail.
+    fn two_waiters(fail_first: bool) -> (usize, Vec<io::Result<()>>) {
+        let group = Group::default();
+        let flushes = AtomicUsize::new(0);
+        let busy = group.flushed.lock().unwrap();
+        let results = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        group.sync(
+                            || Ok(()),
+                            || {
+                                let n = flushes.fetch_add(1, Ordering::SeqCst);
+                                if fail_first && n == 0 {
+                                    Err(io::Error::other("flush failed"))
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                        )
+                    })
+                })
+                .collect();
+            wait_for(|| group.issued.load(Ordering::SeqCst) == 2);
+            drop(busy);
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        (flushes.load(Ordering::SeqCst), results)
+    }
+
+    #[test]
+    fn threads_waiting_together_share_a_flush() {
+        let (flushes, results) = two_waiters(false);
+        assert_eq!(flushes, 1);
+        assert!(results.iter().all(|r| r.is_ok()));
+    }
+
+    #[test]
+    fn a_failed_flush_covers_no_one() {
+        let (flushes, results) = two_waiters(true);
+        assert_eq!(flushes, 2, "the other thread flushes for itself");
+        assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+    }
 
     #[test]
     fn syncs_from_many_threads() {

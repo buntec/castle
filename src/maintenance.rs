@@ -1,5 +1,6 @@
 //! `castle remove`, `castle reindex` and `castle verify`, and log replay.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -612,7 +613,10 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
         use std::hash::BuildHasher;
         seed.hash_one(s)
     };
-    let mut logged_sources: HashMap<u64, Vec<db::SourceRef>> = HashMap::new();
+    // By fingerprint; the rare source whose fingerprint another one has
+    // goes in `collided`. No allocation per source: an archive has many.
+    let mut logged_sources: HashMap<u64, db::SourceRef> = HashMap::new();
+    let mut collided: Vec<db::SourceRef> = Vec::new();
     for (h, srcs) in &replayed.sources {
         for s in srcs {
             let key = (
@@ -621,19 +625,30 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
                 s.raw.as_slice(),
                 h.as_str(),
             );
-            let same = logged_sources.entry(fingerprint(&key)).or_default();
-            if !same.contains(&key) {
-                same.push(key);
+            match logged_sources.entry(fingerprint(&key)) {
+                Entry::Vacant(e) => {
+                    e.insert(key);
+                }
+                Entry::Occupied(e) if *e.get() == key => {}
+                Entry::Occupied(_) => {
+                    if !collided.contains(&key) {
+                        collided.push(key);
+                    }
+                }
             }
         }
     }
     db::for_each_source(conn, |s| {
-        let found = logged_sources.get_mut(&fingerprint(&s)).and_then(|same| {
-            same.iter()
-                .position(|x| *x == s)
-                .map(|i| same.swap_remove(i))
-        });
-        if found.is_none() {
+        let fp = fingerprint(&s);
+        let found = if logged_sources.get(&fp) == Some(&s) {
+            logged_sources.remove(&fp).is_some()
+        } else if let Some(i) = collided.iter().position(|x| *x == s) {
+            collided.swap_remove(i);
+            true
+        } else {
+            false
+        };
+        if !found {
             let (d, p, _, h) = s;
             index_mismatch.push(format!("{h} (source {d}:{p})"));
         }
@@ -641,7 +656,7 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
     index_mismatch.extend(
         logged_sources
             .into_values()
-            .flatten()
+            .chain(collided)
             .map(|(d, p, _, h)| format!("{h} (source {d}:{p})")),
     );
     // Tags as stored, key included: search goes by the stored key.

@@ -53,7 +53,9 @@ On Unix a path is bytes and need not be valid UTF-8. Each one is kept exactly:
 Every sync makes the file durable before castle goes on. On macOS that takes
 `F_FULLFSYNC`, which flushes the drive's whole cache; threads syncing at the
 same moment share one flush (`src/fsync.rs`), so ingest workers do not wait
-for one each. The order of writes is the same.
+for one each. Only on local APFS and HFS+: on network and FUSE file systems
+a flush may cover only its own file, so each file gets one. The order of
+writes is the same.
 
 Crash safety:
 
