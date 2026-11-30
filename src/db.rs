@@ -35,10 +35,7 @@ use crate::store;
 /// 13: NEF, ARW, DNG, PEF and SRW typed as RAW, and EXIF read from RAW files.
 /// 14: `provenance.raw`, the exact bytes of source paths that are not UTF-8.
 /// 15: `phash`, perceptual hashes of photos.
-/// 16: tables keyed by hash without rowids, `provenance_hash` on (hash,
-/// path) and `blobs_kind` on (kind, hash): searches and stats of large
-/// stores join and sort faster.
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 15;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -55,8 +52,7 @@ const SCHEMA_VERSION: i64 = 16;
 ///     view stands in).
 /// 14: the same tables, before `phash` (all of these lack it; an empty one
 ///     stands in).
-/// 15: the same tables, with rowids and narrower indexes.
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15];
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -75,9 +71,7 @@ CREATE TABLE IF NOT EXISTS blobs (
     kind        TEXT NOT NULL,         -- image | video | audio | document | text | archive | other
     first_seen  INTEGER NOT NULL       -- unix seconds of the first ingest
 );
--- With the hash: blobs of a kind come in hash order, as the tables joined
--- to them are keyed.
-CREATE INDEX IF NOT EXISTS blobs_kind ON blobs(kind, hash);
+CREATE INDEX IF NOT EXISTS blobs_kind ON blobs(kind);
 
 -- Where content was ingested from. History: the same path can appear with
 -- different content, and the source may no longer exist.
@@ -94,14 +88,13 @@ CREATE TABLE IF NOT EXISTS provenance (
     last_seq  INTEGER NOT NULL,        -- log sequence number of the latest ingest
     PRIMARY KEY (device, raw, hash)
 );
--- The path too: sorting by name reads each blob's first path from it.
-CREATE INDEX IF NOT EXISTS provenance_hash ON provenance(hash, path);
+CREATE INDEX IF NOT EXISTS provenance_hash ON provenance(hash);
 
 -- Deliberately deleted content; not ingested again unless allowed.
 CREATE TABLE IF NOT EXISTS removed (
     hash        TEXT PRIMARY KEY,
     removed_at  INTEGER NOT NULL
-) WITHOUT ROWID;
+);
 
 -- Capture metadata of photos (EXIF) and videos (container tags, via ffprobe):
 -- what the files say. Corrections, where there are any, take precedence.
@@ -113,7 +106,7 @@ CREATE TABLE IF NOT EXISTS media (
     lon           REAL,
     make          TEXT,
     model         TEXT
-) WITHOUT ROWID;
+);
 CREATE INDEX IF NOT EXISTS media_taken ON media(taken_at);
 CREATE INDEX IF NOT EXISTS media_geo   ON media(lat, lon);
 
@@ -121,7 +114,7 @@ CREATE INDEX IF NOT EXISTS media_geo   ON media(lat, lon);
 CREATE TABLE IF NOT EXISTS phash (
     hash   TEXT PRIMARY KEY,
     phash  INTEGER NOT NULL            -- 64 bits, as a signed integer
-) WITHOUT ROWID;
+);
 
 -- Tags, from the log. One row per blob and tag key (the tag in lowercase).
 CREATE TABLE IF NOT EXISTS tags (
@@ -129,7 +122,7 @@ CREATE TABLE IF NOT EXISTS tags (
     tag      TEXT NOT NULL,            -- as written
     tag_key  TEXT NOT NULL,            -- annotate::tag_key
     PRIMARY KEY (hash, tag_key)
-) WITHOUT ROWID;
+);
 CREATE INDEX IF NOT EXISTS tags_key ON tags(tag_key);
 
 -- Capture time and location set by hand, from the log. NULL: not corrected.
@@ -138,7 +131,7 @@ CREATE TABLE IF NOT EXISTS corrections (
     taken_at  TEXT,                    -- same form as media.taken_at
     lat       REAL,                    -- lat and lon: both or neither
     lon       REAL
-) WITHOUT ROWID;
+);
 CREATE INDEX IF NOT EXISTS corrections_taken ON corrections(taken_at);
 CREATE INDEX IF NOT EXISTS corrections_geo   ON corrections(lat, lon);
 

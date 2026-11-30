@@ -13,6 +13,8 @@
 # CASTLE_BIN=path/to/castle measures another build (say, one of main).
 # STEP_TIMEOUT (seconds, default 3600) bounds each step; a step that runs
 # longer fails the run.
+# Disk use is about 10 KB per file (100k files: 1 GB; 500k: 5 GB). The run
+# refuses to start if that exceeds MAX_GB (default 20) or half the free space.
 #
 # Prints a Markdown table: step, wall time, CPU (user + system time as a
 # share of one core), peak resident memory.
@@ -111,6 +113,14 @@ measure() {
         >>"$LOG" 2>&1 </dev/null || fail "$label"
     row "$label" "$(wall)" "$(cpu)" "$(peak_mib)"
 }
+
+need_mb=$((N / 100))
+free_mb=$(($(df -Pk "$DIR" | awk 'NR == 2 {print $4}') / 1024))
+echo "this run needs about $need_mb MB in $DIR ($free_mb MB free)" >&2
+if [ "$need_mb" -gt $((${MAX_GB:-20} * 1024)) ] || [ "$need_mb" -gt $((free_mb / 2)) ]; then
+    echo "too much: raise MAX_GB, free some space or pick a smaller N" >&2
+    exit 2
+fi
 
 if [ -d "$SRC" ]; then
     echo "reusing the corpus in $SRC ($(du -sh "$SRC" | cut -f1))" >&2
