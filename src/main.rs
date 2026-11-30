@@ -7,6 +7,7 @@ mod export;
 mod extract;
 #[cfg(test)]
 mod format_tests;
+mod fsync;
 mod ingest;
 mod log;
 mod maintenance;

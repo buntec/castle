@@ -282,7 +282,7 @@ impl LogWriter {
             .with_context(|| format!("opening {}", path.display()))?;
         store::make_private(&path, 0o600)?;
         if created {
-            file.sync_all()?;
+            crate::fsync::sync(&file)?;
             store::sync_dir(&dir)?;
         } else {
             repair_tail(&path)?;
@@ -325,7 +325,7 @@ impl LogWriter {
         self.out
             .flush()
             .with_context(|| format!("writing {}", self.path.display()))?;
-        self.out.get_ref().sync_data()?;
+        crate::fsync::sync(self.out.get_ref())?;
         Ok(())
     }
 }
@@ -433,7 +433,7 @@ fn repair_tail(path: &Path) -> Result<()> {
             aside.display()
         );
     }
-    file.sync_all()?;
+    crate::fsync::sync(&file)?;
     Ok(())
 }
 
@@ -847,7 +847,7 @@ fn rewrite_without(path: &Path, tmp: &Path, drop: &HashSet<usize>) -> Result<()>
         }
     }
     let file = out.into_inner().map_err(|e| e.into_error())?;
-    file.sync_all()?;
+    crate::fsync::sync(&file)?;
     fs::rename(tmp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }

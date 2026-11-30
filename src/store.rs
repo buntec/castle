@@ -357,7 +357,7 @@ impl Store {
         let result = (|| -> Result<Put> {
             copy(&tmp)?;
             make_private(&tmp, 0o400)?;
-            File::open(&tmp)?.sync_all()?;
+            crate::fsync::sync(&File::open(&tmp)?)?;
             let copied = hash_file(&tmp)?;
             if copied != hash {
                 bail!("{}", changed());
@@ -648,7 +648,7 @@ pub fn write_private(path: &Path, content: &[u8]) -> Result<()> {
     // In case it existed before with other permissions.
     make_private(path, 0o600)?;
     file.write_all(content)?;
-    file.sync_all()?;
+    crate::fsync::sync(&file)?;
     Ok(())
 }
 
@@ -672,7 +672,7 @@ pub fn make_private(path: &Path, mode: u32) -> Result<()> {
 pub fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(dir)
-        .and_then(|d| d.sync_all())
+        .and_then(|d| crate::fsync::sync(&d))
         .with_context(|| format!("syncing {}", dir.display()))?;
     #[cfg(not(unix))]
     let _ = dir;

@@ -247,7 +247,7 @@ impl FindArgs {
 
 /// The SQL of a search and its parameters.
 fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
-    let (from, args) = filter_sql(a);
+    let (from, mut args) = filter_sql(a);
     let mut sql = format!(
         "SELECT b.hash, b.size, b.kind, b.mime, {TAKEN}, {LAT}, {LON},
                 {sort} AS sort_key
@@ -259,6 +259,16 @@ fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
     sql.push_str(&format!(
         " ORDER BY sort_key IS NULL, sort_key {dir}, b.hash {dir}"
     ));
+    // One more than the limit, to tell whether there are more. With a limit,
+    // SQLite keeps only that many rows while sorting, instead of sorting
+    // every match (in a large store, in temporary files). Not with `near`,
+    // whose exact distance is checked afterwards.
+    if a.near.is_none()
+        && let Ok(n) = i64::try_from(a.limit().saturating_add(1))
+    {
+        sql.push_str(" LIMIT ?");
+        args.push(Value::Integer(n));
+    }
     (sql, args)
 }
 
@@ -1335,6 +1345,59 @@ mod tests {
         };
         assert_eq!(by_mime("text/").len(), 4);
         assert!(by_mime("text/%").is_empty());
+    }
+
+    #[test]
+    fn a_limit_cuts_results_in_sql_and_says_so() {
+        let conn = index_with(&[
+            ("/a.txt", "text/plain", None),
+            ("/b.txt", "text/plain", None),
+            ("/c.txt", "text/plain", None),
+        ]);
+        let page = |limit: Option<usize>, hashes: bool| {
+            let a = FindArgs {
+                limit,
+                hashes,
+                sort: SortKey::Name,
+                ..Default::default()
+            };
+            let (hits, more) = search(&conn, &a).unwrap();
+            (hits.len(), more)
+        };
+        assert_eq!(page(Some(3), false), (3, false));
+        assert_eq!(page(Some(2), false), (2, true));
+        assert_eq!(page(Some(0), false), (0, true));
+        assert_eq!(page(None, true), (3, false));
+        assert!(
+            !search_sql(&FindArgs {
+                hashes: true,
+                ..Default::default()
+            })
+            .0
+            .contains("LIMIT")
+        );
+
+        // With --near, rows inside the bounding box but outside the circle
+        // are dropped after SQL: no LIMIT there, or they would take the page.
+        let conn = index_with(&[
+            ("/1-corner.jpg", "image/jpeg", Some((0.8, 0.8))),
+            ("/2-corner.jpg", "image/jpeg", Some((-0.8, -0.8))),
+            ("/3-centre.jpg", "image/jpeg", Some((0.0, 0.0))),
+        ]);
+        let a = FindArgs {
+            near: Some(LatLon {
+                lat: 0.0,
+                lon: 0.0,
+                place: None,
+            }),
+            radius: 100.0,
+            limit: Some(1),
+            sort: SortKey::Name,
+            ..Default::default()
+        };
+        let (hits, more) = search(&conn, &a).unwrap();
+        assert_eq!(hits[0].paths, ["/3-centre.jpg"]);
+        assert!(!more);
     }
 
     #[test]

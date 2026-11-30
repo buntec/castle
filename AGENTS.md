@@ -26,6 +26,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/main.rs`       | CLI, locking per command                                |
 | `src/config.rs`     | the user's config file, `castle config`                 |
 | `src/store.rs`      | on-disk layout, permissions, lock                       |
+| `src/fsync.rs`      | durable syncs; on macOS, threads share a full flush     |
 | `src/log.rs`        | per-device log, the source of truth; `remove` scrubs it |
 | `src/ingest.rs`     | `ingest`                                                |
 | `src/maintenance.rs`| `remove`, `reindex`, `verify`, log replay               |
