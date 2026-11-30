@@ -142,6 +142,28 @@ Checks the store against the log, not just the index:
 - Locks are taken in the order of the stores' paths, so replicating both ways
   at once cannot deadlock.
 
+### Over SSH
+
+`castle replicate HOST:PATH` runs `ssh HOST castle replicate-receive PATH`.
+The castle there replicates into its store as above, from this one, which
+this castle serves over the connection (`src/remote.rs`):
+
+- Requests and answers are JSON lines on the remote castle's stdin and
+  stdout; blobs follow a header with their size as raw bytes. Requests take
+  many hashes at once, and blobs come back to back, so there is no round
+  trip per blob.
+- Its stderr comes back: messages are printed, its progress bars (sent as
+  lines starting with `\x01castle-progress`) drawn here.
+- Both ends say hello first: protocol and castle versions, and the source's
+  store format. Different protocols, or a format newer than the destination's
+  castle reads, are an error before anything is written.
+- Each blob is streamed into `tmp/` there and hashed before it is linked, so a
+  blob cut short or damaged is refused. Records are only written once every
+  blob has arrived.
+- The source is locked (shared) here for the whole run. The destination's
+  lock is only tried: two machines replicating to each other at once would
+  otherwise wait for each other forever.
+
 ## Index tables
 
 | table         | contents                                                         |

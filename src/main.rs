@@ -11,6 +11,7 @@ mod ocr;
 mod places;
 mod query;
 mod raw;
+mod remote;
 mod replicate;
 mod source_path;
 mod store;
@@ -128,9 +129,22 @@ enum Cmd {
     /// Copy the log records and blobs that another store lacks into it,
     /// creating it if needed. Run it both ways to merge two stores
     Replicate {
-        /// The store to copy to
+        /// The store to copy to: a path, or HOST:PATH for one on another
+        /// machine, reached with `ssh` (castle must be installed there)
         to: PathBuf,
         /// Only report what would be copied; write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// The castle command on the other machine, for HOST:PATH
+        #[arg(long, value_name = "COMMAND", default_value = "castle")]
+        remote_castle: String,
+    },
+    /// The other end of `replicate HOST:PATH`, run there over SSH: replicates
+    /// into the store at `to` from the store at the other end of stdin and
+    /// stdout
+    #[command(hide = true)]
+    ReplicateReceive {
+        to: PathBuf,
         #[arg(long)]
         dry_run: bool,
     },
@@ -248,8 +262,22 @@ fn main() -> Result<()> {
         std::process::exit(status.code().unwrap_or(1));
     }
 
-    if let Cmd::Replicate { to, dry_run } = &cli.cmd {
+    if let Cmd::Replicate {
+        to,
+        dry_run,
+        remote_castle,
+    } = &cli.cmd
+    {
+        if let Some(target) = remote::Target::parse(to)? {
+            let source = Store::open(&root)?;
+            let _lock = source.lock_shared()?;
+            return remote::push(&source, &target, remote_castle, *dry_run);
+        }
         return replicate_cmd(&root, to, *dry_run);
+    }
+
+    if let Cmd::ReplicateReceive { to, dry_run } = &cli.cmd {
+        return receive_cmd(to, *dry_run);
     }
 
     if let Cmd::Serve { port, no_open } = cli.cmd {
@@ -370,6 +398,45 @@ fn replicate_cmd(root: &Path, to: &Path, dry_run: bool) -> Result<()> {
     let mut conn = db::open(&dest.index_path())?;
     replicate::run(&source, &dest, &mut conn)?;
     Ok(())
+}
+
+/// `castle replicate-receive`: as `replicate_cmd`, into the store at `to`
+/// on this machine, from the source at the other end of stdin and stdout
+/// (`remote`). The source is locked there. Locks here are only tried: waiting
+/// while the source is locked could deadlock with a `replicate` the other way.
+fn receive_cmd(to: &Path, dry_run: bool) -> Result<()> {
+    progress::forward();
+    let source = remote::Peer::stdio()?;
+    let busy = || {
+        format!(
+            "{} is in use by another castle command; try again when it is done",
+            to.display()
+        )
+    };
+    let existed = Store::at(to).exists();
+    if !existed {
+        store::check_creatable(to)?;
+        let plan = replicate::plan(&source, None)?;
+        if dry_run {
+            replicate::report(&plan, &Store::at(to));
+            return source.done();
+        }
+    } else if dry_run {
+        let dest = Store::open(to)?;
+        let _lock = dest.try_lock_shared().with_context(busy)?;
+        replicate::report(&replicate::plan(&source, Some(&dest))?, &dest);
+        return source.done();
+    }
+    let dest = Store::open_or_create(to)?;
+    let _lock = dest.try_lock_exclusive().with_context(busy)?;
+    if existed {
+        // Before a rebuild there changes anything.
+        replicate::plan(&source, Some(&dest))?;
+    }
+    rebuild_if_needed(&dest)?;
+    let mut conn = db::open(&dest.index_path())?;
+    replicate::run(&source, &dest, &mut conn)?;
+    source.done()
 }
 
 /// The index for reading: read-only if current or stale, empty for a store
@@ -510,7 +577,11 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
             }
             annotate::correct_cmd(store, conn, hostname, &hash, &changes)
         }
-        Cmd::Reindex { .. } | Cmd::Locked { .. } | Cmd::Serve { .. } | Cmd::Replicate { .. } => {
+        Cmd::Reindex { .. }
+        | Cmd::Locked { .. }
+        | Cmd::Serve { .. }
+        | Cmd::Replicate { .. }
+        | Cmd::ReplicateReceive { .. } => {
             unreachable!("handled before running other commands")
         }
         Cmd::Verify { full } => {

@@ -59,7 +59,7 @@ castle find --after 2019-06 --before 2019-07 --export ~/june-2019
 
 castle serve                                  # web UI on localhost
 
-castle replicate /Volumes/Backup/castle       # copy what a second store lacks into it
+castle replicate /Volumes/Backup/castle       # copy what a second store lacks (or HOST:PATH)
 castle remove 6d941b40                        # delete for good (asks first)
 castle verify [--full]                        # check log, store and index; --full re-hashes
 castle reindex [--ocr]                        # rebuild the index from the store
@@ -85,7 +85,7 @@ Good to know:
 ## Known gaps / next steps
 
 - [x] Tags and corrections as log records
-- [x] Replication: copy missing blobs and log records to a second store
+- [x] Replication: copy missing blobs and log records to a second store, also over SSH
 - [x] `castle remove` leaves no source paths in the log
 - [x] EXIF inside camera RAW files (CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, …)
 - [x] Non-UTF-8 paths are kept exactly
