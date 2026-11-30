@@ -61,6 +61,17 @@ export type Blob = {
   text: string | null;
   text_truncated: boolean;
   name: string;
+  /** Photos that look like this one, closest first. */
+  similar: SimilarPhoto[];
+};
+
+export type SimilarPhoto = {
+  hash: string;
+  size: number;
+  mime: string | null;
+  /** Bits in which the perceptual hashes differ, of 64. */
+  distance: number;
+  sources: SourceRef[];
 };
 
 export type Found = {

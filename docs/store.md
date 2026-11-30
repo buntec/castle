@@ -187,6 +187,7 @@ this castle serves over the connection (`src/remote.rs`):
 | `provenance`  | every (device, path) a blob was ingested from: size, mtime, when |
 | `removed`     | tombstones of removed content                                    |
 | `media`       | capture time, GPS, camera of photos (EXIF) and videos (ffprobe)  |
+| `phash`       | 64-bit perceptual hashes of photos, for `dups --similar`         |
 | `tags`        | tags of each blob, from the log                                  |
 | `corrections` | capture times and locations set by hand, from the log            |
 | `text_fts`    | FTS5 over text, PDFs and DjVu (first 1 MiB of text per blob)     |

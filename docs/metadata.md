@@ -37,6 +37,24 @@ for OCR).
 - Damaged EXIF (common in maker notes) keeps the fields that can be read.
 - Of RAW files, the first 256 MiB are read for EXIF (cameras write it first).
 
+## Similar photos
+
+- Each photo gets a perceptual hash (64-bit pHash) for `dups --similar` and
+  the web UI. Kept only in the index; `reindex` computes the same ones.
+- Computed from the photo's web UI preview, upright: the photo types previews
+  cover ([web UI](web-ui.md#previews)). JPEG, PNG, GIF, WebP, TIFF, BMP;
+  RAW files by their embedded JPEG; HEIC and AVIF only with ffmpeg 8.1+
+  (`ingest` and `reindex` say how many lacked ffmpeg, not how many met an
+  older one).
+  Not videos.
+- Robust to resizing, re-encoding, brightness and small marks. Not to
+  rotation, mirroring or large crops. Less reliable for graphics with large
+  flat areas or regular patterns than for photos.
+- How it works: the preview in 32 × 32 gray pixels, its discrete cosine
+  transform in integers, one bit per low frequency (8 × 8) above their
+  median. Groups are found by multi-index hashing, not by comparing every
+  pair: 200,000 photos group in under a second at the default threshold.
+
 ## Videos
 
 - Capture time, GPS and camera come from container tags (MP4, QuickTime, 3GP

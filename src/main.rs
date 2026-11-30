@@ -10,6 +10,7 @@ mod ingest;
 mod log;
 mod maintenance;
 mod ocr;
+mod phash;
 mod places;
 mod query;
 mod raw;
@@ -78,6 +79,14 @@ enum Cmd {
     Dups {
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Group photos that look alike instead: resized, re-encoded or lightly
+        /// edited copies (by perceptual hash)
+        #[arg(long)]
+        similar: bool,
+        /// With --similar: how many of the hash's 64 bits may differ (0–16) [default: 8]
+        #[arg(long, requires = "similar",
+              value_parser = clap::value_parser!(u32).range(0..=phash::MAX_THRESHOLD as i64))]
+        threshold: Option<u32>,
     },
     /// Copy blobs out of the store under their original names (hash prefixes are enough)
     Export {
@@ -564,7 +573,12 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
         Cmd::Find(args) => query::find(store, conn, &args),
         Cmd::Show { hash } => query::show(store, conn, &hash),
         Cmd::Stats => query::stats(conn),
-        Cmd::Dups { limit } => query::dups(conn, limit),
+        Cmd::Dups {
+            limit,
+            similar: true,
+            threshold,
+        } => query::similar(conn, threshold.unwrap_or(phash::DEFAULT_THRESHOLD), limit),
+        Cmd::Dups { limit, .. } => query::dups(conn, limit),
         Cmd::Export { hashes, to } => export::export(store, conn, &hashes, &to),
         Cmd::Open { .. } => unreachable!("handled before running other commands"),
         Cmd::Remove { hashes, yes } => maintenance::remove(store, conn, &hashes, hostname, yes),

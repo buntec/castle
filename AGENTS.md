@@ -37,6 +37,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/remote.rs`     | `replicate HOST:PATH`: over SSH, stdio protocol         |
 | `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |
 | `src/raw.rs`        | camera RAW types and where their EXIF is                |
+| `src/phash.rs`      | perceptual hashes of photos, grouping similar ones      |
 | `src/video.rs`      | video metadata via `ffprobe`                            |
 | `src/ocr.rs`        | OCR via `pdftoppm` + `tesseract`                        |
 | `src/tools.rs`      | external tool invocation                                |

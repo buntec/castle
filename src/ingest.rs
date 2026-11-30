@@ -646,6 +646,90 @@ pub mod tests {
     }
 
     #[test]
+    fn resized_and_reencoded_photos_are_similar() {
+        use crate::phash::tests::scene;
+        use image::ImageFormat;
+        let (dir, store, mut conn) = setup("ingest-similar");
+        let photos = dir.join("photos");
+        fs::create_dir_all(&photos).unwrap();
+        let original = scene(800, 600, 1);
+        original.save(photos.join("beach.png")).unwrap();
+        image::imageops::resize(&original, 400, 300, image::imageops::FilterType::Triangle)
+            .save_with_format(photos.join("beach-small.jpg"), ImageFormat::Jpeg)
+            .unwrap();
+        original
+            .save_with_format(photos.join("beach.webp"), ImageFormat::WebP)
+            .unwrap();
+        scene(800, 600, 4).save(photos.join("forest.png")).unwrap();
+        ingest(&store, &mut conn, &[photos], &opts()).unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM phash"), 4);
+
+        let names = |groups: Vec<Vec<crate::query::SimilarPhoto>>| -> Vec<Vec<String>> {
+            groups
+                .iter()
+                .map(|g| {
+                    let mut n: Vec<String> = g
+                        .iter()
+                        .map(|p| p.sources[0].path.rsplit('/').next().unwrap().to_string())
+                        .collect();
+                    n.sort();
+                    n
+                })
+                .collect()
+        };
+        let groups = names(crate::query::similar_of(&conn, 8, 20).unwrap());
+        assert_eq!(groups, [["beach-small.jpg", "beach.png", "beach.webp"]]);
+
+        // Reindexing reproduces the hashes exactly.
+        let before: Vec<(String, i64)> = conn
+            .prepare("SELECT hash, phash FROM phash ORDER BY hash")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        drop(conn);
+        crate::maintenance::reindex(&store, None).unwrap();
+        let conn = db::open(&store.index_path()).unwrap();
+        let after: Vec<(String, i64)> = conn
+            .prepare("SELECT hash, phash FROM phash ORDER BY hash")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(before, after);
+
+        let forest = conn
+            .query_row(
+                "SELECT hash FROM provenance WHERE path LIKE '%forest.png'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
+        assert!(
+            crate::query::similar_to(&conn, &forest, 8, 12)
+                .unwrap()
+                .is_empty()
+        );
+        let beach = conn
+            .query_row(
+                "SELECT hash FROM provenance WHERE path LIKE '%beach.png'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
+        assert_eq!(
+            crate::query::similar_to(&conn, &beach, 8, 12)
+                .unwrap()
+                .len(),
+            2
+        );
+        drop(conn);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn same_size_and_second_but_new_content_is_not_skipped() {
         let (dir, store, mut conn) = setup("ingest-subsecond");
         let note = dir.join("src/a/note.txt");

@@ -93,6 +93,15 @@ Tags and corrections:
 - `show HASH`: everything known about one blob (a hash prefix is enough).
 - `stats`: sources, stored blobs, duplication, metadata coverage.
 - `dups`: content ingested from more than one path, largest first (`--limit`, default 20).
+- `dups --similar`: photos that look alike, though their bytes differ: resized,
+  re-encoded or lightly edited copies. Largest groups first; in a group, the
+  largest file first, with how many bits of its hash each one differs in.
+  - `--threshold N` (0–16, default 8): bits of 64 that may differ. 4 finds
+    re-encoded and resized copies, 10–12 also cropped or retouched ones, and
+    more unrelated photos.
+  - Grouping is transitive: in a chain of photos each like the next, the ends
+    may be further apart.
+  - Which photos have a hash: [metadata](metadata.md#similar-photos).
 
 ## remove
 
