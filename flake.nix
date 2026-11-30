@@ -40,6 +40,7 @@
             rustc
             rustfmt
             just
+            shellcheck
             # optional tools castle uses when on PATH
             poppler-utils
             djvulibre
