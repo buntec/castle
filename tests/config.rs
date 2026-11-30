@@ -182,7 +182,10 @@ fn configured_tools_and_ocr_on_ingest() {
     let input = input.to_str().unwrap();
 
     let (ok, _, err) = run(&["ingest", input], &env);
-    assert!(!ok && err.contains("OCR needs"), "{err}");
+    assert!(
+        !ok && err.contains("OCR needs") && err.contains("ocr.on_ingest in"),
+        "{err}"
+    );
     assert!(!dir.join("store").exists());
     let (ok, _, err) = run(
         &[

@@ -416,7 +416,7 @@ impl Config {
     }
 
     /// `path:line` of a setting from the file.
-    fn where_(&self, source: &Source) -> String {
+    pub fn where_(&self, source: &Source) -> String {
         match (&self.file, source) {
             (Some(f), Source::File(line)) => format!("{}:{line}", f.path.display()),
             (_, s) => s.to_string(),
@@ -645,8 +645,23 @@ fn line_of(text: &str, at: usize) -> usize {
         .count()
 }
 
+/// `s` as a TOML basic string, so `castle config` prints what a file holds.
 fn quoted(s: &str) -> String {
-    format!("{s:?}")
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]

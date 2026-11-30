@@ -76,7 +76,7 @@ enum Cmd {
         #[command(flatten)]
         ocr: OcrArgs,
         /// Do not OCR, although `ocr.on_ingest` in the config file says to
-        #[arg(long, conflicts_with = "ocr")]
+        #[arg(long, conflicts_with_all = ["ocr", "ocr_lang"])]
         no_ocr: bool,
     },
     /// Search by text, source path, kind, type, capture time and location
@@ -270,7 +270,17 @@ fn ingest_ocr(
         ocr.enabled(on)?;
         return Ok(None);
     }
-    ocr.options(on, config)
+    let options = ocr.options(on, config);
+    if on && !ocr.ocr {
+        // Say why OCR is on, and how to turn it off: no flag asked for it.
+        return options.with_context(|| {
+            format!(
+                "ocr.on_ingest in {} turns OCR on; --no-ocr turns it off",
+                config.where_(&config.ocr_on_ingest.source)
+            )
+        });
+    }
+    options
 }
 
 /// `serve`'s port and whether it opens a browser: flags over the config.

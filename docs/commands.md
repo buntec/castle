@@ -15,7 +15,7 @@ lists every flag. `reindex` and `verify` are covered in [store](store.md#reindex
 
 `--store`, `CASTLE_STORE` or `store` in the [config file](config.md). Default:
 `$XDG_DATA_HOME/castle/store`, or `~/.local/share/castle/store` if
-`XDG_DATA_HOME` is unset.
+`XDG_DATA_HOME` is unset or relative (as the XDG spec says).
 
 ## config
 
