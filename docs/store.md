@@ -1,9 +1,12 @@
 # Store
 
+How castle uses its store. The exact on-disk format, which castle commits
+to, is [store format 1](store-format.md).
+
 ## Layout
 
 ```text
-castle-store.json      marker with the store format; castle refuses other directories
+castle-store.json      marker: {"castle_store_format": 1}; castle refuses other directories
 lock                   held by every castle command (exclusive while changing the store)
 blobs/ab/cd/<blake3>   immutable, read-only files named by their content hash
 log/<device>.jsonl     appended records: ingest (source path, size, mtime), remove,
@@ -17,6 +20,10 @@ tmp/                   files being ingested
 - Private to its owner: directories 0700, files 0600, blobs 0400.
 - The index and log contain file names and the text of your files.
 - Each device writes its own log, named after the hostname (or `ingest --device`).
+- A store of a newer format is refused, not misread: "Upgrade castle".
+- Stores from before format 1 (`{"castle_store": 1}` or `2`) are read as they
+  are and get the format 1 marker before castle first writes to their log.
+  Castles from before format 1 then refuse them.
 
 ## Source paths
 

@@ -9,9 +9,14 @@
 //!
 //! Besides ingests and removals, the log holds what people say about content:
 //! tags (`tag`, `untag`) and corrections of its capture time or location
-//! (`correct`). Records of these need store format 2 (`store::FORMAT_ANNOTATIONS`),
-//! to which the store is upgraded before the first one is written, so that an
-//! older castle refuses the store instead of failing on a record it cannot read.
+//! (`correct`).
+//!
+//! The records are part of store format 1, specified in
+//! `docs/store-format.md`; `testdata/store-v1` is a store of it that the tests
+//! read. Reading is strict: a record with a field, value or form the format
+//! does not have is an error, never ignored, so that nothing is misread or
+//! lost when a record is copied. Changing what castle writes means a new
+//! store format.
 //!
 //! The one exception to appending: `remove` drops everything the log says about
 //! removed content before its removal (see `forget_removed`), so the tombstone
@@ -100,6 +105,7 @@ pub enum Correction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Location {
     pub lat: f64,
     pub lon: f64,
@@ -161,13 +167,20 @@ impl Record {
         }
     }
 
-    /// The store format a log holding this record needs.
-    fn format(&self) -> u64 {
+    /// The fields a record of this kind may have, `op` included, and those
+    /// it must have beyond what deserializing already requires.
+    fn keys(&self) -> (&'static [&'static str], &'static [&'static str]) {
         match self {
-            Record::Ingest { .. } | Record::Remove { .. } => 1,
-            Record::Tag { .. } | Record::Untag { .. } | Record::Correct { .. } => {
-                store::FORMAT_ANNOTATIONS
-            }
+            Record::Ingest { .. } => (
+                &[
+                    "op", "seq", "hash", "size", "device", "path", "path_hex", "mtime", "mtime_ns",
+                    "at",
+                ],
+                &[],
+            ),
+            Record::Remove { .. } => (&["op", "seq", "hash", "at"], &[]),
+            Record::Tag { .. } | Record::Untag { .. } => (&["op", "seq", "hash", "tag", "at"], &[]),
+            Record::Correct { .. } => (&["op", "seq", "hash", "field", "value", "at"], &["value"]),
         }
     }
 
@@ -187,8 +200,10 @@ impl Record {
                 }
             }
             Record::Correct { correction, .. } => match correction {
+                // In the one form castle writes, so that equal times are
+                // equal strings.
                 Correction::TakenAt(Some(t)) => {
-                    if crate::annotate::parse_taken(t).is_err() {
+                    if crate::annotate::parse_taken(t).ok().as_deref() != Some(t.as_str()) {
                         bail!("invalid capture time {t:?}");
                     }
                 }
@@ -197,14 +212,19 @@ impl Record {
                 }
                 _ => {}
             },
+            // The text must be what the exact bytes give, so the two never
+            // disagree about which path it was.
             Record::Ingest {
+                path,
                 path_hex: Some(hex),
                 ..
-            } => {
-                if crate::source_path::from_hex(hex).is_none_or(|b| b.is_empty()) {
-                    bail!("invalid path_hex {hex:?}");
+            } => match crate::source_path::from_hex(hex) {
+                Some(raw) if !raw.is_empty() && crate::source_path::text(&raw) == *path => {}
+                Some(raw) if !raw.is_empty() => {
+                    bail!("path {path:?} does not match its path_hex {hex:?}")
                 }
-            }
+                _ => bail!("invalid path_hex {hex:?}"),
+            },
             Record::Ingest { .. } | Record::Remove { .. } => {}
         }
         Ok(())
@@ -217,7 +237,8 @@ pub struct LogWriter {
     path: PathBuf,
     next_seq: u64,
     store_root: PathBuf,
-    /// The store's format, raised before a record that needs more is written.
+    /// The store's format; a store from before format 1 gets a format 1
+    /// marker before the first record is appended.
     format: u64,
 }
 
@@ -259,11 +280,11 @@ impl LogWriter {
     }
 
     /// Append a record, assigning it the next sequence number, which is returned.
-    /// A record that needs a newer store format first upgrades the store.
+    /// The first record in a store from before format 1 upgrades it.
     pub fn append(&mut self, mut record: Record) -> Result<u64> {
-        if record.format() > self.format {
-            store::upgrade_format(&self.store_root, record.format())?;
-            self.format = record.format();
+        if self.format < store::FORMAT {
+            store::upgrade_format(&self.store_root)?;
+            self.format = store::FORMAT;
         }
         let seq = self.next_seq;
         record.set_seq(seq);
@@ -455,8 +476,20 @@ pub fn has_records(store: &Store) -> Result<bool> {
     Ok(false)
 }
 
-fn parse_line(line: &[u8]) -> Result<Record> {
+/// Read one record (a line without its newline), strictly: see the module
+/// documentation.
+pub fn parse_line(line: &[u8]) -> Result<Record> {
     let record: Record = serde_json::from_slice(line)?;
+    // Serde ignores unknown fields (and `deny_unknown_fields` does not work
+    // with the flattened correction), so the keys are checked on their own.
+    let object: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(line)?;
+    let (allowed, required) = record.keys();
+    if let Some(key) = object.keys().find(|k| !allowed.contains(&k.as_str())) {
+        bail!("unknown field {key:?}");
+    }
+    if let Some(key) = required.iter().find(|k| !object.contains_key(**k)) {
+        bail!("missing field {key:?}");
+    }
     record.check()?;
     Ok(record)
 }
@@ -756,15 +789,18 @@ pub mod tests {
         let mut r = ingest_record(&h('a'), "d", "/a.txt", 1);
         let line = serde_json::to_string(&r).unwrap();
         assert!(!line.contains("path_hex"), "{line}");
-        if let Record::Ingest { path_hex, .. } = &mut r {
+        if let Record::Ingest { path, path_hex, .. } = &mut r {
+            *path = "/\\xFF".into();
             *path_hex = Some("2fff".into());
         }
-        let line = serde_json::to_vec(&r).unwrap();
-        assert_eq!(parse_line(&line).unwrap(), r);
+        let line = serde_json::to_string(&r).unwrap();
+        assert_eq!(parse_line(line.as_bytes()).unwrap(), r);
+        // The text must be what the bytes give.
+        let other = line.replace(r#""/\\xFF""#, r#""/\\xFE""#);
+        assert_ne!(other, line);
+        assert!(parse_line(other.as_bytes()).is_err(), "{other}");
         for bad in ["\"2fFF\"", "\"2ff\"", "\"\"", "7"] {
-            let line = String::from_utf8(line.clone())
-                .unwrap()
-                .replace("\"2fff\"", bad);
+            let line = line.replace("\"2fff\"", bad);
             assert!(parse_line(line.as_bytes()).is_err(), "{line}");
         }
     }
@@ -865,8 +901,7 @@ pub mod tests {
                 && text.contains(r#""field":"location","value":null"#),
             "{text}"
         );
-        // Writing them upgraded the store, so older castles refuse it.
-        assert_eq!(store.format().unwrap(), store::FORMAT_ANNOTATIONS);
+        assert_eq!(store.format().unwrap(), store::FORMAT);
 
         for bad in [
             format!(
@@ -886,6 +921,27 @@ pub mod tests {
                 r#"{{"op":"correct","hash":"{}","field":"camera","value":"x","at":1}}"#,
                 h('a')
             ),
+            // Not in the form castle writes.
+            format!(
+                r#"{{"op":"correct","hash":"{}","field":"taken_at","value":"2019-06-14 12:30","at":1}}"#,
+                h('a')
+            ),
+            // A reset says so: `value` is null, not missing.
+            format!(
+                r#"{{"op":"correct","hash":"{}","field":"location","at":1}}"#,
+                h('a')
+            ),
+            format!(
+                r#"{{"op":"correct","hash":"{}","field":"location","value":{{"lat":1,"lon":2,"alt":3}},"at":1}}"#,
+                h('a')
+            ),
+            // Fields the format does not have, and a repeated one.
+            format!(
+                r#"{{"op":"tag","hash":"{}","tag":"a","at":1,"by":"x"}}"#,
+                h('a')
+            ),
+            format!(r#"{{"op":"remove","hash":"{}","at":1,"at":2}}"#, h('a')),
+            format!(r#"{{"op":"rename","hash":"{}","at":1}}"#, h('a')),
         ] {
             assert!(parse_line(bad.as_bytes()).is_err(), "{bad}");
         }

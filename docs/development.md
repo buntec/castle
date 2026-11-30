@@ -37,3 +37,11 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
   with an older one it checks only that there is no preview. CI installs
   ffmpeg with Homebrew on macOS, so it runs in full there. Its fixtures
   in `testdata/` are generated gradients, made HEIC with macOS `sips`.
+
+## Store format fixture
+
+- `testdata/store-v1` is a [format 1](store-format.md) store with made-up
+  content. `src/format_tests.rs` checks that castle reads, replays, rebuilds
+  and verifies it, and writes its records byte for byte the same.
+- Never change it to make a test pass: a failure there means the store
+  format changed, which needs a new format version.

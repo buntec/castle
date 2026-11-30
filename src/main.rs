@@ -4,6 +4,8 @@ mod annotate;
 mod db;
 mod export;
 mod extract;
+#[cfg(test)]
+mod format_tests;
 mod ingest;
 mod log;
 mod maintenance;
