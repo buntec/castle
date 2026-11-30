@@ -8,6 +8,7 @@ fn main() {
     for path in [
         "frontend/src",
         "frontend/index.html",
+        "frontend/public",
         "frontend/package.json",
         "frontend/bun.lock",
         "frontend/vite.config.ts",

@@ -221,7 +221,7 @@ fn config_does_not_change_what_reindex_derives() {
     let mut text = format!(
         "store = {:?}\n\
          [ocr]\nlanguages = [\"deu\", \"fra\"]\non_ingest = true\n\
-         [serve]\nport = 9999\nopen_browser = false\n\
+         [serve]\nport = 9999\nopen_browser = false\ntheme = \"dark\"\n\
          [find]\nlimit = 1\n\
          [tools]\n",
         store.to_str().unwrap()

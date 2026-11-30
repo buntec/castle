@@ -31,6 +31,31 @@ pub const DEFAULT_OCR_LANG: &str = "eng";
 pub const DEFAULT_OCR_JOBS: usize = 1;
 pub const MAX_OCR_JOBS: usize = 4;
 
+/// The web UI's color theme until the browser has a choice of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    /// Follow the operating system's light or dark setting.
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Theme::System => "system",
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Theme> {
+        Theme::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+}
+
 /// Where a setting's value came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -101,6 +126,8 @@ pub struct Config {
     /// None: 8071, or any free port if that is taken.
     pub serve_port: Setting<Option<u16>>,
     pub serve_open_browser: Setting<bool>,
+    /// The web UI's theme where the browser has not chosen one.
+    pub serve_theme: Setting<Theme>,
     pub find_limit: Setting<usize>,
     /// Explicit paths for external tools, in the order of `TOOLS`; None
     /// means looked up on PATH.
@@ -198,6 +225,7 @@ impl Config {
             ocr_jobs: Setting::default(DEFAULT_OCR_JOBS),
             serve_port: Setting::default(None),
             serve_open_browser: Setting::default(true),
+            serve_theme: Setting::default(Theme::System),
             find_limit: Setting::default(DEFAULT_FIND_LIMIT),
             tools: TOOLS.iter().map(|_| Setting::default(None)).collect(),
         }
@@ -359,6 +387,16 @@ impl Config {
                                     source: at,
                                 };
                             }
+                            ("serve", "theme") => {
+                                let s = string(v, full, &err)?;
+                                let theme = Theme::parse(s).ok_or_else(|| {
+                                    err(v.span(), full, "must be \"system\", \"light\" or \"dark\"")
+                                })?;
+                                self.serve_theme = Setting {
+                                    value: theme,
+                                    source: at,
+                                };
+                            }
                             ("find", "limit") => {
                                 let n = integer(v, full, &err)?;
                                 let limit = usize::try_from(n)
@@ -381,7 +419,7 @@ impl Config {
                             _ => {
                                 let known: &[&str] = match name {
                                     "ocr" => &["languages", "on_ingest", "jobs"],
-                                    "serve" => &["port", "open_browser"],
+                                    "serve" => &["port", "open_browser", "theme"],
                                     "find" => &["limit"],
                                     _ => &TOOLS.map(|t| t.name),
                                 };
@@ -506,6 +544,11 @@ impl Config {
             &self.serve_open_browser.source,
         );
         row(
+            "serve.theme",
+            quoted(self.serve_theme.value.as_str()),
+            &self.serve_theme.source,
+        );
+        row(
             "find.limit",
             self.find_limit.value.to_string(),
             &self.find_limit.source,
@@ -580,6 +623,9 @@ pub const EXAMPLE: &str = r#"# castle config file. Every setting is optional; th
 # port = 8071
 # Open the web UI in the default browser (`--no-open`).
 # open_browser = true
+# The web UI's theme: "system", "light" or "dark". A choice made in the
+# UI's header wins in that browser.
+# theme = "system"
 
 [find]
 # Results `castle find` shows without `--limit`.
@@ -724,6 +770,7 @@ mod tests {
         assert_eq!(c.ocr_jobs.value, 1);
         assert_eq!(c.serve_port.value, None);
         assert!(c.serve_open_browser.value);
+        assert_eq!(c.serve_theme.value, Theme::System);
         assert_eq!(c.find_limit.value, 50);
         assert!(c.tools.iter().all(|t| t.value.is_none()));
         // An empty file, or the example (all commented out), changes nothing.
@@ -736,7 +783,7 @@ mod tests {
         let c = parse(
             "store = \"~/archive\"\n\
              [ocr]\nlanguages = [\"deu\", \"eng\"]\non_ingest = true\njobs = 2\n\
-             [serve]\nport = 9000\nopen_browser = false\n\
+             [serve]\nport = 9000\nopen_browser = false\ntheme = \"dark\"\n\
              [find]\nlimit = 10\n\
              [tools]\nffmpeg = \"/opt/bin/ffmpeg\"\ntesseract = \"~/bin/tesseract\"\n",
         )
@@ -749,6 +796,8 @@ mod tests {
         assert_eq!(c.ocr_jobs.value, 2);
         assert_eq!(c.serve_port.value, Some(9000));
         assert!(!c.serve_open_browser.value);
+        assert_eq!(c.serve_theme.value, Theme::Dark);
+        assert_eq!(c.serve_theme.source, Source::File(9));
         assert_eq!(c.find_limit.value, 10);
         let tool = |name: &str| {
             let i = TOOLS.iter().position(|t| t.name == name).unwrap();
@@ -763,6 +812,10 @@ mod tests {
         // Inline tables are tables too.
         let c = parse("serve = { port = 8080 }").unwrap();
         assert_eq!(c.serve_port.value, Some(8080));
+        for theme in Theme::ALL {
+            let c = parse(&format!("[serve]\ntheme = \"{}\"\n", theme.as_str())).unwrap();
+            assert_eq!(c.serve_theme.value, theme);
+        }
     }
 
     #[test]
@@ -806,6 +859,14 @@ mod tests {
             (
                 "[serve]\nopen_browser = 1\n",
                 "serve.open_browser: expected true or false",
+            ),
+            (
+                "[serve]\ntheme = \"Dark\"\n",
+                "/c.toml:2: serve.theme: must be \"system\", \"light\" or \"dark\"",
+            ),
+            (
+                "[serve]\ntheme = true\n",
+                "/c.toml:2: serve.theme: expected a string, found boolean",
             ),
             (
                 "[find]\nlimit = -1\n",
@@ -1022,5 +1083,9 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("serve.port         = # unset: 8071"), "{out}");
+        assert!(
+            out.contains("serve.theme        = \"system\"  # default\n"),
+            "{out}"
+        );
     }
 }

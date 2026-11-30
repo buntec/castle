@@ -11,29 +11,14 @@ import {DupsPage} from './pages/DupsPage';
 import {SearchPage} from './pages/SearchPage';
 import type {ResultView} from './pages/SearchPage';
 import {StatsPage} from './pages/StatsPage';
+import {ThemeToggle} from './components/ThemeToggle';
+import {readStored, writeStored} from './storage';
+import type {ThemeChoice} from './theme';
 
 type Page = 'search' | 'stats' | 'dups';
 
 const VIEW_KEY = 'castle-view';
 const SORT_KEY = 'castle-sort';
-
-// Storage is a convenience: a browser may refuse it (privacy settings,
-// policies), and then the app works without remembering.
-function readStored(key: string): string | null {
-  try {
-    return window.localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function writeStored(key: string, value: string) {
-  try {
-    window.localStorage.setItem(key, value);
-  } catch {
-    // Not remembered; nothing else depends on it.
-  }
-}
 
 /** Stored as `name` or `name-desc`; anything else is the default. */
 function readSort(): Sort {
@@ -62,7 +47,13 @@ function tokenFromUrl(): string | null {
   return match ? match[1] : null;
 }
 
-export function App() {
+export function App({
+  theme,
+  onThemeChange,
+}: {
+  theme: ThemeChoice;
+  onThemeChange: (choice: ThemeChoice) => void;
+}) {
   const [session, setSession] = useState<Session>(() =>
     tokenFromUrl() != null ? 'signing-in' : 'ready',
   );
@@ -125,6 +116,7 @@ export function App() {
           <TopNavItem label="Duplicates" href="#/dups" isSelected={page === 'dups'} />
         </>
       }
+      endContent={<ThemeToggle value={theme} onChange={onThemeChange} />}
     />
   );
 
