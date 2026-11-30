@@ -46,7 +46,7 @@ use crate::{annotate, db, export, maintenance, thumb};
 struct Assets;
 
 /// Tried first when no `--port` is given; a free port is used if it is taken.
-const DEFAULT_PORT: u16 = 8071;
+pub const DEFAULT_PORT: u16 = 8071;
 /// Characters of extracted text sent with a blob's details.
 const TEXT_CHARS: usize = 20_000;
 const MAX_LIMIT: usize = 10_000;

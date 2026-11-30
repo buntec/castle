@@ -47,9 +47,19 @@ impl Tool {
         }
     }
 
-    /// The executable, looked up on PATH once.
+    /// The executable: the path the config file gives (`set_path`), else
+    /// looked up on PATH once.
     pub fn path(&self) -> Option<&Path> {
         self.path.get_or_init(|| find_in_path(self.name)).as_deref()
+    }
+
+    /// Use the executable at `path`, an absolute path, instead of looking it
+    /// up on PATH. Call before the tool is first used.
+    pub fn set_path(&self, path: PathBuf) {
+        debug_assert!(path.is_absolute());
+        if self.path.set(Some(path)).is_err() {
+            panic!("{} was used before its configured path was set", self.name);
+        }
     }
 }
 
@@ -223,7 +233,7 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-fn is_executable(path: &Path) -> bool {
+pub fn is_executable(path: &Path) -> bool {
     let Ok(md) = std::fs::metadata(path) else {
         return false;
     };

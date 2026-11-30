@@ -6,6 +6,9 @@ castle serve --port 9000
 castle serve --no-open     # only print the link
 ```
 
+`serve.port` and `serve.open_browser` in the [config file](config.md) set
+defaults for `--port` and `--no-open`; `--open` overrides the latter.
+
 ## What it does
 
 - Searches with the same filters as `find`, plus a box drawn on the map, as a
