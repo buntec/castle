@@ -6,7 +6,8 @@ Guidance for AI coding agents working on castle. Human docs are in
 ## Checks
 
 - Run `just ci` before declaring work done. It matches CI: `cargo fmt --check`,
-  `cargo clippy --all-targets --locked -- -D warnings`, frontend checks, tests.
+  `cargo clippy --all-targets --locked -- -D warnings`, frontend checks, the
+  docs website build (`just docs-build`), tests.
 - CI's clippy (latest stable) can be stricter than a local toolchain. Check CI
   after pushing.
 - Never run castle against the real store (`~/.local/share/castle/store`).

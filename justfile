@@ -28,7 +28,7 @@ lint:
     cargo fmt --check
     cargo clippy --all-targets --locked -- -D warnings
 
-# Everything CI checks: lint and tests
+# Everything CI checks: lint, frontend, docs website, tests
 ci: lint check-frontend docs-build
     cargo test --locked
 
@@ -59,11 +59,11 @@ check-frontend:
 
 # Serve the docs website (site/, rendered from docs/ and the README) with live reload
 docs:
-    cd site && bun install --frozen-lockfile && bunx astro dev --open
+    cd site && bun install --frozen-lockfile && bun run dev --open
 
-# Build the docs website into site/dist and check its links and anchors
+# Type-check and test the docs website, build it into site/dist, check its links and anchors
 docs-build:
-    cd site && bun install --frozen-lockfile && bun run build
+    cd site && bun install --frozen-lockfile && bun run check && bun run build
 
 # Regenerate the place names for `--near` from GeoNames (downloads them)
 places:

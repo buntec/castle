@@ -4,16 +4,19 @@ name: Docs
 # README by site/. Pull requests build it (and check its links); pushes to
 # main deploy it to GitHub Pages.
 
+# No path filters: docs link to files anywhere in the repo, so any change can
+# break a link.
 on:
   push:
     branches: [main]
-    paths: [docs/**, site/**, README.md, .github/workflows/docs.yml]
   pull_request:
-    paths: [docs/**, site/**, README.md, .github/workflows/docs.yml]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  ASTRO_TELEMETRY_DISABLED: 1
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -26,6 +29,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
+        working-directory: site
+      - run: bun run check
         working-directory: site
       # Fails on broken links or anchors and on requests to other hosts.
       - run: bun run build

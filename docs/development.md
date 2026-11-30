@@ -4,7 +4,7 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
 
 | command               | does                                                        |
 |-----------------------|-------------------------------------------------------------|
-| `just ci`             | the same checks as CI: fmt, clippy, frontend, tests         |
+| `just ci`             | the same checks as CI: fmt, clippy, frontend, docs, tests   |
 | `just test`           | run the tests                                               |
 | `just try <dirs>`     | ingest into a repo-local `.dev/store` (never your real one) |
 | `just run <args>`     | run castle against the dev store                            |
@@ -12,7 +12,7 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
 | `just dev`            | web UI with hot reload against the dev store                |
 | `just check-frontend` | type-check the frontend and run `astryx doctor`             |
 | `just docs`           | the docs website with live reload                           |
-| `just docs-build`     | build the docs website, check its links and anchors         |
+| `just docs-build`     | test and build the docs website, check links and anchors    |
 | `just places`         | regenerate `data/places.tsv` and `data/countries.tsv`       |
 | `just basemap`        | regenerate the web UI's world map                           |
 | `just reset`          | delete the dev store                                        |
@@ -37,10 +37,11 @@ Packaging and releases: [Installing](install.md).
   go to GitHub. Nothing is copied, so editing a doc is enough.
 - Sidebar groups are in `site/astro.config.ts`; a doc not listed there shows
   under "More".
-- The build fails on a broken link or anchor, or anything loaded from another
-  host (`site/scripts/check-site.ts`).
-- The Docs workflow builds it on pull requests and deploys it to GitHub
-  Pages from `main`.
+- The build fails on a broken link or anchor, a relative image (not served
+  yet), or anything loaded from another host (`site/scripts/check-site.ts`).
+  Astro's telemetry is off.
+- The Docs workflow builds it on every pull request (docs link to files
+  anywhere in the repo) and deploys it to GitHub Pages from `main`.
 
 ## Place names
 

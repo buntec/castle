@@ -1,10 +1,13 @@
 import { defineCollection } from 'astro:content';
 import type { Loader, LoaderContext } from 'astro/loaders';
 import { docsSchema } from '@astrojs/starlight/schema';
+import { sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+	BASE,
 	DOCS_DIR,
 	README,
+	REPO_URL,
 	docFiles,
 	editUrl,
 	landing,
@@ -19,30 +22,51 @@ function repoDocsLoader(): Loader {
 		name: 'castle-repo-docs',
 		async load(context: LoaderContext) {
 			await loadAll(context);
-			context.watcher?.add([DOCS_DIR, README]);
-			context.watcher?.on('all', async (_event, changed) => {
-				if (changed === README || changed.startsWith(DOCS_DIR)) await loadAll(context);
+			const { watcher, logger } = context;
+			if (!watcher) return;
+			watcher.add([DOCS_DIR, README]);
+			// One reload at a time; changes during a reload trigger one more.
+			let running: Promise<void> | null = null;
+			let again = false;
+			const reload = async () => {
+				if (running) {
+					again = true;
+					return;
+				}
+				do {
+					again = false;
+					running = loadAll(context).catch((e: Error) => logger.error(e.message));
+					await running;
+				} while (again);
+				running = null;
+			};
+			watcher.on('all', (_event, changed) => {
+				if (changed === README || changed === DOCS_DIR || changed.startsWith(DOCS_DIR + sep)) void reload();
 			});
 		},
 	};
 }
 
+/** Renders every page, then replaces the store: a failure keeps the last good pages. */
 async function loadAll({ store, parseData, renderMarkdown, generateDigest }: LoaderContext) {
+	// Links are rewritten in the whole file first, so errors name the right line.
 	const pages: { id: string; path: string; data: Record<string, unknown>; body: string }[] = [];
 
-	const readme = landing(read(README));
+	const readme = landing(rewriteLinks(read(README), README));
 	pages.push({
 		id: 'index',
 		path: README,
 		data: {
-			title: readme.title,
+			// The tab reads "Overview | castle", not "castle | castle".
+			title: 'Overview',
 			description: readme.tagline,
 			template: 'splash',
 			hero: {
+				title: readme.title,
 				tagline: escapeHtml(readme.tagline),
 				actions: [
-					{ text: 'Get started', link: '/castle/install/', icon: 'right-arrow' },
-					{ text: 'GitHub', link: 'https://github.com/buntec/castle', icon: 'github', variant: 'minimal' },
+					{ text: 'Get started', link: `${BASE}/install/`, icon: 'right-arrow' },
+					{ text: 'GitHub', link: REPO_URL, icon: 'github', variant: 'minimal' },
 				],
 			},
 		},
@@ -50,21 +74,22 @@ async function loadAll({ store, parseData, renderMarkdown, generateDigest }: Loa
 	});
 
 	for (const { slug, path } of docFiles()) {
-		const { title, body } = splitTitle(read(path), path);
+		const { title, body } = splitTitle(rewriteLinks(read(path), path), path);
 		pages.push({ id: slug, path, data: { title }, body });
 	}
 
-	store.clear();
+	const entries = [];
 	for (const page of pages) {
-		const body = rewriteLinks(page.body, page.path);
 		const data = await parseData({
 			id: page.id,
 			data: { ...page.data, editUrl: editUrl(page.path) },
 			filePath: page.path,
 		});
-		const rendered = await renderMarkdown(body, { fileURL: pathToFileURL(page.path) });
-		store.set({ id: page.id, data, body, rendered, digest: generateDigest(body) });
+		const rendered = await renderMarkdown(page.body, { fileURL: pathToFileURL(page.path) });
+		entries.push({ id: page.id, data, body: page.body, rendered, digest: generateDigest(page.body) });
 	}
+	store.clear();
+	for (const entry of entries) store.set(entry);
 }
 
 function escapeHtml(s: string): string {
