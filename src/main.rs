@@ -1,6 +1,7 @@
 #[macro_use]
 mod progress;
 mod annotate;
+mod config;
 mod db;
 mod export;
 mod extract;
@@ -28,6 +29,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
+use crate::config::Config;
 use crate::store::Store;
 
 #[derive(Parser)]
@@ -37,9 +39,14 @@ use crate::store::Store;
     about = "Content-addressed personal archive: ingest files, then find them by what they are"
 )]
 struct Cli {
-    /// Store directory [env: CASTLE_STORE] [default: ~/.local/share/castle/store]
+    /// Store directory [env: CASTLE_STORE] [default: `store` in the config
+    /// file, else ~/.local/share/castle/store]
     #[arg(long, global = true)]
     store: Option<PathBuf>,
+
+    /// Config file [env: CASTLE_CONFIG] [default: ~/.config/castle/config.toml]
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -68,6 +75,9 @@ enum Cmd {
         allow_removed: bool,
         #[command(flatten)]
         ocr: OcrArgs,
+        /// Do not OCR, although `ocr.on_ingest` in the config file says to
+        #[arg(long, conflicts_with_all = ["ocr", "ocr_lang"])]
+        no_ocr: bool,
     },
     /// Search by text, source path, kind, type, capture time and location
     Find(query::FindArgs),
@@ -172,12 +182,23 @@ enum Cmd {
     },
     /// Serve a web UI for searching and viewing the store on localhost
     Serve {
-        /// Port on 127.0.0.1 [default: 8071, or any free port if it is taken]
+        /// Port on 127.0.0.1 [default: `serve.port` in the config file, else
+        /// 8071, or any free port if it is taken]
         #[arg(long)]
         port: Option<u16>,
         /// Do not open the UI in the default browser
-        #[arg(long)]
+        #[arg(long, overrides_with = "open")]
         no_open: bool,
+        /// Open the UI in the default browser, although `serve.open_browser`
+        /// in the config file says not to
+        #[arg(long, overrides_with = "no_open")]
+        open: bool,
+    },
+    /// Show the settings in effect and where each comes from (`config show`),
+    /// or write an example config file (`config init`)
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCmd>,
     },
     /// Run a command while no ingest or removal can change the store, e.g. a
     /// backup: `castle locked -- restic backup ...`. Exits with its status.
@@ -188,35 +209,133 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print the settings in effect, where each comes from, and the config
+    /// file in use (the default)
+    Show,
+    /// Write a commented example config file; never replaces one
+    Init,
+}
+
 #[derive(clap::Args)]
 struct OcrArgs {
     /// OCR PDFs that have no text layer (scans), with pdftoppm and tesseract.
     /// Slow; the text is kept in the store, so each PDF is OCRed only once
     #[arg(long)]
     ocr: bool,
-    /// Tesseract languages for --ocr, e.g. `deu+eng`
-    #[arg(long, default_value = "eng", requires = "ocr")]
-    ocr_lang: String,
+    /// Tesseract languages for OCR, e.g. `deu+eng` [default: `ocr.languages`
+    /// in the config file, else eng]
+    #[arg(long)]
+    ocr_lang: Option<String>,
 }
 
 impl OcrArgs {
-    fn options(&self) -> Result<Option<ocr::Options>> {
-        self.ocr
-            .then(|| ocr::Options::new(&self.ocr_lang))
-            .transpose()
+    /// Whether OCR is on: with `--ocr`, or `on` without it. `--ocr-lang` with
+    /// OCR off is an error.
+    fn enabled(&self, on: bool) -> Result<bool> {
+        let enabled = self.ocr || on;
+        if !enabled && self.ocr_lang.is_some() {
+            anyhow::bail!("--ocr-lang is for OCR, which is off: add --ocr");
+        }
+        Ok(enabled)
     }
+
+    /// OCR settings, if OCR is on: with `--ocr`, or `on` without it.
+    fn options(&self, on: bool, config: &Config) -> Result<Option<ocr::Options>> {
+        if !self.enabled(on)? {
+            return Ok(None);
+        }
+        let options = match &self.ocr_lang {
+            Some(langs) => ocr::Options::new(langs, "--ocr-lang")?,
+            None => ocr::Options::new(
+                &config.ocr_languages.value.join("+"),
+                &config.ocr_languages_origin(),
+            )?,
+        };
+        Ok(Some(options))
+    }
+}
+
+/// Whether `ingest` OCRs: `--ocr`, else `ocr.on_ingest` unless `--no-ocr`.
+/// A dry run never does, but its flags are checked all the same.
+fn ingest_ocr(
+    ocr: &OcrArgs,
+    no_ocr: bool,
+    dry_run: bool,
+    config: &Config,
+) -> Result<Option<ocr::Options>> {
+    let on = config.ocr_on_ingest.value && !no_ocr;
+    if dry_run {
+        ocr.enabled(on)?;
+        return Ok(None);
+    }
+    let options = ocr.options(on, config);
+    if on && !ocr.ocr {
+        // Say why OCR is on, and how to turn it off: no flag asked for it.
+        return options.with_context(|| {
+            format!(
+                "ocr.on_ingest in {} turns OCR on; --no-ocr turns it off",
+                config.where_(&config.ocr_on_ingest.source)
+            )
+        });
+    }
+    options
+}
+
+/// `serve`'s port and whether it opens a browser: flags over the config.
+fn serve_settings(
+    config: &Config,
+    port: Option<u16>,
+    no_open: bool,
+    open: bool,
+) -> (config::Setting<Option<u16>>, config::Setting<bool>) {
+    let port = config.serve_port.clone().flag("--port", port.map(Some));
+    let open = if no_open {
+        config
+            .serve_open_browser
+            .clone()
+            .flag("--no-open", Some(false))
+    } else {
+        config
+            .serve_open_browser
+            .clone()
+            .flag("--open", open.then_some(true))
+    };
+    (port, open)
 }
 
 fn main() -> Result<()> {
     let mut cli = Cli::parse();
+    // The other end of `replicate HOST:PATH` is given its store, and reads
+    // no config file: a config there must not redirect or break it.
+    if let Cmd::ReplicateReceive { to, dry_run } = &cli.cmd {
+        return receive_cmd(to, *dry_run);
+    }
+
+    let env = config::Env::from_process();
+    // Before loading: the file need not exist, and one that does (valid or
+    // not) is left alone.
+    if let Cmd::Config {
+        action: Some(ConfigCmd::Init),
+    } = &cli.cmd
+    {
+        return match config::locate(cli.config.as_deref(), &env) {
+            Some(f) => config::init(&f.path),
+            None => anyhow::bail!("HOME is not set; name the file with --config"),
+        };
+    }
+    let config = Config::load(cli.config.as_deref(), cli.store.as_deref(), &env)?;
+    if let Cmd::Config { .. } = &cli.cmd {
+        print!("{}", config.show());
+        return Ok(());
+    }
+    config.apply_tools()?;
     // Before any lock is taken: see `annotate::read_stdin_hashes`.
     if let Cmd::Tag { hashes, .. } | Cmd::Untag { hashes, .. } = &mut cli.cmd {
         *hashes = annotate::read_stdin_hashes(std::mem::take(hashes))?;
     }
-    let root = cli
-        .store
-        .or_else(|| std::env::var_os("CASTLE_STORE").map(PathBuf::from))
-        .unwrap_or_else(default_store);
+    let root = config.store.value.clone();
     let hostname = gethostname::gethostname()
         .to_string_lossy()
         .trim()
@@ -237,12 +356,15 @@ fn main() -> Result<()> {
     // Missing OCR tools must not leave a new, empty store behind.
     if let Cmd::Ingest {
         ocr,
-        dry_run: false,
+        no_ocr,
+        dry_run,
         ..
-    }
-    | Cmd::Reindex { ocr } = &cli.cmd
+    } = &cli.cmd
     {
-        ocr.options()?;
+        ingest_ocr(ocr, *no_ocr, *dry_run, &config)?;
+    }
+    if let Cmd::Reindex { ocr } = &cli.cmd {
+        ocr.options(false, &config)?;
     }
 
     // A dry run must not create or change anything, not even an empty store.
@@ -258,7 +380,7 @@ fn main() -> Result<()> {
             store::check_creatable(&root)?;
             (None, db::memory()?)
         };
-        return run(cli.cmd, &store, &mut conn, &hostname);
+        return run(cli.cmd, &store, &mut conn, &hostname, &config);
     }
 
     if let Cmd::Locked { command } = &cli.cmd {
@@ -294,16 +416,18 @@ fn main() -> Result<()> {
         return replicate_cmd(&root, to, *dry_run);
     }
 
-    if let Cmd::ReplicateReceive { to, dry_run } = &cli.cmd {
-        return receive_cmd(to, *dry_run);
-    }
-
-    if let Cmd::Serve { port, no_open } = cli.cmd {
+    if let Cmd::Serve {
+        port,
+        no_open,
+        open,
+    } = cli.cmd
+    {
+        let (port, open) = serve_settings(&config, port, no_open, open);
         return web::serve(
             root,
             web::Options {
-                port,
-                open: !no_open,
+                port: port.value,
+                open: open.value,
                 device: hostname,
             },
         );
@@ -325,12 +449,12 @@ fn main() -> Result<()> {
         };
         let _lock = store.lock_exclusive()?;
         if let Cmd::Reindex { ocr } = &cli.cmd {
-            let ocr = ocr.options()?;
+            let ocr = ocr.options(false, &config)?;
             return finish_reindex(maintenance::reindex(&store, ocr.as_ref())?);
         }
         rebuild_if_needed(&store)?;
         let mut conn = db::open(&store.index_path())?;
-        return run(cli.cmd, &store, &mut conn, &hostname);
+        return run(cli.cmd, &store, &mut conn, &hostname, &config);
     }
 
     // Reading: shared lock, read-only index. An index that must be rebuilt
@@ -359,7 +483,7 @@ fn main() -> Result<()> {
         drop(lock);
         return export::launch(&paths, &export::default_opener());
     }
-    let result = run(cli.cmd, &store, &mut conn, &hostname);
+    let result = run(cli.cmd, &store, &mut conn, &hostname, &config);
     drop(lock);
     result
 }
@@ -549,7 +673,13 @@ fn finish_reindex(summary: maintenance::ReindexSummary) -> Result<()> {
     Ok(())
 }
 
-fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str) -> Result<()> {
+fn run(
+    cmd: Cmd,
+    store: &Store,
+    conn: &mut rusqlite::Connection,
+    hostname: &str,
+    config: &Config,
+) -> Result<()> {
     match cmd {
         Cmd::Ingest {
             paths,
@@ -559,6 +689,7 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
             exclude,
             allow_removed,
             ocr,
+            no_ocr,
         } => {
             let opts = ingest::Options {
                 device: device.unwrap_or_else(|| hostname.to_string()),
@@ -566,11 +697,17 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
                 exclude,
                 dry_run,
                 allow_removed,
-                ocr: if dry_run { None } else { ocr.options()? },
+                ocr: ingest_ocr(&ocr, no_ocr, dry_run, config)?,
             };
             ingest::run(store, conn, &paths, &opts)
         }
-        Cmd::Find(args) => query::find(store, conn, &args),
+        Cmd::Find(mut args) => {
+            // Output for a pipe or an export is not cut off by the default.
+            if args.limit.is_none() && args.export.is_none() && !args.paths && !args.hashes {
+                args.limit = Some(config.find_limit.value);
+            }
+            query::find(store, conn, &args)
+        }
         Cmd::Show { hash } => query::show(store, conn, &hash),
         Cmd::Stats => query::stats(conn),
         Cmd::Dups {
@@ -617,7 +754,8 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
         | Cmd::Locked { .. }
         | Cmd::Serve { .. }
         | Cmd::Replicate { .. }
-        | Cmd::ReplicateReceive { .. } => {
+        | Cmd::ReplicateReceive { .. }
+        | Cmd::Config { .. } => {
             unreachable!("handled before running other commands")
         }
         Cmd::Verify { full } => {
@@ -630,18 +768,62 @@ fn run(cmd: Cmd, store: &Store, conn: &mut rusqlite::Connection, hostname: &str)
     }
 }
 
-fn default_store() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("castle/store")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ingest::tests::{opts, setup};
+
+    #[test]
+    fn serve_flags_override_the_config() {
+        let mut c = Config::defaults(&config::Env::default());
+        let (port, open) = serve_settings(&c, None, false, false);
+        assert_eq!((port.value, open.value), (None, true));
+        c.serve_port.value = Some(9000);
+        c.serve_open_browser.value = false;
+        let (port, open) = serve_settings(&c, None, false, false);
+        assert_eq!((port.value, open.value), (Some(9000), false));
+        let (port, open) = serve_settings(&c, Some(9001), false, true);
+        assert_eq!((port.value, open.value), (Some(9001), true));
+        assert_eq!(open.source, config::Source::Flag("--open"));
+        c.serve_open_browser.value = true;
+        let (_, open) = serve_settings(&c, None, true, false);
+        assert_eq!(
+            (open.value, open.source),
+            (false, config::Source::Flag("--no-open"))
+        );
+    }
+
+    #[test]
+    fn ocr_lang_needs_ocr_on() {
+        let mut c = Config::defaults(&config::Env::default());
+        let args = |ocr, lang: Option<&str>| OcrArgs {
+            ocr,
+            ocr_lang: lang.map(String::from),
+        };
+        // Also on a dry run, which never OCRs.
+        assert!(ingest_ocr(&args(false, Some("deu")), false, true, &c).is_err());
+        assert!(
+            ingest_ocr(&args(false, None), false, true, &c)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ingest_ocr(&args(true, Some("deu")), false, true, &c)
+                .unwrap()
+                .is_none()
+        );
+        // ocr.on_ingest turns it on, --no-ocr off again.
+        c.ocr_on_ingest.value = true;
+        assert!(ingest_ocr(&args(false, Some("deu")), false, true, &c).is_ok());
+        assert!(ingest_ocr(&args(false, Some("deu")), true, true, &c).is_err());
+        assert!(
+            ingest_ocr(&args(false, None), true, false, &c)
+                .unwrap()
+                .is_none()
+        );
+        // reindex: only --ocr.
+        assert!(args(false, Some("deu")).options(false, &c).is_err());
+    }
 
     #[test]
     fn replicate_checks_before_writing_anything() {

@@ -27,6 +27,7 @@ fmt:
 lint:
     cargo fmt --check
     cargo clippy --all-targets --locked -- -D warnings
+    @if command -v shellcheck >/dev/null; then shellcheck scripts/*.sh packaging/homebrew/render.sh; else echo "shellcheck not found: shell scripts not checked (CI checks them)"; fi
 
 # Everything CI checks: lint and tests
 ci: lint check-frontend

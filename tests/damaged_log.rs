@@ -29,6 +29,7 @@ fn castle(store: &Path, args: &[&str]) -> (bool, String) {
         .arg(store)
         .args(args)
         .env_remove("CASTLE_STORE")
+        .env("CASTLE_CONFIG", "/dev/null")
         .output()
         .unwrap();
     (

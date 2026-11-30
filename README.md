@@ -54,7 +54,8 @@ castle verify --full                        # check log, store, index; re-hash b
 
 Good to know:
 
-- The store lives in `~/.local/share/castle/store` (`--store` or `CASTLE_STORE`).
+- The store lives in `~/.local/share/castle/store` (`--store`, `CASTLE_STORE`
+  or the [config file](docs/config.md)).
 - Re-ingesting skips unchanged files. `ingest` exits non-zero if any file
   failed, so scripts can gate deleting originals on it.
 - `find` shows 50 results (`--limit`); `--export`, `--paths`, `--hashes` give all.
@@ -66,6 +67,7 @@ Good to know:
 - [Installing](docs/install.md): binaries, Homebrew, Nix, from source, optional tools
 - [Commands](docs/commands.md): ingest, find, tags, corrections, export,
   [`--near`](docs/commands.md#--near), [replicate over SSH](docs/commands.md#to-another-machine)
+- [Config file](docs/config.md): `~/.config/castle/config.toml`, `castle config`
 - [Metadata and OCR](docs/metadata.md): what gets indexed,
   [similar photos](docs/metadata.md#similar-photos)
 - [Web UI](docs/web-ui.md): `castle serve`, the [map](docs/web-ui.md#map),
