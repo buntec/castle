@@ -897,9 +897,15 @@ pub fn similar_of(
         .collect()
 }
 
-/// The photos within `threshold` bits of the one with hash `hash`, closest
-/// first; empty for a blob without a perceptual hash.
-pub fn similar_to(conn: &Connection, hash: &str, threshold: u32) -> Result<Vec<SimilarPhoto>> {
+/// Up to `limit` photos within `threshold` bits of the one with hash `hash`,
+/// closest first, then largest; empty for a blob without a perceptual hash.
+/// Only the matches are read beyond their perceptual hash.
+pub fn similar_to(
+    conn: &Connection,
+    hash: &str,
+    threshold: u32,
+    limit: usize,
+) -> Result<Vec<SimilarPhoto>> {
     let own: Option<i64> = conn
         .prepare_cached("SELECT phash FROM phash WHERE hash = ?1")?
         .query_row([hash], |r| r.get(0))
@@ -907,16 +913,33 @@ pub fn similar_to(conn: &Connection, hash: &str, threshold: u32) -> Result<Vec<S
     let Some(own) = own.map(|p| p as u64) else {
         return Ok(Vec::new());
     };
-    let mut close: Vec<_> = phashes(conn)?
+    let mut close = Vec::new();
+    let mut stmt = conn.prepare("SELECT phash, hash FROM phash")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let p = r.get::<_, i64>(0)? as u64;
+        if phash::distance(p, own) <= threshold {
+            let h: String = r.get(1)?;
+            if h != hash {
+                close.push((h, p));
+            }
+        }
+    }
+    let mut size_stmt = conn.prepare_cached("SELECT size FROM blobs WHERE hash = ?1")?;
+    let mut close = close
         .into_iter()
-        .filter(|r| r.0 != hash && phash::distance(r.1, own) <= threshold)
-        .collect();
+        .map(|(h, p)| {
+            let size: i64 = size_stmt.query_row([&h], |r| r.get(0))?;
+            Ok((h, p, size))
+        })
+        .collect::<Result<Vec<_>>>()?;
     close.sort_by(|a, b| {
         phash::distance(a.1, own)
             .cmp(&phash::distance(b.1, own))
             .then(b.2.cmp(&a.2))
             .then(a.0.cmp(&b.0))
     });
+    close.truncate(limit);
     close.iter().map(|r| similar_photo(conn, r, own)).collect()
 }
 
@@ -1337,6 +1360,85 @@ mod tests {
             }
             assert!(!p.contains("SCAN b"), "no scan of all blobs: {p}");
         }
+    }
+
+    #[test]
+    fn similar_photos_in_order() {
+        let conn = db::memory().unwrap();
+        // (name, size, phash): two groups, linked through `c` only, and one
+        // alone. High bits set, so they are stored as negative integers.
+        let base = 0xf0f0_0000_ffff_0000_u64;
+        let photos = [
+            ("a", 100, base),
+            ("b", 300, base ^ 0b11),
+            ("c", 200, base ^ 0b11 << 62),
+            ("d", 50, base ^ 0b11 << 62 ^ 0b1111 << 20),
+            ("x", 10, 0x1234_5678_9abc_def0),
+            ("y", 20, 0x1234_5678_9abc_def0 ^ 1),
+            ("z", 30, !base),
+        ];
+        let hash_of = |name: &str| name.repeat(64);
+        for (name, size, p) in photos {
+            let a = Analysis {
+                mime: Some("image/jpeg".into()),
+                kind: "image",
+                media: None,
+                text: None,
+                phash: Some(p),
+            };
+            let hash = hash_of(name);
+            db::put_blob(&conn, &hash, size, &a, 1).unwrap();
+            db::add_provenance(
+                &conn,
+                &db::Source {
+                    device: "d",
+                    path: &format!("/p/{name}.jpg"),
+                    raw: format!("/p/{name}.jpg").as_bytes(),
+                    hash: &hash,
+                    size,
+                    mtime: None,
+                    mtime_ns: None,
+                    at: 1,
+                    seq: 1,
+                },
+            )
+            .unwrap();
+        }
+        let names = |photos: &[SimilarPhoto]| -> Vec<(char, u32)> {
+            photos
+                .iter()
+                .map(|p| (p.hash.chars().next().unwrap(), p.distance))
+                .collect()
+        };
+
+        // Largest group first, largest photo first, distances from it (`d`
+        // is in by way of `c`, though further from `b` than the threshold).
+        let groups = similar_of(&conn, 4, 10).unwrap();
+        let got: Vec<_> = groups.iter().map(|g| names(g)).collect();
+        assert_eq!(
+            got,
+            [
+                vec![('b', 0), ('c', 4), ('a', 2), ('d', 8)],
+                vec![('y', 0), ('x', 1)]
+            ]
+        );
+        assert_eq!(groups[0][0].sources[0].path, "/p/b.jpg");
+        assert_eq!(similar_of(&conn, 4, 1).unwrap().len(), 1);
+
+        // Closest first, then largest; never the photo itself.
+        let close = similar_to(&conn, &hash_of("a"), 4, 10).unwrap();
+        assert_eq!(names(&close), [('b', 2), ('c', 2)]);
+        assert_eq!(close[0].mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(
+            names(&similar_to(&conn, &hash_of("a"), 4, 1).unwrap()),
+            [('b', 2)]
+        );
+        assert!(similar_to(&conn, &hash_of("z"), 4, 10).unwrap().is_empty());
+        assert!(
+            similar_to(&conn, &"0".repeat(64), 4, 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -846,10 +846,13 @@ pub mod tests {
     #[test]
     fn remove_blob_deletes_everything_and_tombstones() {
         let conn = memory().unwrap();
-        put_blob(&conn, H, 3, &analysis("text/plain", Some("secret")), 1).unwrap();
+        let mut a = analysis("text/plain", Some("secret"));
+        a.phash = Some(u64::MAX);
+        put_blob(&conn, H, 3, &a, 1).unwrap();
         add_provenance(&conn, &src("/a.txt", H, 3, 1, 1)).unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM phash"), 1);
         remove_blob(&conn, H, 2).unwrap();
-        for t in ["blobs", "provenance", "media", "text_fts"] {
+        for t in ["blobs", "provenance", "media", "phash", "text_fts"] {
             assert_eq!(count(&conn, &format!("SELECT count(*) FROM {t}")), 0, "{t}");
         }
         assert!(removed_set(&conn).unwrap().contains(H));
@@ -1032,7 +1035,11 @@ pub mod tests {
         assert_eq!(state(&path).unwrap(), State::Stale);
         let conn = open_read_only(&path).unwrap();
         assert!(crate::query::similar_of(&conn, 8, 10).unwrap().is_empty());
-        assert!(crate::query::similar_to(&conn, H, 8).unwrap().is_empty());
+        assert!(
+            crate::query::similar_to(&conn, H, 8, 12)
+                .unwrap()
+                .is_empty()
+        );
         drop(conn);
         assert_eq!(state(&path).unwrap(), State::Stale, "nothing was written");
     }

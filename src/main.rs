@@ -80,7 +80,7 @@ enum Cmd {
         /// edited copies (by perceptual hash)
         #[arg(long)]
         similar: bool,
-        /// With --similar: how many of the hash's 64 bits may differ
+        /// With --similar: how many of the hash's 64 bits may differ (0–16) [default: 8]
         #[arg(long, requires = "similar",
               value_parser = clap::value_parser!(u32).range(0..=phash::MAX_THRESHOLD as i64))]
         threshold: Option<u32>,

@@ -756,6 +756,7 @@ pub mod tests {
             "SELECT device || ' ' || path || ' ' || hex(raw) || ' ' || hash || ' ' || size || ' ' || first_at || ' ' || last_at || ' ' || last_seq || ' ' || coalesce(mtime_ns, '') FROM provenance ORDER BY 1",
             "SELECT hash FROM removed ORDER BY hash",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(taken_source, '') FROM media ORDER BY 1",
+            "SELECT hash || ' ' || phash FROM phash ORDER BY 1",
             "SELECT b.hash || ' ' || t.body FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
             "SELECT hash || ' ' || tag || ' ' || tag_key FROM tags ORDER BY 1",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(lat, '') || ' ' || coalesce(lon, '') FROM corrections ORDER BY 1",

@@ -708,7 +708,7 @@ pub mod tests {
             )
             .unwrap();
         assert!(
-            crate::query::similar_to(&conn, &forest, 8)
+            crate::query::similar_to(&conn, &forest, 8, 12)
                 .unwrap()
                 .is_empty()
         );
@@ -719,7 +719,12 @@ pub mod tests {
                 |r| r.get::<_, String>(0),
             )
             .unwrap();
-        assert_eq!(crate::query::similar_to(&conn, &beach, 8).unwrap().len(), 2);
+        assert_eq!(
+            crate::query::similar_to(&conn, &beach, 8, 12)
+                .unwrap()
+                .len(),
+            2
+        );
         drop(conn);
         fs::remove_dir_all(&dir).unwrap();
     }

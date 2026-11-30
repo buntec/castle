@@ -38,8 +38,9 @@ castle serve --no-open     # only print the link
 - ffmpeg reads a file only as the type castle found, and no network.
 - Photos a browser cannot show (HEIC, TIFF, RAW) show their preview in a
   file's details. So does a video the browser cannot play.
-- A photo's details list up to 12 similar photos (as `dups --similar` finds
-  them at the default threshold), closest first.
+- A photo's details list up to 12 similar photos, closest first: those
+  within the default `dups --similar` threshold (8 bits) of it. Not the
+  whole transitive group `dups --similar` would show.
 - The browser is told not to cache previews or files, so no copy outlives a `castle remove`.
 
 ## Security

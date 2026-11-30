@@ -548,8 +548,7 @@ fn blob_reply(store: &Store, conn: &Connection, hash: &str) -> Result<BlobReply,
     let info = query::blob_info(conn, hash, TEXT_CHARS)?;
     let (name, _) = export::export_name(store, conn, hash)?;
     let name = name.to_string_lossy().into_owned();
-    let mut similar = query::similar_to(conn, hash, crate::phash::DEFAULT_THRESHOLD)?;
-    similar.truncate(SIMILAR_SHOWN);
+    let similar = query::similar_to(conn, hash, crate::phash::DEFAULT_THRESHOLD, SIMILAR_SHOWN)?;
     Ok(BlobReply {
         info,
         name,
@@ -1019,6 +1018,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let blob: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(blob["text"], "the quick brown fox");
+        assert_eq!(blob["similar"], serde_json::json!([]), "not a photo");
         assert_eq!(
             call(&app, get("/api/blobs/ffffffff", c)).await.0,
             StatusCode::NOT_FOUND

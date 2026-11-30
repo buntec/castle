@@ -125,16 +125,22 @@ pub fn thumbnail(path: &Path) -> Result<Vec<u8>> {
 
 /// Whether `photo_preview` knows photos of type `mime`: every preview type
 /// but videos.
-pub fn has_photo_preview(mime: &str) -> bool {
+fn has_photo_preview(mime: &str) -> bool {
     matches!(
         source(mime),
         Some(Source::Image | Source::Tiff | Source::Raw | Source::Ffmpeg { video: false, .. })
     )
 }
 
+/// Whether previews of photos of type `mime` are made by ffmpeg.
+pub fn needs_ffmpeg(mime: &str) -> bool {
+    matches!(source(mime), Some(Source::Ffmpeg { .. }))
+}
+
 /// The picture a preview of the photo at `path`, of type `mime`, shows:
-/// upright, without transparency, at most `MAX_EDGE` on each side. None for
-/// types `has_photo_preview` does not know.
+/// upright, at most `MAX_EDGE` on each side, without transparency (on white,
+/// except from ffmpeg, which drops it). None for types `has_photo_preview`
+/// does not know.
 pub fn photo_preview(path: &Path, mime: &str) -> Option<Result<DynamicImage>> {
     has_photo_preview(mime).then(|| preview(path, mime))
 }

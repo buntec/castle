@@ -3,7 +3,8 @@
 //! misses.
 //!
 //! The hash is a 64-bit pHash of the photo's preview (`thumb::photo_preview`:
-//! upright, transparency on white), so it covers the types previews cover.
+//! upright, at most 320 pixels on a side), so it covers the types previews
+//! cover.
 //! The preview is shrunk to 32 × 32 gray pixels; the hash has one bit per
 //! low-frequency coefficient of their discrete cosine transform (the 8 × 8
 //! lowest), set where it is above their median. The transform uses integer
@@ -19,11 +20,13 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
+use std::sync::atomic::Ordering;
 
 use image::DynamicImage;
 use image::imageops::FilterType;
 
 use crate::thumb;
+use crate::tools::FFMPEG;
 
 /// Side of the gray image the transform works on.
 const N: usize = 32;
@@ -42,7 +45,11 @@ pub const MAX_THRESHOLD: u32 = 16;
 /// The perceptual hash of the photo at `path`, of type `mime`; None for
 /// types without a preview and photos that cannot be decoded.
 pub fn of_file(path: &Path, mime: &str) -> Option<u64> {
-    thumb::photo_preview(path, mime)?.ok().map(|img| of(&img))
+    let preview = thumb::photo_preview(path, mime)?;
+    if preview.is_err() && thumb::needs_ffmpeg(mime) && FFMPEG.path().is_none() {
+        FFMPEG.skipped.fetch_add(1, Ordering::Relaxed);
+    }
+    preview.ok().map(|img| of(&img))
 }
 
 /// `COS[u][x]` = cos((2x + 1)uπ / 2N), in fixed point. Rounded to integers,
@@ -108,53 +115,9 @@ pub fn groups(hashes: &[u64], threshold: u32) -> Vec<Vec<usize>> {
     values.sort_unstable();
 
     let mut sets = UnionFind::new(values.len());
-    let link = |sets: &mut UnionFind, i: usize, j: usize| {
-        if distance(values[i], values[j]) <= threshold {
-            sets.union(i, j);
-        }
-    };
-    match plan(values.len(), threshold) {
-        None => {
-            for i in 0..values.len() {
-                for j in i + 1..values.len() {
-                    link(&mut sets, i, j);
-                }
-            }
-        }
-        Some((chunks, radius)) => {
-            for c in 0..chunks {
-                let (lo, hi) = (c * 64 / chunks, (c + 1) * 64 / chunks);
-                let key = |v: u64| ((v >> lo) & ((1 << (hi - lo)) - 1)) as usize;
-                // The values by chunk, `order[start[k]..start[k + 1]]` those
-                // whose chunk is `k` (a counting sort).
-                let mut start = vec![0u32; (1 << (hi - lo)) + 1];
-                for &v in &values {
-                    start[key(v) + 1] += 1;
-                }
-                for k in 1..start.len() {
-                    start[k] += start[k - 1];
-                }
-                let mut fill = start.clone();
-                let mut order = vec![0u32; values.len()];
-                for (i, &v) in values.iter().enumerate() {
-                    let k = key(v);
-                    order[fill[k] as usize] = i as u32;
-                    fill[k] += 1;
-                }
-                let flips = flips(hi - lo, radius);
-                for (i, &v) in values.iter().enumerate() {
-                    let k = key(v);
-                    for &flip in &flips {
-                        let k = k ^ flip;
-                        for &j in &order[start[k] as usize..start[k + 1] as usize] {
-                            if j as usize > i {
-                                link(&mut sets, i, j as usize);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    // Equal hashes are grouped already, and distinct ones are further apart.
+    if threshold > 0 {
+        link(&values, threshold, plan(values.len(), threshold), &mut sets);
     }
 
     let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -176,28 +139,84 @@ pub fn groups(hashes: &[u64], threshold: u32) -> Vec<Vec<usize>> {
     out
 }
 
+/// Link the `values` within `threshold` of each other in `sets`: with
+/// `Some((chunks, radius))` (from `plan`) by multi-index hashing, with None
+/// by comparing every pair.
+fn link(values: &[u64], threshold: u32, plan: Option<(usize, u32)>, sets: &mut UnionFind) {
+    let mut link = |i: usize, j: usize| {
+        if distance(values[i], values[j]) <= threshold {
+            sets.union(i, j);
+        }
+    };
+    let Some((chunks, radius)) = plan else {
+        for i in 0..values.len() {
+            for j in i + 1..values.len() {
+                link(i, j);
+            }
+        }
+        return;
+    };
+    for c in 0..chunks {
+        let (lo, hi) = (c * 64 / chunks, (c + 1) * 64 / chunks);
+        let key = |v: u64| ((v >> lo) & ((1 << (hi - lo)) - 1)) as usize;
+        // The values by chunk (a counting sort): first `end[k + 1]` counts
+        // the values whose chunk is `k`, then is where they start in
+        // `order`; after filling `order`, `end[k]` is where they end.
+        let mut end = vec![0u32; (1 << (hi - lo)) + 1];
+        for &v in values {
+            end[key(v) + 1] += 1;
+        }
+        for k in 1..end.len() {
+            end[k] += end[k - 1];
+        }
+        let mut order = vec![0u32; values.len()];
+        for (i, &v) in values.iter().enumerate() {
+            let k = key(v);
+            order[end[k] as usize] = i as u32;
+            end[k] += 1;
+        }
+        let bucket = |k: usize| {
+            let start = if k == 0 { 0 } else { end[k - 1] };
+            &order[start as usize..end[k] as usize]
+        };
+        let flips = flips(hi - lo, radius);
+        for (i, &v) in values.iter().enumerate() {
+            for &flip in &flips {
+                for &j in bucket(key(v) ^ flip) {
+                    if j as usize > i {
+                        link(i, j as usize);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// How `groups` finds the pairs within `threshold` among `n` hashes:
 /// split into `chunks`, some chunk of the two hashes is within
 /// `radius = threshold / chunks` bits, so each hash is compared with those
 /// whose chunk is within `radius` of its own. The split with the least
-/// expected work (for evenly spread hashes), or None when comparing every
-/// pair is less. At least 3 chunks, so that a chunk's values (2^21 at most)
-/// can be listed in a table.
+/// expected work (for evenly spread hashes), counting the table of each
+/// chunk's values, or None when comparing every pair is less. At least 3
+/// chunks, so that a table (2^22 entries at most, 16 MiB) is not too large.
 fn plan(n: usize, threshold: u32) -> Option<(usize, u32)> {
-    // A lookup costs about as much as a few comparisons.
+    // A lookup costs about as much as a few comparisons, a table entry two.
     const LOOKUP: f64 = 4.0;
+    const ENTRY: f64 = 2.0;
     let n = n as f64;
-    let naive = n / 2.0;
-    (3..=(threshold as usize + 1).max(3))
+    let naive = n * (n - 1.0) / 2.0;
+    (3..=(threshold as usize + 1).clamp(3, 64))
         .map(|chunks| {
             let radius = threshold / chunks as u32;
             let width = 64 / chunks as u32;
+            let widest = 64u32.div_ceil(chunks as u32);
             let keys = (0..=radius.min(width))
                 .map(|k| choose(width, k))
                 .sum::<f64>();
             let per_bucket = n / 2f64.powi(width as i32);
-            let cost = chunks as f64 * keys * (LOOKUP + per_bucket);
-            (cost, chunks, radius)
+            let lookups = n * chunks as f64 * keys * (LOOKUP + per_bucket);
+            let tables = chunks as f64 * 2f64.powi(widest as i32) * ENTRY;
+            (lookups + tables, chunks, radius)
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .filter(|&(cost, ..)| cost < naive)
@@ -365,6 +384,47 @@ pub mod tests {
         let g = groups(&hashes, DEFAULT_THRESHOLD);
         eprintln!("{} groups of 200k hashes in {:?}", g.len(), start.elapsed());
         assert!(g.len() >= 20_000);
+    }
+
+    #[test]
+    fn every_plan_links_the_same_pairs() {
+        let mut x = 0x0bad_5eed_1234_5678_u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let centers: Vec<u64> = (0..15).map(|_| next()).collect();
+        let mut values: Vec<u64> = (0..300)
+            .map(|i| {
+                let mut h = centers[i % centers.len()];
+                for _ in 0..(next() % 10) {
+                    h ^= 1 << (next() % 64);
+                }
+                h
+            })
+            .collect();
+        values.sort_unstable();
+        values.dedup();
+        let parts = |plan: Option<(usize, u32)>, t: u32| {
+            let mut sets = UnionFind::new(values.len());
+            link(&values, t, plan, &mut sets);
+            (0..values.len()).map(|i| sets.find(i)).collect::<Vec<_>>()
+        };
+        for t in [1, 2, 4, 6, 8, 12, 16] {
+            let naive = parts(None, t);
+            for chunks in 3..=(t as usize + 1).max(3) {
+                let plan = Some((chunks, t / chunks as u32));
+                assert_eq!(parts(plan, t), naive, "threshold {t}, {plan:?}");
+            }
+        }
+        // Radii of 1 and 2 are among them, and what plan picks for many.
+        assert_eq!(plan(200_000, 8).map(|p| p.1), Some(2));
+        assert_eq!(plan(1_000_000, 5).map(|p| p.1), Some(1));
+        // Few hashes are compared pairwise, without tables.
+        assert_eq!(plan(30, 1), None);
+        assert_eq!(plan(40, 3), None);
     }
 
     #[test]
