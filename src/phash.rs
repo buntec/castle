@@ -26,7 +26,7 @@ use image::DynamicImage;
 use image::imageops::FilterType;
 
 use crate::thumb;
-use crate::tools::FFMPEG;
+use crate::tools::{FFMPEG, FFPROBE};
 
 /// Side of the gray image the transform works on.
 const N: usize = 32;
@@ -46,7 +46,11 @@ pub const MAX_THRESHOLD: u32 = 16;
 /// types without a preview and photos that cannot be decoded.
 pub fn of_file(path: &Path, mime: &str) -> Option<u64> {
     let preview = thumb::photo_preview(path, mime)?;
-    if preview.is_err() && thumb::needs_ffmpeg(mime) && FFMPEG.path().is_none() {
+    // ffmpeg needs ffprobe (from the same package) to find tiled photos.
+    if preview.is_err()
+        && thumb::needs_ffmpeg(mime)
+        && (FFMPEG.path().is_none() || FFPROBE.path().is_none())
+    {
         FFMPEG.skipped.fetch_add(1, Ordering::Relaxed);
     }
     preview.ok().map(|img| of(&img))
@@ -382,7 +386,7 @@ pub mod tests {
             .collect();
         let start = std::time::Instant::now();
         let g = groups(&hashes, DEFAULT_THRESHOLD);
-        eprintln!("{} groups of 200k hashes in {:?}", g.len(), start.elapsed());
+        say!("{} groups of 200k hashes in {:?}", g.len(), start.elapsed());
         assert!(g.len() >= 20_000);
     }
 

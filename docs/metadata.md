@@ -44,7 +44,8 @@ for OCR).
 - Computed from the photo's web UI preview, upright: the photo types previews
   cover ([web UI](web-ui.md#previews)). JPEG, PNG, GIF, WebP, TIFF, BMP;
   RAW files by their embedded JPEG; HEIC and AVIF only with ffmpeg 8.1+
-  (`ingest` and `reindex` say how many lacked ffmpeg).
+  (`ingest` and `reindex` say how many lacked ffmpeg, not how many met an
+  older one).
   Not videos.
 - Robust to resizing, re-encoding, brightness and small marks. Not to
   rotation, mirroring or large crops. Less reliable for graphics with large
