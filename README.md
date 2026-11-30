@@ -7,14 +7,15 @@ A self-hosted, content-addressed archive for immutable personal files: photos,
 videos, PDFs, scans, exported documents. Files are stored under their BLAKE3
 hash and found by their metadata, not by folder.
 
-**Status: early, no release yet.** The [store format](docs/store-format.md) is
-stable: later castles read it.
+**Status: early.** The [store format](docs/store-format.md) is stable: later
+castles read it.
 
 ## Install
 
-- From source, with Rust and [Bun](https://bun.sh): `cargo install --path . --locked`
-- Nix: `nix profile add github:buntec/castle`, or `nix run github:buntec/castle`
-- Release binaries (macOS, static Linux) and Homebrew: coming with the first release
+- Binaries for macOS and Linux (static): [releases](https://github.com/buntec/castle/releases)
+- Homebrew: `brew install buntec/tap/castle`
+- Nix: `nix profile add github:buntec/castle`, or try `nix run github:buntec/castle -- --help`
+- From a checkout, with Rust and [Bun](https://bun.sh): `cargo install --path . --locked`
 
 Optional tools add text of PDFs and DjVu, video metadata, video and HEIC
 previews, and OCR: poppler, djvulibre, ffmpeg, tesseract.
@@ -62,7 +63,7 @@ Good to know:
 
 ## Docs
 
-- [Installing](docs/install.md): from source, Nix, optional tools, releases
+- [Installing](docs/install.md): binaries, Homebrew, Nix, from source, optional tools
 - [Commands](docs/commands.md): every command and flag, [`--near`](docs/commands.md#--near),
   [replicate over SSH](docs/commands.md#to-another-machine)
 - [Metadata and OCR](docs/metadata.md): what gets indexed,
