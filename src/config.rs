@@ -812,6 +812,10 @@ mod tests {
         // Inline tables are tables too.
         let c = parse("serve = { port = 8080 }").unwrap();
         assert_eq!(c.serve_port.value, Some(8080));
+        for theme in Theme::ALL {
+            let c = parse(&format!("[serve]\ntheme = \"{}\"\n", theme.as_str())).unwrap();
+            assert_eq!(c.serve_theme.value, theme);
+        }
     }
 
     #[test]
@@ -1079,5 +1083,9 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("serve.port         = # unset: 8071"), "{out}");
+        assert!(
+            out.contains("serve.theme        = \"system\"  # default\n"),
+            "{out}"
+        );
     }
 }

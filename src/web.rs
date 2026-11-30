@@ -164,7 +164,7 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         println!("{url}");
         say!("(the link signs this browser in; press Ctrl-C to stop)");
         if opts.open
-            && let Err(e) = open_browser(&url)
+            && let Err(e) = open_browser(&url, opts.theme)
         {
             say!("warning: could not open a browser: {e:#}");
         }
@@ -332,13 +332,25 @@ fn random_token() -> Result<String> {
 
 /// Open the UI through a private redirect file, so the token does not show
 /// up in the process list as an argument of the opener.
-fn open_browser(url: &str) -> Result<()> {
+/// The page the browser is opened on: it goes on to `url` at once. It names
+/// the configured color scheme, so it does not flash light before a dark UI;
+/// a choice the browser stored applies only once the UI loads.
+fn redirect_page(url: &str, theme: Theme) -> String {
+    let scheme = match theme {
+        Theme::System => "light dark",
+        Theme::Light => "light",
+        Theme::Dark => "dark",
+    };
+    format!(
+        "<!doctype html><meta charset=utf-8><meta name=color-scheme content=\"{scheme}\">\
+         <meta http-equiv=refresh content=\"0;url={url}\"><title>castle</title>"
+    )
+}
+
+fn open_browser(url: &str, theme: Theme) -> Result<()> {
     let dir = export::private_temp_dir()?;
     let page = dir.join("castle.html");
-    let html = format!(
-        "<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=\"0;url={url}\">\
-         <title>castle</title>"
-    );
+    let html = redirect_page(url, theme);
     crate::store::write_private(&page, html.as_bytes())?;
     let opener = export::default_opener();
     std::process::Command::new(&opener)
@@ -1375,9 +1387,20 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(THEME_META), "{body}");
         assert!(body.contains("/theme-init.js"), "{body}");
-        let (_, _, body) = call(&app(Theme::Dark), get("/stats", None)).await;
-        assert!(body.contains(r#"<meta name="castle-theme" content="dark" />"#));
-        assert!(!body.contains(THEME_META));
+        for theme in [Theme::Light, Theme::Dark] {
+            let (_, _, body) = call(&app(theme), get("/stats", None)).await;
+            let tag = format!(
+                r#"<meta name="castle-theme" content="{}" />"#,
+                theme.as_str()
+            );
+            assert!(body.contains(&tag), "{body}");
+            assert!(!body.contains(THEME_META));
+        }
+        // The page `serve` opens the browser on names the scheme too.
+        let page = redirect_page("http://127.0.0.1:1/#token=t", Theme::Dark);
+        assert!(page.contains(r#"<meta name=color-scheme content="dark">"#));
+        assert!(page.contains(r#"content="0;url=http://127.0.0.1:1/#token=t""#));
+        assert!(redirect_page("u", Theme::System).contains(r#"content="light dark""#));
         let (status, headers, body) = call(&app(Theme::Dark), get("/theme-init.js", None)).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("castle-theme"));

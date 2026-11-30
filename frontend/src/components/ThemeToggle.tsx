@@ -22,7 +22,14 @@ export function ThemeToggle({
   onChange: (choice: ThemeChoice) => void;
 }) {
   return (
-    <Tooltip content={`${HINT[value]}. ${CHOICES}.`} placement="below" alignment="end" hasHoverIndication={false}>
+    <Tooltip content={`${HINT[value]}. ${CHOICES}.`} placement="below"
+      alignment="end"
+      hasHoverIndication={false}
+      // The trigger is a wrapper: focus on a segment inside it counts only
+      // with "always". A tap picks a theme; it should not also pin a tooltip.
+      focusTrigger="always"
+      touchTrigger="none"
+    >
       <SegmentedControl
         label="Theme"
         size="sm"

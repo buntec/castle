@@ -37,8 +37,8 @@ system's setting, followed as it changes). Arrow keys move between them.
 
 - The choice is kept in the browser's `localStorage` (`castle-theme`), per
   browser and per address (`127.0.0.1:8071` and `localhost:8071` differ),
-  beside the list/grid/map view and the sort order. It applies to the
-  browser's other tabs at once.
+  beside the list/grid/map view, the sort order and the width of the
+  details panel. It applies to the browser's other tabs at once.
 - These are UI preferences, not derived from stored files, so keeping them
   is no exception to `remove` leaving no copies behind.
 - It is applied before the page is first drawn: a dark choice never flashes

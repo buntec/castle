@@ -18,10 +18,14 @@ function Root() {
     setTheme(choice);
     writeStored(THEME_KEY, choice);
   }, []);
-  // A choice made in another tab applies here too.
+  // A choice made in another tab applies here too, as does clearing the
+  // site's storage there (an event with no key).
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
-      if (e.key === THEME_KEY) setTheme(themeChoice(e.newValue, configuredTheme()));
+      if (e.storageArea != null && e.storageArea !== window.localStorage) return;
+      if (e.key === THEME_KEY || e.key === null) {
+        setTheme(themeChoice(e.key === null ? null : e.newValue, configuredTheme()));
+      }
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
