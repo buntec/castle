@@ -70,8 +70,6 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
   const [draft, setDraft] = useState<Area | null>(null);
   const [hover, setHover] = useState<Cluster | null>(null);
   const press = useRef<Press | null>(null);
-  // What was under the pointer is elsewhere once the map moves.
-  useEffect(() => setHover(null), [view]);
   const {token} = useTheme();
 
   useEffect(() => {
@@ -171,7 +169,8 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
 
   // Each point joins the first cluster that started within CELL of it, else
   // starts one. In pixels of the whole world at this zoom, not of the
-  // screen, so moving the map does not regroup the points.
+  // screen, so moving the map does not regroup the points: every point of
+  // each copy on screen is grouped, and only then the clusters off it dropped.
   const clusters = useMemo<Cluster[]>(() => {
     type Growing = {ax: number; ay: number; tx: number; ty: number; points: Point[]};
     const s = scaleOf(view.zoom);
@@ -181,8 +180,6 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
     for (const k of copies) {
       for (const p of points) {
         const [px, py] = [(p.x + k) * s, p.y * s];
-        const [sx, sy] = [px + ox, py + oy];
-        if (sx < -CELL || sy < -CELL || sx > size.width + CELL || sy > size.height + CELL) continue;
         const [gx, gy] = [Math.floor(px / CELL), Math.floor(py / CELL)];
         let found: Growing | undefined;
         for (let dx = -1; dx <= 1 && found == null; dx++) {
@@ -207,18 +204,33 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
         }
       }
     }
-    return all.map(c => ({
-      sx: c.tx / c.points.length + ox,
-      sy: c.ty / c.points.length + oy,
-      points: c.points,
-    }));
+    // A cluster's points are within 2 CELL of its middle.
+    const margin = 2 * CELL;
+    return all
+      .map(c => ({
+        sx: c.tx / c.points.length + ox,
+        sy: c.ty / c.points.length + oy,
+        points: c.points,
+      }))
+      .filter(
+        c =>
+          c.sx >= -margin &&
+          c.sy >= -margin &&
+          c.sx <= size.width + margin &&
+          c.sy <= size.height + margin,
+      );
   }, [points, copies, toScreen, size, view.zoom]);
+
+  // What was under the pointer is elsewhere once the map moves or the
+  // results change: both make new clusters.
+  useEffect(() => setHover(null), [clusters]);
 
   // Show new results, unless they are all on screen already (as after
   // searching an area drawn on it).
   const shownPoints = useRef<Point[] | null>(null);
   useEffect(() => {
-    if (size.width === 0 || shownPoints.current === points) return;
+    // No points (as while the first search runs) leave the first fit to come.
+    if (size.width === 0 || points.length === 0 || shownPoints.current === points) return;
     const first = shownPoints.current == null;
     shownPoints.current = points;
     const visible = points.every(p =>
@@ -373,7 +385,9 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const rect = canvas.getBoundingClientRect();
-      const step = e.deltaMode === 1 ? e.deltaY * 0.05 : e.deltaY * 0.002;
+      // In pixels, lines or pages.
+      const step =
+        e.deltaMode === 2 ? e.deltaY : e.deltaMode === 1 ? e.deltaY * 0.05 : e.deltaY * 0.002;
       zoomAt(e.clientX - rect.left, e.clientY - rect.top, z => z - step);
     };
     canvas.addEventListener('wheel', onWheel, {passive: false});
@@ -413,8 +427,9 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
     }
     const nw = fromWorld(Math.min(ax, bx), Math.max(0, Math.min(ay, by)));
     const se = fromWorld(Math.max(ax, bx), Math.min(1, Math.max(ay, by)));
-    // A box wider than the world is every longitude.
-    const whole = se.lon - nw.lon >= 360;
+    // A box wider than the world is every longitude. So is one within
+    // rounding (boxParam) of it, whose west and east would become one meridian.
+    const whole = se.lon - nw.lon >= 360 - 1e-4;
     return {
       box: {
         south: se.lat,

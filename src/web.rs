@@ -539,7 +539,8 @@ async fn find(State(app): State<Shared>, Query(q): Query<FindQuery>) -> Result<R
         })
     })
     .await?;
-    Ok(axum::Json(reply).into_response())
+    // Paths, dates and locations from the files: never kept by the browser.
+    Ok(([(header::CACHE_CONTROL, NO_STORE)], axum::Json(reply)).into_response())
 }
 
 #[derive(Serialize)]

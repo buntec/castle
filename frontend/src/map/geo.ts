@@ -52,9 +52,12 @@ export function boxParam(b: Box): string {
   return [b.south, b.west, b.north, b.east].map(round).join(',');
 }
 
-/** A decimal number, as the server reads one; not the empty string Number() takes for 0. */
+/**
+ * A decimal number, as the server reads one: not the empty string Number()
+ * takes for 0, nor the hex, octal and binary numbers it takes.
+ */
 function number(t: string): number | null {
-  const x = t.trim() === '' ? NaN : Number(t);
+  const x = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(t.trim()) ? Number(t) : NaN;
   return Number.isFinite(x) ? x : null;
 }
 

@@ -146,7 +146,6 @@ export function SearchPage({
       find(filters, sort, isMap ? MAP_LIMIT : limit, abort.signal, isMap)
         .then(r => {
           setShown({reply: r, sort, isMap});
-          setPicked(null);
           setError(null);
         })
         .catch((e: unknown) => {
@@ -163,6 +162,9 @@ export function SearchPage({
       abort.abort();
     };
   }, [filters, sort, limit, isMap, retry, onSignedOut]);
+  // A new search closes the files picked at one spot; a change made in a
+  // file's details (retry) does not.
+  useEffect(() => setPicked(null), [filters, sort, isMap]);
 
   // The place Near named, unless that search failed: then the one shown
   // is an earlier search's.
