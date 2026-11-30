@@ -6,16 +6,43 @@ castle serve --port 9000
 castle serve --no-open     # only print the link
 ```
 
+`serve.port` and `serve.open_browser` in the [config file](config.md) set
+defaults for `--port` and `--no-open`; `--open` overrides the latter.
+
 ## What it does
 
 - Searches with the same filters as `find`, plus a box drawn on the map, as a
   list, a grid of photo and video previews, or a [map](#map).
+- A [timeline](#timeline) shows when the files found were taken; a period
+  picked on it narrows the search.
 - Shows photos, videos, audio and PDFs; downloads files under their original names.
 - Its only changes to the store are tags and corrections, made in a file's
   details or to many files at once. It never changes or deletes files.
 - Tags and corrections are logged under the device name of the machine running `serve`.
 - Once running, while another castle command changes the store, the UI says so
   instead of waiting. Previews keep coming.
+
+## Timeline
+
+Above the results, bars show how many files the search finds were taken in
+each year, month or day. They count every file found, not just those shown,
+and on the map only those with a location.
+
+- Years by default; months once the dates searched span three years or
+  less, days once they span two months or less.
+- Click a bar to search that period, or drag across several: it fills
+  *Taken from* and *Taken before*, as `find --after/--before`. The list,
+  grid and map show only those files.
+- *Show 2019* (or *All time*) widens the dates searched again.
+- Keyboard: Tab to the bars, ← → pick one (Home, End), Shift with ← → several,
+  Enter or Space searches them, Esc lets go, − widens.
+- A capture time counts in the period its own digits say: local time, as the
+  camera had it, whatever its UTC offset. `2019-12-31T23:30-05:00` is 2019.
+- Files without a capture time are counted apart (*N without a date*), as are
+  those whose time is less precise than the bars, such as a correction to
+  just a year among months.
+- Counted in the index, per request; only the counts reach the browser.
+  They load again after a change to files or a Retry.
 
 ## Map
 

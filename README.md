@@ -44,7 +44,7 @@ castle correct 6d941b40 --taken '2019-06-14 12:30' --location Lisbon
 castle open 6d941b40                        # open with the default app
 castle find --tag 'lisbon 2019' --export ~/Desktop/lisbon
 
-castle serve                                # web UI: search, previews, map, bulk tagging
+castle serve                                # web UI: search, previews, map, timeline, bulk tagging
 
 castle replicate /Volumes/Backup/castle     # copy what a second store lacks
 castle replicate user@nas:castle            # the same over SSH
@@ -54,7 +54,8 @@ castle verify --full                        # check log, store, index; re-hash b
 
 Good to know:
 
-- The store lives in `~/.local/share/castle/store` (`--store` or `CASTLE_STORE`).
+- The store lives in `~/.local/share/castle/store` (`--store`, `CASTLE_STORE`
+  or the [config file](docs/config.md)).
 - Re-ingesting skips unchanged files. `ingest` exits non-zero if any file
   failed, so scripts can gate deleting originals on it.
 - `find` shows 50 results (`--limit`); `--export`, `--paths`, `--hashes` give all.
@@ -68,9 +69,11 @@ Also on the web: [buntec.github.io/castle](https://buntec.github.io/castle/).
 - [Installing](docs/install.md): binaries, Homebrew, Nix, from source, optional tools
 - [Commands](docs/commands.md): ingest, find, tags, corrections, export,
   [`--near`](docs/commands.md#--near), [replicate over SSH](docs/commands.md#to-another-machine)
+- [Config file](docs/config.md): `~/.config/castle/config.toml`, `castle config`
 - [Metadata and OCR](docs/metadata.md): what gets indexed,
   [similar photos](docs/metadata.md#similar-photos)
 - [Web UI](docs/web-ui.md): `castle serve`, the [map](docs/web-ui.md#map),
+  [timeline](docs/web-ui.md#timeline),
   [bulk changes](docs/web-ui.md#changing-many-files-at-once), security
 - [Store](docs/store.md): layout, crash safety, log, index, verify, remove;
   the frozen [format 1](docs/store-format.md)

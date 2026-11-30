@@ -235,11 +235,20 @@ pub fn open(path: &Path) -> Result<Connection> {
         }
     }
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    writable(&conn)?;
+    prepare(&conn)?;
+    Ok(conn)
+}
+
+/// Settings of a connection that changes the index.
+fn writable(conn: &Connection) -> Result<()> {
     // Deleted rows are overwritten, not left in free pages: `remove` must not
     // leave the paths or text of removed content in the index file.
     conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;")?;
-    prepare(&conn)?;
-    Ok(conn)
+    // Large transactions (an ingest's) touch pages all over the index: keep
+    // them in memory rather than spilling them mid-transaction (64 MiB).
+    conn.pragma_update(None, "cache_size", -65536)?;
+    Ok(())
 }
 
 /// Roll back a write that was interrupted, if any, by opening the index for
@@ -309,7 +318,7 @@ pub fn create(path: &Path) -> Result<Connection> {
             .with_context(|| format!("creating {}", path.display()))?;
     }
     let conn = Connection::open(path).with_context(|| format!("creating {}", path.display()))?;
-    conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;")?;
+    writable(&conn)?;
     conn.execute_batch(SCHEMA)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     prepare(&conn)?;
@@ -335,6 +344,21 @@ fn prepare(conn: &Connection) -> Result<()> {
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| name_key(&s))),
     )?;
+    conn.create_scalar_function(
+        "distance_km",
+        4,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        // NULL if any coordinate is.
+        |ctx| {
+            let at = |i| ctx.get::<Option<f64>>(i);
+            Ok(match (at(0)?, at(1)?, at(2)?, at(3)?) {
+                (Some(lat1), Some(lon1), Some(lat2), Some(lon2)) => {
+                    Some(crate::query::haversine_km(lat1, lon1, lat2, lon2))
+                }
+                _ => None,
+            })
+        },
+    )?;
     Ok(())
 }
 
@@ -343,6 +367,10 @@ fn prepare(conn: &Connection) -> Result<()> {
 fn name_key(path: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
     let name = path.rsplit('/').next().unwrap_or_default();
+    // Most names: nothing to decompose (the same result, much faster).
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
     name.nfd()
         .filter(|c| !is_combining_mark(*c))
         .collect::<String>()
@@ -529,14 +557,23 @@ pub fn removed_set(conn: &Connection) -> Result<HashSet<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// A source: (device, path as text, its exact bytes, hash).
-pub type SourceKey = (String, String, Vec<u8>, String);
+/// A source, borrowed: (device, path as text, its exact bytes, hash).
+pub type SourceRef<'a> = (&'a str, &'a str, &'a [u8], &'a str);
 
-/// Every source in the index.
-pub fn source_set(conn: &Connection) -> Result<HashSet<SourceKey>> {
+/// Call `f` with every source in the index, one at a time (an archive has
+/// too many to hold twice in memory).
+pub fn for_each_source(conn: &Connection, mut f: impl FnMut(SourceRef)) -> Result<()> {
     let mut stmt = conn.prepare("SELECT device, path, raw, hash FROM provenance")?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        f((
+            r.get_ref(0)?.as_str()?,
+            r.get_ref(1)?.as_str()?,
+            r.get_ref(2)?.as_bytes()?,
+            r.get_ref(3)?.as_str()?,
+        ));
+    }
+    Ok(())
 }
 
 pub fn indexed_set(conn: &Connection) -> Result<HashSet<String>> {
@@ -1010,13 +1047,20 @@ pub mod tests {
         assert_eq!(state(&path).unwrap(), State::Stale);
         let conn = open_read_only(&path).unwrap();
         assert_eq!(last_ingest(&conn, "d", b"/a/x.txt").unwrap().unwrap().2, H);
-        let sources = source_set(&conn).unwrap();
-        assert!(sources.contains(&(
-            "d".into(),
-            "/a/x.txt".into(),
-            b"/a/x.txt".to_vec(),
-            H.into()
-        )));
+        let mut sources = Vec::new();
+        for_each_source(&conn, |(d, p, raw, h)| {
+            sources.push((d.to_string(), p.to_string(), raw.to_vec(), h.to_string()))
+        })
+        .unwrap();
+        assert_eq!(
+            sources,
+            [(
+                "d".to_string(),
+                "/a/x.txt".to_string(),
+                b"/a/x.txt".to_vec(),
+                H.to_string()
+            )]
+        );
         let info = crate::query::blob_info(&conn, H, 10).unwrap();
         assert_eq!(info.sources.len(), 1);
         drop(conn);
@@ -1102,6 +1146,19 @@ pub mod tests {
         let conn = open(&path).unwrap();
         put_blob(&conn, H, 3, &analysis("text/plain", None), 1).unwrap();
         assert_eq!(state(&path).unwrap(), State::Current);
+    }
+
+    #[test]
+    fn distance_km_is_null_without_a_coordinate() {
+        let conn = memory().unwrap();
+        let km: Option<f64> = conn
+            .query_row("SELECT distance_km(0, 0, 0, 1)", [], |r| r.get(0))
+            .unwrap();
+        assert!((km.unwrap() - 111.19).abs() < 0.01, "{km:?}");
+        let km: Option<f64> = conn
+            .query_row("SELECT distance_km(0, 0, NULL, 1)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(km, None);
     }
 
     #[test]

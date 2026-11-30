@@ -244,14 +244,8 @@ export async function signIn(token: string): Promise<void> {
   }
 }
 
-export function find(
-  filters: Filters,
-  sort: Sort,
-  limit: number,
-  signal?: AbortSignal,
-  /** Only files with a location, for the map. */
-  located = false,
-): Promise<FindReply> {
+/** The query string of a search's filters, as /api/find and /api/timeline take them. */
+function filterParams(filters: Filters, located: boolean): URLSearchParams {
   const {noText, tags, ...rest} = filters;
   const params = new URLSearchParams();
   if (tags.length > 0) {
@@ -269,10 +263,47 @@ export function find(
   if (located) {
     params.set('located', 'true');
   }
+  return params;
+}
+
+export function find(
+  filters: Filters,
+  sort: Sort,
+  limit: number,
+  signal?: AbortSignal,
+  /** Only files with a location, for the map. */
+  located = false,
+): Promise<FindReply> {
+  const params = filterParams(filters, located);
   params.set('sort', sort.key);
   params.set('order', sort.isDescending ? 'desc' : 'asc');
   params.set('limit', String(limit));
   return get(`/api/find?${params}`, signal);
+}
+
+/** A period of the timeline. */
+export type TimeUnit = 'year' | 'month' | 'day';
+
+export type TimelineReply = {
+  unit: TimeUnit;
+  /** Periods with files, in order: `2019`, `2019-06` or `2019-06-14`. */
+  buckets: {period: string; count: number}[];
+  /** Files without a capture time. */
+  undated: number;
+  /** Files whose capture time is less precise than `unit`, such as just a year. */
+  imprecise: number;
+};
+
+/** How all files a search finds spread over time, whatever the page shown. */
+export function timeline(
+  filters: Filters,
+  unit: TimeUnit,
+  signal?: AbortSignal,
+  located = false,
+): Promise<TimelineReply> {
+  const params = filterParams(filters, located);
+  params.set('unit', unit);
+  return get(`/api/timeline?${params}`, signal);
 }
 
 export function blob(hash: string, signal?: AbortSignal): Promise<Blob> {

@@ -26,9 +26,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # build.rs builds the web UI with Bun.
       - uses: oven-sh/setup-bun@v2
-      - run: cd frontend && bun install --frozen-lockfile && bunx tsc && bunx astryx doctor --built .
+      - run: cd frontend && bun install --frozen-lockfile && bunx tsc && bun test && bunx astryx doctor --built .
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: shellcheck scripts/*.sh packaging/homebrew/render.sh
 
   test:
     strategy:
