@@ -46,6 +46,7 @@ import {DetailFrame} from '../components/DetailFrame';
 import {MapView} from '../components/MapView';
 import type {Area} from '../components/MapView';
 import {PhotoGrid} from '../components/PhotoGrid';
+import {Timeline} from '../components/Timeline';
 import {Preview} from '../components/Preview';
 import {bytes, count, splitPath, takenAt} from '../format';
 import {boxParam, nearParam, parseBox, parseCircle, radiusParam} from '../map/geo';
@@ -597,6 +598,16 @@ export function SearchPage({
               />
             </SegmentedControl>
           </HStack>
+          {/* All files the search finds, over time; a period picked narrows it. */}
+          <Timeline
+            filters={filters}
+            located={isMap}
+            onRangeChange={(after, before) => {
+              setLimit(PAGE);
+              onFiltersChange({...filters, after, before});
+            }}
+            onSignedOut={onSignedOut}
+          />
           {/* A name can mean several places: say which one was searched,
               unless the search shown is not the one in the filters. */}
           {nearPlace != null && (

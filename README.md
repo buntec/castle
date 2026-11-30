@@ -44,7 +44,7 @@ castle correct 6d941b40 --taken '2019-06-14 12:30' --location Lisbon
 castle open 6d941b40                        # open with the default app
 castle find --tag 'lisbon 2019' --export ~/Desktop/lisbon
 
-castle serve                                # web UI: search, previews, map, bulk tagging
+castle serve                                # web UI: search, previews, map, timeline, bulk tagging
 
 castle replicate /Volumes/Backup/castle     # copy what a second store lacks
 castle replicate user@nas:castle            # the same over SSH
