@@ -709,6 +709,35 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(found(&conn, near), ["other.txt"]);
+        // The map's box and its "has a location" go by the correction too.
+        let within = |area: &str| FindArgs {
+            within: Some(query::parse_area(area).unwrap()),
+            ..Default::default()
+        };
+        let located = || FindArgs {
+            located: true,
+            ..Default::default()
+        };
+        assert_eq!(found(&conn, within("38,-10,39,-9")), ["other.txt"]);
+        assert!(found(&conn, located()).contains(&"other.txt".to_string()));
+        let paris = Location {
+            lat: 48.85,
+            lon: 2.35,
+        };
+        correct(
+            &store,
+            &mut conn,
+            &other,
+            &[Correction::Location(Some(paris))],
+        );
+        assert!(found(&conn, within("38,-10,39,-9")).is_empty());
+        assert_eq!(found(&conn, within("48,2,49,3")), ["other.txt"]);
+        correct(
+            &store,
+            &mut conn,
+            &other,
+            &[Correction::Location(Some(lisbon))],
+        );
         let info = query::blob_info(&conn, &other, 0).unwrap();
         assert_eq!(info.taken_source.as_deref(), Some("corrected"));
         assert!(info.location_corrected);

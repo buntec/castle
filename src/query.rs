@@ -1161,6 +1161,22 @@ mod tests {
             ..Default::default()
         };
         assert!(found(&conn, a).is_empty());
+        for a in [
+            FindArgs {
+                within: Some(parse_area("89,-180,90,180").unwrap()),
+                ..Default::default()
+            },
+            FindArgs {
+                within: Some(parse_area("89,170,90,-170").unwrap()),
+                ..Default::default()
+            },
+            FindArgs {
+                located: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(found(&conn, a).is_empty());
+        }
     }
 
     #[test]
@@ -1294,10 +1310,15 @@ mod tests {
             within: Some(parse_area("30,-20,50,0").unwrap()),
             ..Default::default()
         };
+        let across_180 = FindArgs {
+            within: Some(parse_area("-20,170,-10,-170").unwrap()),
+            ..Default::default()
+        };
         for (a, indexes) in [
             (&by_date, ["media_taken", "corrections_taken"]),
             (&near, ["media_geo", "corrections_geo"]),
             (&within, ["media_geo", "corrections_geo"]),
+            (&across_180, ["media_geo", "corrections_geo"]),
         ] {
             let p = plan(&conn, a);
             for index in indexes {

@@ -35,7 +35,9 @@ export function distanceKm(lat1: number, lon1: number, lat2: number, lon2: numbe
 
 /** World units per km east-west at this latitude. */
 export function worldPerKm(lat: number): number {
-  return 1 / (2 * Math.PI * EARTH_RADIUS_KM * Math.cos((lat * Math.PI) / 180));
+  // Mercator ends at MAX_LAT; at the poles the scale would be infinite.
+  const phi = (Math.max(-MAX_LAT, Math.min(MAX_LAT, lat)) * Math.PI) / 180;
+  return 1 / (2 * Math.PI * EARTH_RADIUS_KM * Math.cos(phi));
 }
 
 /** A box searched with `within`: SOUTH,WEST,NORTH,EAST; west > east crosses 180°. */
@@ -50,23 +52,39 @@ export function boxParam(b: Box): string {
   return [b.south, b.west, b.north, b.east].map(round).join(',');
 }
 
+/** A decimal number, as the server reads one; not the empty string Number() takes for 0. */
+function number(t: string): number | null {
+  const x = t.trim() === '' ? NaN : Number(t);
+  return Number.isFinite(x) ? x : null;
+}
+
+const isLat = (x: number) => x >= -90 && x <= 90;
+const isLon = (x: number) => x >= -180 && x <= 180;
+
+/** What the server takes for `within` (`parse_area`), or null. */
 export function parseBox(s: string): Box | null {
-  const n = s.split(',').map(t => Number(t.trim()));
-  if (n.length !== 4 || n.some(x => !Number.isFinite(x)) || s.trim() === '') return null;
-  const [south, west, north, east] = n;
-  return {south, west, north, east};
+  const n = s.split(',').map(number);
+  if (n.length !== 4 || n.some(x => x == null)) return null;
+  const [south, west, north, east] = n as number[];
+  const ok = isLat(south) && isLat(north) && isLon(west) && isLon(east) && south <= north;
+  return ok ? {south, west, north, east} : null;
 }
 
 /** Coordinates given as `LAT,LON`, or the ones a place name was taken to be. */
 export function parseCircle(near: string, radius: string, nearPlace: string | null): Circle | null {
-  const km = radius.trim() === '' ? 5 : Number(radius);
-  if (!Number.isFinite(km) || near.trim() === '') return null;
-  const at =
-    /^\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*$/.exec(near) ??
-    (nearPlace != null ? /\((-?[\d.]+), (-?[\d.]+)\)$/.exec(nearPlace) : null);
-  if (at == null) return null;
-  const [lat, lon] = [Number(at[1]), Number(at[2])];
-  return Number.isFinite(lat) && Number.isFinite(lon) ? {lat, lon, km} : null;
+  const km = radius.trim() === '' ? 5 : number(radius);
+  if (km == null || km < 0 || near.trim() === '') return null;
+  // Coordinates as the server reads them (`parse_near`), else a place's.
+  const parts = near.split(',');
+  const given = parts.length === 2 ? parts.map(number) : null;
+  const placed = nearPlace != null ? /\((-?[\d.]+), (-?[\d.]+)\)$/.exec(nearPlace) : null;
+  const [lat, lon] =
+    given != null && given.every(x => x != null)
+      ? (given as number[])
+      : placed != null
+        ? [Number(placed[1]), Number(placed[2])]
+        : [NaN, NaN];
+  return isLat(lat) && isLon(lon) ? {lat, lon, km} : null;
 }
 
 export function nearParam(c: Circle): string {

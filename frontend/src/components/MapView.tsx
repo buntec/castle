@@ -28,8 +28,8 @@ type Tool = 'move' | 'box' | 'circle';
 type Props = {
   /** Results with a location; others are ignored. */
   hits: Hit[];
-  /** The area searched, drawn on the map. */
-  area: Area | null;
+  /** The areas searched (a box, a circle or both), drawn on the map. */
+  areas: Area[];
   onAreaChange: (area: Area) => void;
   selected: string | null;
   onSelect: (hash: string) => void;
@@ -44,6 +44,8 @@ type Point = {hit: Hit; x: number; y: number};
 type Cluster = {sx: number; sy: number; points: Point[]};
 
 type Press = {
+  /** The one pointer that drags; others are ignored meanwhile. */
+  pointerId: number;
   sx: number;
   sy: number;
   view: View;
@@ -58,7 +60,7 @@ const scaleOf = (zoom: number) => 256 * 2 ** zoom;
  * files as points, clustered where they crowd. Clicking a point opens the
  * file, a cluster zooms in. With the box or circle tool a drag searches an area.
  */
-export function MapView({hits, area, onAreaChange, selected, onSelect, onPick}: Props) {
+export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({width: 0, height: 0});
   const [view, setView] = useState<View>({x: 0.5, y: 0.5, zoom: 1});
@@ -109,21 +111,35 @@ export function MapView({hits, area, onAreaChange, selected, onSelect, onPick}: 
       const zoom = Math.min(MAX_ZOOM, Math.max(minZoom, v.zoom));
       const half = size.height / 2 / scaleOf(zoom);
       const y = half >= 0.5 ? 0.5 : Math.min(1 - half, Math.max(half, v.y));
-      return {x: ((v.x % 1) + 1) % 1, y, zoom};
+      const next = {x: ((v.x % 1) + 1) % 1, y, zoom};
+      // Never a view nothing can be drawn in or moved back from.
+      return Object.values(next).every(Number.isFinite) ? next : {x: 0.5, y: 0.5, zoom: minZoom};
     },
     [size.height],
   );
+  // A taller map has a larger smallest zoom: keep the view within the world.
+  useEffect(() => setView(v => clamp(v)), [clamp]);
 
   const fit = useCallback(
     (ps: Point[]) => {
-      if (size.width === 0 || ps.length === 0) return;
-      const xs = ps.map(p => p.x);
+      if (size.width === 0 || size.height === 0 || ps.length === 0) return;
+      // The world wraps: show the shortest stretch of longitudes holding
+      // every point, the one around the widest gap between them.
+      const xs = ps.map(p => p.x).sort((a, b) => a - b);
+      let [x0, x1] = [xs[0], xs[xs.length - 1]];
+      let gap = xs[0] + 1 - xs[xs.length - 1];
+      for (let i = 0; i + 1 < xs.length; i++) {
+        if (xs[i + 1] - xs[i] > gap) {
+          gap = xs[i + 1] - xs[i];
+          [x0, x1] = [xs[i + 1], xs[i] + 1];
+        }
+      }
       const ys = ps.map(p => p.y);
-      const [x0, x1] = [Math.min(...xs), Math.max(...xs)];
       const [y0, y1] = [Math.min(...ys), Math.max(...ys)];
-      const pad = 2 * CELL;
-      const zx = Math.log2((size.width - pad) / 256 / Math.max(x1 - x0, 1e-9));
-      const zy = Math.log2((size.height - pad) / 256 / Math.max(y1 - y0, 1e-9));
+      // Room for the clusters at the edges, if the map has it.
+      const room = (n: number) => Math.max(n / 2, n - 2 * CELL);
+      const zx = Math.log2(room(size.width) / 256 / Math.max(x1 - x0, 1e-9));
+      const zy = Math.log2(room(size.height) / 256 / Math.max(y1 - y0, 1e-9));
       setView(clamp({x: (x0 + x1) / 2, y: (y0 + y1) / 2, zoom: Math.min(zx, zy, 14)}));
     },
     [size, clamp],
@@ -176,12 +192,15 @@ export function MapView({hits, area, onAreaChange, selected, onSelect, onPick}: 
               ?.find(c => Math.hypot(c.ax - px, c.ay - py) < CELL);
           }
         }
+        // Where it is in this copy of the world: a cluster across 180° spans
+        // the distance between its points, not the world.
+        const q = {...p, x: p.x + k};
         if (found != null) {
-          found.points.push(p);
+          found.points.push(q);
           found.tx += px;
           found.ty += py;
         } else {
-          const c = {ax: px, ay: py, tx: px, ty: py, points: [p]};
+          const c = {ax: px, ay: py, tx: px, ty: py, points: [q]};
           all.push(c);
           const key = `${gx},${gy}`;
           grid.set(key, [...(grid.get(key) ?? []), c]);
@@ -275,13 +294,13 @@ export function MapView({hits, area, onAreaChange, selected, onSelect, onPick}: 
       }
     }
 
-    // The area searched, or the one being drawn.
-    const shown = draft ?? area;
-    if (shown != null) {
-      ctx.fillStyle = color.highlight;
-      ctx.strokeStyle = color.highlight;
-      ctx.lineWidth = 2;
-      for (const k of copies) {
+    // The areas searched, or the one being drawn. One copy of the world
+    // more on the left: an area across 180° reaches into the next copy.
+    ctx.fillStyle = color.highlight;
+    ctx.strokeStyle = color.highlight;
+    ctx.lineWidth = 2;
+    for (const shown of draft != null ? [draft] : areas) {
+      for (const k of [copies[0] - 1, ...copies]) {
         ctx.beginPath();
         if ('box' in shown) {
           const b = shown.box;
@@ -312,7 +331,7 @@ export function MapView({hits, area, onAreaChange, selected, onSelect, onPick}: 
       const n = c.points.length;
       const r = n === 1 ? 6 : Math.min(22, 10 + 3 * Math.log10(n));
       const isSelected = c.points.some(p => p.hit.hash === selected);
-      const isHovered = hover != null && hover.points[0] === c.points[0];
+      const isHovered = hover === c;
       ctx.beginPath();
       ctx.arc(c.sx, c.sy, r, 0, 2 * Math.PI);
       ctx.fillStyle = color.point;
@@ -325,17 +344,19 @@ export function MapView({hits, area, onAreaChange, selected, onSelect, onPick}: 
         ctx.fillText(n > 9999 ? `${Math.floor(n / 1000)}k` : String(n), c.sx, c.sy);
       }
     }
-  }, [world, view, size, copies, clusters, area, draft, selected, hover, token, toScreen]);
+  }, [world, view, size, copies, clusters, areas, draft, selected, hover, token, toScreen]);
 
   // Zoom with the wheel, keeping the place under the pointer where it is.
   // Not a React handler: those are passive and cannot keep the page still.
   const zoomAt = useCallback(
-    (sx: number, sy: number, zoom: number) => {
+    (sx: number, sy: number, to: (zoom: number) => number) => {
+      // From the view as it is when React applies it: wheel events can
+      // come faster than renders.
       setView(v => {
         const s = scaleOf(v.zoom);
         const wx = v.x + (sx - size.width / 2) / s;
         const wy = v.y + (sy - size.height / 2) / s;
-        const next = clamp({...v, zoom});
+        const next = clamp({...v, zoom: to(v.zoom)});
         const s2 = scaleOf(next.zoom);
         return clamp({
           zoom: next.zoom,
@@ -353,11 +374,11 @@ export function MapView({hits, area, onAreaChange, selected, onSelect, onPick}: 
       e.preventDefault();
       const rect = canvas.getBoundingClientRect();
       const step = e.deltaMode === 1 ? e.deltaY * 0.05 : e.deltaY * 0.002;
-      zoomAt(e.clientX - rect.left, e.clientY - rect.top, view.zoom - step);
+      zoomAt(e.clientX - rect.left, e.clientY - rect.top, z => z - step);
     };
     canvas.addEventListener('wheel', onWheel, {passive: false});
     return () => canvas.removeEventListener('wheel', onWheel);
-  }, [zoomAt, view.zoom]);
+  }, [zoomAt]);
 
   const clusterAt = (sx: number, sy: number): Cluster | null => {
     let best: Cluster | null = null;
@@ -405,15 +426,16 @@ export function MapView({hits, area, onAreaChange, selected, onSelect, onPick}: 
   };
 
   const onPointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || press.current != null) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     const [sx, sy] = local(e);
-    press.current = {sx, sy, view, tool, moved: false};
+    press.current = {pointerId: e.pointerId, sx, sy, view, tool, moved: false};
   };
 
   const onPointerMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     const [sx, sy] = local(e);
     const p = press.current;
+    if (p != null && p.pointerId !== e.pointerId) return;
     if (p == null) {
       const c = clusterAt(sx, sy);
       setHover(c);
@@ -432,8 +454,8 @@ export function MapView({hits, area, onAreaChange, selected, onSelect, onPick}: 
 
   const onPointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     const p = press.current;
+    if (p == null || p.pointerId !== e.pointerId) return;
     press.current = null;
-    if (p == null) return;
     const [sx, sy] = local(e);
     if (p.moved) {
       if (p.tool !== 'move') {
@@ -455,10 +477,8 @@ export function MapView({hits, area, onAreaChange, selected, onSelect, onPick}: 
     if (spread * scaleOf(MAX_ZOOM) < CELL || view.zoom >= MAX_ZOOM - 0.01) {
       onPick(c.points.map(q => q.hit));
     } else {
-      zoomAt(
-        c.sx,
-        c.sy,
-        Math.max(view.zoom + 2, Math.min(MAX_ZOOM, Math.log2((CELL * 4) / 256 / spread))),
+      zoomAt(c.sx, c.sy, z =>
+        Math.max(z + 2, Math.min(MAX_ZOOM, Math.log2((CELL * 4) / 256 / spread))),
       );
     }
   };
@@ -532,7 +552,7 @@ export function MapView({hits, area, onAreaChange, selected, onSelect, onPick}: 
           icon={<Icon icon={Plus} size="sm" />}
           variant="ghost"
           size="sm"
-          onClick={() => zoomAt(size.width / 2, size.height / 2, view.zoom + 1)}
+          onClick={() => zoomAt(size.width / 2, size.height / 2, z => z + 1)}
         />
         <Button
           label="Zoom out"
@@ -541,7 +561,7 @@ export function MapView({hits, area, onAreaChange, selected, onSelect, onPick}: 
           icon={<Icon icon={Minus} size="sm" />}
           variant="ghost"
           size="sm"
-          onClick={() => zoomAt(size.width / 2, size.height / 2, view.zoom - 1)}
+          onClick={() => zoomAt(size.width / 2, size.height / 2, z => z - 1)}
         />
         <Button
           label="Show all results"
@@ -567,7 +587,8 @@ export function MapView({hits, area, onAreaChange, selected, onSelect, onPick}: 
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
-          onPointerCancel={() => {
+          onPointerCancel={e => {
+            if (press.current?.pointerId !== e.pointerId) return;
             press.current = null;
             setDraft(null);
           }}

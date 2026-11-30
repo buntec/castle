@@ -8,8 +8,8 @@ castle serve --no-open     # only print the link
 
 ## What it does
 
-- Searches with the same filters as `find`, as a list, a grid of photo and
-  video previews, or a [map](#map).
+- Searches with the same filters as `find`, plus a box drawn on the map, as a
+  list, a grid of photo and video previews, or a [map](#map).
 - Shows photos, videos, audio and PDFs; downloads files under their original names.
 - Its only changes to the store are tags and corrections, made in a file's
   details. It never changes or deletes files.
@@ -27,7 +27,8 @@ castle serve --no-open     # only print the link
 - **Search a box**: drag a box to show only files taken in it. It fills
   *Within* (`south,west,north,east` in degrees; west > east crosses 180°).
 - **Search a circle**: drag from the middle out. It fills *Near* and *Radius*.
-- A new area replaces the one before. The other filters still apply.
+- A new area replaces the one before, as does *Find nearby* in a file's
+  details. The other filters still apply.
 - Locations are personal data, so the map is offline: country outlines from
   Natural Earth are built into castle and drawn in the browser. The page asks
   nothing of any other server: no tiles, no CDN, no geocoding.

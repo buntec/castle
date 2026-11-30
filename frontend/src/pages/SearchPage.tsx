@@ -164,16 +164,21 @@ export function SearchPage({
     };
   }, [filters, sort, limit, isMap, retry, onSignedOut]);
 
-  const area = useMemo<Area | null>(() => {
+  // The place Near named, unless that search failed: then the one shown
+  // is an earlier search's.
+  const nearPlace = error == null ? (reply?.near_place ?? null) : null;
+
+  // Both apply when both are filled in by hand.
+  const areas = useMemo<Area[]>(() => {
     const box = parseBox(filters.within);
-    if (box != null) return {box};
-    const circle = parseCircle(filters.near, filters.radius, reply?.near_place ?? null);
-    return circle != null ? {circle} : null;
-  }, [filters.within, filters.near, filters.radius, reply?.near_place]);
+    const circle = parseCircle(filters.near, filters.radius, nearPlace);
+    return [...(box != null ? [{box}] : []), ...(circle != null ? [{circle}] : [])];
+  }, [filters.within, filters.near, filters.radius, nearPlace]);
 
   // An area drawn on the map replaces the one searched before.
   const searchArea = useCallback(
     (a: Area) => {
+      setLimit(PAGE);
       onFiltersChange(
         'box' in a
           ? {...filters, within: boxParam(a.box), near: '', radius: ''}
@@ -415,157 +420,159 @@ export function SearchPage({
             }
           />
         )}
-        {reply != null && hits.length === 0 ? (
-          <EmptyState
-            icon={<Icon icon={SearchIcon} size="lg" />}
-            title={
-              isMap
-                ? 'No files with a location match'
-                : hasFilters
-                  ? 'No files match'
-                  : 'The store is empty'
-            }
-            description={
-              isMap && !hasFilters
-                ? 'Photos and videos get a location from their GPS metadata, or from a correction in their details.'
-                : hasFilters
-                  ? reply.near_place != null && error == null
-                    ? // A name can mean several places: say which one was searched.
-                      `Searched near ${reply.near_place}. Try a larger radius, fewer words or clear a filter.`
-                    : 'Try fewer words or clear a filter.'
-                  : 'Add files with `castle ingest <folder>`, then reload this page.'
-            }
-            actions={
-              hasFilters ? (
-                <Button label="Clear all" onClick={() => onFiltersChange(NO_FILTERS)} />
-              ) : undefined
-            }
-          />
-        ) : (
-          reply != null && (
-            <VStack gap={2}>
-              {/* Wraps in a narrow pane instead of squeezing the controls. */}
-              <HStack gap={3} vAlign="center" wrap="wrap">
-                <StackItem size="fill">
-                  <Heading level={1}>
-                    {reply.truncated
-                      ? `First ${count(hits.length)} matches${isMap ? ' with a location' : ''}`
-                      : `${count(hits.length)} ${hits.length === 1 ? 'file' : 'files'}${isMap ? ' with a location' : ''}`}
-                  </Heading>
-                </StackItem>
-                {!isMap && (
-                  <HStack gap={1} vAlign="center">
-                    <Selector
-                      label="Sort by"
-                      isLabelHidden
+        {/* The view switch shows always: no search, empty or failed, leaves
+            the map without a way back to the list. */}
+        <VStack gap={2}>
+          {/* Wraps in a narrow pane instead of squeezing the controls. */}
+          <HStack gap={3} vAlign="center" wrap="wrap">
+            <StackItem size="fill">
+              {reply != null && hits.length > 0 && (
+                <Heading level={1}>
+                  {reply.truncated
+                    ? `First ${count(hits.length)} matches${isMap ? ' with a location' : ''}`
+                    : `${count(hits.length)} ${hits.length === 1 ? 'file' : 'files'}${isMap ? ' with a location' : ''}`}
+                </Heading>
+              )}
+            </StackItem>
+            {!isMap && (
+              <HStack gap={1} vAlign="center">
+                <Selector
+                  label="Sort by"
+                  isLabelHidden
+                  size="sm"
+                  options={SORT_KEYS}
+                  value={sort.key}
+                  onChange={v => {
+                    if (v != null) changeSort({...sort, key: v as SortKey});
+                  }}
+                  width={140}
+                />
+                <Button
+                  label={`Reverse sort order, now ${sort.isDescending ? 'descending' : 'ascending'}`}
+                  tooltip={sort.isDescending ? 'Descending: reverse it' : 'Ascending: reverse it'}
+                  isIconOnly
+                  icon={
+                    <Icon
+                      icon={sort.isDescending ? ArrowDownWideNarrow : ArrowUpNarrowWide}
                       size="sm"
-                      options={SORT_KEYS}
-                      value={sort.key}
-                      onChange={v => {
-                        if (v != null) changeSort({...sort, key: v as SortKey});
-                      }}
-                      width={140}
                     />
+                  }
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => changeSort({...sort, isDescending: !sort.isDescending})}
+                />
+              </HStack>
+            )}
+            <SegmentedControl
+              label="Show results as"
+              size="sm"
+              value={view}
+              onChange={v => onViewChange(v as ResultView)}>
+              <SegmentedControlItem
+                value="list"
+                label="List"
+                icon={<Icon icon={ListIcon} size="sm" />}
+              />
+              <SegmentedControlItem
+                value="grid"
+                label="Grid"
+                icon={<Icon icon={LayoutGrid} size="sm" />}
+              />
+              <SegmentedControlItem
+                value="map"
+                label="Map"
+                icon={<Icon icon={MapIcon} size="sm" />}
+              />
+            </SegmentedControl>
+          </HStack>
+          {/* A name can mean several places: say which one was searched,
+              unless the search shown is not the one in the filters. */}
+          {nearPlace != null && (
+            <Text type="supporting" color="secondary">
+              Near {nearPlace}
+            </Text>
+          )}
+          {reply != null && hits.length === 0 && (
+            <EmptyState
+              icon={<Icon icon={isMap ? MapIcon : SearchIcon} size="lg" />}
+              title={
+                isMap
+                  ? 'No files with a location match'
+                  : hasFilters
+                    ? 'No files match'
+                    : 'The store is empty'
+              }
+              description={
+                isMap && !hasFilters
+                  ? 'Photos and videos get a location from their GPS metadata, or from a correction in their details.'
+                  : hasFilters
+                    ? nearPlace != null
+                      ? `Searched near ${nearPlace}. Try a larger radius, fewer words or clear a filter.`
+                      : isMap
+                        ? 'Draw another area, or clear a filter.'
+                        : 'Try fewer words or clear a filter.'
+                    : 'Add files with `castle ingest <folder>`, then reload this page.'
+              }
+              actions={
+                hasFilters ? (
+                  <Button label="Clear all" onClick={() => onFiltersChange(NO_FILTERS)} />
+                ) : undefined
+              }
+            />
+          )}
+          {isMap ? (
+            // Shown even with no results: the areas searched stay on it, and
+            // another can be drawn.
+            <VStack gap={4}>
+              <MapView
+                hits={hits}
+                areas={areas}
+                onAreaChange={searchArea}
+                selected={selected}
+                onSelect={onSelect}
+                onPick={setPicked}
+              />
+              {picked != null && (
+                <VStack gap={2}>
+                  <HStack gap={2} vAlign="center">
+                    <StackItem size="fill">
+                      <Heading level={2}>{count(picked.length)} files at this spot</Heading>
+                    </StackItem>
                     <Button
-                      label={`Reverse sort order, now ${sort.isDescending ? 'descending' : 'ascending'}`}
-                      tooltip={
-                        sort.isDescending ? 'Descending: reverse it' : 'Ascending: reverse it'
-                      }
-                      isIconOnly
-                      icon={
-                        <Icon
-                          icon={sort.isDescending ? ArrowDownWideNarrow : ArrowUpNarrowWide}
-                          size="sm"
-                        />
-                      }
+                      label="Close"
                       variant="ghost"
                       size="sm"
-                      onClick={() => changeSort({...sort, isDescending: !sort.isDescending})}
+                      onClick={() => setPicked(null)}
                     />
                   </HStack>
-                )}
-                <SegmentedControl
-                  label="Show results as"
-                  size="sm"
-                  value={view}
-                  onChange={v => onViewChange(v as ResultView)}>
-                  <SegmentedControlItem
-                    value="list"
-                    label="List"
-                    icon={<Icon icon={ListIcon} size="sm" />}
-                  />
-                  <SegmentedControlItem
-                    value="grid"
-                    label="Grid"
-                    icon={<Icon icon={LayoutGrid} size="sm" />}
-                  />
-                  <SegmentedControlItem
-                    value="map"
-                    label="Map"
-                    icon={<Icon icon={MapIcon} size="sm" />}
-                  />
-                </SegmentedControl>
-              </HStack>
-              {/* A name can mean several places: say which one was searched,
-                  unless the search shown is not the one in the filters. */}
-              {reply.near_place != null && error == null && (
-                <Text type="supporting" color="secondary">
-                  Near {reply.near_place}
-                </Text>
-              )}
-              {isMap ? (
-                <VStack gap={4}>
-                  <MapView
-                    hits={hits}
-                    area={area}
-                    onAreaChange={searchArea}
-                    selected={selected}
-                    onSelect={onSelect}
-                    onPick={setPicked}
-                  />
-                  {picked != null && (
-                    <VStack gap={2}>
-                      <HStack gap={2} vAlign="center">
-                        <StackItem size="fill">
-                          <Heading level={2}>{count(picked.length)} files at this spot</Heading>
-                        </StackItem>
-                        <Button
-                          label="Close"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setPicked(null)}
-                        />
-                      </HStack>
-                      <PhotoGrid hits={picked} onSelect={onSelect} />
-                    </VStack>
-                  )}
+                  <PhotoGrid hits={picked} onSelect={onSelect} />
                 </VStack>
-              ) : view === 'grid' ? (
-                <PhotoGrid hits={hits} onSelect={onSelect} />
-              ) : (
-                <Table<Hit>
-                  data={hits}
-                  columns={columns}
-                  idKey="hash"
-                  plugins={{sort: sortPlugin}}
-                  density="balanced"
-                  dividers="rows"
-                  hasHover
-                  verticalAlign="top"
-                />
-              )}
-              {reply.truncated && !isMap && (
-                <HStack hAlign="center" paddingBlock={2}>
-                  <Button
-                    label={`Show ${PAGE} more`}
-                    isLoading={isLoading}
-                    onClick={() => setLimit(l => l + PAGE)}
-                  />
-                </HStack>
               )}
             </VStack>
-          )
-        )}
+          ) : hits.length === 0 ? null : view === 'grid' ? (
+            <PhotoGrid hits={hits} onSelect={onSelect} />
+          ) : (
+            <Table<Hit>
+              data={hits}
+              columns={columns}
+              idKey="hash"
+              plugins={{sort: sortPlugin}}
+              density="balanced"
+              dividers="rows"
+              hasHover
+              verticalAlign="top"
+            />
+          )}
+          {reply?.truncated === true && !isMap && (
+            <HStack hAlign="center" paddingBlock={2}>
+              <Button
+                label={`Show ${PAGE} more`}
+                isLoading={isLoading}
+                onClick={() => setLimit(l => l + PAGE)}
+              />
+            </HStack>
+          )}
+        </VStack>
       </VStack>
     </LayoutContent>
   );
@@ -578,7 +585,9 @@ export function SearchPage({
       onSelect={onSelect}
       onFindNearby={latlon => {
         onSelect(null);
-        set('near', latlon);
+        // Like a circle drawn on the map: it replaces a box searched before.
+        setLimit(PAGE);
+        onFiltersChange({...filters, near: latlon, within: ''});
       }}
       onChanged={() => setRetry(r => r + 1)}
       onSignedOut={onSignedOut}

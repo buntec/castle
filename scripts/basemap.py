@@ -15,8 +15,10 @@ import sys
 import tempfile
 import urllib.request
 
+# A release, not a branch: the same map every time.
+RELEASE = "v5.1.2"
 URL = (
-    "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/"
+    f"https://raw.githubusercontent.com/nvkelso/natural-earth-vector/{RELEASE}/"
     "geojson/ne_50m_admin_0_countries.geojson"
 )
 OUT = os.path.join(
@@ -73,7 +75,7 @@ def main():
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         json.dump(
             {
-                "source": "Natural Earth 1:50m Admin 0 Countries, public domain",
+                "source": f"Natural Earth {RELEASE} 1:50m Admin 0 Countries, public domain",
                 "scale": SCALE,
                 "countries": countries,
             },

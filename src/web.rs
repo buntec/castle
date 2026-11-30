@@ -1187,6 +1187,21 @@ mod tests {
             reply["place"].as_str().unwrap().starts_with("Lisbon"),
             "{body}"
         );
+        // The map finds it now, with its coordinates.
+        for q in ["located=true", "located=true&within=38,-10,39,-9"] {
+            let (status, _, body) = call(&app, get(&format!("/api/find?{q}"), c)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let hits = &json(&body)["hits"];
+            assert_eq!(hits.as_array().unwrap().len(), 1, "{q}: {body}");
+            assert!(
+                (hits[0]["lat"].as_f64().unwrap() - 38.72).abs() < 0.1,
+                "{body}"
+            );
+            assert!(
+                (hits[0]["lon"].as_f64().unwrap() + 9.14).abs() < 0.1,
+                "{body}"
+            );
+        }
         let (status, _, body) = call(&app, send("POST", &uri, r#"{"taken_at":"soon"}"#, own)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let (_, _, body) = call(&app, send("POST", &uri, r#"{"taken_at":null}"#, own)).await;
