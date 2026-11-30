@@ -20,7 +20,9 @@
 # notarization), to exercise this path; any other value is an error.
 #
 # Prints nothing secret: no `set -x`, secrets only go to files in a private
-# temporary directory and to `security`/`notarytool` arguments.
+# temporary directory and to `security`/`notarytool` arguments. Arguments
+# are visible to other processes on the machine (`ps`): run this on a
+# single-user machine, as GitHub's hosted runners are.
 set -euo pipefail
 umask 077
 
@@ -77,6 +79,8 @@ else
     k=${k#"${k%%[![:space:]]*}"}; k=${k#\"}; k=${k%\"}
     [ -n "$k" ] && old_keychains+=("$k")
   done < <(security list-keychains -d user)
+  # Restored afterwards: an empty list would leave the user with no keychains.
+  [ ${#old_keychains[@]} -gt 0 ] || die "cannot read the user's keychain search list"
 
   # A temporary keychain with a random password, holding only the certificate.
   kc_pass=$(openssl rand -hex 24)

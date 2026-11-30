@@ -193,8 +193,8 @@ One-time setup, by the maintainer:
    ```
 
 7. Delete the `.p12` and `.p8` files, or keep them somewhere safe.
-8. Try it without publishing: `gh workflow run release.yml`. The macOS build
-   logs say `signed and notarized castle`.
+8. Try it without publishing: `gh workflow run release.yml`. The `sign`
+   jobs' logs say `signed and notarized castle-<version>-<target>`.
 
 The certificate is valid for five years. Binaries signed before it expires
 stay valid (the timestamp proves when); renew it and set

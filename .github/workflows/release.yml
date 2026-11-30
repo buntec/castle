@@ -95,7 +95,8 @@ jobs:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-latest
     env:
-      DEVELOPER_ID: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE != '' }}
+      # Any of the secrets set: sign, and macos-sign.sh fails if some are missing.
+      DEVELOPER_ID: ${{ github.event_name != 'pull_request' && (secrets.MACOS_CERTIFICATE != '' || secrets.MACOS_CERTIFICATE_PASSWORD != '' || secrets.APPLE_API_KEY != '' || secrets.APPLE_API_KEY_ID != '' || secrets.APPLE_API_ISSUER_ID != '') }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -117,7 +118,7 @@ jobs:
           if [ "${{ github.event_name }}" = pull_request ]; then
             why="a pull request"
           else
-            why="no MACOS_CERTIFICATE secret"
+            why="no signing secrets"
           fi
           echo "::notice::$why: the macOS binaries ship unsigned; signing a copy ad hoc to test"
           mkdir adhoc
