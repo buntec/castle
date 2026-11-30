@@ -93,33 +93,47 @@ pub struct Recognized {
     pub text: String,
     /// Every page read was rendered and recognised, so the text is worth keeping.
     pub complete: bool,
+    /// Why not, if not: the first thing that failed.
+    pub problem: Option<String>,
+}
+
+impl Recognized {
+    fn failed(problem: String) -> Recognized {
+        Recognized {
+            text: String::new(),
+            complete: false,
+            problem: Some(problem),
+        }
+    }
+}
+
+/// Languages one OCR may ask for at most: each is a model tesseract loads.
+const MAX_LANGS: usize = 8;
+
+/// Why OCR cannot run, if a tool it needs is missing.
+pub fn missing_tools() -> Option<String> {
+    let missing: Vec<String> = [&PDFTOTEXT, &PDFINFO, &PDFTOPPM, &TESSERACT]
+        .into_iter()
+        .filter(|t| t.path().is_none())
+        .map(|t| format!("`{}` ({})", t.name, t.package))
+        .collect();
+    (!missing.is_empty())
+        .then(|| format!("OCR needs {}; install it and try again", missing.join(", ")))
 }
 
 impl Options {
     /// Fails unless every tool OCR needs is installed, with the language data.
     /// `origin` says where `langs` came from, for errors.
     pub fn new(langs: &str, origin: &str) -> Result<Options> {
-        let missing: Vec<&Tool> = [&PDFTOTEXT, &PDFINFO, &PDFTOPPM, &TESSERACT]
-            .into_iter()
-            .filter(|t| t.path().is_none())
-            .collect();
-        if !missing.is_empty() {
-            let names: Vec<String> = missing
-                .iter()
-                .map(|t| format!("`{}` ({})", t.name, t.package))
-                .collect();
-            bail!("OCR needs {}; install it and try again", names.join(", "));
-        }
-        let path = |t: &Tool| t.path().expect("checked above").to_path_buf();
-        Options::with_tools(
-            langs,
-            origin,
-            Tools {
-                pdfinfo: path(&PDFINFO),
-                pdftoppm: path(&PDFTOPPM),
-                tesseract: path(&TESSERACT),
-            },
-        )
+        Options::with_tools(langs, origin, installed_tools()?)
+    }
+
+    /// Like `new`, with `installed` the languages tesseract has (as
+    /// `installed_languages` gives them), so it is not asked again.
+    pub fn with_installed(langs: &str, installed: &[String], origin: &str) -> Result<Options> {
+        let tools = installed_tools()?;
+        let langs = check_langs(langs, installed, origin)?;
+        Ok(Options { langs, tools })
     }
 
     /// Options naming tools that do not exist, for tests that never run them.
@@ -178,28 +192,24 @@ impl Options {
         match source_of(mime) {
             Some(Source::Pdf) => self.pdf_text(path, limit, cancel),
             Some(Source::Image) => self.image_text(path, mime, limit, cancel),
-            None => {
-                say!("warn: {}: OCR does not read {mime}", path.display());
-                Recognized {
-                    text: String::new(),
-                    complete: false,
-                }
-            }
+            None => Recognized::failed(format!("OCR does not read {mime}")),
         }
     }
 
     /// Text recognised in the photo at `path`, of type `mime`, at most
     /// `limit` bytes. Upright, at most `MAX_SIDE` on each side, as a page is.
     pub fn image_text(&self, path: &Path, mime: &str, limit: u64, cancel: Cancel) -> Recognized {
-        let failed = Recognized {
-            text: String::new(),
-            complete: false,
-        };
-        let img = match thumb::document_picture(path, mime, MAX_SIDE, PAGE_TIMEOUT) {
+        if is_cancelled(cancel) {
+            return Recognized::failed("cancelled".into());
+        }
+        let img = match thumb::document_picture(path, mime, MAX_SIDE, PAGE_TIMEOUT, cancel) {
             Ok(img) => img.into_luma8(),
             Err(e) => {
+                if is_cancelled(cancel) {
+                    return Recognized::failed("cancelled".into());
+                }
                 say!("warn: {}: could not decode it: {e:#}", path.display());
-                return failed;
+                return Recognized::failed(format!("could not decode the photo: {e:#}"));
             }
         };
         // Binary PGM, which tesseract reads without castle encoding it.
@@ -210,12 +220,12 @@ impl Options {
             Some(text) => Recognized {
                 text: text.trim_end().to_string(),
                 complete: true,
+                problem: None,
             },
+            None if is_cancelled(cancel) => Recognized::failed("cancelled".into()),
             None => {
-                if cancel.is_none_or(|c| !c.load(Ordering::Relaxed)) {
-                    say!("warn: {}: could not read it", path.display());
-                }
-                failed
+                say!("warn: {}: could not read it", path.display());
+                Recognized::failed("tesseract could not read it".into())
             }
         }
     }
@@ -247,15 +257,16 @@ impl Options {
 
     /// Text recognised in the PDF at `pdf`, at most `limit` bytes.
     pub fn pdf_text(&self, pdf: &Path, limit: u64, cancel: Cancel) -> Recognized {
+        if is_cancelled(cancel) {
+            return Recognized::failed("cancelled".into());
+        }
         let Some((pages, sizes)) = self.page_info(pdf) else {
             say!("warn: {}: pdfinfo cannot read it; not OCRed", pdf.display());
-            return Recognized {
-                text: String::new(),
-                complete: false,
-            };
+            return Recognized::failed("pdfinfo cannot read it".into());
         };
         let mut text = String::new();
         let mut complete = true;
+        let mut problem = None;
         for page in 1..=pages.min(MAX_PAGES) {
             // A page after the first needs room for its separator.
             let separator = u64::from(!text.is_empty());
@@ -263,18 +274,22 @@ impl Options {
             if remaining == 0 {
                 break;
             }
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if is_cancelled(cancel) {
                 complete = false;
+                problem = Some("cancelled".to_string());
                 break;
             }
             match self.read_page(pdf, page, sizes.get(&page).copied(), remaining, cancel) {
-                Some(page_text) => {
+                Ok(page_text) => {
                     if separator == 1 {
                         text.push('\u{c}');
                     }
                     text.push_str(page_text.trim_end());
                 }
-                None => complete = false,
+                Err(why) => {
+                    complete = false;
+                    problem.get_or_insert(why);
+                }
             }
         }
         if pages > MAX_PAGES {
@@ -283,10 +298,14 @@ impl Options {
                 pdf.display()
             );
         }
-        Recognized { text, complete }
+        Recognized {
+            text,
+            complete,
+            problem,
+        }
     }
 
-    /// Render one page and read it. None (with a warning) if either failed.
+    /// Render one page and read it. Err (with a warning) saying which failed.
     fn read_page(
         &self,
         pdf: &Path,
@@ -294,8 +313,8 @@ impl Options {
         size: Option<(f64, f64)>,
         limit: u64,
         cancel: Cancel,
-    ) -> Option<String> {
-        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    ) -> Result<String, String> {
+        let cancelled = || is_cancelled(cancel);
         let page_s = page.to_string();
         let mut render = Command::new(&self.tools.pdftoppm);
         render.args(["-gray", "-png", "-singlefile"]);
@@ -317,16 +336,20 @@ impl Options {
         )
         .filter(|o| o.success && !o.truncated && !o.stdout.is_empty());
         let Some(png) = png else {
-            if !cancelled() {
-                say!("warn: {}: could not render page {page}", pdf.display());
+            if cancelled() {
+                return Err("cancelled".into());
             }
-            return None;
+            say!("warn: {}: could not render page {page}", pdf.display());
+            return Err(format!("could not render page {page}"));
         };
-        let text = self.tesseract(pdf, png.stdout, limit, cancel);
-        if text.is_none() && !cancelled() {
-            say!("warn: {}: could not read page {page}", pdf.display());
+        match self.tesseract(pdf, png.stdout, limit, cancel) {
+            Some(text) => Ok(text),
+            None if cancelled() => Err("cancelled".into()),
+            None => {
+                say!("warn: {}: could not read page {page}", pdf.display());
+                Err(format!("tesseract could not read page {page}"))
+            }
         }
-        text
     }
 
     /// The number of pages, and the size in points of each of the first
@@ -381,15 +404,46 @@ fn page_sizes(info: &str) -> PageSizes {
         .collect()
 }
 
-/// `langs` (`deu+eng`) with every language one of `installed`, trimmed.
-/// `origin` says where it came from, for errors.
+fn is_cancelled(cancel: Cancel) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+/// The tools OCR runs, if all are installed (pdftotext too, which tells a
+/// scan from a PDF with a text layer).
+fn installed_tools() -> Result<Tools> {
+    if let Some(why) = missing_tools() {
+        bail!("{why}");
+    }
+    let path = |t: &Tool| t.path().expect("checked above").to_path_buf();
+    Ok(Tools {
+        pdfinfo: path(&PDFINFO),
+        pdftoppm: path(&PDFTOPPM),
+        tesseract: path(&TESSERACT),
+    })
+}
+
+/// `langs` (`deu+eng`) with every language one of `installed`, trimmed, each
+/// once, at most `MAX_LANGS`. `origin` says where it came from, for errors.
 pub fn check_langs(langs: &str, installed: &[String], origin: &str) -> Result<String> {
     let langs = langs.trim();
     if langs.is_empty() {
         bail!("{origin} must not be empty");
     }
-    let unknown: Vec<&str> = langs
-        .split('+')
+    let mut distinct: Vec<&str> = Vec::new();
+    for l in langs.split('+') {
+        if l.is_empty() {
+            bail!("{origin}: {langs:?} names an empty language; join them like deu+eng");
+        }
+        if !distinct.contains(&l) {
+            distinct.push(l);
+        }
+    }
+    if distinct.len() > MAX_LANGS {
+        bail!("{origin}: at most {MAX_LANGS} languages at once");
+    }
+    let unknown: Vec<&str> = distinct
+        .iter()
+        .copied()
         .filter(|l| !installed.iter().any(|i| i == l))
         .collect();
     if !unknown.is_empty() {
@@ -399,17 +453,15 @@ pub fn check_langs(langs: &str, installed: &[String], origin: &str) -> Result<St
             unknown.join(", ")
         );
     }
-    Ok(langs.to_string())
+    Ok(distinct.join("+"))
 }
 
-/// The languages the installed tesseract has data for, sorted, but for
-/// `osd` (orientation and script detection, which reads no text).
+/// The languages the installed tesseract has data for, sorted.
 pub fn installed_languages() -> Result<Vec<String>> {
     let Some(tesseract) = TESSERACT.path() else {
         bail!("OCR needs `tesseract`; install it and try again");
     };
     let mut langs = installed_langs(tesseract)?;
-    langs.retain(|l| l != "osd");
     langs.sort();
     Ok(langs)
 }
@@ -420,11 +472,12 @@ fn installed_langs(tesseract: &Path) -> Result<Vec<String>> {
         bail!("`tesseract --list-langs` failed");
     }
     // The first line is a header: `List of available languages in "…" (3):`.
+    // `osd` (orientation and script detection) reads no text.
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .skip(1)
         .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && l != "osd")
         .collect())
 }
 
@@ -643,6 +696,26 @@ pub mod tests {
         let r = ocr.pdf_text(&scan, 3, None);
         assert!(r.complete, "cut output is not a failure");
         assert!(r.text.len() <= 3, "{:?}", r.text);
+    }
+
+    #[test]
+    fn languages_are_checked_each_once() {
+        let installed = ["deu", "eng"].map(String::from);
+        let ok = |l: &str| check_langs(l, &installed, "--lang").unwrap();
+        let err = |l: &str| format!("{:#}", check_langs(l, &installed, "--lang").unwrap_err());
+        assert_eq!(ok("eng"), "eng");
+        assert_eq!(ok(" deu+eng\n"), "deu+eng");
+        assert_eq!(ok("eng+eng+deu+eng"), "eng+deu");
+        assert!(err("").contains("must not be empty"));
+        assert!(err("  ").contains("must not be empty"));
+        assert!(err("eng+").contains("empty language"));
+        assert!(err("eng++deu").contains("empty language"));
+        assert!(err("osd").contains("no language data for osd"));
+        assert!(err("fra+eng+xx").contains("for fra, xx"));
+        assert!(err("eng -l x").contains("no language data"));
+        let many = ["a", "b", "c", "d", "e", "f", "g", "h", "i"].join("+");
+        assert!(err(&many).contains("at most 8"));
+        assert_eq!(ok(&["eng"; 1000].join("+")), "eng");
     }
 
     #[test]

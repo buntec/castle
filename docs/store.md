@@ -215,5 +215,5 @@ this castle serves over the connection (`src/remote.rs`):
 | `phash`       | 64-bit perceptual hashes of photos, for `dups --similar`         |
 | `tags`        | tags of each blob, from the log                                  |
 | `corrections` | capture times and locations set by hand, from the log            |
-| `text_fts`    | FTS5 over text, PDFs and DjVu (first 1 MiB of text per blob)     |
+| `text_fts`    | FTS5 over text, PDFs, DjVu and OCRed photos (first 1 MiB per blob) |
 | `log_state`   | highest log sequence number applied (index behind log = rebuild) |

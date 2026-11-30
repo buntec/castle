@@ -97,7 +97,7 @@ function ocrOutcomeOf({reply, files: n}: OcrOutcome): Outcome {
     title: queued > 0 ? `OCR of ${files(queued)} started` : 'Nothing to OCR',
     description:
       skipped > 0
-        ? `${files(skipped)} skipped: only scanned PDFs, and photos if included, never OCRed before are.`
+        ? `${files(skipped)} not queued; below, why.`
         : 'Their text becomes searchable as each one is done.',
     errors: distinctErrors(reply.errors),
     undo: null,

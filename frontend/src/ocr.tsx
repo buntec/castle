@@ -1,6 +1,6 @@
 import {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import type {ReactNode} from 'react';
-import {cancelOcr, ocr, ocrJobs, ocrLanguages, SignedOut} from './api';
+import {cancelOcr, cancelWaitingOcr, ocr, ocrJobs, ocrLanguages, SignedOut} from './api';
 import type {OcrJob, OcrLanguages, OcrReply, OcrStatus} from './api';
 
 /** How often the jobs are asked about while some wait or run. */
@@ -37,6 +37,8 @@ type Ocr = {
   jobFor: (hash: string) => OcrJob | null;
   start: (hashes: string[], lang: string | null, images: boolean) => Promise<OcrReply>;
   cancel: (id: number) => Promise<void>;
+  /** Cancel every job waiting. */
+  cancelWaiting: () => Promise<void>;
   /** Call `listener` with the files whose OCR finished and kept text (or found none). */
   onFinished: (listener: (hashes: string[]) => void) => () => void;
 };
@@ -118,11 +120,17 @@ export function OcrProvider({children, onSignedOut}: {children: ReactNode; onSig
       },
       start: async (hashes, lang, images) => {
         const reply = await ocr(hashes, lang, images);
+        // Seen as started now: one that is done before the next poll is news too.
+        for (const j of reply.jobs) active.current.add(j.id);
         setPoll(p => p + 1);
         return reply;
       },
       cancel: async id => {
         await cancelOcr(id);
+        setPoll(p => p + 1);
+      },
+      cancelWaiting: async () => {
+        await cancelWaitingOcr();
         setPoll(p => p + 1);
       },
       onFinished: listener => {

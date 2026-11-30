@@ -80,7 +80,8 @@ searchable, as [`castle ocr`](commands.md#ocr) does.
   (default 1, see [config](config.md)); at most 500 wait, more are refused
   until some have run.
 - A banner lists the jobs: waiting, running, done (text found or none),
-  failed or cancelled. Cancel stops one; *Cancel waiting* all that wait.
+  failed (and why) or cancelled. Cancel stops one; *Cancel waiting* all that
+  wait. Stopping `serve` cancels them all.
 - When a job is done, the search runs again and the file's details show its text.
 - Each file is OCRed once: no re-OCR, see [metadata](metadata.md#ocr-only-once).
 - Jobs run without the store lock, while other commands change the store,
@@ -103,12 +104,15 @@ Like `castle find ... --hashes | castle tag X -`, for the files picked in the re
 - Then: Add tags, Remove tags, Correct (taken time, location, or undo
   corrections), or [OCR](#ocr).
 - A new search unpicks everything. Only files shown stay picked.
-- One request, one write: all records under one lock, with one log sync.
+- Tags and corrections: one request, one write: all records under one lock,
+  with one log sync. OCR is one request too, but each file's result is
+  written when its job is done.
 - The UI says how many files changed, how many already were as asked, and
   which could not be found (such as one removed meanwhile).
 - Tag changes offer Undo, which changes back only the files that changed:
   one request per tag. If one fails, Undo can be tried again for the rest.
-- Corrections of several files, and any change to 50 or more, ask once more first.
+- Corrections of several files, and any tag change to 50 or more, ask once
+  more first. OCR does not: it adds text, and only to files never OCRed.
 - At most 10,000 files and 100 tags per change.
 
 ## Previews

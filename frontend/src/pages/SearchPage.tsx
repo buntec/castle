@@ -216,19 +216,10 @@ export function SearchPage({
   // file's details (retry) does not.
   useEffect(() => setSpot(null), [filters, sort, isMap]);
 
-  // Files whose OCR finished have text now: search again, and show it.
+  // Files whose OCR finished have text now: search again. Their details
+  // load again by themselves (DetailFrame).
   const ocr = useOcr();
-  const selectedRef = useRef(selected);
-  selectedRef.current = selected;
-  useEffect(
-    () =>
-      ocr?.onFinished(hashes => {
-        setRetry(r => r + 1);
-        const open = selectedRef.current;
-        if (open != null && hashes.includes(open)) setRevision(r => r + 1);
-      }),
-    [ocr],
-  );
+  useEffect(() => ocr?.onFinished(() => setRetry(r => r + 1)), [ocr]);
 
   // The place Near named, unless that search failed: then the one shown
   // is an earlier search's.

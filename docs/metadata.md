@@ -6,7 +6,8 @@ for OCR).
 
 ## Text
 
-- Text files, PDFs and DjVu are full-text indexed (FTS5, first 1 MiB of text per file).
+- Text files, PDFs, DjVu and [OCRed](#ocr) photos are full-text indexed (FTS5,
+  first 1 MiB of text per file).
 - PDF text comes from `pdftotext` (poppler), DjVu from `djvutxt` (djvulibre).
 - Without them, those files are stored and indexed without text.
 
@@ -108,5 +109,7 @@ OCR text.
 - Known limitation: re-OCR (with other languages, say) is not supported.
   `replicate` copies kept OCR text only to stores that have none for that
   file, so a replica would keep the old text.
-- To redo one by hand, in every store: delete its file under `ocr/`, then
-  `castle ocr HASH` (or `castle reindex --ocr` for a scan).
+- To redo one by hand, in every store: delete its file under `ocr/`, run
+  `castle reindex` (the index still has the old text, so a scan would look
+  like a PDF with a text layer), then `castle ocr HASH`. For a scan,
+  `castle reindex --ocr` does the last two at once.

@@ -50,6 +50,8 @@ struct Assets;
 
 /// Tried first when no `--port` is given; a free port is used if it is taken.
 pub const DEFAULT_PORT: u16 = 8071;
+/// How long stopping `serve` waits for running OCR jobs to end.
+const OCR_SHUTDOWN_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 /// Characters of extracted text sent with a blob's details.
 const TEXT_CHARS: usize = 20_000;
 const MAX_LIMIT: usize = 10_000;
@@ -154,12 +156,17 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         {
             say!("warning: could not open a browser: {e:#}");
         }
-        axum::serve(listener, router(app))
+        let ocr = Arc::clone(&app.ocr);
+        let served = axum::serve(listener, router(app))
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
             })
             .await
-            .context("serving")
+            .context("serving");
+        // OCR jobs stop with the server: their tools are killed, and a job
+        // keeping its result gets a moment to finish writing it.
+        let _ = tokio::task::spawn_blocking(move || ocr.shutdown(OCR_SHUTDOWN_PATIENCE)).await;
+        served
     })
 }
 
@@ -189,6 +196,7 @@ fn router(app: Shared) -> Router {
         .route("/dups", get(dups))
         .route("/ocr", get(ocr_list).post(ocr_start))
         .route("/ocr/languages", get(ocr_languages))
+        .route("/ocr/cancel-waiting", post(ocr_cancel_waiting))
         .route("/ocr/{id}/cancel", post(ocr_cancel))
         .layer(middleware::from_fn_with_state(app.clone(), require_session))
         .layer(middleware::from_fn(require_same_origin_for_changes))
@@ -922,7 +930,8 @@ struct OcrLanguages {
     error: Option<String>,
     /// Languages tesseract has data for.
     languages: Vec<String>,
-    /// Used when a request names none (`ocr.languages`), as `deu+eng`.
+    /// Used when a request names none (`ocr.languages`), as `deu+eng`;
+    /// only those installed, so maybe empty.
     default: String,
 }
 
@@ -940,14 +949,27 @@ async fn installed_langs(app: &Shared) -> Result<Vec<String>, String> {
 
 async fn ocr_languages(State(app): State<Shared>) -> Result<Response, ApiError> {
     let (languages, error) = match installed_langs(&app).await {
-        Ok(l) => (l, None),
+        Ok(l) => {
+            let error = ocr::missing_tools().or_else(|| {
+                l.is_empty()
+                    .then(|| "tesseract has no language data installed".to_string())
+            });
+            (l, error)
+        }
         Err(e) => (Vec::new(), Some(e)),
     };
+    // Only languages it has: the UI starts with these picked.
+    let default = app
+        .ocr_langs
+        .split('+')
+        .filter(|l| languages.iter().any(|i| i == l))
+        .collect::<Vec<_>>()
+        .join("+");
     Ok(axum::Json(OcrLanguages {
         available: error.is_none(),
         error,
         languages,
-        default: app.ocr_langs.clone(),
+        default,
     })
     .into_response())
 }
@@ -957,11 +979,15 @@ struct OcrJobs {
     jobs: Vec<ocr_jobs::JobInfo>,
 }
 
+/// Jobs name files: like search results, never kept by the browser.
+fn no_store(body: impl Serialize) -> Response {
+    ([(header::CACHE_CONTROL, NO_STORE)], axum::Json(body)).into_response()
+}
+
 async fn ocr_list(State(app): State<Shared>) -> Result<Response, ApiError> {
-    Ok(axum::Json(OcrJobs {
+    Ok(no_store(OcrJobs {
         jobs: app.ocr.list(),
-    })
-    .into_response())
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1000,13 +1026,8 @@ async fn ocr_start(
     // Only languages tesseract has: the value goes to it as an argument.
     let installed = installed_langs(&app).await.map_err(bad_request)?;
     let lang = req.lang.unwrap_or_else(|| app.ocr_langs.clone());
-    let lang = ocr::check_langs(&lang, &installed, "the languages asked for")
+    let options = ocr::Options::with_installed(&lang, &installed, "the languages asked for")
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    let options =
-        tokio::task::spawn_blocking(move || ocr::Options::new(&lang, "the languages asked for"))
-            .await
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
-            .map_err(|e| bad_request(format!("{e:#}")))?;
     let images = req.images;
     let prefixes = req.hashes;
     let (targets, mut errors) = with_index(&app, move |store, conn| {
@@ -1036,7 +1057,7 @@ async fn ocr_start(
             .into_iter()
             .map(|(hash, error)| BatchError { hash, error }),
     );
-    Ok(axum::Json(OcrReply { jobs, errors }).into_response())
+    Ok(no_store(OcrReply { jobs, errors }))
 }
 
 /// Cancel an OCR job: one waiting does not run, one running stops.
@@ -1045,9 +1066,22 @@ async fn ocr_cancel(
     UrlPath(id): UrlPath<u64>,
 ) -> Result<Response, ApiError> {
     match app.ocr.cancel(id) {
-        Some(job) => Ok(axum::Json(job).into_response()),
+        Some(job) => Ok(no_store(job)),
         None => Err(not_found(format!("no OCR job {id}"))),
     }
+}
+
+#[derive(Serialize)]
+struct CancelledReply {
+    cancelled: usize,
+}
+
+/// Cancel every OCR job waiting, in one request.
+async fn ocr_cancel_waiting(State(app): State<Shared>) -> Result<Response, ApiError> {
+    Ok(axum::Json(CancelledReply {
+        cancelled: app.ocr.cancel_waiting(),
+    })
+    .into_response())
 }
 
 async fn tags(State(app): State<Shared>) -> Result<Response, ApiError> {
@@ -1683,12 +1717,22 @@ mod tests {
             let (status, _, body) = call(&app, req).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{lang}: {body}");
         }
-        assert!(
-            json(&call(&app, get("/api/ocr", c)).await.2)["jobs"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        let (_, headers, body) = call(&app, get("/api/ocr", c)).await;
+        assert_eq!(headers[header::CACHE_CONTROL], NO_STORE, "jobs name files");
+        assert!(json(&body)["jobs"].as_array().unwrap().is_empty());
+        for hashes in [
+            serde_json::json!([]),
+            serde_json::json!(vec!["ab"; MAX_LIMIT + 1]),
+        ] {
+            let (status, _, body) = call(&app, start(serde_json::json!({"hashes": hashes}))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+        // While another command changes the store, nothing is queued.
+        {
+            let _exclusive = store.lock_exclusive().unwrap();
+            let req = start(serde_json::json!({"hashes": [scan]}));
+            assert_eq!(call(&app, req).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        }
 
         // Many at once: the scan is queued; the photo only when photos are
         // asked for; a text file never.
@@ -1753,6 +1797,23 @@ mod tests {
 
         let req = post("/api/ocr/999/cancel", serde_json::json!({}), own);
         assert_eq!(call(&app, req).await.0, StatusCode::NOT_FOUND);
+        let req = post("/api/ocr/cancel-waiting", serde_json::json!({}), own);
+        let (status, _, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["cancelled"], 0);
+
+        // The default languages offered are only those installed.
+        let other = router(Arc::new(
+            App::new(
+                store.root().to_path_buf(),
+                "web".into(),
+                "secret".into(),
+                "castle_session_1".into(),
+            )
+            .with_ocr("xx_nope+eng".into(), 1),
+        ));
+        let (_, _, body) = call(&other, get("/api/ocr/languages", c)).await;
+        assert_eq!(json(&body)["default"], "eng", "{body}");
         // The index is as `reindex` builds it.
         let conn = db::open(&store.index_path()).unwrap();
         let before = crate::maintenance::tests::snapshot(&conn);

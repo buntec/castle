@@ -408,6 +408,11 @@ export function cancelOcr(id: number): Promise<OcrJob> {
   return send('POST', `/api/ocr/${id}/cancel`, {});
 }
 
+/** Cancel every OCR job waiting, in one request. */
+export function cancelWaitingOcr(): Promise<{cancelled: number}> {
+  return send('POST', '/api/ocr/cancel-waiting', {});
+}
+
 /** Photo types OCR reads, as `DOCUMENT_TYPES` in src/thumb.rs. */
 const OCR_PHOTO_TYPES = new Set([
   'image/jpeg',

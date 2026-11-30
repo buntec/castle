@@ -336,9 +336,7 @@ export function OcrJobList({
             size="sm"
             variant="secondary"
             onClick={() => {
-              Promise.all(
-                jobs.filter(j => j.status === 'queued').map(j => ocr.cancel(j.id)),
-              ).catch(fail);
+              ocr.cancelWaiting().catch(fail);
             }}
           />
         )

@@ -138,9 +138,13 @@ pub fn keep(
         return Ok(Kept::AlreadyOcred);
     }
     store.write_ocr(hash, text)?;
-    let tx = conn.transaction()?;
-    db::set_text(&tx, hash, indexed.as_deref())?;
-    tx.commit().with_context(|| {
+    (|| -> Result<()> {
+        let tx = conn.transaction()?;
+        db::set_text(&tx, hash, indexed.as_deref())?;
+        tx.commit()?;
+        Ok(())
+    })()
+    .with_context(|| {
         format!(
             "the OCR text of {} is kept, but not indexed; run `castle reindex`",
             &hash[..12]
@@ -178,7 +182,10 @@ pub fn run_one(
         if !store.has(&target.hash) {
             return Ok(Kept::Removed);
         }
-        anyhow::bail!("OCR failed, entirely or on some page; nothing was kept");
+        match r.problem {
+            Some(why) => anyhow::bail!("{why}; nothing was kept"),
+            None => anyhow::bail!("OCR failed, entirely or on some page; nothing was kept"),
+        }
     }
     keep(store, &target.hash, &r.text, lock)
 }
@@ -208,12 +215,21 @@ pub fn command(
         }
         let conn = crate::read_index(&store)?;
         let mut seen = std::collections::HashSet::new();
+        // Photos are always checked as asked for, then refused if piped
+        // without --images, unless also named.
         let given = named
             .iter()
             .map(|p| (p, true))
             .chain(piped.iter().map(|p| (p, images)));
-        for (prefix, images) in given {
-            match check(&store, &conn, prefix, images) {
+        for (prefix, asked) in given {
+            let checked = check(&store, &conn, prefix, true).and_then(|t| {
+                if t.source == Source::Image && !asked && !seen.contains(&t.hash) {
+                    Err(PHOTO_NOT_ASKED.to_string())
+                } else {
+                    Ok(t)
+                }
+            });
+            match checked {
                 Ok(t) => {
                     if seen.insert(t.hash.clone()) {
                         targets.push(t);
@@ -360,6 +376,10 @@ struct State {
     /// In the order submitted: waiting, running and finished.
     jobs: VecDeque<Job>,
     started: bool,
+    /// Jobs being run by a worker now.
+    running: usize,
+    /// `shutdown` was called: workers end, nothing more is queued.
+    stopped: bool,
 }
 
 impl Queue {
@@ -401,11 +421,16 @@ impl Queue {
         let mut jobs = Vec::new();
         let mut refused = Vec::new();
         for target in targets {
-            if let Some(j) = state
-                .jobs
-                .iter()
-                .find(|j| j.info.hash == target.hash && !j.info.status.finished())
-            {
+            if state.stopped {
+                refused.push((target.hash, "castle serve is stopping".to_string()));
+                continue;
+            }
+            // Not one being cancelled: a new job waits for it to end.
+            if let Some(j) = state.jobs.iter().find(|j| {
+                j.info.hash == target.hash
+                    && !j.info.status.finished()
+                    && !j.cancel.load(Ordering::Relaxed)
+            }) {
                 jobs.push(j.info.clone());
                 continue;
             }
@@ -465,15 +490,58 @@ impl Queue {
             Status::Running => job.cancel.store(true, Ordering::Relaxed),
             _ => {}
         }
-        Some(job.info.clone())
+        let info = job.info.clone();
+        prune(&mut state.jobs);
+        Some(info)
     }
 
-    /// A worker: runs waiting jobs, one at a time, for as long as `serve` runs.
+    /// Cancel every job waiting; returns how many.
+    pub fn cancel_waiting(&self) -> usize {
+        let mut state = self.state.lock().unwrap();
+        let mut n = 0;
+        for job in state.jobs.iter_mut() {
+            if job.info.status == Status::Queued {
+                job.info.status = Status::Cancelled;
+                n += 1;
+            }
+        }
+        prune(&mut state.jobs);
+        n
+    }
+
+    /// Stop: jobs waiting are cancelled, running ones too (their tools are
+    /// killed), and the workers end. Waits up to `patience` for running
+    /// jobs to end, so that one keeping its result finishes the write.
+    pub fn shutdown(&self, patience: Duration) {
+        let mut state = self.state.lock().unwrap();
+        state.stopped = true;
+        for job in state.jobs.iter_mut() {
+            match job.info.status {
+                Status::Queued => job.info.status = Status::Cancelled,
+                Status::Running => job.cancel.store(true, Ordering::Relaxed),
+                _ => {}
+            }
+        }
+        self.wake.notify_all();
+        let start = Instant::now();
+        while state.running > 0 {
+            let left = patience.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            state = self.wake.wait_timeout(state, left).unwrap().0;
+        }
+    }
+
+    /// A worker: runs waiting jobs, one at a time, until `shutdown`.
     fn work(&self) {
         loop {
             let (id, target, options, cancel) = {
                 let mut state = self.state.lock().unwrap();
                 let job = loop {
+                    if state.stopped {
+                        return;
+                    }
                     if let Some(j) = state
                         .jobs
                         .iter_mut()
@@ -484,12 +552,14 @@ impl Queue {
                     state = self.wake.wait(state).unwrap();
                 };
                 job.info.status = Status::Running;
-                (
+                let job = (
                     job.info.id,
                     job.target.clone(),
                     Arc::clone(&job.options),
                     Arc::clone(&job.cancel),
-                )
+                );
+                state.running += 1;
+                job
             };
             let (status, error) = (self.runner)(&target, &options, &cancel);
             let status = if cancel.load(Ordering::Relaxed) && status == Status::Failed {
@@ -502,6 +572,11 @@ impl Queue {
                 job.info.status = status;
                 job.info.error = error.filter(|_| status != Status::Cancelled);
             }
+            state.running -= 1;
+            prune(&mut state.jobs);
+            drop(state);
+            // `shutdown` may be waiting for this.
+            self.wake.notify_all();
         }
     }
 }
@@ -701,6 +776,25 @@ mod tests {
     }
 
     #[test]
+    fn why_ocr_failed_is_said() {
+        let Some(o) = real() else {
+            return;
+        };
+        let (dir, store, mut conn) = setup("ocr-why");
+        // A PNG signature, then nothing a decoder can read.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0; 64]);
+        std::fs::write(dir.join("src/broken.png"), png).unwrap();
+        crate::ingest::ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let t = check(&store, &conn, &hash_of(&conn, "broken.png"), true).unwrap();
+        drop(conn);
+        let err = run_one(&store, &t, &o, None, || store.lock_exclusive()).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("could not decode the photo"), "{err}");
+        assert!(store.read_ocr(&t.hash).is_none());
+    }
+
+    #[test]
     fn cancelled_ocr_keeps_nothing() {
         let Some((_dir, store)) = store_with_documents("ocr-cancel") else {
             return;
@@ -788,6 +882,65 @@ mod tests {
         let (again, _) = queue.submit(vec![target(1)], options());
         assert_ne!(again[0].id, second);
         wait_for(&queue, again[0].id, Status::Done);
+        queue.shutdown(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_file_whose_job_is_being_cancelled_is_queued_anew() {
+        // The job ignores cancelling until `go`: it stays running meanwhile.
+        let go = Arc::new(AtomicBool::new(false));
+        let runner = {
+            let go = Arc::clone(&go);
+            move |_: &Target, _: &ocr::Options, _: &AtomicBool| {
+                while !go.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                (Status::Failed, Some("cancelled".to_string()))
+            }
+        };
+        let queue = Queue::with_runner(1, Arc::new(runner));
+        let (jobs, _) = queue.submit(vec![target(0)], options());
+        wait_for(&queue, jobs[0].id, Status::Running);
+        queue.cancel(jobs[0].id).unwrap();
+        let (again, _) = queue.submit(vec![target(0)], options());
+        assert_ne!(again[0].id, jobs[0].id);
+        assert_eq!(again[0].status, Status::Queued);
+        go.store(true, Ordering::Relaxed);
+        wait_for(&queue, jobs[0].id, Status::Cancelled);
+        queue.shutdown(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn waiting_jobs_are_cancelled_at_once_and_shutdown_stops_the_rest() {
+        let started = Arc::new(AtomicBool::new(false));
+        let runner = {
+            let started = Arc::clone(&started);
+            move |_: &Target, _: &ocr::Options, cancel: &AtomicBool| {
+                started.store(true, Ordering::Relaxed);
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                (Status::Failed, Some("cancelled".to_string()))
+            }
+        };
+        let queue = Queue::with_runner(1, Arc::new(runner));
+        let (jobs, _) = queue.submit((0..4).map(target).collect(), options());
+        wait_for(&queue, jobs[0].id, Status::Running);
+        assert_eq!(queue.cancel_waiting(), 3);
+        assert!(
+            queue.list()[1..]
+                .iter()
+                .all(|j| j.status == Status::Cancelled)
+        );
+
+        // Stopping cancels the running job and waits for it.
+        let start = Instant::now();
+        queue.shutdown(Duration::from_secs(10));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(queue.list()[0].status, Status::Cancelled);
+        let (jobs, refused) = queue.submit(vec![target(9)], options());
+        assert!(jobs.is_empty());
+        assert!(refused[0].1.contains("stopping"));
     }
 
     #[test]
@@ -814,14 +967,18 @@ mod tests {
         go.store(true, Ordering::Relaxed);
         let last = jobs.last().unwrap().id;
         wait_for(&queue, last, Status::NoText);
-        // Finished jobs are remembered, up to a limit.
+        // Finished jobs are remembered, up to a limit, as they finish.
         let (jobs, refused) = queue.submit(
             (1000..1000 + KEEP_FINISHED).map(target).collect(),
             options(),
         );
         assert_eq!((jobs.len(), refused.len()), (KEEP_FINISHED, 0));
-        wait_for(&queue, jobs.last().unwrap().id, Status::NoText);
-        queue.submit(vec![target(5000)], options());
-        assert!(queue.list().len() <= KEEP_FINISHED + 1);
+        let start = Instant::now();
+        while queue.list().iter().any(|j| !j.status.finished()) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(queue.list().len(), KEEP_FINISHED);
+        queue.shutdown(Duration::from_secs(5));
     }
 }

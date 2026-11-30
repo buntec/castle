@@ -21,6 +21,7 @@ use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -167,19 +168,24 @@ pub const DOCUMENT_TYPES: [&str; 6] = [
 /// The whole picture of a photo of a document at `path`, of type `mime` (one
 /// of `DOCUMENT_TYPES`), for OCR: upright, at most `edge` on each side,
 /// without transparency (on white). Decoded within the same memory bound as
-/// previews; HEIC by ffmpeg, which may take `timeout`.
+/// previews; HEIC by ffmpeg, which may take `timeout` and is killed once
+/// `cancel` is set.
 pub fn document_picture(
     path: &Path,
     mime: &str,
     edge: u32,
     timeout: Duration,
+    cancel: Option<&AtomicBool>,
 ) -> Result<DynamicImage> {
     if !DOCUMENT_TYPES.contains(&mime) {
         bail!("not a photo castle can OCR ({mime})");
     }
     let (img, orientation) = if mime == "image/heif" {
         // ffmpeg applies the rotation the file asks for.
-        (ffmpeg_frame(path, "mov", false, edge, timeout)?, None)
+        (
+            ffmpeg_frame(path, "mov", false, edge, timeout, cancel)?,
+            None,
+        )
     } else {
         let size = std::fs::metadata(path)
             .with_context(|| format!("reading {}", path.display()))?
@@ -204,9 +210,10 @@ fn preview(path: &Path, mime: &str, timeout: Duration) -> Result<DynamicImage> {
     let (img, orientation) = match source {
         // ffmpeg reads the file as it goes and scales its frame down: no
         // size limit.
-        &Source::Ffmpeg { demuxer, video } => {
-            (ffmpeg_frame(path, demuxer, video, MAX_EDGE, timeout)?, None)
-        }
+        &Source::Ffmpeg { demuxer, video } => (
+            ffmpeg_frame(path, demuxer, video, MAX_EDGE, timeout, None)?,
+            None,
+        ),
         _ => {
             let size = std::fs::metadata(path)
                 .with_context(|| format!("reading {}", path.display()))?
@@ -365,6 +372,7 @@ fn ffmpeg_frame(
     video: bool,
     edge: u32,
     timeout: Duration,
+    cancel: Option<&AtomicBool>,
 ) -> Result<DynamicImage> {
     let scale = ffmpeg_scale(edge);
     let exe = FFMPEG.path().context("needs ffmpeg")?;
@@ -374,7 +382,7 @@ fn ffmpeg_frame(
     let grid = if video {
         None
     } else {
-        tile_grid(path, demuxer, timeout)?
+        tile_grid(path, demuxer, timeout, cancel)?
     };
     if grid.is_some() && ffmpeg_version().is_some_and(|v| v < (8, 1)) {
         bail!("ffmpeg 8.1 or later needed for tiled photos");
@@ -412,8 +420,12 @@ fn ffmpeg_frame(
             "ppm",
             "-",
         ]);
-        let out = tools::capture_bytes(cmd, "ffmpeg", path, ffmpeg_frame_limit(edge), timeout)
+        let limit = ffmpeg_frame_limit(edge);
+        let out = tools::capture_with(cmd, "ffmpeg", path, limit, timeout, None, cancel)
             .context("could not run ffmpeg")?;
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            bail!("cancelled");
+        }
         if out.timed_out {
             bail!("ffmpeg took longer than {}s", timeout.as_secs());
         }
@@ -463,7 +475,12 @@ fn parse_ffmpeg_version(text: &str) -> Option<(u32, u32)> {
 /// together, by its index; None for an untiled photo. A file can have
 /// several (an iPhone's HDR gain map is tiled too): ffmpeg marks the photo
 /// itself, the file's primary item, as the default.
-fn tile_grid(path: &Path, demuxer: &str, timeout: Duration) -> Result<Option<u64>> {
+fn tile_grid(
+    path: &Path,
+    demuxer: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<u64>> {
     let exe = FFPROBE.path().context("needs ffprobe (ffmpeg)")?;
     let mut cmd = Command::new(exe);
     cmd.args(["-v", "quiet", "-protocol_whitelist", "file", "-f", demuxer])
@@ -473,15 +490,26 @@ fn tile_grid(path: &Path, demuxer: &str, timeout: Duration) -> Result<Option<u64
         ])
         .args(["-of", "json"])
         .arg(tools::ffmpeg_input(path));
-    let out = tools::capture(cmd, "ffprobe", path, FFPROBE_OUTPUT_LIMIT, timeout)
-        .context("could not run ffprobe")?;
+    let out = tools::capture_with(
+        cmd,
+        "ffprobe",
+        path,
+        FFPROBE_OUTPUT_LIMIT,
+        timeout,
+        None,
+        cancel,
+    )
+    .context("could not run ffprobe")?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        bail!("cancelled");
+    }
     if out.timed_out {
         bail!("ffprobe took longer than {}s", timeout.as_secs());
     }
     if !out.success || out.truncated {
         bail!("ffprobe could not read it");
     }
-    let json: serde_json::Value = serde_json::from_str(&out.stdout)?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
     Ok(primary_tile_grid(&json))
 }
 
@@ -788,10 +816,10 @@ mod tests {
         );
         assert_eq!(size_of(&thumbnail(&path).unwrap()), (160, 320));
         // For OCR too: upright, at full size or within the bound asked for.
-        let doc = |edge| document_picture(&path, "image/jpeg", edge, tools::TIMEOUT).unwrap();
+        let doc = |edge| document_picture(&path, "image/jpeg", edge, tools::TIMEOUT, None).unwrap();
         assert_eq!((doc(6000).width(), doc(6000).height()), (500, 1000));
         assert_eq!((doc(400).width(), doc(400).height()), (200, 400));
-        assert!(document_picture(&path, "image/gif", 6000, tools::TIMEOUT).is_err());
+        assert!(document_picture(&path, "image/gif", 6000, tools::TIMEOUT, None).is_err());
     }
 
     #[test]
@@ -1093,8 +1121,14 @@ mod tests {
         if !crate::video::tests::have_ffmpeg() {
             return;
         }
-        assert_eq!(tile_grid(&tiled, "mov", FFMPEG_TIMEOUT).unwrap(), Some(0));
-        assert_eq!(tile_grid(&whole, "mov", FFMPEG_TIMEOUT).unwrap(), None);
+        assert_eq!(
+            tile_grid(&tiled, "mov", FFMPEG_TIMEOUT, None).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            tile_grid(&whole, "mov", FFMPEG_TIMEOUT, None).unwrap(),
+            None
+        );
         // ffmpeg reads HEIC since 7.1, and puts tiles together since 8.1.
         let version = ffmpeg_version();
         if version.is_some_and(|v| v < (7, 1)) {

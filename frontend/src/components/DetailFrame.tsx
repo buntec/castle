@@ -1,8 +1,10 @@
+import {useEffect, useState} from 'react';
 import type {ReactNode} from 'react';
 import {BottomSheet} from '@astryxdesign/core/BottomSheet';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {Layout, LayoutPanel} from '@astryxdesign/core/Layout';
 import {ResizeHandle, useResizable} from '@astryxdesign/core/Resizable';
+import {useOcr} from '../ocr';
 import {BlobDetail} from './BlobDetail';
 
 // A phone has no width to spare for a side panel; it gets a sheet instead.
@@ -38,6 +40,16 @@ export function DetailFrame({
   onSignedOut,
 }: Props) {
   const isCompact = useMediaQuery(COMPACT_QUERY);
+  // The open file's OCR finished: its details load again, with its text.
+  const ocr = useOcr();
+  const [ocrDone, setOcrDone] = useState(0);
+  useEffect(
+    () =>
+      ocr?.onFinished(hashes => {
+        if (selected != null && hashes.includes(selected)) setOcrDone(n => n + 1);
+      }),
+    [ocr, selected],
+  );
   const width = useResizable({
     defaultSize: 440,
     minSize: 320,
@@ -49,7 +61,7 @@ export function DetailFrame({
     selected == null ? null : (
       // Keyed by the file: replies to edits of another file never land here.
       <BlobDetail
-        key={`${selected}:${revision}`}
+        key={`${selected}:${revision}:${ocrDone}`}
         hash={selected}
         onClose={() => onSelect(null)}
         onSelect={onSelect}

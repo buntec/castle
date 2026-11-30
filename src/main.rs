@@ -439,6 +439,14 @@ fn main() -> Result<()> {
         images,
     } = &cli.cmd
     {
+        // Languages and tools first: a mistake there need not wait for stdin.
+        let options = match lang {
+            Some(l) => ocr::Options::new(l, "--lang")?,
+            None => ocr::Options::new(
+                &config.ocr_languages.value.join("+"),
+                &config.ocr_languages_origin(),
+            )?,
+        };
         // Hashes from stdin before any lock, as for `tag`.
         let (piped, named): (Vec<String>, Vec<String>) = if hashes.iter().any(|h| h == "-") {
             let named: Vec<String> = hashes.iter().filter(|h| *h != "-").cloned().collect();
@@ -447,13 +455,9 @@ fn main() -> Result<()> {
         } else {
             (Vec::new(), hashes.clone())
         };
-        let options = match lang {
-            Some(l) => ocr::Options::new(l, "--lang")?,
-            None => ocr::Options::new(
-                &config.ocr_languages.value.join("+"),
-                &config.ocr_languages_origin(),
-            )?,
-        };
+        if named.is_empty() && piped.is_empty() {
+            anyhow::bail!("no hashes given");
+        }
         return ocr_jobs::command(&root, &named, &piped, *images, &options);
     }
 
