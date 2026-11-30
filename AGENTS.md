@@ -6,7 +6,8 @@ Guidance for AI coding agents working on castle. Human docs are in
 ## Checks
 
 - Run `just ci` before declaring work done. It matches CI: `cargo fmt --check`,
-  `cargo clippy --all-targets --locked -- -D warnings`, frontend checks, tests.
+  `cargo clippy --all-targets --locked -- -D warnings`, frontend checks, the
+  docs website build (`just docs-build`), tests.
 - CI's clippy (latest stable) can be stricter than a local toolchain. Check CI
   after pushing.
 - Never run castle against the real store (`~/.local/share/castle/store`).
@@ -50,6 +51,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/thumb.rs`      | in-memory photo previews                                |
 | `src/progress.rs`   | progress bars on stderr, `say!`                         |
 | `frontend/`         | web UI; follow [`frontend/AGENTS.md`](frontend/AGENTS.md) |
+| `site/`             | docs website (Astro Starlight), rendered from `docs/`  |
 
 ## Invariants
 
@@ -89,3 +91,9 @@ Guidance for AI coding agents working on castle. Human docs are in
 - Keep the README under 100 lines. Details go in `docs/`.
 - Prefer short bullets and tables over long paragraphs.
 - Update the matching doc in `docs/` when behavior changes.
+- `docs/` and the README are the only source of the website. `site/` only
+  renders them (title from the `# ` heading, links rewritten at build time):
+  never copy docs into it or add frontmatter to them. New docs appear under
+  "More" unless `site/astro.config.ts` puts them in a group.
+- Links between docs are relative (`store.md#reindex`); `just docs-build`
+  fails on a broken link or anchor.

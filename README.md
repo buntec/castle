@@ -65,6 +65,8 @@ Good to know:
 
 ## Docs
 
+Also on the web: [buntec.github.io/castle](https://buntec.github.io/castle/).
+
 - [Installing](docs/install.md): binaries, Homebrew, Nix, from source, optional tools
 - [Commands](docs/commands.md): ingest, find, tags, corrections, export,
   [`--near`](docs/commands.md#--near), [replicate over SSH](docs/commands.md#to-another-machine)

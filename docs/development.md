@@ -4,13 +4,15 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
 
 | command               | does                                                        |
 |-----------------------|-------------------------------------------------------------|
-| `just ci`             | the same checks as CI: fmt, clippy, frontend, tests         |
+| `just ci`             | the same checks as CI: fmt, clippy, frontend, docs, tests   |
 | `just test`           | run the tests                                               |
 | `just try <dirs>`     | ingest into a repo-local `.dev/store` (never your real one) |
 | `just run <args>`     | run castle against the dev store                            |
 | `just serve`          | web UI for the dev store                                    |
 | `just dev`            | web UI with hot reload against the dev store                |
 | `just check-frontend` | type-check the frontend and run `astryx doctor`             |
+| `just docs`           | the docs website with live reload                           |
+| `just docs-build`     | test and build the docs website, check links and anchors    |
 | `just places`         | regenerate `data/places.tsv` and `data/countries.tsv`       |
 | `just basemap`        | regenerate the web UI's world map                           |
 | `just reset`          | delete the dev store                                        |
@@ -26,6 +28,23 @@ Packaging and releases: [Installing](install.md).
 - Conventions are in [`frontend/AGENTS.md`](../frontend/AGENTS.md).
 - `build.rs` builds it into `frontend/dist` with Bun; the binary embeds it.
 - `CASTLE_WEB_TOKEN` fixes the sign-in token. For development only.
+
+## Docs website
+
+- [buntec.github.io/castle](https://buntec.github.io/castle/), built by
+  [`site/`](../site) with Astro Starlight and Bun.
+- Renders `docs/*.md` and the README in place: the page title is the `# `
+  heading, links to other docs become site pages, links to other repo files
+  go to GitHub. Nothing is copied, so editing a doc is enough.
+- Sidebar groups are in `site/astro.config.ts`; a doc not listed there shows
+  under "More".
+- `just docs` reloads pages as docs change, but the sidebar only on restart:
+  restart it after adding or removing a doc.
+- The build fails on a broken link or anchor, a relative image (not served
+  yet), or anything loaded from another host (`site/scripts/check-site.ts`).
+  Astro's telemetry is off.
+- The Docs workflow builds it on every pull request (docs link to files
+  anywhere in the repo) and deploys it to GitHub Pages from `main`.
 
 ## Place names
 

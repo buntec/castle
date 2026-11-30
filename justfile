@@ -29,8 +29,8 @@ lint:
     cargo clippy --all-targets --locked -- -D warnings
     @if command -v shellcheck >/dev/null; then shellcheck scripts/*.sh packaging/homebrew/render.sh; else echo "shellcheck not found: shell scripts not checked (CI checks them)"; fi
 
-# Everything CI checks: lint and tests
-ci: lint check-frontend
+# Everything CI checks: lint, frontend, docs website, tests
+ci: lint check-frontend docs-build
     cargo test --locked
 
 # Run castle against the dev store, e.g. `just run find --mime image/`
@@ -61,6 +61,14 @@ check-frontend:
 # Scale test: time commands on a made-up corpus of N files (default 100000) in a temporary directory, e.g. `just scale 20000`
 scale *args:
     scripts/scale.sh "$@"
+
+# Serve the docs website (site/, rendered from docs/ and the README) with live reload
+docs:
+    cd site && bun install --frozen-lockfile && bun run dev --open
+
+# Type-check and test the docs website, build it into site/dist, check its links and anchors
+docs-build:
+    cd site && bun install --frozen-lockfile && bun run check && bun run build
 
 # Regenerate the place names for `--near` from GeoNames (downloads them)
 places:
