@@ -5,8 +5,8 @@ lists every flag. `reindex` and `verify` are covered in [store](store.md#reindex
 
 ## Progress
 
-- `ingest`, `reindex`, `replicate` and `verify --full` show a progress bar on
-  stderr when it is a terminal.
+- `ingest`, `reindex`, `replicate`, `ocr` and `verify --full` show a progress
+  bar on stderr when it is a terminal.
 - Piped or redirected, there is no bar. `ingest` prints a count every 500
   files instead; `reindex` prints only its start and summary, `verify` only
   its report.
@@ -116,6 +116,30 @@ Tags and corrections:
 - Are dropped when a file is removed.
 - Are part of [store format 1](store-format.md).
 
+## ocr
+
+OCRs files never OCRed: scanned PDFs, and photos of documents. Their text is
+kept in the store and searchable (see [metadata](metadata.md#ocr)).
+
+```sh
+castle ocr 6d941b40 a2c4                   # these files, photos too
+castle find --mime application/pdf --no-text --hashes | castle ocr -
+castle find --path receipts --kind image --hashes | castle ocr --images -
+castle ocr --lang deu+eng 6d941b40
+```
+
+- `-` reads hashes from stdin, one per line, as `find --hashes` prints them.
+  Photos among them only with `--images`; photos named on the command line
+  always.
+- `--lang`: tesseract languages [default: `ocr.languages`, else `eng`].
+- Refused, and said why: files OCRed before (no re-OCR), PDFs with a text
+  layer, types OCR does not read.
+- A progress bar, then a line per file: text found, no text found, or failed.
+- Exits non-zero if any file given was not OCRed.
+- Runs without the store lock: other commands, and `serve`, go on meanwhile.
+  Each result is kept under the exclusive lock, waiting for it. A file
+  removed or OCRed by another command meanwhile is left alone.
+
 ## show, stats, dups
 
 - `show HASH`: everything known about one blob (a hash prefix is enough).
@@ -197,7 +221,8 @@ Tags and corrections:
 ## Locking and read-only stores
 
 - Commands that change the store (`ingest`, `remove`, `reindex`, `tag`, `untag`,
-  `correct`) take an exclusive lock. `replicate` takes a shared lock on the
+  `correct`) take an exclusive lock. `ocr` takes a shared one to check the
+  files, none while OCR runs, and the exclusive one to keep each result. `replicate` takes a shared lock on the
   source and an exclusive one on the destination (only tried, not waited
   for, on another machine).
 - Other CLI commands take a shared lock, open the index read-only and write
@@ -207,7 +232,8 @@ Tags and corrections:
 - `castle locked -- <cmd>` holds a shared lock while `<cmd>` runs, holding off
   changes (see [backups](backups.md)). It needs a writable store.
 - `castle serve` waits for the store at startup. Once running, a request that
-  finds the store busy gets an error. Saving tags or corrections takes the exclusive lock.
+  finds the store busy gets an error. Saving tags or corrections takes the exclusive lock,
+  as does an OCR job keeping its result (it waits for it, up to 10 minutes).
 - Exception: an index that is stale (from an older castle, or behind the log)
   is rebuilt first if the store is writable. On a read-only copy, or if the
   rebuild fails, an index that only lacks newer metadata or log records is

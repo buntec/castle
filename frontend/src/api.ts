@@ -66,7 +66,18 @@ export type Blob = {
   name: string;
   /** Photos that look like this one, closest first. */
   similar: SimilarPhoto[];
+  /** Whether OCR reads it; null for files it never reads (PDFs with a text layer too). */
+  ocr: OcrState | null;
 };
+
+export type OcrState = {
+  source: OcrSource;
+  /** OCRed before: its text is kept, and it is not OCRed again. */
+  kept: boolean;
+};
+
+/** What OCR reads: a scanned PDF, or a photo of a document. */
+export type OcrSource = 'pdf' | 'image';
 
 export type SimilarPhoto = {
   hash: string;
@@ -343,6 +354,77 @@ export type BatchReply = {
 /** Make one change to all of these files, in one write. */
 export function batch(hashes: string[], change: BatchChange): Promise<BatchReply> {
   return send('POST', '/api/batch', {hashes, ...change});
+}
+
+export type OcrStatus = 'queued' | 'running' | 'done' | 'no_text' | 'failed' | 'cancelled';
+
+export type OcrJob = {
+  id: number;
+  hash: string;
+  name: string;
+  source: OcrSource;
+  /** Tesseract languages, as deu+eng. */
+  lang: string;
+  status: OcrStatus;
+  error: string | null;
+};
+
+export type OcrLanguages = {
+  /** OCR can run: its tools are installed. */
+  available: boolean;
+  /** Why not, if it cannot. */
+  error: string | null;
+  /** Languages tesseract has data for. */
+  languages: string[];
+  /** Used when a request names none, as deu+eng. */
+  default: string;
+};
+
+export type OcrReply = {
+  /** A job for each file queued, or the one already queued or running for it. */
+  jobs: OcrJob[];
+  /** Files not queued, and why. */
+  errors: {hash: string; error: string}[];
+};
+
+export function ocrLanguages(signal?: AbortSignal): Promise<OcrLanguages> {
+  return get('/api/ocr/languages', signal);
+}
+
+/** Every OCR job the server remembers, oldest first. */
+export async function ocrJobs(signal?: AbortSignal): Promise<OcrJob[]> {
+  return (await get<{jobs: OcrJob[]}>('/api/ocr', signal)).jobs;
+}
+
+/**
+ * OCR files never OCRed. Photos only with `images`: they are OCRed only
+ * when asked for. Replies at once; the jobs run in the background.
+ */
+export function ocr(hashes: string[], lang: string | null, images: boolean): Promise<OcrReply> {
+  return send('POST', '/api/ocr', {hashes, lang, images});
+}
+
+export function cancelOcr(id: number): Promise<OcrJob> {
+  return send('POST', `/api/ocr/${id}/cancel`, {});
+}
+
+/** Cancel every OCR job waiting, in one request. */
+export function cancelWaitingOcr(): Promise<{cancelled: number}> {
+  return send('POST', '/api/ocr/cancel-waiting', {});
+}
+
+/** Photo types OCR reads, as `DOCUMENT_TYPES` in src/thumb.rs. */
+const OCR_PHOTO_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/tiff',
+  'image/webp',
+  'image/bmp',
+  'image/heif',
+]);
+
+export function isOcrPhoto(mime: string | null): boolean {
+  return mime != null && OCR_PHOTO_TYPES.has(mime);
 }
 
 /** Every tag in the store, by name, with how many files have it. */

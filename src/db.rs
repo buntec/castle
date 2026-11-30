@@ -429,6 +429,34 @@ pub fn put_blob(conn: &Connection, hash: &str, size: u64, a: &Analysis, at: i64)
     Ok(())
 }
 
+/// Replace the indexed text of a blob the index has (OCR text kept for it
+/// since it was analysed); nothing else about it changes.
+pub fn set_text(conn: &Connection, hash: &str, text: Option<&str>) -> Result<()> {
+    let id: Option<i64> = conn
+        .prepare_cached("SELECT id FROM blobs WHERE hash = ?1")?
+        .query_row([hash], |r| r.get(0))
+        .optional()?;
+    let Some(id) = id else {
+        bail!("blob {} is not in the index", &hash[..12.min(hash.len())]);
+    };
+    conn.prepare_cached("DELETE FROM text_fts WHERE rowid = ?1")?
+        .execute([id])?;
+    if let Some(body) = text {
+        conn.prepare_cached("INSERT INTO text_fts (rowid, body) VALUES (?1, ?2)")?
+            .execute(params![id, body])?;
+    }
+    Ok(())
+}
+
+/// Whether the index has text for a blob.
+pub fn has_text(conn: &Connection, hash: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM text_fts WHERE rowid = (SELECT id FROM blobs WHERE hash = ?1)",
+        )?
+        .exists([hash])?)
+}
+
 fn write_media(conn: &Connection, hash: &str, m: &Media) -> Result<()> {
     conn.prepare_cached(
         "INSERT OR REPLACE INTO media (hash, taken_at, taken_source, lat, lon, make, model)

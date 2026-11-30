@@ -6,6 +6,7 @@ import {Spinner} from '@astryxdesign/core/Spinner';
 import {TopNav, TopNavHeading, TopNavItem} from '@astryxdesign/core/TopNav';
 import {DEFAULT_SORT, NO_FILTERS, SORT_KEYS, signIn} from './api';
 import type {Filters, Sort} from './api';
+import {OcrProvider} from './ocr';
 import {DupsPage} from './pages/DupsPage';
 import {SearchPage} from './pages/SearchPage';
 import type {ResultView} from './pages/SearchPage';
@@ -175,5 +176,9 @@ export function App() {
     );
   }
 
-  return <AppShell topNav={nav}>{body}</AppShell>;
+  return (
+    <AppShell topNav={nav}>
+      {session === 'ready' ? <OcrProvider onSignedOut={onSignedOut}>{body}</OcrProvider> : body}
+    </AppShell>
+  );
 }

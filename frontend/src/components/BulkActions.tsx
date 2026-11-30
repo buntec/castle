@@ -13,13 +13,18 @@ import type {SearchSource} from '@astryxdesign/core/Typeahead';
 import {ApiError, batch, SignedOut} from '../api';
 import type {BatchChange, BatchReply, Hit} from '../api';
 import {count} from '../format';
+import {useOcr} from '../ocr';
 import {tagItem, tagSource} from '../tagSource';
+import {OcrForm} from './Ocr';
+import type {OcrOutcome} from './Ocr';
 import type {TagItem} from '../tagSource';
 
 /** From this many files on, a change asks once more before it is made. */
 const CONFIRM_AT = 50;
 
-type Action = 'add' | 'remove' | 'correct';
+type Action = 'add' | 'remove' | 'correct' | 'ocr';
+
+const ACTIONS: Action[] = ['add', 'remove', 'correct', 'ocr'];
 
 type Props = {
   /** The selected files, in the order they are shown. */
@@ -80,7 +85,24 @@ function failedText(errors: BatchReply['errors']): string {
   return errors.length > 0 ? `${files(errors.length)} could not be changed.` : '';
 }
 
-type Done = {action: Action; tags: string[]; isReset: boolean; reply: BatchReply};
+type Done = {action: Exclude<Action, 'ocr'>; tags: string[]; isReset: boolean; reply: BatchReply};
+
+/** Errors listed at most; the rest are counted. */
+const ERRORS_SHOWN = 50;
+
+function ocrOutcomeOf({reply, files: n}: OcrOutcome): Outcome {
+  const queued = reply.jobs.length;
+  const skipped = n - queued;
+  return {
+    title: queued > 0 ? `OCR of ${files(queued)} started` : 'Nothing to OCR',
+    description:
+      skipped > 0
+        ? `${files(skipped)} not queued; below, why.`
+        : 'Their text becomes searchable as each one is done.',
+    errors: distinctErrors(reply.errors),
+    undo: null,
+  };
+}
 
 function outcomeOf({action, tags, isReset, reply}: Done): Outcome {
   const changed = reply.changed.length;
@@ -135,6 +157,7 @@ export function BulkActions({
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [undoError, setUndoError] = useState<string | null>(null);
   const [isUndoing, setIsUndoing] = useState(false);
+  const hasOcr = useOcr() != null;
 
   // One request per tag. What was undone stays undone if a later step
   // fails; the steps left can be tried again.
@@ -182,7 +205,7 @@ export function BulkActions({
           variant="muted"
           startContent={
             <HStack gap={1}>
-              {(['add', 'remove', 'correct'] as const).map(a => (
+              {ACTIONS.filter(a => hasOcr || a !== 'ocr').map(a => (
                 <Button
                   key={a}
                   label={TITLES[a]}
@@ -235,10 +258,15 @@ export function BulkActions({
           }>
           {outcome.errors.length > 0 && (
             <List density="compact">
-              {outcome.errors.map(e => (
+              {outcome.errors.slice(0, ERRORS_SHOWN).map(e => (
                 <ListItem key={e.hash} label={e.hash} description={e.error} />
               ))}
             </List>
+          )}
+          {outcome.errors.length > ERRORS_SHOWN && (
+            <Text type="supporting" color="secondary">
+              and {count(outcome.errors.length - ERRORS_SHOWN)} more
+            </Text>
           )}
         </Banner>
       )}
@@ -248,7 +276,21 @@ export function BulkActions({
         onOpenChange={open => !open && !isSaving && setAction(null)}
         width={480}
         purpose="form">
-        {action != null && (
+        {action === 'ocr' && (
+          <OcrForm
+            selected={selected}
+            isSaving={isSaving}
+            onSavingChange={setIsSaving}
+            onClose={() => setAction(null)}
+            onDone={done => {
+              setAction(null);
+              setUndoError(null);
+              setOutcome(ocrOutcomeOf(done));
+            }}
+            onSignedOut={onSignedOut}
+          />
+        )}
+        {action != null && action !== 'ocr' && (
           <BulkForm
             action={action}
             selected={selected}
@@ -270,7 +312,7 @@ export function BulkActions({
 }
 
 type FormProps = {
-  action: Action;
+  action: Exclude<Action, 'ocr'>;
   selected: Hit[];
   isSaving: boolean;
   onSavingChange: (isSaving: boolean) => void;
@@ -283,6 +325,7 @@ const TITLES: Record<Action, string> = {
   add: 'Add tags',
   remove: 'Remove tags',
   correct: 'Correct',
+  ocr: 'OCR',
 };
 
 /** The tags the selected files have, with how many of them have each. */

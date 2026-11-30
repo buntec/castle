@@ -11,7 +11,7 @@ lock                   held by every castle command (exclusive while changing th
 blobs/ab/cd/<blake3>   immutable, read-only files named by their content hash
 log/<device>.jsonl     appended records: ingest (source path, size, mtime), remove,
                        tag, untag, correct
-ocr/ab/cd/<blake3>     kept OCR text of scans (derived, but slow to redo)
+ocr/ab/cd/<blake3>     kept OCR text of scans and photos (derived, but slow to redo)
 index.sqlite           derived from blobs + log; `castle reindex` rebuilds it
 tmp/                   files being ingested
 ```
@@ -64,6 +64,22 @@ Crash safety:
   or was interrupted, the next command rebuilds the index first.
 - A log line cut short by a crash is moved aside the next time castle writes to
   that log (or completed, if only its newline is missing).
+
+## OCR on demand
+
+`castle ocr` and the web UI's OCR jobs (see [metadata](metadata.md#ocr)):
+
+- OCR runs without the store lock: blobs never change, and OCR writes no
+  files (pages go to tesseract through a pipe).
+- The result is kept under the exclusive lock: the text into `ocr/` (written
+  to `tmp/`, synced, renamed, the directory synced), then the index's text
+  of that file. The index ends up as `reindex` builds it.
+- A file removed meanwhile, or OCRed by another command, is left alone: the
+  result is discarded.
+- A crash between the two leaves the text kept but not yet searchable;
+  `castle reindex` indexes it.
+- Only files without kept OCR text are OCRed: replication copies kept text
+  only where there is none, so changed text would not reach replicas.
 
 ## Log replay
 
@@ -148,7 +164,8 @@ Checks the store against the log, not just the index:
   text, then log records (synced), then the index. The index is updated from the
   copied records, not rebuilt; it ends up as `reindex` would build it.
 - OCR text for blobs `TO` already had goes into the index first, then into
-  `ocr/`.
+  `ocr/`: OCR text kept since the last run, by `castle ocr`, the web UI or
+  `reindex --ocr`, reaches replicas that lack it.
 - A crash leaves at worst blobs without records, OCR text not yet copied, or
   removed blobs still on disk; running it again finishes all of these.
 - Checks the source before writing anything: fails if it lacks a blob its log
@@ -198,5 +215,5 @@ this castle serves over the connection (`src/remote.rs`):
 | `phash`       | 64-bit perceptual hashes of photos, for `dups --similar`         |
 | `tags`        | tags of each blob, from the log                                  |
 | `corrections` | capture times and locations set by hand, from the log            |
-| `text_fts`    | FTS5 over text, PDFs and DjVu (first 1 MiB of text per blob)     |
+| `text_fts`    | FTS5 over text, PDFs, DjVu and OCRed photos (first 1 MiB per blob) |
 | `log_state`   | highest log sequence number applied (index behind log = rebuild) |

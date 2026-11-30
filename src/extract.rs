@@ -15,8 +15,8 @@ use crate::{ocr, phash, raw, tools, video};
 
 /// Bytes read for type sniffing.
 pub const SNIFF_LEN: u64 = 8 * 1024;
-/// Text beyond this is not indexed.
-const MAX_TEXT: u64 = 1024 * 1024;
+/// Text beyond this is not indexed, nor kept from OCR.
+pub const MAX_TEXT: u64 = 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Analysis {
@@ -39,22 +39,39 @@ pub struct Media {
     pub taken_source: Option<&'static str>,
 }
 
-/// Analyse a stored blob. A PDF without a text layer gets the OCR text kept
-/// for it, if any; with `ocr`, it is OCRed if it has none yet. Dates from
-/// source filenames are applied separately (`db::fill_date_from_name`),
-/// because one blob can have many names.
+/// Analyse a stored blob. A PDF without a text layer, or a photo of a
+/// type OCR reads (`ocr::source_of`), gets the OCR text kept for it, if any;
+/// with `ocr`, a PDF is OCRed if it has none yet (a photo never is: only
+/// when asked for, by `castle ocr` or the web UI). Dates from source
+/// filenames are applied separately (`db::fill_date_from_name`), because
+/// one blob can have many names.
 pub fn analyze(store: &Store, hash: &str, ocr: Option<&ocr::Options>) -> Result<Analysis> {
     let path = store.blob_path(hash);
-    analyze_file(&path, || scanned_text(store, hash, ocr))
+    analyze_file(&path, |mime| {
+        if mime == "application/pdf" {
+            scanned_text(store, hash, ocr)
+        } else {
+            kept(store.read_ocr(hash))
+        }
+    })
 }
 
-/// Like `analyze`, with `text` as the blob's kept OCR text (which need not
-/// be in the store yet).
-pub fn analyze_with_scanned(store: &Store, hash: &str, text: &str) -> Result<Analysis> {
+/// The text the index holds for a stored blob whose kept OCR text is
+/// `text` (which need not be in the store yet), as `analyze` finds it.
+pub fn text_with_kept(store: &Store, hash: &str, text: &str) -> Result<Option<String>> {
     let path = store.blob_path(hash);
-    analyze_file(&path, || {
-        Some(text.to_string()).filter(|t| !t.trim().is_empty())
+    let mut head = Vec::new();
+    File::open(&path)?.take(SNIFF_LEN).read_to_end(&mut head)?;
+    let mime = sniff(&head);
+    let kind = kind_of(mime.as_deref());
+    text_of(&path, mime.as_deref(), kind, |_| {
+        kept(Some(text.to_string()))
     })
+}
+
+/// Kept OCR text that says something: empty means OCR found nothing.
+fn kept(text: Option<String>) -> Option<String> {
+    text.filter(|t| !t.trim().is_empty())
 }
 
 /// A PDF that has no text although pdftotext could look for some: no text
@@ -70,7 +87,7 @@ pub fn is_pdf_without_text(a: &Analysis) -> bool {
 fn scanned_text(store: &Store, hash: &str, ocr: Option<&ocr::Options>) -> Option<String> {
     match ocr {
         Some(o) => o.text_of(store, hash, MAX_TEXT),
-        None => store.read_ocr(hash).filter(|t| !t.trim().is_empty()),
+        None => kept(store.read_ocr(hash)),
     }
 }
 
@@ -90,9 +107,9 @@ pub fn report_without_text(n: usize, ocr: bool) {
     }
 }
 
-/// Analyse the file at `path`; `scanned` gives the text of a PDF without a
-/// text layer.
-fn analyze_file(path: &Path, scanned: impl FnOnce() -> Option<String>) -> Result<Analysis> {
+/// Analyse the file at `path`; `scanned` gives the OCR text of a PDF without
+/// a text layer, or of a photo OCR reads, by its type.
+fn analyze_file(path: &Path, scanned: impl FnOnce(&str) -> Option<String>) -> Result<Analysis> {
     let mut head = Vec::new();
     File::open(path)?.take(SNIFF_LEN).read_to_end(&mut head)?;
     let mime = sniff(&head);
@@ -109,18 +126,7 @@ fn analyze_file(path: &Path, scanned: impl FnOnce() -> Option<String>) -> Result
         _ => None,
     };
 
-    let text = match mime.as_deref() {
-        _ if kind == "text" => {
-            let mut buf = Vec::new();
-            File::open(path)?.take(MAX_TEXT).read_to_end(&mut buf)?;
-            Some(decode_text(&buf))
-        }
-        Some("application/pdf") => {
-            tools::extract_text(&tools::PDFTOTEXT, path, MAX_TEXT).or_else(scanned)
-        }
-        Some("image/vnd.djvu") => tools::extract_text(&tools::DJVUTXT, path, MAX_TEXT),
-        _ => None,
-    };
+    let text = text_of(path, mime.as_deref(), kind, scanned)?;
 
     Ok(Analysis {
         mime,
@@ -128,6 +134,29 @@ fn analyze_file(path: &Path, scanned: impl FnOnce() -> Option<String>) -> Result
         media,
         text,
         phash,
+    })
+}
+
+/// The text of the file at `path`, of type `mime`; `scanned` as for
+/// `analyze_file`.
+fn text_of(
+    path: &Path,
+    mime: Option<&str>,
+    kind: &str,
+    scanned: impl FnOnce(&str) -> Option<String>,
+) -> Result<Option<String>> {
+    Ok(match mime {
+        _ if kind == "text" => {
+            let mut buf = Vec::new();
+            File::open(path)?.take(MAX_TEXT).read_to_end(&mut buf)?;
+            Some(decode_text(&buf))
+        }
+        Some(m @ "application/pdf") => {
+            tools::extract_text(&tools::PDFTOTEXT, path, MAX_TEXT).or_else(|| scanned(m))
+        }
+        Some("image/vnd.djvu") => tools::extract_text(&tools::DJVUTXT, path, MAX_TEXT),
+        Some(m) if ocr::source_of(m) == Some(ocr::Source::Image) => scanned(m),
+        _ => None,
     })
 }
 
@@ -522,7 +551,7 @@ mod tests {
         for (i, (mime, bytes)) in cases.enumerate() {
             let path = dir.join(i.to_string());
             std::fs::write(&path, bytes).unwrap();
-            let x = analyze_file(&path, || None).unwrap();
+            let x = analyze_file(&path, |_| None).unwrap();
             assert_eq!((x.mime.as_deref(), x.kind), (Some(mime), "image"));
             let m = x.media.unwrap_or_else(|| panic!("no EXIF in {mime}"));
             assert_eq!(
@@ -568,7 +597,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("x");
         std::fs::write(&path, bytes).unwrap();
-        let m = analyze_file(&path, || None).unwrap().media.unwrap();
+        let m = analyze_file(&path, |_| None).unwrap().media.unwrap();
         assert_eq!(m.taken_at.as_deref(), Some("2019-06-14T12:30:45"));
         assert_eq!(m.make.as_deref(), Some("NIKON CORPORATION"));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -676,7 +705,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let pdf = dir.join("lease.pdf");
         std::fs::write(&pdf, tools::tests::minimal_pdf("Mietvertrag")).unwrap();
-        let x = analyze_file(&pdf, || None).unwrap();
+        let x = analyze_file(&pdf, |_| None).unwrap();
         assert_eq!(
             (x.mime.as_deref(), x.kind),
             (Some("application/pdf"), "document")
@@ -692,7 +721,7 @@ mod tests {
         let Some(djvu) = tools::tests::minimal_djvu(&dir, "Pachtvertrag") else {
             return;
         };
-        let x = analyze_file(&djvu, || None).unwrap();
+        let x = analyze_file(&djvu, |_| None).unwrap();
         assert_eq!(
             (x.mime.as_deref(), x.kind),
             (Some("image/vnd.djvu"), "document")

@@ -26,6 +26,10 @@ use crate::tools::{self, Tool};
 pub const ENV: &str = "CASTLE_CONFIG";
 pub const DEFAULT_FIND_LIMIT: usize = 50;
 pub const DEFAULT_OCR_LANG: &str = "eng";
+/// OCR jobs `castle serve` runs at once, by default and at most: each one
+/// keeps a core busy for seconds per page.
+pub const DEFAULT_OCR_JOBS: usize = 1;
+pub const MAX_OCR_JOBS: usize = 4;
 
 /// Where a setting's value came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +96,8 @@ pub struct Config {
     pub store: Setting<PathBuf>,
     pub ocr_languages: Setting<Vec<String>>,
     pub ocr_on_ingest: Setting<bool>,
+    /// OCR jobs `castle serve` runs at once (1 to `MAX_OCR_JOBS`).
+    pub ocr_jobs: Setting<usize>,
     /// None: 8071, or any free port if that is taken.
     pub serve_port: Setting<Option<u16>>,
     pub serve_open_browser: Setting<bool>,
@@ -189,6 +195,7 @@ impl Config {
             store,
             ocr_languages: Setting::default(vec![DEFAULT_OCR_LANG.to_string()]),
             ocr_on_ingest: Setting::default(false),
+            ocr_jobs: Setting::default(DEFAULT_OCR_JOBS),
             serve_port: Setting::default(None),
             serve_open_browser: Setting::default(true),
             find_limit: Setting::default(DEFAULT_FIND_LIMIT),
@@ -322,6 +329,19 @@ impl Config {
                                     source: at,
                                 };
                             }
+                            ("ocr", "jobs") => {
+                                let n = integer(v, full, &err)?;
+                                let jobs = usize::try_from(n)
+                                    .ok()
+                                    .filter(|j| (1..=MAX_OCR_JOBS).contains(j))
+                                    .ok_or_else(|| {
+                                        err(v.span(), full, &format!("must be 1 to {MAX_OCR_JOBS}"))
+                                    })?;
+                                self.ocr_jobs = Setting {
+                                    value: jobs,
+                                    source: at,
+                                };
+                            }
                             ("serve", "port") => {
                                 let n = integer(v, full, &err)?;
                                 let port =
@@ -360,7 +380,7 @@ impl Config {
                             }
                             _ => {
                                 let known: &[&str] = match name {
-                                    "ocr" => &["languages", "on_ingest"],
+                                    "ocr" => &["languages", "on_ingest", "jobs"],
                                     "serve" => &["port", "open_browser"],
                                     "find" => &["limit"],
                                     _ => &TOOLS.map(|t| t.name),
@@ -470,6 +490,11 @@ impl Config {
             self.ocr_on_ingest.value.to_string(),
             &self.ocr_on_ingest.source,
         );
+        row(
+            "ocr.jobs",
+            self.ocr_jobs.value.to_string(),
+            &self.ocr_jobs.source,
+        );
         let port = match self.serve_port.value {
             Some(p) => p.to_string(),
             None => format!("# unset: {}, or any free port", crate::web::DEFAULT_PORT),
@@ -547,6 +572,8 @@ pub const EXAMPLE: &str = r#"# castle config file. Every setting is optional; th
 # languages = ["eng"]
 # OCR scans on `castle ingest` without `--ocr` (`--no-ocr` turns it off).
 # on_ingest = false
+# OCR jobs the web UI (`castle serve`) runs at once, 1 to 4.
+# jobs = 1
 
 [serve]
 # Port for `castle serve` [default: 8071, or any free port if it is taken].
@@ -694,6 +721,7 @@ mod tests {
         );
         assert_eq!(c.ocr_languages.value, ["eng"]);
         assert!(!c.ocr_on_ingest.value);
+        assert_eq!(c.ocr_jobs.value, 1);
         assert_eq!(c.serve_port.value, None);
         assert!(c.serve_open_browser.value);
         assert_eq!(c.find_limit.value, 50);
@@ -707,7 +735,7 @@ mod tests {
     fn every_setting_is_read() {
         let c = parse(
             "store = \"~/archive\"\n\
-             [ocr]\nlanguages = [\"deu\", \"eng\"]\non_ingest = true\n\
+             [ocr]\nlanguages = [\"deu\", \"eng\"]\non_ingest = true\njobs = 2\n\
              [serve]\nport = 9000\nopen_browser = false\n\
              [find]\nlimit = 10\n\
              [tools]\nffmpeg = \"/opt/bin/ffmpeg\"\ntesseract = \"~/bin/tesseract\"\n",
@@ -718,6 +746,7 @@ mod tests {
         assert_eq!(c.ocr_languages.value, ["deu", "eng"]);
         assert_eq!(c.ocr_languages.source, Source::File(3));
         assert!(c.ocr_on_ingest.value);
+        assert_eq!(c.ocr_jobs.value, 2);
         assert_eq!(c.serve_port.value, Some(9000));
         assert!(!c.serve_open_browser.value);
         assert_eq!(c.find_limit.value, 10);
@@ -764,6 +793,8 @@ mod tests {
                 "[serve]\nport = \"80\"\n",
                 "/c.toml:2: serve.port: expected an integer, found string",
             ),
+            ("[ocr]\njobs = 0\n", "/c.toml:2: ocr.jobs: must be 1 to 4"),
+            ("[ocr]\njobs = 5\n", "/c.toml:2: ocr.jobs: must be 1 to 4"),
             (
                 "[serve]\nport = 0\n",
                 "/c.toml:2: serve.port: must be a port",

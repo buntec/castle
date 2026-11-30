@@ -22,6 +22,7 @@ import {blob as fetchBlob, contentUrl, hasThumbnail, SignedOut, thumbnailUrl} fr
 import type {Blob} from '../api';
 import {bytes, splitPath, takenAt, unixDate} from '../format';
 import {CorrectionForm, TagEditor} from './Annotations';
+import {OcrSection} from './Ocr';
 import {Preview} from './Preview';
 
 type Props = {
@@ -365,6 +366,8 @@ export function BlobDetail({
           </VStack>
         </Section>
       )}
+
+      <OcrSection blob={blob} onSignedOut={onSignedOut} />
 
       {blob.text != null && (
         <Section variant="transparent" padding={4} dividers={['top']}>

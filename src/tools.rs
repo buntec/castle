@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use wait_timeout::ChildExt;
@@ -137,14 +137,33 @@ pub fn capture(
 
 /// `capture`, for output that is not text.
 pub fn capture_bytes(
-    mut cmd: Command,
+    cmd: Command,
     name: &str,
     file: &Path,
     limit: u64,
     timeout: Duration,
 ) -> Option<Output<Vec<u8>>> {
+    capture_with(cmd, name, file, limit, timeout, None, None)
+}
+
+/// `capture_bytes`, with `input` written to the command's standard input,
+/// and killing it early once `cancel` is set (then it did not succeed).
+pub fn capture_with(
+    mut cmd: Command,
+    name: &str,
+    file: &Path,
+    limit: u64,
+    timeout: Duration,
+    input: Option<Vec<u8>>,
+    cancel: Option<&AtomicBool>,
+) -> Option<Output<Vec<u8>>> {
+    let stdin = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
     let mut child = match cmd
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -154,6 +173,16 @@ pub fn capture_bytes(
             say!("warn: {}: running {name}: {e}", file.display());
             return None;
         }
+    };
+    // Written in a thread: the tool may write output before it has read
+    // all of its input. A tool that exits early closes the pipe, which
+    // ends the write with an error that does not matter.
+    let writer = match (input, child.stdin.take()) {
+        (Some(bytes), Some(mut pipe)) => Some(std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(&bytes);
+        })),
+        _ => None,
     };
 
     // Read in a thread so the timeout below applies. Dropping the pipe after
@@ -166,9 +195,9 @@ pub fn capture_bytes(
     });
 
     let mut timed_out = false;
-    let success = match child.wait_timeout(timeout) {
-        Ok(Some(status)) => status.success(),
-        Ok(None) => {
+    let success = match wait(&mut child, timeout, cancel) {
+        Waited::Exited(status) => status.success(),
+        Waited::TimedOut => {
             timed_out = true;
             say!(
                 "warn: {}: {name} timed out after {}s; keeping partial output",
@@ -179,8 +208,16 @@ pub fn capture_bytes(
             let _ = child.wait();
             false
         }
-        Err(_) => false,
+        Waited::Cancelled => {
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        }
+        Waited::Failed => false,
     };
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
     let buf = reader.join().ok()?;
     let truncated = limit > 0 && buf.len() as u64 >= limit;
     Some(Output {
@@ -191,9 +228,46 @@ pub fn capture_bytes(
     })
 }
 
+enum Waited {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Cancelled,
+    Failed,
+}
+
+/// Wait for `child` to exit, at most `timeout`; with `cancel`, looking at it
+/// every so often and giving up once it is set.
+fn wait(child: &mut std::process::Child, timeout: Duration, cancel: Option<&AtomicBool>) -> Waited {
+    let Some(cancel) = cancel else {
+        return match child.wait_timeout(timeout) {
+            Ok(Some(status)) => Waited::Exited(status),
+            Ok(None) => Waited::TimedOut,
+            Err(_) => Waited::Failed,
+        };
+    };
+    let start = std::time::Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Waited::Cancelled;
+        }
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Waited::TimedOut;
+        }
+        match child.wait_timeout(left.min(CANCEL_POLL)) {
+            Ok(Some(status)) => return Waited::Exited(status),
+            Ok(None) => {}
+            Err(_) => return Waited::Failed,
+        }
+    }
+}
+
+/// How soon a cancelled tool is killed.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
 /// Output cut at a byte limit can end inside a multi-byte character: drop that
 /// fragment rather than index a replacement character.
-fn trim_partial_char(buf: &mut Vec<u8>) {
+pub fn trim_partial_char(buf: &mut Vec<u8>) {
     if let Err(e) = std::str::from_utf8(buf)
         && e.error_len().is_none()
     {
@@ -293,6 +367,39 @@ pub mod tests {
     }
 
     #[test]
+    fn input_is_piped_and_cancelled_tools_are_killed() {
+        let out = capture_with(
+            Command::new("cat"),
+            "cat",
+            Path::new("-"),
+            1024,
+            TIMEOUT,
+            Some(b"piped".to_vec()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.stdout, b"piped");
+        assert!(out.success);
+
+        let cancel = AtomicBool::new(true);
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let start = std::time::Instant::now();
+        let out = capture_with(
+            cmd,
+            "sleep",
+            Path::new("-"),
+            10,
+            TIMEOUT,
+            None,
+            Some(&cancel),
+        );
+        let out = out.unwrap();
+        assert!(!out.success && !out.timed_out);
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
     fn ffmpeg_inputs_are_file_urls() {
         assert_eq!(ffmpeg_input(Path::new("dir:1/x")), "file:dir:1/x");
         assert_eq!(ffmpeg_input(Path::new("/s/blobs/ab")), "file:/s/blobs/ab");
@@ -377,6 +484,24 @@ pub mod tests {
             .into_bytes(),
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
         ])
+    }
+
+    /// A PNG of `text` typed on a page, as a photo of a document is: None if
+    /// pdftoppm is not installed.
+    pub fn scanned_png(dir: &Path, text: &str) -> Option<Vec<u8>> {
+        let pdftoppm = PDFTOPPM.path()?;
+        std::fs::create_dir_all(dir).unwrap();
+        let (src, page) = (dir.join("typed-png.pdf"), dir.join("page-png"));
+        std::fs::write(&src, text_pdf(text, 36)).unwrap();
+        let ok = Command::new(pdftoppm)
+            .args(["-r", "150", "-gray", "-png", "-singlefile"])
+            .arg(&src)
+            .arg(&page)
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "pdftoppm failed");
+        Some(std::fs::read(page.with_extension("png")).unwrap())
     }
 
     /// A one-page PDF with `text` only in an image, like a scan: a large-type

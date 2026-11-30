@@ -245,7 +245,8 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
     report_forgotten(&log::forget_removed(store, &HashSet::new())?);
     let replayed = replay(store)?;
     let root = store.root();
-    // Restored from a backup, the store may lack tmp/, which OCR needs.
+    // Restored from a backup, the store may lack tmp/, which keeping OCR
+    // text needs.
     store.clean_tmp()?;
     let new_path = root.join(NEW_INDEX);
     for f in with_companions(&new_path) {

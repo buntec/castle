@@ -1,8 +1,15 @@
-//! OCR of PDFs without a text layer (scans), for `--ocr`: each page is
-//! rendered with `pdftoppm` and read with `tesseract`. Slow (seconds per page),
-//! so a complete result is kept in the store (`Store::write_ocr`) and later
-//! analyses of the same blob, with or without `--ocr`, read it from there. An
-//! incomplete one (a page failed) is indexed but not kept, so OCR runs again.
+//! OCR of PDFs without a text layer (scans), for `--ocr`, `castle ocr` and
+//! the web UI: each page is rendered with `pdftoppm` and read with
+//! `tesseract`. Photos of documents are read too, but only when asked for
+//! one by one (`castle ocr`, the web UI): never by `--ocr`, which would read
+//! every photo. Slow (seconds per page), so a complete result is kept in the
+//! store (`Store::write_ocr`) and later analyses of the same blob, with or
+//! without `--ocr`, read it from there. An incomplete one (a page failed) is
+//! indexed but not kept, so OCR runs again.
+//!
+//! Pages go from pdftoppm to tesseract through memory, never a file: OCR
+//! needs no lock, and nothing derived from a blob lands on disk (`castle
+//! serve` runs it while other commands may change the store).
 //!
 //! Callers OCR a blob at most once per command (ingest: only the worker that
 //! stored it), and pages are read one at a time per worker: as many at once
@@ -11,13 +18,38 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 
 use crate::store::Store;
+use crate::thumb;
 use crate::tools::{self, PDFINFO, PDFTOPPM, PDFTOTEXT, TESSERACT, Tool};
+
+/// Set to stop OCR early: its tools are killed, and the result is incomplete.
+pub type Cancel<'a> = Option<&'a AtomicBool>;
+
+/// What OCR reads in a blob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A PDF: OCRed only if it has no text layer.
+    Pdf,
+    /// A photo (of a document, one hopes): only when asked for by itself.
+    Image,
+}
+
+/// What OCR reads in a blob of type `mime`, if anything. Kept OCR text of
+/// these types is what the index holds for them (`extract`).
+pub fn source_of(mime: &str) -> Option<Source> {
+    if mime == "application/pdf" {
+        Some(Source::Pdf)
+    } else if thumb::DOCUMENT_TYPES.contains(&mime) {
+        Some(Source::Image)
+    } else {
+        None
+    }
+}
 
 /// Pages beyond this are not read: a long scan is usually a book, and the
 /// first pages are enough to find it.
@@ -28,6 +60,9 @@ const DPI: u32 = 300;
 /// pages (posters, drawings) are rendered at a lower resolution, so a page
 /// never takes more than about 30 MB as an image.
 const MAX_SIDE: u32 = 6000;
+/// A rendered page, as PNG: a 6000 × 6000 grey page that does not compress
+/// at all, and then some.
+const MAX_PAGE_BYTES: u64 = 40 << 20;
 /// Rendering or reading one page: generous, since a single-threaded
 /// tesseract with several languages on a slow machine takes minutes, and a
 /// page that times out is retried on every run.
@@ -58,56 +93,67 @@ pub struct Recognized {
     pub text: String,
     /// Every page read was rendered and recognised, so the text is worth keeping.
     pub complete: bool,
+    /// Why not, if not: the first thing that failed.
+    pub problem: Option<String>,
+}
+
+impl Recognized {
+    fn failed(problem: String) -> Recognized {
+        Recognized {
+            text: String::new(),
+            complete: false,
+            problem: Some(problem),
+        }
+    }
+}
+
+/// Languages one OCR may ask for at most: each is a model tesseract loads.
+const MAX_LANGS: usize = 8;
+
+/// Why OCR cannot run, if a tool it needs is missing.
+pub fn missing_tools() -> Option<String> {
+    let missing: Vec<String> = [&PDFTOTEXT, &PDFINFO, &PDFTOPPM, &TESSERACT]
+        .into_iter()
+        .filter(|t| t.path().is_none())
+        .map(|t| format!("`{}` ({})", t.name, t.package))
+        .collect();
+    (!missing.is_empty())
+        .then(|| format!("OCR needs {}; install it and try again", missing.join(", ")))
 }
 
 impl Options {
     /// Fails unless every tool OCR needs is installed, with the language data.
     /// `origin` says where `langs` came from, for errors.
     pub fn new(langs: &str, origin: &str) -> Result<Options> {
-        let missing: Vec<&Tool> = [&PDFTOTEXT, &PDFINFO, &PDFTOPPM, &TESSERACT]
-            .into_iter()
-            .filter(|t| t.path().is_none())
-            .collect();
-        if !missing.is_empty() {
-            let names: Vec<String> = missing
-                .iter()
-                .map(|t| format!("`{}` ({})", t.name, t.package))
-                .collect();
-            bail!("OCR needs {}; install it and try again", names.join(", "));
-        }
-        let path = |t: &Tool| t.path().expect("checked above").to_path_buf();
-        Options::with_tools(
-            langs,
-            origin,
-            Tools {
-                pdfinfo: path(&PDFINFO),
-                pdftoppm: path(&PDFTOPPM),
-                tesseract: path(&TESSERACT),
+        Options::with_tools(langs, origin, installed_tools()?)
+    }
+
+    /// Like `new`, with `installed` the languages tesseract has (as
+    /// `installed_languages` gives them), so it is not asked again.
+    pub fn with_installed(langs: &str, installed: &[String], origin: &str) -> Result<Options> {
+        let tools = installed_tools()?;
+        let langs = check_langs(langs, installed, origin)?;
+        Ok(Options { langs, tools })
+    }
+
+    /// Options naming tools that do not exist, for tests that never run them.
+    #[cfg(test)]
+    pub fn for_tests(langs: &str) -> Options {
+        let none = || PathBuf::from("/nonexistent");
+        Options {
+            langs: langs.to_string(),
+            tools: Tools {
+                pdfinfo: none(),
+                pdftoppm: none(),
+                tesseract: none(),
             },
-        )
+        }
     }
 
     fn with_tools(langs: &str, origin: &str, tools: Tools) -> Result<Options> {
-        let langs = langs.trim();
-        if langs.is_empty() {
-            bail!("{origin} must not be empty");
-        }
         let installed = installed_langs(&tools.tesseract)?;
-        let unknown: Vec<&str> = langs
-            .split('+')
-            .filter(|l| !installed.iter().any(|i| i == l))
-            .collect();
-        if !unknown.is_empty() {
-            bail!(
-                "tesseract has no language data for {} (from {origin}); \
-                 `tesseract --list-langs` lists what is installed",
-                unknown.join(", ")
-            );
-        }
-        Ok(Options {
-            langs: langs.to_string(),
-            tools,
-        })
+        let langs = check_langs(langs, &installed, origin)?;
+        Ok(Options { langs, tools })
     }
 
     /// Text of a stored PDF without a text layer, at most `limit` bytes: kept
@@ -122,7 +168,7 @@ impl Options {
     }
 
     fn recognize(&self, store: &Store, hash: &str, limit: u64) -> String {
-        let r = self.pdf_text(store, &store.blob_path(hash), limit);
+        let r = self.pdf_text(&store.blob_path(hash), limit, None);
         let found = if r.text.trim().is_empty() {
             "no text"
         } else {
@@ -140,18 +186,87 @@ impl Options {
         r.text
     }
 
-    /// Text recognised in the PDF at `pdf`, at most `limit` bytes. Rendered
-    /// pages go to the store's private `tmp/`.
-    pub fn pdf_text(&self, store: &Store, pdf: &Path, limit: u64) -> Recognized {
+    /// Text recognised in the file at `path`, of type `mime`, read as
+    /// `source_of` says; at most `limit` bytes.
+    pub fn file_text(&self, path: &Path, mime: &str, limit: u64, cancel: Cancel) -> Recognized {
+        match source_of(mime) {
+            Some(Source::Pdf) => self.pdf_text(path, limit, cancel),
+            Some(Source::Image) => self.image_text(path, mime, limit, cancel),
+            None => Recognized::failed(format!("OCR does not read {mime}")),
+        }
+    }
+
+    /// Text recognised in the photo at `path`, of type `mime`, at most
+    /// `limit` bytes. Upright, at most `MAX_SIDE` on each side, as a page is.
+    pub fn image_text(&self, path: &Path, mime: &str, limit: u64, cancel: Cancel) -> Recognized {
+        if is_cancelled(cancel) {
+            return Recognized::failed("cancelled".into());
+        }
+        let img = match thumb::document_picture(path, mime, MAX_SIDE, PAGE_TIMEOUT, cancel) {
+            Ok(img) => img.into_luma8(),
+            Err(e) => {
+                if is_cancelled(cancel) {
+                    return Recognized::failed("cancelled".into());
+                }
+                say!("warn: {}: could not decode it: {e:#}", path.display());
+                return Recognized::failed(format!("could not decode the photo: {e:#}"));
+            }
+        };
+        // Binary PGM, which tesseract reads without castle encoding it.
+        let mut pgm = format!("P5\n{} {}\n255\n", img.width(), img.height()).into_bytes();
+        pgm.extend_from_slice(img.as_raw());
+        drop(img);
+        match self.tesseract(path, pgm, limit, cancel) {
+            Some(text) => Recognized {
+                text: text.trim_end().to_string(),
+                complete: true,
+                problem: None,
+            },
+            None if is_cancelled(cancel) => Recognized::failed("cancelled".into()),
+            None => {
+                say!("warn: {}: could not read it", path.display());
+                Recognized::failed("tesseract could not read it".into())
+            }
+        }
+    }
+
+    /// Text tesseract reads in `image` (any type it knows), at most `limit`
+    /// bytes; None if it failed. `file` is for warnings.
+    fn tesseract(&self, file: &Path, image: Vec<u8>, limit: u64, cancel: Cancel) -> Option<String> {
+        let mut read = Command::new(&self.tools.tesseract);
+        read.args(["stdin", "-", "-l", &self.langs]);
+        // Pages are read in parallel already; tesseract's own threads would
+        // only compete with them.
+        read.env("OMP_THREAD_LIMIT", "1");
+        let out = tools::capture_with(
+            read,
+            "tesseract",
+            file,
+            limit,
+            PAGE_TIMEOUT,
+            Some(image),
+            cancel,
+        )?;
+        if !(out.success || out.truncated) {
+            return None;
+        }
+        let mut bytes = out.stdout;
+        tools::trim_partial_char(&mut bytes);
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Text recognised in the PDF at `pdf`, at most `limit` bytes.
+    pub fn pdf_text(&self, pdf: &Path, limit: u64, cancel: Cancel) -> Recognized {
+        if is_cancelled(cancel) {
+            return Recognized::failed("cancelled".into());
+        }
         let Some((pages, sizes)) = self.page_info(pdf) else {
             say!("warn: {}: pdfinfo cannot read it; not OCRed", pdf.display());
-            return Recognized {
-                text: String::new(),
-                complete: false,
-            };
+            return Recognized::failed("pdfinfo cannot read it".into());
         };
         let mut text = String::new();
         let mut complete = true;
+        let mut problem = None;
         for page in 1..=pages.min(MAX_PAGES) {
             // A page after the first needs room for its separator.
             let separator = u64::from(!text.is_empty());
@@ -159,14 +274,22 @@ impl Options {
             if remaining == 0 {
                 break;
             }
-            match self.read_page(store, pdf, page, sizes.get(&page).copied(), remaining) {
-                Some(page_text) => {
+            if is_cancelled(cancel) {
+                complete = false;
+                problem = Some("cancelled".to_string());
+                break;
+            }
+            match self.read_page(pdf, page, sizes.get(&page).copied(), remaining, cancel) {
+                Ok(page_text) => {
                     if separator == 1 {
                         text.push('\u{c}');
                     }
                     text.push_str(page_text.trim_end());
                 }
-                None => complete = false,
+                Err(why) => {
+                    complete = false;
+                    problem.get_or_insert(why);
+                }
             }
         }
         if pages > MAX_PAGES {
@@ -175,20 +298,23 @@ impl Options {
                 pdf.display()
             );
         }
-        Recognized { text, complete }
+        Recognized {
+            text,
+            complete,
+            problem,
+        }
     }
 
-    /// Render one page and read it. None (with a warning) if either failed.
+    /// Render one page and read it. Err (with a warning) saying which failed.
     fn read_page(
         &self,
-        store: &Store,
         pdf: &Path,
         page: u32,
         size: Option<(f64, f64)>,
         limit: u64,
-    ) -> Option<String> {
-        let root = store.tmp_path();
-        let png = root.with_extension("png");
+        cancel: Cancel,
+    ) -> Result<String, String> {
+        let cancelled = || is_cancelled(cancel);
         let page_s = page.to_string();
         let mut render = Command::new(&self.tools.pdftoppm);
         render.args(["-gray", "-png", "-singlefile"]);
@@ -197,31 +323,33 @@ impl Options {
             // Size unknown: fit the page into the pixel limit instead.
             None => render.args(["-scale-to", &MAX_SIDE.to_string()]),
         };
-        render
-            .args(["-f", &page_s, "-l", &page_s])
-            .arg(pdf)
-            .arg(&root);
-        let rendered =
-            tools::capture(render, "pdftoppm", pdf, 0, PAGE_TIMEOUT).is_some_and(|o| o.success);
-        let result = if !rendered || !png.is_file() {
-            say!("warn: {}: could not render page {page}", pdf.display());
-            None
-        } else {
-            let mut read = Command::new(&self.tools.tesseract);
-            read.arg(&png).arg("-").args(["-l", &self.langs]);
-            // Pages are read in parallel already; tesseract's own threads would
-            // only compete with them.
-            read.env("OMP_THREAD_LIMIT", "1");
-            match tools::capture(read, "tesseract", pdf, limit, PAGE_TIMEOUT) {
-                Some(out) if out.success || out.truncated => Some(out.stdout),
-                _ => {
-                    say!("warn: {}: could not read page {page}", pdf.display());
-                    None
-                }
+        // No output root: the page goes to stdout.
+        render.args(["-f", &page_s, "-l", &page_s]).arg(pdf);
+        let png = tools::capture_with(
+            render,
+            "pdftoppm",
+            pdf,
+            MAX_PAGE_BYTES,
+            PAGE_TIMEOUT,
+            None,
+            cancel,
+        )
+        .filter(|o| o.success && !o.truncated && !o.stdout.is_empty());
+        let Some(png) = png else {
+            if cancelled() {
+                return Err("cancelled".into());
             }
+            say!("warn: {}: could not render page {page}", pdf.display());
+            return Err(format!("could not render page {page}"));
         };
-        let _ = std::fs::remove_file(&png);
-        result
+        match self.tesseract(pdf, png.stdout, limit, cancel) {
+            Some(text) => Ok(text),
+            None if cancelled() => Err("cancelled".into()),
+            None => {
+                say!("warn: {}: could not read page {page}", pdf.display());
+                Err(format!("tesseract could not read page {page}"))
+            }
+        }
     }
 
     /// The number of pages, and the size in points of each of the first
@@ -276,22 +404,85 @@ fn page_sizes(info: &str) -> PageSizes {
         .collect()
 }
 
+fn is_cancelled(cancel: Cancel) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+/// The tools OCR runs, if all are installed (pdftotext too, which tells a
+/// scan from a PDF with a text layer).
+fn installed_tools() -> Result<Tools> {
+    if let Some(why) = missing_tools() {
+        bail!("{why}");
+    }
+    let path = |t: &Tool| t.path().expect("checked above").to_path_buf();
+    Ok(Tools {
+        pdfinfo: path(&PDFINFO),
+        pdftoppm: path(&PDFTOPPM),
+        tesseract: path(&TESSERACT),
+    })
+}
+
+/// `langs` (`deu+eng`) with every language one of `installed`, trimmed, each
+/// once, at most `MAX_LANGS`. `origin` says where it came from, for errors.
+pub fn check_langs(langs: &str, installed: &[String], origin: &str) -> Result<String> {
+    let langs = langs.trim();
+    if langs.is_empty() {
+        bail!("{origin} must not be empty");
+    }
+    let mut distinct: Vec<&str> = Vec::new();
+    for l in langs.split('+') {
+        if l.is_empty() {
+            bail!("{origin}: {langs:?} names an empty language; join them like deu+eng");
+        }
+        if !distinct.contains(&l) {
+            distinct.push(l);
+        }
+    }
+    if distinct.len() > MAX_LANGS {
+        bail!("{origin}: at most {MAX_LANGS} languages at once");
+    }
+    let unknown: Vec<&str> = distinct
+        .iter()
+        .copied()
+        .filter(|l| !installed.iter().any(|i| i == l))
+        .collect();
+    if !unknown.is_empty() {
+        bail!(
+            "tesseract has no language data for {} (from {origin}); \
+             `tesseract --list-langs` lists what is installed",
+            unknown.join(", ")
+        );
+    }
+    Ok(distinct.join("+"))
+}
+
+/// The languages the installed tesseract has data for, sorted.
+pub fn installed_languages() -> Result<Vec<String>> {
+    let Some(tesseract) = TESSERACT.path() else {
+        bail!("OCR needs `tesseract`; install it and try again");
+    };
+    let mut langs = installed_langs(tesseract)?;
+    langs.sort();
+    Ok(langs)
+}
+
 fn installed_langs(tesseract: &Path) -> Result<Vec<String>> {
     let out = Command::new(tesseract).arg("--list-langs").output()?;
     if !out.status.success() {
         bail!("`tesseract --list-langs` failed");
     }
     // The first line is a header: `List of available languages in "…" (3):`.
+    // `osd` (orientation and script detection) reads no text.
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .skip(1)
         .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && l != "osd")
         .collect())
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::extract;
     use crate::ingest::tests::{count, opts, setup};
@@ -302,7 +493,7 @@ mod tests {
 
     /// Real OCR options, or None (the test is skipped) where the tools are
     /// missing. CI installs them on Linux, so there they must be present.
-    fn real() -> Option<Options> {
+    pub fn real() -> Option<Options> {
         match Options::new("eng", "--ocr-lang") {
             Ok(o) => Some(o),
             Err(e) if std::env::var_os("CI").is_some() && cfg!(target_os = "linux") => {
@@ -493,18 +684,38 @@ mod tests {
         let Some(ocr) = real() else {
             return;
         };
-        let (dir, store, _conn) = setup("ocr-limits");
+        let (dir, _store, _conn) = setup("ocr-limits");
         // Not a PDF pdfinfo can read: incomplete, so it is not kept.
         let bad = dir.join("bad.pdf");
         std::fs::write(&bad, "%PDF-1.4 garbage").unwrap();
-        assert!(!ocr.pdf_text(&store, &bad, 1024).complete);
+        assert!(!ocr.pdf_text(&bad, 1024, None).complete);
 
         // A page cut at the limit inside a character is still a page read.
         let scan = dir.join("scan.pdf");
         std::fs::write(&scan, scanned_pdf(&dir.join("work"), "Hofgut").unwrap()).unwrap();
-        let r = ocr.pdf_text(&store, &scan, 3);
+        let r = ocr.pdf_text(&scan, 3, None);
         assert!(r.complete, "cut output is not a failure");
         assert!(r.text.len() <= 3, "{:?}", r.text);
+    }
+
+    #[test]
+    fn languages_are_checked_each_once() {
+        let installed = ["deu", "eng"].map(String::from);
+        let ok = |l: &str| check_langs(l, &installed, "--lang").unwrap();
+        let err = |l: &str| format!("{:#}", check_langs(l, &installed, "--lang").unwrap_err());
+        assert_eq!(ok("eng"), "eng");
+        assert_eq!(ok(" deu+eng\n"), "deu+eng");
+        assert_eq!(ok("eng+eng+deu+eng"), "eng+deu");
+        assert!(err("").contains("must not be empty"));
+        assert!(err("  ").contains("must not be empty"));
+        assert!(err("eng+").contains("empty language"));
+        assert!(err("eng++deu").contains("empty language"));
+        assert!(err("osd").contains("no language data for osd"));
+        assert!(err("fra+eng+xx").contains("for fra, xx"));
+        assert!(err("eng -l x").contains("no language data"));
+        let many = ["a", "b", "c", "d", "e", "f", "g", "h", "i"].join("+");
+        assert!(err(&many).contains("at most 8"));
+        assert_eq!(ok(&["eng"; 1000].join("+")), "eng");
     }
 
     #[test]

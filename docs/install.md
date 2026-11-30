@@ -109,8 +109,8 @@ gives. Run `castle reindex` after installing one (`--ocr` for OCR).
 | `pdftotext` (poppler)    | text of PDFs                        |
 | `djvutxt` (djvulibre)    | text of DjVu files                  |
 | `ffprobe` (ffmpeg)       | capture time, GPS, camera of videos |
-| `ffmpeg` (8.1+ for HEIC) | previews of videos and HEIC; similar HEIC |
-| poppler + `tesseract`    | OCR of scanned PDFs (`--ocr`)       |
+| `ffmpeg` (8.1+ for HEIC) | previews of videos and HEIC; similar HEIC; OCR of HEIC |
+| poppler + `tesseract`    | OCR of scanned PDFs and photos of documents (`--ocr`, `castle ocr`, web UI) |
 
 ```sh
 brew install poppler djvulibre ffmpeg tesseract                       # macOS

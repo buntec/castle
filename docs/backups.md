@@ -64,7 +64,7 @@ To purge it everywhere:
 castle show 6d941b40                    # note the full hash: remove prints only 12 digits
 castle remove 6d941b40
 restic rewrite --forget --exclude "$STORE/blobs/6d/94/<full hash>" \
-    --exclude "$STORE/ocr/6d/94/<full hash>"   # its OCR text, if it is a scan
+    --exclude "$STORE/ocr/6d/94/<full hash>"   # its OCR text, if it was OCRed
 restic prune
 ```
 

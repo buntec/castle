@@ -5,7 +5,7 @@
 //! <store>/lock                   advisory lock: exclusive for changes, shared for reads
 //! <store>/blobs/ab/cd/<blake3>   immutable, read-only files named by their content hash
 //! <store>/log/<device>.jsonl     append-only records (see `log`)
-//! <store>/ocr/ab/cd/<blake3>     text recognised in a scanned PDF (`--ocr`); kept
+//! <store>/ocr/ab/cd/<blake3>     text recognised in a scan or photo (OCR); kept
 //!                                because it is slow to redo; empty if none was found
 //! <store>/tmp/                   copies in progress
 //! <store>/index.sqlite           derived from blobs + log; `castle reindex` rebuilds it
@@ -272,6 +272,8 @@ impl Store {
         let dest = self.ocr_path(hash);
         let tmp = self.tmp_path();
         let result = (|| -> Result<()> {
+            // A store restored from a backup may lack tmp/.
+            create_dirs_synced(tmp.parent().expect("tmp/ path has a parent"))?;
             write_private(&tmp, text.as_bytes())?;
             let dir = dest.parent().expect("OCR path has a parent");
             create_dirs_synced(dir)?;
