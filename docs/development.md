@@ -45,3 +45,12 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
   and verifies it, and writes its records byte for byte the same.
 - Never change it to make a test pass: a failure there means the store
   format changed, which needs a new format version.
+
+## Done so far
+
+- [x] Tags and corrections as log records
+- [x] Replication: copy missing blobs and log records to a second store
+- [x] `castle remove` leaves no source paths in the log
+- [x] EXIF inside camera RAW files (CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, …)
+- [x] Non-UTF-8 paths are kept exactly
+- [x] Web UI: previews of HEIC and RAW photos and of videos

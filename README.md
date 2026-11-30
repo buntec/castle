@@ -80,16 +80,7 @@ Good to know:
 - [Web UI](docs/web-ui.md): `castle serve` and its security model
 - [Store](docs/store.md): layout, crash safety, log, index, verify, remove; [format 1](docs/store-format.md)
 - [Backups](docs/backups.md): backing up and restoring with restic
-- [Development](docs/development.md): building, testing, the frontend
-
-## Known gaps / next steps
-
-- [x] Tags and corrections as log records
-- [x] Replication: copy missing blobs and log records to a second store
-- [x] `castle remove` leaves no source paths in the log
-- [x] EXIF inside camera RAW files (CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, …)
-- [x] Non-UTF-8 paths are kept exactly
-- [x] Web UI: previews of HEIC and RAW photos and of videos
+- [Development](docs/development.md): building, testing, the frontend, [done so far](docs/development.md#done-so-far)
 
 ## License
 
