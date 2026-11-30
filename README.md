@@ -59,7 +59,7 @@ castle find --after 2019-06 --before 2019-07 --export ~/june-2019
 
 castle serve                                  # web UI on localhost
 
-castle replicate /Volumes/Backup/castle       # copy what a second store lacks into it
+castle replicate /Volumes/Backup/castle       # copy what a second store lacks (or HOST:PATH)
 castle remove 6d941b40                        # delete for good (asks first)
 castle verify [--full]                        # check log, store and index; --full re-hashes
 castle reindex [--ocr]                        # rebuild the index from the store

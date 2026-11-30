@@ -189,7 +189,7 @@ impl Record {
     /// that cannot drift: re-normalizing a tag with a later castle (or newer
     /// Unicode tables) need not give the same string, and a record that was
     /// valid when written must stay readable.
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if !store::is_hash(self.hash()) {
             bail!("invalid blob hash {:?}", self.hash());
         }
@@ -344,6 +344,10 @@ pub fn append_copied(store: &Store, records: Vec<(String, Record)>) -> Result<Ve
     if let Some((name, _)) = records.iter().find(|(name, _)| !is_log_name(name)) {
         bail!("{name:?} is not the name of a log file");
     }
+    // Copies from another machine have not been read from a log here.
+    for (_, r) in &records {
+        r.check().context("refusing to copy a damaged log record")?;
+    }
     // One writer per file, also where names differing only in case are one
     // file (the macOS default): log names are ASCII. On other filesystems
     // such records share the file whose name came first, which is harmless
@@ -372,7 +376,7 @@ pub fn append_copied(store: &Store, records: Vec<(String, Record)>) -> Result<Ve
 
 /// Whether `name` can be a log file's name: a plain file name ending in
 /// `.jsonl`.
-fn is_log_name(name: &str) -> bool {
+pub(crate) fn is_log_name(name: &str) -> bool {
     name.ends_with(".jsonl")
         && !name.contains(['/', '\\'])
         && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))

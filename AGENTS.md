@@ -34,6 +34,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/format_tests.rs`| store format 1 against the `testdata/store-v1` fixture |
 | `src/query.rs`      | `find`, `show`, `stats`, `dups`                         |
 | `src/replicate.rs`  | `replicate`: copy what a second store lacks             |
+| `src/remote.rs`     | `replicate HOST:PATH`: over SSH, stdio protocol         |
 | `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |
 | `src/raw.rs`        | camera RAW types and where their EXIF is                |
 | `src/video.rs`      | video metadata via `ffprobe`                            |

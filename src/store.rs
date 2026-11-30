@@ -311,20 +311,56 @@ impl Store {
     /// this returns. On APFS, Btrfs and XFS the copy is a copy-on-write clone when
     /// source and store are on the same volume.
     pub fn put(&self, src: &Path, hash: &str) -> Result<Put> {
+        self.put_with(
+            hash,
+            |tmp| {
+                // tmp/ is 0700, so the source's mode on the copy exposes
+                // nothing before it is tightened.
+                fs::copy(src, tmp).with_context(|| format!("copying {}", src.display()))?;
+                Ok(())
+            },
+            || format!("{} changed while being ingested", src.display()),
+        )
+    }
+
+    /// Like `put`, with the content read from `src` (another store's blob
+    /// received over SSH). Reads nothing if the store has the blob already.
+    pub fn put_from(&self, src: &mut dyn io::Read, hash: &str) -> Result<Put> {
+        self.put_with(
+            hash,
+            |tmp| {
+                let mut file = private_options()
+                    .write(true)
+                    .create_new(true)
+                    .open(tmp)
+                    .with_context(|| format!("creating {}", tmp.display()))?;
+                io::copy(src, &mut file)?;
+                Ok(())
+            },
+            || format!("blob {} arrived incomplete or corrupted", &hash[..12]),
+        )
+    }
+
+    /// `put`, with the copy in `tmp/` made by `copy`; `changed` describes a
+    /// copy that does not hash to `hash`.
+    fn put_with(
+        &self,
+        hash: &str,
+        copy: impl FnOnce(&Path) -> Result<()>,
+        changed: impl FnOnce() -> String,
+    ) -> Result<Put> {
         let dest = self.blob_path(hash);
         if dest.is_file() {
             return Ok(Put::Existing);
         }
         let tmp = self.tmp_path();
         let result = (|| -> Result<Put> {
-            // tmp/ is 0700, so the source's mode on the copy exposes nothing
-            // before it is tightened here.
-            fs::copy(src, &tmp).with_context(|| format!("copying {}", src.display()))?;
+            copy(&tmp)?;
             make_private(&tmp, 0o400)?;
             File::open(&tmp)?.sync_all()?;
             let copied = hash_file(&tmp)?;
             if copied != hash {
-                bail!("{} changed while being ingested", src.display());
+                bail!("{}", changed());
             }
             let dir = dest.parent().expect("blob path has a parent");
             create_dirs_synced(dir)?;
