@@ -86,14 +86,22 @@ Tags and corrections:
 - Are log records, so they survive `reindex` and travel with every copy or backup of
   the store.
 - Are dropped when a file is removed.
-- The first one upgrades the store to format 2. Castle versions without tags
-  refuse to open it rather than misread it.
+- Are part of [store format 1](store-format.md).
 
 ## show, stats, dups
 
 - `show HASH`: everything known about one blob (a hash prefix is enough).
 - `stats`: sources, stored blobs, duplication, metadata coverage.
 - `dups`: content ingested from more than one path, largest first (`--limit`, default 20).
+- `dups --similar`: photos that look alike, though their bytes differ: resized,
+  re-encoded or lightly edited copies. Largest groups first; in a group, the
+  largest file first, with how many bits of its hash each one differs in.
+  - `--threshold N` (0–16, default 8): bits of 64 that may differ. 4 finds
+    re-encoded and resized copies, 10–12 also cropped or retouched ones, and
+    more unrelated photos.
+  - Grouping is transitive: in a chain of photos each like the next, the ends
+    may be further apart.
+  - Which photos have a hash: [metadata](metadata.md#similar-photos).
 
 ## remove
 
@@ -118,6 +126,29 @@ Tags and corrections:
 - `--dry-run` reports what would be copied or deleted and writes nothing.
 - The source is only read. Details in [store](store.md#replication).
 
+### To another machine
+
+`castle replicate HOST:PATH` (as for `scp`: `user@nas:castle`,
+`laptop:/srv/castle`) replicates to a store on another machine, over SSH.
+
+- Runs the system `ssh`, so `~/.ssh/config`, keys and agents apply. castle
+  must be installed there; ssh does not read `~/.profile`, so give its path
+  with `--remote-castle '~/.cargo/bin/castle'` if it is not on the default
+  PATH (quoted, so that `~` is the home directory there, not here).
+- A relative `PATH` (or `~/...`) is in the home directory there.
+- Both ends must speak the same replication protocol; a castle there that is
+  missing, too old or newer is an error, before anything is written.
+- Everything is as for a local `TO`: castle there does the writing, into its
+  own store, in the same order. Blobs are hashed again there, so one cut off
+  or damaged on the way never gets in. An interrupted run is resumed by
+  running it again: what arrived whole is not copied again.
+- Never waits for a lock there: if a castle command is using that store, it
+  fails at once (waiting could deadlock with a replicate the other way). Try
+  again later.
+- Progress bars from there are drawn here.
+- Write `./a:b` for a local path with a colon before any slash, and an IPv6
+  address in brackets: `user@[2001:db8::1]:castle`.
+
 ## export, open
 
 - Files get the name they were last ingested with, plus an extension detected
@@ -135,7 +166,8 @@ Tags and corrections:
 
 - Commands that change the store (`ingest`, `remove`, `reindex`, `tag`, `untag`,
   `correct`) take an exclusive lock. `replicate` takes a shared lock on the
-  source and an exclusive one on the destination.
+  source and an exclusive one on the destination (only tried, not waited
+  for, on another machine).
 - Other CLI commands take a shared lock, open the index read-only and write
   nothing (`ingest --dry-run` and `replicate --dry-run` included). So they
   work on a read-only copy.

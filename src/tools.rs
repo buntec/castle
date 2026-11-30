@@ -1,6 +1,7 @@
 //! External command-line tools: pdftotext and djvutxt for text (pdfinfo,
 //! pdftoppm and tesseract for OCR), ffprobe for video metadata, ffmpeg for
-//! previews of videos and HEIC photos in the web UI.
+//! previews of videos and HEIC photos in the web UI and for perceptual hashes
+//! of HEIC and AVIF photos.
 //!
 //! Tools are optional: when one is missing, the file is still indexed, just
 //! without what the tool would have found, and `castle ingest` / `castle reindex` report how many files
@@ -56,14 +57,20 @@ const TEXT: &str = "text";
 pub static PDFTOTEXT: Tool = Tool::new("pdftotext", "poppler", TEXT, &["-q", "-enc", "UTF-8"]);
 pub static DJVUTXT: Tool = Tool::new("djvutxt", "djvulibre", TEXT, &[]);
 pub static FFPROBE: Tool = Tool::new("ffprobe", "ffmpeg", "capture time or location", &[]);
-// For previews in `castle serve`, which says "no preview" instead of counting.
-pub static FFMPEG: Tool = Tool::new("ffmpeg", "ffmpeg", "previews", &[]);
+// Counted only by perceptual hashes of HEIC and AVIF photos (`phash`);
+// previews in `castle serve` say "no preview" instead.
+pub static FFMPEG: Tool = Tool::new(
+    "ffmpeg",
+    "ffmpeg",
+    "perceptual hashes (for `dups --similar`)",
+    &[],
+);
 // For OCR (`--ocr`), which checks for them up front instead of counting.
 pub static PDFINFO: Tool = Tool::new("pdfinfo", "poppler", TEXT, &[]);
 pub static PDFTOPPM: Tool = Tool::new("pdftoppm", "poppler", TEXT, &[]);
 pub static TESSERACT: Tool = Tool::new("tesseract", "tesseract", TEXT, &[]);
 
-pub const ALL: [&Tool; 3] = [&PDFTOTEXT, &DJVUTXT, &FFPROBE];
+pub const ALL: [&Tool; 4] = [&PDFTOTEXT, &DJVUTXT, &FFPROBE, &FFMPEG];
 
 /// Run `tool <args> <file> [-]` and return at most `limit` bytes of its output
 /// as text. Returns None when the tool is missing, fails without output, times

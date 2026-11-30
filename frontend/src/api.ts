@@ -28,6 +28,9 @@ export type Hit = {
   paths: string[];
   /** Sorted, ignoring case. */
   tags: string[];
+  /** Where it was taken: as corrected, else as the file says. */
+  lat: number | null;
+  lon: number | null;
 };
 
 export type FindReply = {
@@ -61,6 +64,17 @@ export type Blob = {
   text: string | null;
   text_truncated: boolean;
   name: string;
+  /** Photos that look like this one, closest first. */
+  similar: SimilarPhoto[];
+};
+
+export type SimilarPhoto = {
+  hash: string;
+  size: number;
+  mime: string | null;
+  /** Bits in which the perceptual hashes differ, of 64. */
+  distance: number;
+  sources: SourceRef[];
 };
 
 export type Found = {
@@ -129,6 +143,8 @@ export type Filters = {
   before: string;
   near: string;
   radius: string;
+  /** SOUTH,WEST,NORTH,EAST: taken within this box (drawn on the map). */
+  within: string;
   /** Files that have all of these tags. */
   tags: string[];
 };
@@ -143,6 +159,7 @@ export const NO_FILTERS: Filters = {
   before: '',
   near: '',
   radius: '',
+  within: '',
   tags: [],
 };
 
@@ -232,6 +249,8 @@ export function find(
   sort: Sort,
   limit: number,
   signal?: AbortSignal,
+  /** Only files with a location, for the map. */
+  located = false,
 ): Promise<FindReply> {
   const {noText, tags, ...rest} = filters;
   const params = new URLSearchParams();
@@ -246,6 +265,9 @@ export function find(
   }
   if (noText) {
     params.set('no_text', 'true');
+  }
+  if (located) {
+    params.set('located', 'true');
   }
   params.set('sort', sort.key);
   params.set('order', sort.isDescending ? 'desc' : 'asc');
@@ -264,6 +286,32 @@ export function setTags(hash: string, tags: string[]): Promise<Blob> {
 
 export function correct(hash: string, change: CorrectionChange): Promise<CorrectionReply> {
   return send('POST', `/api/blobs/${hash}/corrections`, change);
+}
+
+/** One change to many files. Tags are added or removed; corrections as in `CorrectionChange`. */
+export type BatchChange = CorrectionChange & {
+  add_tags?: string[];
+  remove_tags?: string[];
+};
+
+export type BatchReply = {
+  /** Files found, of those named. */
+  files: number;
+  /** Full hashes of the files that changed; the others already were as asked. */
+  changed: string[];
+  /** Changes written to the log. */
+  records: number;
+  /** For each tag added or removed, the files that gained or lost it. */
+  tag_changes: {tag: string; added: boolean; hashes: string[]}[];
+  /** Files not found, such as one removed meanwhile. */
+  errors: {hash: string; error: string}[];
+  /** The place a location name was taken to be, with its coordinates. */
+  place: string | null;
+};
+
+/** Make one change to all of these files, in one write. */
+export function batch(hashes: string[], change: BatchChange): Promise<BatchReply> {
+  return send('POST', '/api/batch', {hashes, ...change});
 }
 
 /** Every tag in the store, by name, with how many files have it. */

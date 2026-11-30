@@ -20,6 +20,9 @@
 //!   with their kept OCR text; the index is updated last, as for `ingest`.
 //!   OCR text for blobs the destination already has goes into the index
 //!   first, then into `ocr/`, so an interrupted run copies it again.
+//! - The source is a [`Source`]: a store on this machine, or one on another
+//!   machine that `castle` there serves over SSH (`remote`). The destination
+//!   is always on this machine, so everything written follows the same steps.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -36,6 +39,80 @@ use crate::progress::Progress;
 use crate::query::human_bytes;
 use crate::store::Store;
 use crate::tools;
+
+/// The store replicated from: everything `plan` and `run` read of it. Calls
+/// take many hashes at once, so that a store at the other end of an SSH
+/// connection is asked once, not once per blob.
+pub trait Source {
+    /// For messages.
+    fn name(&self) -> String;
+    /// All records with the name of their log file, in replay order.
+    fn records(&self) -> Result<Vec<(String, Record)>>;
+    /// The blobs it has kept OCR text for.
+    fn ocr_hashes(&self) -> Result<HashSet<String>>;
+    /// The size of each blob, None if it lacks it.
+    fn sizes(&self, hashes: &[String]) -> Result<Vec<Option<u64>>>;
+    /// Kept OCR text of each blob, None if there is none.
+    fn ocr_texts(&self, hashes: &[String]) -> Result<Vec<Option<String>>>;
+    /// Copy blobs into `dest` with `Store::put` (or `put_from`), telling
+    /// `done` how many bytes are copied as it goes. Call under `dest`'s exclusive lock.
+    fn copy_blobs(&self, hashes: &[String], dest: &Store, done: &mut dyn FnMut(u64)) -> Result<()>;
+}
+
+impl Source for Store {
+    fn name(&self) -> String {
+        self.root().display().to_string()
+    }
+
+    fn records(&self) -> Result<Vec<(String, Record)>> {
+        log::read_all_with_files(self)
+    }
+
+    fn ocr_hashes(&self) -> Result<HashSet<String>> {
+        let dir = self.root().join("ocr");
+        let mut found = HashSet::new();
+        if !dir.is_dir() {
+            return Ok(found);
+        }
+        for entry in walkdir::WalkDir::new(&dir) {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy();
+            if entry.file_type().is_file()
+                && crate::store::is_hash(&name)
+                && entry.path() == self.ocr_path(&name)
+            {
+                found.insert(name.into_owned());
+            }
+        }
+        Ok(found)
+    }
+
+    fn sizes(&self, hashes: &[String]) -> Result<Vec<Option<u64>>> {
+        hashes
+            .iter()
+            .map(|h| match fs::metadata(self.blob_path(h)) {
+                Ok(m) if m.is_file() => Ok(Some(m.len())),
+                Ok(_) => Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e).with_context(|| format!("reading blob {}", &h[..12])),
+            })
+            .collect()
+    }
+
+    fn ocr_texts(&self, hashes: &[String]) -> Result<Vec<Option<String>>> {
+        Ok(hashes.iter().map(|h| self.read_ocr(h)).collect())
+    }
+
+    fn copy_blobs(&self, hashes: &[String], dest: &Store, done: &mut dyn FnMut(u64)) -> Result<()> {
+        for h in hashes {
+            let path = self.blob_path(h);
+            dest.put(&path, h)
+                .with_context(|| format!("copying blob {}", &h[..12]))?;
+            done(fs::metadata(&path)?.len());
+        }
+        Ok(())
+    }
+}
 
 /// What replicating would copy.
 #[derive(Debug, Default)]
@@ -74,7 +151,7 @@ pub struct Summary {
 /// Work out what `dest` lacks of `source`. `None` stands for a destination
 /// that does not exist yet. Reads both logs; writes nothing. Fails if the
 /// source lacks a blob that would have to be copied.
-pub fn plan(source: &Store, dest: Option<&Store>) -> Result<Plan> {
+pub fn plan(source: &dyn Source, dest: Option<&Store>) -> Result<Plan> {
     let ours = match dest {
         Some(d) => log::read_all(d)?,
         None => Vec::new(),
@@ -90,7 +167,7 @@ pub fn plan(source: &Store, dest: Option<&Store>) -> Result<Plan> {
         *have.entry(id).or_default() += 1;
     }
 
-    let theirs = log::read_all_with_files(source)?;
+    let theirs = source.records()?;
     let mut their_last_remove: HashMap<String, usize> = HashMap::new();
     for (i, (_, r)) in theirs.iter().enumerate() {
         if let Record::Remove { hash, .. } = r {
@@ -162,13 +239,20 @@ pub fn plan(source: &Store, dest: Option<&Store>) -> Result<Plan> {
     let removed = hashes_of(|r| matches!(r, Record::Remove { .. }));
     let mut live: Vec<&String> = plan.live.keys().collect();
     live.sort();
+    let lacking: Vec<String> = live
+        .iter()
+        .filter(|h| !dest.is_some_and(|d| d.has(h)))
+        .map(|h| h.to_string())
+        .collect();
+    let sizes: HashMap<&String, Option<u64>> =
+        lacking.iter().zip(source.sizes(&lacking)?).collect();
+    let their_ocr = source.ocr_hashes()?;
     for h in live {
-        let there = dest.is_some_and(|d| d.has(h));
-        if !there {
+        if let Some(size) = sizes.get(h) {
             // The destination's own records of it still count.
             let lost = was_live.contains(h) && !removed.contains(h);
-            if source.has(h) {
-                plan.bytes += fs::metadata(source.blob_path(h))?.len();
+            if let Some(size) = size {
+                plan.bytes += size;
                 plan.blobs.push(h.clone());
                 if lost {
                     plan.lost.insert(h.clone(), Vec::new());
@@ -177,7 +261,7 @@ pub fn plan(source: &Store, dest: Option<&Store>) -> Result<Plan> {
                 bail!(
                     "blob {} is in the log of {} but missing from it; run `castle verify` there",
                     &h[..12],
-                    source.root().display()
+                    source.name()
                 );
             } else {
                 // Missing from both: `castle verify` reports it there.
@@ -185,7 +269,7 @@ pub fn plan(source: &Store, dest: Option<&Store>) -> Result<Plan> {
             }
         }
         let has_ocr = dest.is_some_and(|d| d.ocr_path(h).is_file());
-        if !has_ocr && source.ocr_path(h).is_file() {
+        if !has_ocr && their_ocr.contains(h) {
             plan.ocr.push(h.clone());
         }
     }
@@ -237,7 +321,7 @@ fn report_skipped(n: usize) {
 /// Copy what `dest` lacks of `source` into it. Call with `dest` under the
 /// exclusive lock, `source` under at least the shared one, and `conn` the
 /// destination's current index.
-pub fn run(source: &Store, dest: &Store, conn: &mut Connection) -> Result<Summary> {
+pub fn run(source: &dyn Source, dest: &Store, conn: &mut Connection) -> Result<Summary> {
     let plan = plan(source, Some(dest))?;
     let mut summary = Summary {
         records: plan.records.len(),
@@ -250,18 +334,14 @@ pub fn run(source: &Store, dest: &Store, conn: &mut Connection) -> Result<Summar
     // Blobs first, with their OCR text: a record never names a blob the
     // destination lacks.
     dest.clean_tmp()?;
-    let bar = Progress::bar(plan.blobs.len() as u64, "copying");
-    for h in &plan.blobs {
-        dest.put(&source.blob_path(h), h)
-            .with_context(|| format!("copying blob {}", &h[..12]))?;
-        bar.inc(1);
-    }
+    let bar = Progress::bytes(plan.bytes, "copying");
+    source.copy_blobs(&plan.blobs, dest, &mut |n| bar.inc(n))?;
     drop(bar);
     let copying: HashSet<&String> = plan.blobs.iter().collect();
     // OCR text of blobs the destination had: written once it is indexed.
     let mut later = Vec::new();
-    for h in &plan.ocr {
-        let Some(text) = source.read_ocr(h) else {
+    for (h, text) in plan.ocr.iter().zip(source.ocr_texts(&plan.ocr)?) {
+        let Some(text) = text else {
             continue;
         };
         if copying.contains(h) {
@@ -561,7 +641,7 @@ mod tests {
         assert_eq!((s.records, s.blobs, s.bytes, s.skipped), (5, 2, 33, 0));
         assert_eq!(b.list_blobs().unwrap().blobs, a.list_blobs().unwrap().blobs);
         assert_eq!(fs::read(b.blob_path(&fox)).unwrap(), b"the quick brown fox");
-        assert_eq!(b.format().unwrap(), crate::store::FORMAT_ANNOTATIONS);
+        assert_eq!(b.format().unwrap(), crate::store::FORMAT);
         // Records keep their log file.
         assert!(b.log_dir().join("test.jsonl").is_file());
         assert_eq!(without_seqs(&cb), without_seqs(&ca));

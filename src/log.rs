@@ -9,9 +9,14 @@
 //!
 //! Besides ingests and removals, the log holds what people say about content:
 //! tags (`tag`, `untag`) and corrections of its capture time or location
-//! (`correct`). Records of these need store format 2 (`store::FORMAT_ANNOTATIONS`),
-//! to which the store is upgraded before the first one is written, so that an
-//! older castle refuses the store instead of failing on a record it cannot read.
+//! (`correct`).
+//!
+//! The records are part of store format 1, specified in
+//! `docs/store-format.md`; `testdata/store-v1` is a store of it that the tests
+//! read. Reading is strict: a record with a field, value or form the format
+//! does not have is an error, never ignored, so that nothing is misread or
+//! lost when a record is copied. Changing what castle writes means a new
+//! store format.
 //!
 //! The one exception to appending: `remove` drops everything the log says about
 //! removed content before its removal (see `forget_removed`), so the tombstone
@@ -40,10 +45,10 @@ pub enum Record {
         /// As text, see `source_path::text`.
         path: String,
         /// The path's exact bytes in hex, if `path` does not say them exactly
-        /// (it is not valid UTF-8). Older readers ignore it and take `path`.
+        /// (it is not valid UTF-8).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path_hex: Option<String>,
-        /// Whole seconds; kept for older readers.
+        /// Whole seconds, `mtime_ns` rounded down; null if unknown, never left out.
         mtime: Option<i64>,
         /// Nanoseconds since the epoch, where the filesystem provides them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +105,7 @@ pub enum Correction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Location {
     pub lat: f64,
     pub lon: f64,
@@ -161,13 +167,20 @@ impl Record {
         }
     }
 
-    /// The store format a log holding this record needs.
-    fn format(&self) -> u64 {
+    /// The fields a record of this kind may have, `op` included, and those
+    /// it must have beyond what deserializing already requires.
+    fn keys(&self) -> (&'static [&'static str], &'static [&'static str]) {
         match self {
-            Record::Ingest { .. } | Record::Remove { .. } => 1,
-            Record::Tag { .. } | Record::Untag { .. } | Record::Correct { .. } => {
-                store::FORMAT_ANNOTATIONS
-            }
+            Record::Ingest { .. } => (
+                &[
+                    "op", "seq", "hash", "size", "device", "path", "path_hex", "mtime", "mtime_ns",
+                    "at",
+                ],
+                &[],
+            ),
+            Record::Remove { .. } => (&["op", "seq", "hash", "at"], &[]),
+            Record::Tag { .. } | Record::Untag { .. } => (&["op", "seq", "hash", "tag", "at"], &[]),
+            Record::Correct { .. } => (&["op", "seq", "hash", "field", "value", "at"], &["value"]),
         }
     }
 
@@ -176,7 +189,7 @@ impl Record {
     /// that cannot drift: re-normalizing a tag with a later castle (or newer
     /// Unicode tables) need not give the same string, and a record that was
     /// valid when written must stay readable.
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if !store::is_hash(self.hash()) {
             bail!("invalid blob hash {:?}", self.hash());
         }
@@ -187,8 +200,12 @@ impl Record {
                 }
             }
             Record::Correct { correction, .. } => match correction {
+                // In the one form castle writes, so that equal times are
+                // equal strings, or one castles before format 1 wrote.
                 Correction::TakenAt(Some(t)) => {
-                    if crate::annotate::parse_taken(t).is_err() {
+                    if crate::annotate::parse_taken(t).ok().as_deref() != Some(t.as_str())
+                        && !is_prototype_taken(t)
+                    {
                         bail!("invalid capture time {t:?}");
                     }
                 }
@@ -197,18 +214,39 @@ impl Record {
                 }
                 _ => {}
             },
+            // The text must be what the exact bytes give, so the two never
+            // disagree about which path it was.
             Record::Ingest {
+                path,
                 path_hex: Some(hex),
                 ..
-            } => {
-                if crate::source_path::from_hex(hex).is_none_or(|b| b.is_empty()) {
-                    bail!("invalid path_hex {hex:?}");
+            } => match crate::source_path::from_hex(hex) {
+                Some(raw) if raw == path.as_bytes() => {
+                    bail!("path_hex {hex:?} where path {path:?} says the bytes already")
                 }
-            }
+                Some(raw) if !raw.is_empty() && crate::source_path::text(&raw) == *path => {}
+                Some(raw) if !raw.is_empty() => {
+                    bail!("path {path:?} does not match its path_hex {hex:?}")
+                }
+                _ => bail!("invalid path_hex {hex:?}"),
+            },
             Record::Ingest { .. } | Record::Remove { .. } => {}
         }
         Ok(())
     }
+}
+
+/// A capture time as castles before format 1 wrote it for an input like
+/// `2019-06-14 12:30Z01:00`: `Z` followed by an offset without a sign
+/// (`2019-06-14T12:30:00Z01:00`). Read so that such a store stays readable;
+/// never written.
+fn is_prototype_taken(t: &str) -> bool {
+    t.split_once('Z').is_some_and(|(time, offset)| {
+        !offset.is_empty() && {
+            let signed = format!("{time}+{offset}");
+            crate::annotate::parse_taken(&signed).ok() == Some(signed)
+        }
+    })
 }
 
 /// Appends records to this device's log. Open only under the exclusive lock.
@@ -217,7 +255,8 @@ pub struct LogWriter {
     path: PathBuf,
     next_seq: u64,
     store_root: PathBuf,
-    /// The store's format, raised before a record that needs more is written.
+    /// The store's format; a store from before format 1 gets a format 1
+    /// marker before the first record is appended.
     format: u64,
 }
 
@@ -259,11 +298,11 @@ impl LogWriter {
     }
 
     /// Append a record, assigning it the next sequence number, which is returned.
-    /// A record that needs a newer store format first upgrades the store.
+    /// The first record in a store from before format 1 upgrades it.
     pub fn append(&mut self, mut record: Record) -> Result<u64> {
-        if record.format() > self.format {
-            store::upgrade_format(&self.store_root, record.format())?;
-            self.format = record.format();
+        if self.format < store::FORMAT {
+            store::upgrade_format(&self.store_root)?;
+            self.format = store::FORMAT;
         }
         let seq = self.next_seq;
         record.set_seq(seq);
@@ -305,6 +344,10 @@ pub fn append_copied(store: &Store, records: Vec<(String, Record)>) -> Result<Ve
     if let Some((name, _)) = records.iter().find(|(name, _)| !is_log_name(name)) {
         bail!("{name:?} is not the name of a log file");
     }
+    // Copies from another machine have not been read from a log here.
+    for (_, r) in &records {
+        r.check().context("refusing to copy a damaged log record")?;
+    }
     // One writer per file, also where names differing only in case are one
     // file (the macOS default): log names are ASCII. On other filesystems
     // such records share the file whose name came first, which is harmless
@@ -333,7 +376,7 @@ pub fn append_copied(store: &Store, records: Vec<(String, Record)>) -> Result<Ve
 
 /// Whether `name` can be a log file's name: a plain file name ending in
 /// `.jsonl`.
-fn is_log_name(name: &str) -> bool {
+pub(crate) fn is_log_name(name: &str) -> bool {
     name.ends_with(".jsonl")
         && !name.contains(['/', '\\'])
         && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
@@ -395,6 +438,8 @@ fn repair_tail(path: &Path) -> Result<()> {
 }
 
 /// The highest sequence number in any log file, read from each file's tail.
+/// A complete line there that is not a record is an error, as in replay:
+/// numbering past it could reuse its number.
 pub fn max_seq(store: &Store) -> Result<u64> {
     let mut max = 0;
     for path in log_files(store)? {
@@ -406,10 +451,36 @@ pub fn max_seq(store: &Store) -> Result<u64> {
             file.seek(SeekFrom::Start(from))?;
             let mut buf = Vec::new();
             Read::by_ref(&mut file).take(window).read_to_end(&mut buf)?;
-            // Complete lines only: skip a partial first line unless we read from 0.
+            // Skip a partial first line unless we read from 0. The last piece
+            // has no newline: a record, or an interrupted write, which is
+            // skipped as replay skips it.
             let lines: Vec<&[u8]> = buf.split(|&b| b == b'\n').collect();
-            let complete = if from == 0 { &lines[..] } else { &lines[1..] };
-            let found = complete.iter().rev().find_map(|l| parse_line(l).ok());
+            let whole = if from == 0 { &lines[..] } else { &lines[1..] };
+            let mut found = None;
+            if let Some((tail, terminated)) = whole.split_last() {
+                found = parse_line(tail).ok();
+                if found.is_none() {
+                    for line in terminated.iter().rev() {
+                        if line.iter().all(u8::is_ascii_whitespace) {
+                            continue;
+                        }
+                        match parse_line(line) {
+                            Ok(r) => {
+                                found = Some(r);
+                                break;
+                            }
+                            Err(e) => {
+                                // Reading the whole file names the line, as replay does.
+                                read_placed(std::slice::from_ref(&path), false)?;
+                                bail!(
+                                    "{}: damaged log record near its end: {e:#}. {DAMAGED_FIX}.",
+                                    path.display()
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             match found {
                 Some(r) => {
                     max = max.max(r.seq());
@@ -455,8 +526,27 @@ pub fn has_records(store: &Store) -> Result<bool> {
     Ok(false)
 }
 
-fn parse_line(line: &[u8]) -> Result<Record> {
+/// Read one record (a line without its newline), strictly: see the module
+/// documentation.
+pub fn parse_line(line: &[u8]) -> Result<Record> {
     let record: Record = serde_json::from_slice(line)?;
+    // Serde ignores unknown fields (and `deny_unknown_fields` does not work
+    // with the flattened correction), so the keys are checked on their own.
+    let object: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(line)?;
+    let (allowed, required) = record.keys();
+    if let Some(key) = object.keys().find(|k| !allowed.contains(&k.as_str())) {
+        bail!("unknown field {key:?}");
+    }
+    if let Some(key) = required.iter().find(|k| !object.contains_key(**k)) {
+        bail!("missing field {key:?}");
+    }
+    // Castle leaves these out when it has none; null is not one of their values.
+    if let Some(key) = ["path_hex", "mtime_ns"]
+        .iter()
+        .find(|k| object.get(**k).is_some_and(serde_json::Value::is_null))
+    {
+        bail!("{key:?} must not be null");
+    }
     record.check()?;
     Ok(record)
 }
@@ -467,12 +557,66 @@ type Placed = (u64, i64, usize, usize, Record);
 /// An incomplete last line: (file, line, bytes).
 type Torn = (usize, usize, Vec<u8>);
 
+/// A complete log line that is not a record: damage (or a record of a format
+/// this castle does not know), not an interrupted write. Every command stops
+/// with this error, rather than build a wrong index or number past it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Damaged {
+    pub path: PathBuf,
+    /// From 1, blank lines included.
+    pub line: usize,
+    /// Why it is not a record.
+    pub reason: String,
+}
+
+/// What to do about a damaged line; `castle verify` says it too.
+pub const DAMAGED_FIX: &str = "a complete line that is not a record is damage, not an \
+     interrupted write. Keep a copy of the log file, then restore it from a backup, or \
+     delete the line and replicate from a replica into this store (see \
+     docs/backups.md#a-damaged-log)";
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}: damaged log record: {}. The log is the source of truth, so castle \
+             stops here: {DAMAGED_FIX}. `castle verify` lists every damaged line.",
+            self.path.display(),
+            self.line,
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for Damaged {}
+
+/// Every damaged line in the store's logs (see `Damaged`).
+pub fn damaged_lines(store: &Store) -> Result<Vec<Damaged>> {
+    let mut damaged = Vec::new();
+    scan(&log_files(store)?, false, &mut damaged)?;
+    Ok(damaged)
+}
+
 /// Every record of every log file, in replay order, and the incomplete last
 /// lines (traces of interrupted writes), which are skipped (with a warning,
-/// if `warn`). Any other
-/// unreadable line is an error, so that a damaged log never produces a
-/// silently incomplete index. Lines are numbered from 1, blank ones included.
+/// if `warn`). Any other unreadable line is an error (`Damaged`, the first
+/// of them), so that a damaged log never produces a silently incomplete
+/// index. Lines are numbered from 1, blank ones included.
 fn read_placed(files: &[PathBuf], warn: bool) -> Result<(Vec<Placed>, Vec<Torn>)> {
+    let mut damaged = Vec::new();
+    let found = scan(files, warn, &mut damaged)?;
+    match damaged.into_iter().next() {
+        Some(d) => Err(d.into()),
+        None => Ok(found),
+    }
+}
+
+/// `read_placed`, collecting damaged lines in `damaged` instead of failing.
+fn scan(
+    files: &[PathBuf],
+    warn: bool,
+    damaged: &mut Vec<Damaged>,
+) -> Result<(Vec<Placed>, Vec<Torn>)> {
     let mut records = Vec::new();
     let mut torn = Vec::new();
     for (file_no, path) in files.iter().enumerate() {
@@ -501,11 +645,12 @@ fn read_placed(files: &[PathBuf], warn: bool) -> Result<(Vec<Placed>, Vec<Torn>)
                     }
                     torn.push((file_no, n, content.to_vec()));
                 }
-                Err(e) => bail!(
-                    "{}:{n}: unreadable log record: {e:#}. The log is the source of truth, \
-                     so castle stops here; repair or remove this line by hand.",
-                    path.display()
-                ),
+                Err(e) => damaged.push(Damaged {
+                    path: path.clone(),
+                    line: n,
+                    // serde counts lines within the record, which is one.
+                    reason: format!("{e:#}").replace(" at line 1 column ", " at column "),
+                }),
             }
         }
     }
@@ -756,15 +901,32 @@ pub mod tests {
         let mut r = ingest_record(&h('a'), "d", "/a.txt", 1);
         let line = serde_json::to_string(&r).unwrap();
         assert!(!line.contains("path_hex"), "{line}");
-        if let Record::Ingest { path_hex, .. } = &mut r {
+        if let Record::Ingest { path, path_hex, .. } = &mut r {
+            *path = "/\\xFF".into();
             *path_hex = Some("2fff".into());
         }
-        let line = serde_json::to_vec(&r).unwrap();
-        assert_eq!(parse_line(&line).unwrap(), r);
+        let line = serde_json::to_string(&r).unwrap();
+        assert_eq!(parse_line(line.as_bytes()).unwrap(), r);
+        // The text must be what the bytes give.
+        let other = line.replace(r#""/\\xFF""#, r#""/\\xFE""#);
+        assert_ne!(other, line);
+        assert!(parse_line(other.as_bytes()).is_err(), "{other}");
+        // Only where the text does not say the bytes already.
+        let redundant = serde_json::to_string(&ingest_record(&h('a'), "d", "/a.txt", 1))
+            .unwrap()
+            .replace(
+                r#""path":"/a.txt","#,
+                r#""path":"/a.txt","path_hex":"2f612e747874","#,
+            );
+        assert!(redundant.contains("path_hex"), "{redundant}");
+        assert!(parse_line(redundant.as_bytes()).is_err(), "{redundant}");
+        for null in [r#""path_hex":null,"#, r#""mtime_ns":null,"#] {
+            let line = line.replace(r#""mtime":1,"#, &format!(r#""mtime":1,{null}"#));
+            assert!(line.contains(null), "{line}");
+            assert!(parse_line(line.as_bytes()).is_err(), "{line}");
+        }
         for bad in ["\"2fFF\"", "\"2ff\"", "\"\"", "7"] {
-            let line = String::from_utf8(line.clone())
-                .unwrap()
-                .replace("\"2fff\"", bad);
+            let line = line.replace("\"2fff\"", bad);
             assert!(parse_line(line.as_bytes()).is_err(), "{line}");
         }
     }
@@ -865,8 +1027,7 @@ pub mod tests {
                 && text.contains(r#""field":"location","value":null"#),
             "{text}"
         );
-        // Writing them upgraded the store, so older castles refuse it.
-        assert_eq!(store.format().unwrap(), store::FORMAT_ANNOTATIONS);
+        assert_eq!(store.format().unwrap(), store::FORMAT);
 
         for bad in [
             format!(
@@ -886,6 +1047,35 @@ pub mod tests {
                 r#"{{"op":"correct","hash":"{}","field":"camera","value":"x","at":1}}"#,
                 h('a')
             ),
+            // Not in the form castle writes.
+            format!(
+                r#"{{"op":"correct","hash":"{}","field":"taken_at","value":"2019-06-14 12:30","at":1}}"#,
+                h('a')
+            ),
+            // A reset says so: `value` is null, not missing.
+            format!(
+                r#"{{"op":"correct","hash":"{}","field":"location","at":1}}"#,
+                h('a')
+            ),
+            format!(
+                r#"{{"op":"correct","hash":"{}","field":"taken_at","at":1}}"#,
+                h('a')
+            ),
+            format!(
+                r#"{{"op":"correct","hash":"{}","field":"taken_at","value":"2019-06-14T12:30:00Z1:00","at":1}}"#,
+                h('a')
+            ),
+            format!(
+                r#"{{"op":"correct","hash":"{}","field":"location","value":{{"lat":1,"lon":2,"alt":3}},"at":1}}"#,
+                h('a')
+            ),
+            // Fields the format does not have, and a repeated one.
+            format!(
+                r#"{{"op":"tag","hash":"{}","tag":"a","at":1,"by":"x"}}"#,
+                h('a')
+            ),
+            format!(r#"{{"op":"remove","hash":"{}","at":1,"at":2}}"#, h('a')),
+            format!(r#"{{"op":"rename","hash":"{}","at":1}}"#, h('a')),
         ] {
             assert!(parse_line(bad.as_bytes()).is_err(), "{bad}");
         }
@@ -1109,6 +1299,58 @@ pub mod tests {
         assert!(is_torn_aside("a.jsonl.torn-12-345"));
         assert!(!is_torn_aside("x.jsonl.torn-1-1.jsonl"));
         assert!(!is_torn_aside("a.jsonl.torn-1"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_capture_time_castles_before_format_1_wrote_is_read() {
+        let line = format!(
+            r#"{{"op":"correct","seq":1,"hash":"{}","field":"taken_at","value":"2019-06-14T12:30:00Z01:00","at":1}}"#,
+            h('a')
+        );
+        assert!(parse_line(line.as_bytes()).is_ok());
+        assert!(crate::annotate::parse_taken("2019-06-14T12:30:00Z01:00").is_err());
+        for bad in [
+            "2019-06-14Z01:00",
+            "2019-06-14T12:30:00Z",
+            "2019-06-14T12:30:00Z+01:00",
+        ] {
+            assert!(!is_prototype_taken(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_complete_unreadable_last_line_stops_numbering() {
+        let dir = temp_dir("log-max-seq");
+        let store = Store::open_or_create(&dir.join("store")).unwrap();
+        {
+            let mut w = LogWriter::open(&store, "d").unwrap();
+            w.append(ingest_record(&h('a'), "d", "/a", 1)).unwrap();
+        }
+        let path = store.log_dir().join("d.jsonl");
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        // A record of an op format 1 lacks, its newline written.
+        writeln!(f, r#"{{"op":"rename","seq":2,"hash":"{}","at":1}}"#, h('a')).unwrap();
+        drop(f);
+        let err = format!("{:#}", max_seq(&store).unwrap_err());
+        assert!(
+            err.contains("d.jsonl:2: damaged log record")
+                && err.contains("not an interrupted write")
+                && err.contains("docs/backups.md")
+                && err.contains("castle verify"),
+            "{err}"
+        );
+        assert!(
+            LogWriter::open(&store, "d").is_err(),
+            "no seq 2 a second time"
+        );
+        // Without its newline, it is an interrupted write: skipped.
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.trim_end()).unwrap();
+        assert_eq!(max_seq(&store).unwrap(), 1);
+        // Blank lines after the last record do not matter.
+        fs::write(&path, format!("{}\n\n  \n", text.lines().next().unwrap())).unwrap();
+        assert_eq!(max_seq(&store).unwrap(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 

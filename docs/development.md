@@ -12,6 +12,7 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
 | `just dev`            | web UI with hot reload against the dev store                |
 | `just check-frontend` | type-check the frontend and run `astryx doctor`             |
 | `just places`         | regenerate `data/places.tsv` and `data/countries.tsv`       |
+| `just basemap`        | regenerate the web UI's world map                           |
 | `just reset`          | delete the dev store                                        |
 
 `nix develop` gives a shell with Rust, Bun, `just` and the optional tools.
@@ -30,6 +31,12 @@ Packaging and releases: [Installing](install.md).
 `data/places.tsv` and `data/countries.tsv` are generated from GeoNames by
 `scripts/places.py`, which downloads the current data.
 
+## World map
+
+`frontend/src/map/world.json`, the web UI's map, is generated from Natural
+Earth's 1:50m countries (public domain) by `scripts/basemap.py`. Outlines are
+rounded to 0.01° (about 1 km): some 550 KB in the binary.
+
 ## Optional tools in tests
 
 - Tests that need `pdftotext`, `djvutxt`, `tesseract`, `ffmpeg` or `ffprobe`
@@ -40,3 +47,21 @@ Packaging and releases: [Installing](install.md).
   with an older one it checks only that there is no preview. CI installs
   ffmpeg with Homebrew on macOS, so it runs in full there. Its fixtures
   in `testdata/` are generated gradients, made HEIC with macOS `sips`.
+
+## Store format fixture
+
+- `testdata/store-v1` is a [format 1](store-format.md) store with made-up
+  content. `src/format_tests.rs` checks that castle reads, replays, rebuilds
+  and verifies it, and writes its records byte for byte the same.
+- Never change it to make a test pass: a failure there means the store
+  format changed, which needs a new format version.
+
+## Done so far
+
+- [x] Tags and corrections as log records
+- [x] Replication: copy missing blobs and log records to a second store, also over SSH
+- [x] `castle remove` leaves no source paths in the log
+- [x] EXIF inside camera RAW files (CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, …)
+- [x] Non-UTF-8 paths are kept exactly
+- [x] Web UI: previews of HEIC and RAW photos and of videos
+- [x] Web UI: a map of results with an offline basemap, and area search

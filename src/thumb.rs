@@ -120,13 +120,41 @@ pub fn thumbnail(path: &Path) -> Result<Vec<u8>> {
         .take(extract::SNIFF_LEN)
         .read_to_end(&mut head)?;
     let mime = extract::sniff(&head).unwrap_or_else(|| "unknown".into());
-    let Some(source) = source(&mime) else {
+    encode(&preview(path, &mime, FFMPEG_TIMEOUT)?)
+}
+
+/// Whether `photo_preview` knows photos of type `mime`: every preview type
+/// but videos.
+fn has_photo_preview(mime: &str) -> bool {
+    matches!(
+        source(mime),
+        Some(Source::Image | Source::Tiff | Source::Raw | Source::Ffmpeg { video: false, .. })
+    )
+}
+
+/// Whether previews of photos of type `mime` are made by ffmpeg.
+pub fn needs_ffmpeg(mime: &str) -> bool {
+    matches!(source(mime), Some(Source::Ffmpeg { .. }))
+}
+
+/// The picture a preview of the photo at `path`, of type `mime`, shows:
+/// upright, at most `MAX_EDGE` on each side, without transparency (on white,
+/// except from ffmpeg, which drops it). None for types `has_photo_preview`
+/// does not know. For indexing: ffmpeg gets as long as other tools do
+/// (`tools::TIMEOUT`), not a browser's patience.
+pub fn photo_preview(path: &Path, mime: &str) -> Option<Result<DynamicImage>> {
+    has_photo_preview(mime).then(|| preview(path, mime, tools::TIMEOUT))
+}
+
+/// `timeout`: how long ffmpeg and ffprobe may take, where they are used.
+fn preview(path: &Path, mime: &str, timeout: Duration) -> Result<DynamicImage> {
+    let Some(source) = source(mime) else {
         bail!("no preview for {mime}");
     };
     let (img, orientation) = match source {
         // ffmpeg reads the file as it goes and scales its frame down: no
         // size limit.
-        &Source::Ffmpeg { demuxer, video } => (ffmpeg_frame(path, demuxer, video)?, None),
+        &Source::Ffmpeg { demuxer, video } => (ffmpeg_frame(path, demuxer, video, timeout)?, None),
         _ => {
             let size = std::fs::metadata(path)
                 .with_context(|| format!("reading {}", path.display()))?
@@ -151,7 +179,7 @@ pub fn thumbnail(path: &Path) -> Result<Vec<u8>> {
     if let Some(o) = orientation {
         img.apply_orientation(o);
     }
-    encode(&img)
+    Ok(img)
 }
 
 fn open(path: &Path) -> Result<BufReader<File>> {
@@ -279,7 +307,12 @@ fn cr3_orientation(data: &[u8]) -> Option<Orientation> {
 
 /// A frame of a video, HEIC or AVIF file, decoded and scaled to a preview
 /// by ffmpeg, upright: ffmpeg applies the rotation the file asks for.
-fn ffmpeg_frame(path: &Path, demuxer: &str, video: bool) -> Result<DynamicImage> {
+fn ffmpeg_frame(
+    path: &Path,
+    demuxer: &str,
+    video: bool,
+    timeout: Duration,
+) -> Result<DynamicImage> {
     let exe = FFMPEG.path().context("needs ffmpeg")?;
     // Phones tile their photos. Since 8.1, ffmpeg puts the tiles together,
     // as the output of their stream group; older versions see every tile on
@@ -287,7 +320,7 @@ fn ffmpeg_frame(path: &Path, demuxer: &str, video: bool) -> Result<DynamicImage>
     let grid = if video {
         None
     } else {
-        tile_grid(path, demuxer)?
+        tile_grid(path, demuxer, timeout)?
     };
     if grid.is_some() && ffmpeg_version().is_some_and(|v| v < (8, 1)) {
         bail!("ffmpeg 8.1 or later needed for tiled photos");
@@ -325,10 +358,10 @@ fn ffmpeg_frame(path: &Path, demuxer: &str, video: bool) -> Result<DynamicImage>
             "ppm",
             "-",
         ]);
-        let out = tools::capture_bytes(cmd, "ffmpeg", path, FFMPEG_FRAME_LIMIT, FFMPEG_TIMEOUT)
+        let out = tools::capture_bytes(cmd, "ffmpeg", path, FFMPEG_FRAME_LIMIT, timeout)
             .context("could not run ffmpeg")?;
         if out.timed_out {
-            bail!("ffmpeg took longer than {}s", FFMPEG_TIMEOUT.as_secs());
+            bail!("ffmpeg took longer than {}s", timeout.as_secs());
         }
         if out.truncated {
             bail!("ffmpeg's frame is larger than a preview");
@@ -376,7 +409,7 @@ fn parse_ffmpeg_version(text: &str) -> Option<(u32, u32)> {
 /// together, by its index; None for an untiled photo. A file can have
 /// several (an iPhone's HDR gain map is tiled too): ffmpeg marks the photo
 /// itself, the file's primary item, as the default.
-fn tile_grid(path: &Path, demuxer: &str) -> Result<Option<u64>> {
+fn tile_grid(path: &Path, demuxer: &str, timeout: Duration) -> Result<Option<u64>> {
     let exe = FFPROBE.path().context("needs ffprobe (ffmpeg)")?;
     let mut cmd = Command::new(exe);
     cmd.args(["-v", "quiet", "-protocol_whitelist", "file", "-f", demuxer])
@@ -386,10 +419,10 @@ fn tile_grid(path: &Path, demuxer: &str) -> Result<Option<u64>> {
         ])
         .args(["-of", "json"])
         .arg(tools::ffmpeg_input(path));
-    let out = tools::capture(cmd, "ffprobe", path, FFPROBE_OUTPUT_LIMIT, FFMPEG_TIMEOUT)
+    let out = tools::capture(cmd, "ffprobe", path, FFPROBE_OUTPUT_LIMIT, timeout)
         .context("could not run ffprobe")?;
     if out.timed_out {
-        bail!("ffprobe took longer than {}s", FFMPEG_TIMEOUT.as_secs());
+        bail!("ffprobe took longer than {}s", timeout.as_secs());
     }
     if !out.success || out.truncated {
         bail!("ffprobe could not read it");
@@ -1004,8 +1037,8 @@ mod tests {
         if !crate::video::tests::have_ffmpeg() {
             return;
         }
-        assert_eq!(tile_grid(&tiled, "mov").unwrap(), Some(0));
-        assert_eq!(tile_grid(&whole, "mov").unwrap(), None);
+        assert_eq!(tile_grid(&tiled, "mov", FFMPEG_TIMEOUT).unwrap(), Some(0));
+        assert_eq!(tile_grid(&whole, "mov", FFMPEG_TIMEOUT).unwrap(), None);
         // ffmpeg reads HEIC since 7.1, and puts tiles together since 8.1.
         let version = ffmpeg_version();
         if version.is_some_and(|v| v < (7, 1)) {

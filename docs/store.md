@@ -1,9 +1,12 @@
 # Store
 
+How castle uses its store. The exact on-disk format, which castle commits
+to, is [store format 1](store-format.md).
+
 ## Layout
 
 ```text
-castle-store.json      marker with the store format; castle refuses other directories
+castle-store.json      marker: {"castle_store_format": 1}; castle refuses other directories
 lock                   held by every castle command (exclusive while changing the store)
 blobs/ab/cd/<blake3>   immutable, read-only files named by their content hash
 log/<device>.jsonl     appended records: ingest (source path, size, mtime), remove,
@@ -17,6 +20,10 @@ tmp/                   files being ingested
 - Private to its owner: directories 0700, files 0600, blobs 0400.
 - The index and log contain file names and the text of your files.
 - Each device writes its own log, named after the hostname (or `ingest --device`).
+- A store of a newer format is refused, not misread: "Upgrade castle".
+- Stores from before format 1 (`{"castle_store": 1}` or `2`) are read as they
+  are and get the format 1 marker before castle first writes to their log.
+  Castles from before format 1 then refuse them.
 
 ## Source paths
 
@@ -29,8 +36,6 @@ On Unix a path is bytes and need not be valid UTF-8. Each one is kept exactly:
 | index `provenance`     | `path` (text) and `raw` (exact bytes, the key)       |
 
 - Skipping unchanged files, `verify` and `export` go by the exact bytes.
-- An older castle ignores `path_hex` and reads `path`, which still tells
-  different paths apart.
 - Records from older versions have only a lossy `path` (`�` for each invalid
   byte). Ingesting such a file again hashes it once more and logs its exact path.
 
@@ -57,8 +62,11 @@ Crash safety:
 - Every record has a sequence number, assigned under the store lock and
   increasing across all devices' logs. Rebuilds replay in that order.
 - Records from before sequence numbers are replayed first, by timestamp.
-- Any other unreadable line stops a rebuild with its file and line number; the
-  previous index stays.
+- Any other unreadable line is damage, not an interrupted write. Every
+  command that reads the log there stops with its file and line number and
+  what to do (see [backups](backups.md#a-damaged-log)); the previous index
+  stays. A damaged last line also stops commands that only read an index
+  that is up to date (`find`, `serve`): they check it against the log's end.
 
 ## reindex
 
@@ -75,6 +83,8 @@ Crash safety:
 
 Checks the store against the log, not just the index:
 
+- damaged log lines, each with file and line (then nothing else is checked:
+  that needs a readable log)
 - logged blobs missing from disk
 - blobs on disk that were never logged
 - removed blobs still on disk
@@ -142,6 +152,33 @@ Checks the store against the log, not just the index:
 - Locks are taken in the order of the stores' paths, so replicating both ways
   at once cannot deadlock.
 
+### Over SSH
+
+`castle replicate HOST:PATH` runs `ssh HOST castle replicate-receive PATH`.
+The castle there replicates into its store as above, from this one, which
+this castle serves over the connection (`src/remote.rs`):
+
+- Requests and answers are JSON lines on the remote castle's stdin and
+  stdout; blobs follow a header with their size as raw bytes. Requests take
+  many hashes at once, and blobs come back to back, so there is no round
+  trip per blob.
+- Its stderr comes back: messages are printed, its progress bars (sent as
+  lines starting with `\x01castle-progress`) drawn here.
+- Both ends say hello first: protocol and castle versions, and the source's
+  store format. Different protocols, or a format newer than the destination's
+  castle reads, are an error before anything is written.
+- Each blob is streamed into `tmp/` there and hashed before it is linked, so a
+  blob cut short or damaged is refused. Records are only written once every
+  blob has arrived.
+- Records received are checked as records read from a log are, and their log
+  file names too, before anything is written. The source checks every hash
+  it is asked for.
+- `ssh -T`: never a terminal, which would mangle the bytes, even if
+  `~/.ssh/config` asks for one.
+- The source is locked (shared) here for the whole run. The destination's
+  lock is only tried: two machines replicating to each other at once would
+  otherwise wait for each other forever.
+
 ## Index tables
 
 | table         | contents                                                         |
@@ -150,6 +187,7 @@ Checks the store against the log, not just the index:
 | `provenance`  | every (device, path) a blob was ingested from: size, mtime, when |
 | `removed`     | tombstones of removed content                                    |
 | `media`       | capture time, GPS, camera of photos (EXIF) and videos (ffprobe)  |
+| `phash`       | 64-bit perceptual hashes of photos, for `dups --similar`         |
 | `tags`        | tags of each blob, from the log                                  |
 | `corrections` | capture times and locations set by hand, from the log            |
 | `text_fts`    | FTS5 over text, PDFs and DjVu (first 1 MiB of text per blob)     |

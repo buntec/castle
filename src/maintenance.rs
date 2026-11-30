@@ -515,6 +515,9 @@ pub fn discard_abandoned_rebuild(store: &Store) -> Result<()> {
 #[derive(Debug, Default, PartialEq)]
 pub struct VerifySummary {
     pub checked: u64,
+    /// Complete log lines that are not records (`log::Damaged`). With any,
+    /// nothing else is checked: that needs the whole log.
+    pub damaged: Vec<log::Damaged>,
     /// In the log, but not on disk.
     pub missing: Vec<String>,
     /// On disk, but neither logged nor removed.
@@ -536,7 +539,8 @@ pub struct VerifySummary {
 
 impl VerifySummary {
     pub fn problems(&self) -> usize {
-        self.missing.len()
+        self.damaged.len()
+            + self.missing.len()
             + self.unlogged.len()
             + self.not_removed.len()
             + self.history.len()
@@ -547,10 +551,40 @@ impl VerifySummary {
     }
 }
 
+/// The first part of `verify`, which needs neither index nor replay: report
+/// every damaged log line, the same way commands that stop on one do.
+pub fn check_log(store: &Store) -> Result<Vec<log::Damaged>> {
+    let damaged = log::damaged_lines(store)?;
+    for d in &damaged {
+        say!(
+            "damaged log record: {}:{}: {}",
+            d.path.display(),
+            d.line,
+            d.reason
+        );
+    }
+    if !damaged.is_empty() {
+        say!("  -> {}", log::DAMAGED_FIX);
+        say!(
+            "{} damaged log line(s); the store, index and blobs can be checked once the log \
+             is readable",
+            damaged.len()
+        );
+    }
+    Ok(damaged)
+}
+
 /// Check that log, store and index agree; with `full`, also re-hash every blob.
 /// The log is the reference: what it says should exist must be on disk and in
 /// the index, and nothing else may be.
 pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySummary> {
+    let damaged = check_log(store)?;
+    if !damaged.is_empty() {
+        return Ok(VerifySummary {
+            damaged,
+            ..VerifySummary::default()
+        });
+    }
     let replayed = replay(store)?;
     let listing = store.list_blobs()?;
     let on_disk: HashSet<&String> = listing.blobs.iter().collect();
@@ -625,6 +659,7 @@ pub fn verify(store: &Store, conn: &Connection, full: bool) -> Result<VerifySumm
         v
     };
     let mut s = VerifySummary {
+        damaged: Vec::new(),
         checked: listing.blobs.len() as u64,
         missing: sorted(live.difference(&on_disk).copied().collect()),
         unlogged: sorted(
@@ -756,6 +791,7 @@ pub mod tests {
             "SELECT device || ' ' || path || ' ' || hex(raw) || ' ' || hash || ' ' || size || ' ' || first_at || ' ' || last_at || ' ' || last_seq || ' ' || coalesce(mtime_ns, '') FROM provenance ORDER BY 1",
             "SELECT hash FROM removed ORDER BY hash",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(taken_source, '') FROM media ORDER BY 1",
+            "SELECT hash || ' ' || phash FROM phash ORDER BY 1",
             "SELECT b.hash || ' ' || t.body FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
             "SELECT hash || ' ' || tag || ' ' || tag_key FROM tags ORDER BY 1",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(lat, '') || ' ' || coalesce(lon, '') FROM corrections ORDER BY 1",

@@ -68,9 +68,10 @@ export function App() {
   const [page, setPage] = useState<Page>(() => pageOf(window.location.hash));
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const [selected, setSelected] = useState<string | null>(null);
-  const [view, setView] = useState<ResultView>(() =>
-    readStored(VIEW_KEY) === 'grid' ? 'grid' : 'list',
-  );
+  const [view, setView] = useState<ResultView>(() => {
+    const stored = readStored(VIEW_KEY);
+    return stored === 'grid' || stored === 'map' ? stored : 'list';
+  });
   const changeView = useCallback((v: ResultView) => {
     setView(v);
     writeStored(VIEW_KEY, v);

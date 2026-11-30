@@ -1,22 +1,22 @@
-import {useCallback, useEffect, useMemo, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
-import {
-  HStack,
-  LayoutContent,
-  LayoutHeader,
-  StackItem,
-  VStack,
-} from '@astryxdesign/core/Layout';
+import {HStack, LayoutContent, LayoutHeader, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Section} from '@astryxdesign/core/Section';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Selector} from '@astryxdesign/core/Selector';
-import {Table, pixel, proportional, useTableSortable} from '@astryxdesign/core/Table';
+import {
+  Table,
+  pixel,
+  proportional,
+  useTableSelection,
+  useTableSortable,
+} from '@astryxdesign/core/Table';
 import type {TableColumn, TableSortState} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
@@ -27,6 +27,7 @@ import {
   ArrowUpNarrowWide,
   LayoutGrid,
   List as ListIcon,
+  Map as MapIcon,
   Search as SearchIcon,
 } from 'lucide-react';
 import {
@@ -40,13 +41,19 @@ import {
   SORT_KEYS,
 } from '../api';
 import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
+import {BulkActions} from '../components/BulkActions';
 import {DetailFrame} from '../components/DetailFrame';
+import {MapView} from '../components/MapView';
+import type {Area} from '../components/MapView';
 import {PhotoGrid} from '../components/PhotoGrid';
 import {Preview} from '../components/Preview';
 import {bytes, count, splitPath, takenAt} from '../format';
+import {boxParam, nearParam, parseBox, parseCircle, radiusParam} from '../map/geo';
 import {tagItem, tagSource} from '../tagSource';
 
 const PAGE = 100;
+/** The most points the map shows: the server's limit. */
+const MAP_LIMIT = 10_000;
 /** Typing pauses this long before a search runs. */
 const DEBOUNCE_MS = 250;
 
@@ -62,7 +69,31 @@ type Props = {
   onSignedOut: () => void;
 };
 
-export type ResultView = 'list' | 'grid';
+export type ResultView = 'list' | 'grid' | 'map';
+
+/**
+ * Whether Shift was held for the latest click or key press. A checkbox's
+ * change event does not say, so a range selection asks this instead.
+ */
+function useShiftHeld(): React.RefObject<boolean> {
+  const held = useRef(false);
+  useEffect(() => {
+    const note = (e: PointerEvent | KeyboardEvent) => {
+      held.current = e.shiftKey;
+    };
+    const release = () => {
+      held.current = false;
+    };
+    const events = ['pointerdown', 'keydown', 'keyup'] as const;
+    events.forEach(e => window.addEventListener(e, note, true));
+    window.addEventListener('blur', release);
+    return () => {
+      events.forEach(e => window.removeEventListener(e, note, true));
+      window.removeEventListener('blur', release);
+    };
+  }, []);
+  return held;
+}
 
 export function SearchPage({
   filters,
@@ -78,11 +109,28 @@ export function SearchPage({
   const [limit, setLimit] = useState(PAGE);
   // The rows on screen and the sort the server applied to them. Until a
   // request for a new sort succeeds, the headers keep describing these rows.
-  const [shown, setShown] = useState<{reply: FindReply; sort: Sort} | null>(null);
-  const reply = shown?.reply ?? null;
+  // The map asks only for files with a location: its replies are not the list's.
+  const isMap = view === 'map';
+  const [shown, setShown] = useState<{reply: FindReply; sort: Sort; isMap: boolean} | null>(null);
+  const reply = shown != null && shown.isMap === isMap ? shown.reply : null;
+  // Files at one spot of the map, listed by clicking them.
+  const [spot, setSpot] = useState<Hit[] | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [retry, setRetry] = useState(0);
+  // Files picked for a change to many at once, and the last one picked or
+  // unpicked, where a Shift-click range starts.
+  const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set());
+  const [anchor, setAnchor] = useState<string | null>(null);
+  const isShiftHeld = useShiftHeld();
+  // Bumped when files changed, so that open details are loaded again.
+  const [revision, setRevision] = useState(0);
+
+  // Another search: the picked files may not be in it.
+  useEffect(() => {
+    setPicked(new Set());
+    setAnchor(null);
+  }, [filters]);
 
   const set = <K extends keyof Filters>(key: K, value: Filters[K]) => {
     setLimit(PAGE);
@@ -139,10 +187,13 @@ export function SearchPage({
     const abort = new AbortController();
     setIsLoading(true);
     const timer = window.setTimeout(() => {
-      find(filters, sort, limit, abort.signal)
+      find(filters, sort, isMap ? MAP_LIMIT : limit, abort.signal, isMap)
         .then(r => {
-          setShown({reply: r, sort});
+          setShown({reply: r, sort, isMap});
           setError(null);
+          // Only files on screen stay picked: a change goes to what is seen.
+          const onScreen = new Set(r.hits.map(h => h.hash));
+          setPicked(p => (p.size === 0 ? p : new Set([...p].filter(h => onScreen.has(h)))));
         })
         .catch((e: unknown) => {
           if (abort.signal.aborted) return;
@@ -157,10 +208,85 @@ export function SearchPage({
       window.clearTimeout(timer);
       abort.abort();
     };
-  }, [filters, sort, limit, retry, onSignedOut]);
+  }, [filters, sort, limit, isMap, retry, onSignedOut]);
+  // A new search closes the files picked at one spot; a change made in a
+  // file's details (retry) does not.
+  useEffect(() => setSpot(null), [filters, sort, isMap]);
+
+  // The place Near named, unless that search failed: then the one shown
+  // is an earlier search's.
+  const nearPlace = error == null ? (reply?.near_place ?? null) : null;
+
+  // Both apply when both are filled in by hand.
+  const areas = useMemo<Area[]>(() => {
+    const box = parseBox(filters.within);
+    const circle = parseCircle(filters.near, filters.radius, nearPlace);
+    return [...(box != null ? [{box}] : []), ...(circle != null ? [{circle}] : [])];
+  }, [filters.within, filters.near, filters.radius, nearPlace]);
+
+  // An area drawn on the map replaces the one searched before.
+  const searchArea = useCallback(
+    (a: Area) => {
+      setLimit(PAGE);
+      onFiltersChange(
+        'box' in a
+          ? {...filters, within: boxParam(a.box), near: '', radius: ''}
+          : {
+              ...filters,
+              within: '',
+              near: nearParam(a.circle),
+              radius: radiusParam(a.circle),
+            },
+      );
+    },
+    [filters, onFiltersChange],
+  );
 
   const hasFilters = hasAnyFilter(filters);
-  const hits = reply?.hits ?? [];
+  const hits = useMemo(() => reply?.hits ?? [], [reply]);
+
+  // A Shift-click range runs through the files of the list clicked in: all
+  // results, or the files at one spot of the map, never files not shown.
+  const pickIn = useCallback(
+    (list: Hit[]) => (hit: Hit, isPicked: boolean) => {
+      const from = anchor == null ? -1 : list.findIndex(h => h.hash === anchor);
+      const to = list.findIndex(h => h.hash === hit.hash);
+      const range =
+        isShiftHeld.current && from >= 0 && to >= 0
+          ? list.slice(Math.min(from, to), Math.max(from, to) + 1)
+          : [hit];
+      setPicked(p => {
+        const next = new Set(p);
+        for (const h of range) {
+          if (isPicked) next.add(h.hash);
+          else next.delete(h.hash);
+        }
+        return next;
+      });
+      setAnchor(hit.hash);
+    },
+    [anchor, isShiftHeld],
+  );
+  const pick = useMemo(() => pickIn(hits), [pickIn, hits]);
+  const pickAtSpot = useMemo(() => pickIn(spot ?? []), [pickIn, spot]);
+  const pickAll = (isPicked: boolean) => {
+    setPicked(isPicked ? new Set(hits.map(h => h.hash)) : new Set());
+    setAnchor(null);
+  };
+  const clearPicked = useCallback(() => {
+    setPicked(new Set());
+    setAnchor(null);
+  }, []);
+  const pickedHits = useMemo(() => hits.filter(h => picked.has(h.hash)), [hits, picked]);
+  const isAllPicked = hits.length > 0 && pickedHits.length === hits.length;
+  const selectionPlugin = useTableSelection<Hit>({
+    getIsItemSelected: hit => picked.has(hit.hash),
+    onSelectItem: ({item, isSelected}) => pick(item, isSelected),
+    onSelectAll: ({isAllSelected}) => pickAll(isAllSelected),
+    getIsAllSelected: () => isAllPicked,
+    getIsIndeterminate: () => pickedHits.length > 0 && !isAllPicked,
+    getRowLabel: hit => splitPath(hit.paths[0] ?? hit.hash)[0],
+  });
 
   const columns = useMemo<TableColumn<Hit>[]>(
     () => [
@@ -300,7 +426,12 @@ export function SearchPage({
                 placeholder="Any"
                 searchSource={tagSource}
                 value={filters.tags.map(t => tagItem(t))}
-                onChange={items => set('tags', items.map(i => i.label))}
+                onChange={items =>
+                  set(
+                    'tags',
+                    items.map(i => i.label),
+                  )
+                }
                 hasEntriesOnFocus
                 emptySearchText="No such tag"
                 width={220}
@@ -342,6 +473,15 @@ export function SearchPage({
                 isDisabled={filters.near.trim() === ''}
                 width={100}
               />
+              <TextInput
+                label="Within"
+                size="sm"
+                labelTooltip="Taken within this box: south,west,north,east in degrees, e.g. 36,-10,44,4. Draw one on the map."
+                value={filters.within}
+                onChange={v => set('within', v)}
+                hasClear
+                width={180}
+              />
               {hasFilters && (
                 <Button
                   label="Clear all"
@@ -360,6 +500,17 @@ export function SearchPage({
   const content = (
     <LayoutContent role="main" padding={4} label="Results">
       <VStack gap={4}>
+        <BulkActions
+          selected={pickedHits}
+          hasResults={hits.length > 0}
+          onClearSelection={clearPicked}
+          onChanged={changed => {
+            setRetry(r => r + 1);
+            // Open details load again only if their file changed.
+            if (selected != null && changed.includes(selected)) setRevision(r => r + 1);
+          }}
+          onSignedOut={onSignedOut}
+        />
         {error != null && (
           <Banner
             status={error.status === 503 ? 'warning' : 'error'}
@@ -372,113 +523,169 @@ export function SearchPage({
             }
           />
         )}
-        {reply != null && hits.length === 0 ? (
-          <EmptyState
-            icon={<Icon icon={SearchIcon} size="lg" />}
-            title={hasFilters ? 'No files match' : 'The store is empty'}
-            description={
-              hasFilters
-                ? reply.near_place != null && error == null
-                  ? // A name can mean several places: say which one was searched.
-                    `Searched near ${reply.near_place}. Try a larger radius, fewer words or clear a filter.`
-                  : 'Try fewer words or clear a filter.'
-                : 'Add files with `castle ingest <folder>`, then reload this page.'
-            }
-            actions={
-              hasFilters ? (
-                <Button label="Clear all" onClick={() => onFiltersChange(NO_FILTERS)} />
-              ) : undefined
-            }
-          />
-        ) : (
-          reply != null && (
-            <VStack gap={2}>
-              {/* Wraps in a narrow pane instead of squeezing the controls. */}
-              <HStack gap={3} vAlign="center" wrap="wrap">
-                <StackItem size="fill">
-                  <Heading level={1}>
-                    {reply.truncated
-                      ? `First ${count(hits.length)} matches`
-                      : `${count(hits.length)} ${hits.length === 1 ? 'file' : 'files'}`}
-                  </Heading>
-                </StackItem>
-                <HStack gap={1} vAlign="center">
-                  <Selector
-                    label="Sort by"
-                    isLabelHidden
-                    size="sm"
-                    options={SORT_KEYS}
-                    value={sort.key}
-                    onChange={v => {
-                      if (v != null) changeSort({...sort, key: v as SortKey});
-                    }}
-                    width={140}
-                  />
-                  <Button
-                    label={`Reverse sort order, now ${sort.isDescending ? 'descending' : 'ascending'}`}
-                    tooltip={sort.isDescending ? 'Descending: reverse it' : 'Ascending: reverse it'}
-                    isIconOnly
-                    icon={
-                      <Icon
-                        icon={sort.isDescending ? ArrowDownWideNarrow : ArrowUpNarrowWide}
-                        size="sm"
-                      />
-                    }
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => changeSort({...sort, isDescending: !sort.isDescending})}
-                  />
-                </HStack>
-                <SegmentedControl
-                  label="Show results as"
+        {/* The view switch shows always: no search, empty or failed, leaves
+            the map without a way back to the list. */}
+        <VStack gap={2}>
+          {/* Wraps in a narrow pane instead of squeezing the controls. */}
+          <HStack gap={3} vAlign="center" wrap="wrap">
+            <StackItem size="fill">
+              {reply != null && hits.length > 0 && (
+                <Heading level={1}>
+                  {reply.truncated
+                    ? `First ${count(hits.length)} matches${isMap ? ' with a location' : ''}`
+                    : `${count(hits.length)} ${hits.length === 1 ? 'file' : 'files'}${isMap ? ' with a location' : ''}`}
+                </Heading>
+              )}
+            </StackItem>
+            {!isMap && (
+              <HStack gap={1} vAlign="center">
+                <Selector
+                  label="Sort by"
+                  isLabelHidden
                   size="sm"
-                  value={view}
-                  onChange={v => onViewChange(v as ResultView)}>
-                  <SegmentedControlItem
-                    value="list"
-                    label="List"
-                    icon={<Icon icon={ListIcon} size="sm" />}
-                  />
-                  <SegmentedControlItem
-                    value="grid"
-                    label="Grid"
-                    icon={<Icon icon={LayoutGrid} size="sm" />}
-                  />
-                </SegmentedControl>
-              </HStack>
-              {/* A name can mean several places: say which one was searched,
-                  unless the search shown is not the one in the filters. */}
-              {reply.near_place != null && error == null && (
-                <Text type="supporting" color="secondary">
-                  Near {reply.near_place}
-                </Text>
-              )}
-              {view === 'grid' ? (
-                <PhotoGrid hits={hits} onSelect={onSelect} />
-              ) : (
-                <Table<Hit>
-                  data={hits}
-                  columns={columns}
-                  idKey="hash"
-                  plugins={{sort: sortPlugin}}
-                  density="balanced"
-                  dividers="rows"
-                  hasHover
-                  verticalAlign="top"
+                  options={SORT_KEYS}
+                  value={sort.key}
+                  onChange={v => {
+                    if (v != null) changeSort({...sort, key: v as SortKey});
+                  }}
+                  width={140}
                 />
-              )}
-              {reply.truncated && (
-                <HStack hAlign="center" paddingBlock={2}>
-                  <Button
-                    label={`Show ${PAGE} more`}
-                    isLoading={isLoading}
-                    onClick={() => setLimit(l => l + PAGE)}
-                  />
-                </HStack>
+                <Button
+                  label={`Reverse sort order, now ${sort.isDescending ? 'descending' : 'ascending'}`}
+                  tooltip={sort.isDescending ? 'Descending: reverse it' : 'Ascending: reverse it'}
+                  isIconOnly
+                  icon={
+                    <Icon
+                      icon={sort.isDescending ? ArrowDownWideNarrow : ArrowUpNarrowWide}
+                      size="sm"
+                    />
+                  }
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => changeSort({...sort, isDescending: !sort.isDescending})}
+                />
+              </HStack>
+            )}
+            {view === 'grid' && (
+              <CheckboxInput
+                label="Select all"
+                size="sm"
+                value={isAllPicked ? true : pickedHits.length > 0 ? 'indeterminate' : false}
+                onChange={pickAll}
+                isDisabled={hits.length === 0}
+              />
+            )}
+            <SegmentedControl
+              label="Show results as"
+              size="sm"
+              value={view}
+              onChange={v => onViewChange(v as ResultView)}>
+              <SegmentedControlItem
+                value="list"
+                label="List"
+                icon={<Icon icon={ListIcon} size="sm" />}
+              />
+              <SegmentedControlItem
+                value="grid"
+                label="Grid"
+                icon={<Icon icon={LayoutGrid} size="sm" />}
+              />
+              <SegmentedControlItem
+                value="map"
+                label="Map"
+                icon={<Icon icon={MapIcon} size="sm" />}
+              />
+            </SegmentedControl>
+          </HStack>
+          {/* A name can mean several places: say which one was searched,
+              unless the search shown is not the one in the filters. */}
+          {nearPlace != null && (
+            <Text type="supporting" color="secondary">
+              Near {nearPlace}
+            </Text>
+          )}
+          {reply != null && hits.length === 0 && (
+            <EmptyState
+              icon={<Icon icon={isMap ? MapIcon : SearchIcon} size="lg" />}
+              title={
+                isMap
+                  ? 'No files with a location match'
+                  : hasFilters
+                    ? 'No files match'
+                    : 'The store is empty'
+              }
+              description={
+                isMap && !hasFilters
+                  ? 'Photos and videos get a location from their GPS metadata, or from a correction in their details.'
+                  : hasFilters
+                    ? nearPlace != null
+                      ? `Searched near ${nearPlace}. Try a larger radius, fewer words or clear a filter.`
+                      : isMap
+                        ? 'Draw another area, or clear a filter.'
+                        : 'Try fewer words or clear a filter.'
+                    : 'Add files with `castle ingest <folder>`, then reload this page.'
+              }
+              actions={
+                hasFilters ? (
+                  <Button label="Clear all" onClick={() => onFiltersChange(NO_FILTERS)} />
+                ) : undefined
+              }
+            />
+          )}
+          {isMap ? (
+            // Shown even with no results: the areas searched stay on it, and
+            // another can be drawn.
+            <VStack gap={4}>
+              <MapView
+                hits={hits}
+                areas={areas}
+                onAreaChange={searchArea}
+                selected={selected}
+                onSelect={onSelect}
+                onPick={setSpot}
+              />
+              {spot != null && (
+                <VStack gap={2}>
+                  <HStack gap={2} vAlign="center">
+                    <StackItem size="fill">
+                      <Heading level={2}>{count(spot.length)} files at this spot</Heading>
+                    </StackItem>
+                    <Button
+                      label="Close"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setSpot(null)}
+                    />
+                  </HStack>
+                  {/* Its files can be picked for a change to many, like the grid's. */}
+                  <PhotoGrid hits={spot} onSelect={onSelect} picked={picked} onPick={pickAtSpot} />
+                </VStack>
               )}
             </VStack>
-          )
-        )}
+          ) : hits.length === 0 ? null : view === 'grid' ? (
+            <PhotoGrid hits={hits} onSelect={onSelect} picked={picked} onPick={pick} />
+          ) : (
+            <Table<Hit>
+              data={hits}
+              columns={columns}
+              idKey="hash"
+              plugins={{sort: sortPlugin, selection: selectionPlugin}}
+              density="balanced"
+              dividers="rows"
+              hasHover
+              verticalAlign="top"
+            />
+          )}
+          {reply?.truncated === true && !isMap && (
+            <HStack hAlign="center" paddingBlock={2}>
+              <Button
+                label={`Show ${PAGE} more`}
+                isLoading={isLoading}
+                onClick={() => setLimit(l => l + PAGE)}
+              />
+            </HStack>
+          )}
+        </VStack>
       </VStack>
     </LayoutContent>
   );
@@ -488,10 +695,13 @@ export function SearchPage({
       header={header}
       content={content}
       selected={selected}
+      revision={revision}
       onSelect={onSelect}
       onFindNearby={latlon => {
         onSelect(null);
-        set('near', latlon);
+        // Like a circle drawn on the map: it replaces a box searched before.
+        setLimit(PAGE);
+        onFiltersChange({...filters, near: latlon, within: ''});
       }}
       onChanged={() => setRetry(r => r + 1)}
       onSignedOut={onSignedOut}

@@ -12,6 +12,10 @@
 
 Every option includes the web UI (`castle serve`): it is embedded in the binary.
 
+`castle replicate HOST:PATH` needs castle on that host too
+([Commands](commands.md#to-another-machine)); a static Linux binary is the easiest
+way to get it there.
+
 ## Release binaries
 
 | platform            | archive                                        |
@@ -94,7 +98,7 @@ Used when on `PATH`. Run `castle reindex` after installing one (`--ocr` for OCR)
 | `pdftotext` (poppler)    | text of PDFs                        |
 | `djvutxt` (djvulibre)    | text of DjVu files                  |
 | `ffprobe` (ffmpeg)       | capture time, GPS, camera of videos |
-| `ffmpeg` (8.1+ for HEIC) | web UI previews of videos and HEIC  |
+| `ffmpeg` (8.1+ for HEIC) | previews of videos and HEIC; similar HEIC |
 | poppler + `tesseract`    | OCR of scanned PDFs (`--ocr`)       |
 
 ```sh

@@ -3,9 +3,9 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 
-use crate::db;
 use crate::places::{self, Place};
 use crate::store::Store;
+use crate::{db, phash};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LatLon {
@@ -59,6 +59,43 @@ pub fn parse_near(s: &str) -> Result<LatLon, String> {
         lat,
         lon,
         place: None,
+    })
+}
+
+/// A latitude/longitude box: `SOUTH,WEST,NORTH,EAST` in decimal degrees.
+/// West east of east wraps across the antimeridian (`-10,170,10,-170`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub south: f64,
+    pub west: f64,
+    pub north: f64,
+    pub east: f64,
+}
+
+pub fn parse_area(s: &str) -> Result<Area, String> {
+    let n: Vec<f64> = s
+        .split(',')
+        .map(|t| t.trim().parse::<f64>().ok().filter(|x| x.is_finite()))
+        .collect::<Option<_>>()
+        .ok_or("expected SOUTH,WEST,NORTH,EAST in degrees")?;
+    let [south, west, north, east] = n[..] else {
+        return Err("expected SOUTH,WEST,NORTH,EAST in degrees".into());
+    };
+    let lat = -90.0..=90.0;
+    let lon = -180.0..=180.0;
+    if ![south, north].iter().all(|x| lat.contains(x))
+        || ![west, east].iter().all(|x| lon.contains(x))
+    {
+        return Err("coordinates out of range".into());
+    }
+    if south > north {
+        return Err("south is north of north".into());
+    }
+    Ok(Area {
+        south,
+        west,
+        north,
+        east,
     })
 }
 
@@ -170,6 +207,12 @@ pub struct FindArgs {
     /// Export the results into this directory under their original names
     #[arg(long, value_name = "DIR")]
     pub export: Option<std::path::PathBuf>,
+    /// Captured within this box (the web UI's map).
+    #[arg(skip)]
+    pub within: Option<Area>,
+    /// Only content with a location (the web UI's map).
+    #[arg(skip)]
+    pub located: bool,
 }
 
 #[derive(Serialize)]
@@ -183,6 +226,9 @@ pub struct Hit {
     pub paths: Vec<String>,
     /// Sorted, ignoring case.
     pub tags: Vec<String>,
+    /// Where it was captured: as corrected, else as the file says.
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
 }
 
 impl FindArgs {
@@ -294,6 +340,22 @@ fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
         args.extend(values.iter().cloned());
         args.extend(values);
     }
+    if let Some(w) = a.within {
+        // West east of east: the box wraps across the antimeridian.
+        let cond = if w.west <= w.east {
+            "lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?"
+        } else {
+            "lat BETWEEN ? AND ? AND (lon >= ? OR lon <= ?)"
+        };
+        let values = [w.south, w.north, w.west, w.east].map(Value::Real);
+        sql.push_str(&candidates(cond, cond, "lat"));
+        args.extend(values.iter().cloned());
+        args.extend(values);
+    }
+    if a.located && a.near.is_none() && a.within.is_none() {
+        let cond = "lat IS NOT NULL AND lon IS NOT NULL";
+        sql.push_str(&candidates(cond, cond, "lat"));
+    }
     // The hash breaks ties, so a longer page of the same search starts the same.
     let dir = if a.desc { "DESC" } else { "ASC" };
     sql.push_str(&format!(
@@ -308,27 +370,25 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |r| {
-        Ok((
-            Hit {
-                hash: r.get(0)?,
-                size: r.get(1)?,
-                kind: r.get(2)?,
-                mime: r.get(3)?,
-                taken_at: r.get(4)?,
-                paths: Vec::new(),
-                tags: Vec::new(),
-            },
-            r.get::<_, Option<f64>>(5)?,
-            r.get::<_, Option<f64>>(6)?,
-        ))
+        Ok(Hit {
+            hash: r.get(0)?,
+            size: r.get(1)?,
+            kind: r.get(2)?,
+            mime: r.get(3)?,
+            taken_at: r.get(4)?,
+            paths: Vec::new(),
+            tags: Vec::new(),
+            lat: r.get(5)?,
+            lon: r.get(6)?,
+        })
     })?;
 
     let mut paths_stmt =
         conn.prepare("SELECT path FROM provenance WHERE hash = ?1 ORDER BY path")?;
     let mut hits = Vec::new();
     for row in rows {
-        let (mut hit, lat, lon) = row?;
-        if let (Some(c), Some(lat), Some(lon)) = (a.near, lat, lon)
+        let mut hit = row?;
+        if let (Some(c), Some(lat), Some(lon)) = (a.near, hit.lat, hit.lon)
             && haversine_km(c.lat, c.lon, lat, lon) > a.radius
         {
             continue;
@@ -811,6 +871,166 @@ pub fn dups(conn: &Connection, limit: usize) -> Result<()> {
     Ok(())
 }
 
+/// A photo like others, from `similar_of` or `similar_to`.
+#[derive(Serialize)]
+pub struct SimilarPhoto {
+    pub hash: String,
+    pub size: i64,
+    pub mime: Option<String>,
+    /// Bits in which its perceptual hash differs from the first photo's of
+    /// its group (or from the photo it is like).
+    pub distance: u32,
+    /// Sorted by device, then path.
+    pub sources: Vec<SourceRef>,
+}
+
+/// Every photo with a perceptual hash: (hash, phash, size).
+fn phashes(conn: &Connection) -> Result<Vec<(String, u64, i64)>> {
+    let mut stmt =
+        conn.prepare("SELECT p.hash, p.phash, b.size FROM phash p JOIN blobs b USING (hash)")?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+fn sources_of(conn: &Connection, hash: &str) -> Result<Vec<SourceRef>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT device, path FROM provenance WHERE hash = ?1 ORDER BY device, path",
+    )?;
+    let rows = stmt
+        .query_map([hash], |r| {
+            Ok(SourceRef {
+                device: r.get(0)?,
+                path: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+fn similar_photo(conn: &Connection, row: &(String, u64, i64), to: u64) -> Result<SimilarPhoto> {
+    let mime = conn
+        .prepare_cached("SELECT mime FROM blobs WHERE hash = ?1")?
+        .query_row([&row.0], |r| r.get(0))?;
+    Ok(SimilarPhoto {
+        hash: row.0.clone(),
+        size: row.2,
+        mime,
+        distance: phash::distance(row.1, to),
+        sources: sources_of(conn, &row.0)?,
+    })
+}
+
+/// Up to `limit` groups of photos whose perceptual hashes are within
+/// `threshold` bits of each other (`phash::groups`), largest groups first.
+/// In a group, the largest file comes first.
+pub fn similar_of(
+    conn: &Connection,
+    threshold: u32,
+    limit: usize,
+) -> Result<Vec<Vec<SimilarPhoto>>> {
+    let rows = phashes(conn)?;
+    let hashes: Vec<u64> = rows.iter().map(|r| r.1).collect();
+    let mut groups = phash::groups(&hashes, threshold);
+    for g in &mut groups {
+        g.sort_by(|&a, &b| rows[b].2.cmp(&rows[a].2).then(rows[a].0.cmp(&rows[b].0)));
+    }
+    groups.sort_by(|a, b| {
+        let bytes = |g: &[usize]| g.iter().map(|&i| rows[i].2).sum::<i64>();
+        b.len()
+            .cmp(&a.len())
+            .then(bytes(b).cmp(&bytes(a)))
+            .then(rows[a[0]].0.cmp(&rows[b[0]].0))
+    });
+    groups.truncate(limit);
+    groups
+        .into_iter()
+        .map(|g| {
+            let first = rows[g[0]].1;
+            g.iter()
+                .map(|&i| similar_photo(conn, &rows[i], first))
+                .collect()
+        })
+        .collect()
+}
+
+/// Up to `limit` photos within `threshold` bits of the one with hash `hash`,
+/// closest first, then largest; empty for a blob without a perceptual hash.
+/// Only the matches are read beyond their perceptual hash.
+pub fn similar_to(
+    conn: &Connection,
+    hash: &str,
+    threshold: u32,
+    limit: usize,
+) -> Result<Vec<SimilarPhoto>> {
+    let own: Option<i64> = conn
+        .prepare_cached("SELECT phash FROM phash WHERE hash = ?1")?
+        .query_row([hash], |r| r.get(0))
+        .optional()?;
+    let Some(own) = own.map(|p| p as u64) else {
+        return Ok(Vec::new());
+    };
+    let mut close = Vec::new();
+    let mut stmt = conn.prepare("SELECT phash, hash FROM phash")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let p = r.get::<_, i64>(0)? as u64;
+        if phash::distance(p, own) <= threshold {
+            let h: String = r.get(1)?;
+            if h != hash {
+                close.push((h, p));
+            }
+        }
+    }
+    let mut size_stmt = conn.prepare_cached("SELECT size FROM blobs WHERE hash = ?1")?;
+    let mut close = close
+        .into_iter()
+        .map(|(h, p)| {
+            let size: i64 = size_stmt.query_row([&h], |r| r.get(0))?;
+            Ok((h, p, size))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    close.sort_by(|a, b| {
+        phash::distance(a.1, own)
+            .cmp(&phash::distance(b.1, own))
+            .then(b.2.cmp(&a.2))
+            .then(a.0.cmp(&b.0))
+    });
+    close.truncate(limit);
+    close.iter().map(|r| similar_photo(conn, r, own)).collect()
+}
+
+pub fn similar(conn: &Connection, threshold: u32, limit: usize) -> Result<()> {
+    let groups = similar_of(conn, threshold, limit)?;
+    if groups.is_empty() {
+        println!("no similar photos");
+    }
+    for g in groups {
+        println!("{} similar photos", g.len());
+        for p in &g {
+            let source = p
+                .sources
+                .first()
+                .map(|s| format!("{}:{}", s.device, s.path))
+                .unwrap_or_default();
+            let more = match p.sources.len() {
+                0 | 1 => String::new(),
+                n => format!("  (+{} more)", n - 1),
+            };
+            println!(
+                "    {}  {:>2} bits  {:>9}  {source}{more}",
+                &p.hash[..12],
+                p.distance,
+                human_bytes(p.size),
+            );
+        }
+    }
+    Ok(())
+}
+
 const EARTH_RADIUS_KM: f64 = 6371.0;
 
 struct BoundingBox {
@@ -902,6 +1122,7 @@ mod tests {
                 kind: crate::extract::kind_of(Some(mime)),
                 media,
                 text: None,
+                phash: None,
             };
             db::put_blob(&conn, &hash, 1, &a, 1).unwrap();
             db::add_provenance(
@@ -1047,6 +1268,47 @@ mod tests {
     }
 
     #[test]
+    fn within_takes_a_box_that_may_cross_the_antimeridian() {
+        let conn = index_with(&[
+            ("/lisbon.jpg", "image/jpeg", Some((38.72, -9.14))),
+            ("/fiji.jpg", "image/jpeg", Some((-17.7, 178.0))),
+            ("/samoa.jpg", "image/jpeg", Some((-13.8, -172.1))),
+            ("/nowhere.txt", "text/plain", None),
+        ]);
+        let within = |s: &str| {
+            found(
+                &conn,
+                FindArgs {
+                    within: Some(parse_area(s).unwrap()),
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(within("30,-20,50,0"), ["/lisbon.jpg"]);
+        assert_eq!(within("-20,170,-10,-170"), ["/fiji.jpg", "/samoa.jpg"]);
+        assert_eq!(within("-20,170,-10,180"), ["/fiji.jpg"]);
+        assert!(within("0,0,10,10").is_empty());
+        let located = found(
+            &conn,
+            FindArgs {
+                located: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(located.len(), 3, "{located:?}");
+        for bad in [
+            "1,2,3",
+            "1,2,3,x",
+            "10,0,0,10",
+            "0,0,91,10",
+            "0,-181,10,0",
+            "nan,0,1,1",
+        ] {
+            assert!(parse_area(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn photos_without_a_longitude_never_match_near() {
         let conn = index_with(&[("/half.jpg", "image/jpeg", Some((89.99, 0.0)))]);
         conn.execute("UPDATE media SET lon = NULL", []).unwrap();
@@ -1060,6 +1322,22 @@ mod tests {
             ..Default::default()
         };
         assert!(found(&conn, a).is_empty());
+        for a in [
+            FindArgs {
+                within: Some(parse_area("89,-180,90,180").unwrap()),
+                ..Default::default()
+            },
+            FindArgs {
+                within: Some(parse_area("89,170,90,-170").unwrap()),
+                ..Default::default()
+            },
+            FindArgs {
+                located: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(found(&conn, a).is_empty());
+        }
     }
 
     #[test]
@@ -1189,9 +1467,19 @@ mod tests {
             near: Some(parse_near("38.72,-9.14").unwrap()),
             ..Default::default()
         };
+        let within = FindArgs {
+            within: Some(parse_area("30,-20,50,0").unwrap()),
+            ..Default::default()
+        };
+        let across_180 = FindArgs {
+            within: Some(parse_area("-20,170,-10,-170").unwrap()),
+            ..Default::default()
+        };
         for (a, indexes) in [
             (&by_date, ["media_taken", "corrections_taken"]),
             (&near, ["media_geo", "corrections_geo"]),
+            (&within, ["media_geo", "corrections_geo"]),
+            (&across_180, ["media_geo", "corrections_geo"]),
         ] {
             let p = plan(&conn, a);
             for index in indexes {
@@ -1199,6 +1487,85 @@ mod tests {
             }
             assert!(!p.contains("SCAN b"), "no scan of all blobs: {p}");
         }
+    }
+
+    #[test]
+    fn similar_photos_in_order() {
+        let conn = db::memory().unwrap();
+        // (name, size, phash): two groups, linked through `c` only, and one
+        // alone. High bits set, so they are stored as negative integers.
+        let base = 0xf0f0_0000_ffff_0000_u64;
+        let photos = [
+            ("a", 100, base),
+            ("b", 300, base ^ 0b11),
+            ("c", 200, base ^ 0b11 << 62),
+            ("d", 50, base ^ 0b11 << 62 ^ 0b1111 << 20),
+            ("x", 10, 0x1234_5678_9abc_def0),
+            ("y", 20, 0x1234_5678_9abc_def0 ^ 1),
+            ("z", 30, !base),
+        ];
+        let hash_of = |name: &str| name.repeat(64);
+        for (name, size, p) in photos {
+            let a = Analysis {
+                mime: Some("image/jpeg".into()),
+                kind: "image",
+                media: None,
+                text: None,
+                phash: Some(p),
+            };
+            let hash = hash_of(name);
+            db::put_blob(&conn, &hash, size, &a, 1).unwrap();
+            db::add_provenance(
+                &conn,
+                &db::Source {
+                    device: "d",
+                    path: &format!("/p/{name}.jpg"),
+                    raw: format!("/p/{name}.jpg").as_bytes(),
+                    hash: &hash,
+                    size,
+                    mtime: None,
+                    mtime_ns: None,
+                    at: 1,
+                    seq: 1,
+                },
+            )
+            .unwrap();
+        }
+        let names = |photos: &[SimilarPhoto]| -> Vec<(char, u32)> {
+            photos
+                .iter()
+                .map(|p| (p.hash.chars().next().unwrap(), p.distance))
+                .collect()
+        };
+
+        // Largest group first, largest photo first, distances from it (`d`
+        // is in by way of `c`, though further from `b` than the threshold).
+        let groups = similar_of(&conn, 4, 10).unwrap();
+        let got: Vec<_> = groups.iter().map(|g| names(g)).collect();
+        assert_eq!(
+            got,
+            [
+                vec![('b', 0), ('c', 4), ('a', 2), ('d', 8)],
+                vec![('y', 0), ('x', 1)]
+            ]
+        );
+        assert_eq!(groups[0][0].sources[0].path, "/p/b.jpg");
+        assert_eq!(similar_of(&conn, 4, 1).unwrap().len(), 1);
+
+        // Closest first, then largest; never the photo itself.
+        let close = similar_to(&conn, &hash_of("a"), 4, 10).unwrap();
+        assert_eq!(names(&close), [('b', 2), ('c', 2)]);
+        assert_eq!(close[0].mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(
+            names(&similar_to(&conn, &hash_of("a"), 4, 1).unwrap()),
+            [('b', 2)]
+        );
+        assert!(similar_to(&conn, &hash_of("z"), 4, 10).unwrap().is_empty());
+        assert!(
+            similar_to(&conn, &"0".repeat(64), 4, 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
