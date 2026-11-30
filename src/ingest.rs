@@ -699,10 +699,12 @@ pub mod tests {
             let _ = done
                 .send(ingest(&store, &mut conn, &src, &opts()).map(|s| (s.processed, s.errors)));
         });
-        let counts = finished
-            .recv_timeout(Duration::from_secs(120))
-            .expect("ingest hung")
-            .unwrap();
+        let counts = match finished.recv_timeout(Duration::from_secs(120)) {
+            Ok(r) => r.unwrap(),
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("ingest hung"),
+            // The thread panicked before sending: its message is above.
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("ingest failed"),
+        };
         assert_eq!(counts, (300, 0));
         fs::remove_dir_all(&dir).unwrap();
     }

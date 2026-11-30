@@ -24,6 +24,11 @@ set -euo pipefail
 N=${1:-100000}
 DIR=${2:-}
 STEP_TIMEOUT=${STEP_TIMEOUT:-3600}
+# Before any directory is made: no cleanup runs yet.
+if [ ! -x /usr/bin/time ]; then
+    echo "needs /usr/bin/time (on Linux, GNU time)" >&2
+    exit 2
+fi
 TEMP_DIR=0
 if [ -z "$DIR" ]; then
     DIR=$(mktemp -d "${TMPDIR:-/tmp}/castle-scale.XXXXXX")
@@ -37,10 +42,6 @@ touch "$DIR/.castle-scale"
 # Absolute paths: the script runs from the repository.
 DIR=$(cd "$DIR" && pwd)
 case ${CASTLE_BIN:-/} in /*) ;; *) CASTLE_BIN=$PWD/$CASTLE_BIN ;; esac
-if [ ! -x /usr/bin/time ]; then
-    echo "needs /usr/bin/time (on Linux, GNU time)" >&2
-    exit 2
-fi
 
 # The web server, while it runs: /usr/bin/time's pid and castle's.
 TIME_PID=
@@ -128,6 +129,10 @@ measure() {
     row "$label" "$(wall)" "$(cpu)" "$(peak_mib)"
 }
 
+# A reused corpus may be of another N (or cut short): report what it holds.
+if [ -d "$SRC" ]; then
+    N=$(find "$SRC" -type f | wc -l | tr -d ' ')
+fi
 need_mb=$((N / 100))
 free_mb=$(($(df -Pk "$DIR" | awk 'NR == 2 {print $4}') / 1024))
 echo "this run needs about $need_mb MB in $DIR ($free_mb MB free)" >&2
