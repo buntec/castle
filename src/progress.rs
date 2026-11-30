@@ -180,11 +180,13 @@ impl Progress {
     pub fn inc(&self, n: u64) {
         self.bar.inc(n);
         if let Some(f) = &self.forwarded {
-            let pos = f.pos.fetch_add(n, Ordering::Relaxed) + n;
+            f.pos.fetch_add(n, Ordering::Relaxed);
             // A few times a second is enough to draw it smoothly.
             let mut sent = f.sent.lock().unwrap_or_else(|e| e.into_inner());
             if sent.elapsed() >= Duration::from_millis(100) {
                 *sent = Instant::now();
+                // Read under the lock, so positions sent never go back.
+                let pos = f.pos.load(Ordering::Relaxed);
                 eprintln!("{FORWARDED}pos {} {pos}", f.id);
             }
         }
@@ -343,12 +345,32 @@ mod tests {
         for p in [
             Progress::bar(0, "x"),
             Progress::bar(3, "x"),
+            Progress::bytes(0, "x"),
+            Progress::bytes(3, "x"),
             Progress::spinner("x"),
         ] {
             assert!(p.is_hidden());
             assert_eq!(active_id(), None, "hidden bars are not registered");
             p.set_message(|| unreachable!("not built while hidden"));
         }
+    }
+
+    #[test]
+    fn forwarded_bars_are_drawn_and_other_lines_printed() {
+        let _serial = serial();
+        let mut remote = Remote::default();
+        assert_eq!(remote.line("copied 2 blobs"), Some("copied 2 blobs"));
+        for kind in ["count", "bytes", "spinner"] {
+            let new = format!("{FORWARDED}new 7 {kind} 100 copying files");
+            assert_eq!(remote.line(&new), None);
+            assert!(remote.bars.contains_key(&7));
+            assert_eq!(remote.line(&format!("{FORWARDED}pos 7 50")), None);
+            assert_eq!(remote.line(&format!("{FORWARDED}end 7")), None);
+            assert!(remote.bars.is_empty());
+        }
+        // Unknown or malformed ones are ignored.
+        assert_eq!(remote.line(&format!("{FORWARDED}pos x y")), None);
+        assert_eq!(remote.line(&format!("{FORWARDED}later 1")), None);
     }
 
     #[test]

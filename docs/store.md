@@ -160,6 +160,11 @@ this castle serves over the connection (`src/remote.rs`):
 - Each blob is streamed into `tmp/` there and hashed before it is linked, so a
   blob cut short or damaged is refused. Records are only written once every
   blob has arrived.
+- Records received are checked as records read from a log are, and their log
+  file names too, before anything is written. The source checks every hash
+  it is asked for.
+- `ssh -T`: never a terminal, which would mangle the bytes, even if
+  `~/.ssh/config` asks for one.
 - The source is locked (shared) here for the whole run. The destination's
   lock is only tried: two machines replicating to each other at once would
   otherwise wait for each other forever.

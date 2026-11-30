@@ -125,7 +125,8 @@ Tags and corrections:
 
 - Runs the system `ssh`, so `~/.ssh/config`, keys and agents apply. castle
   must be installed there; ssh does not read `~/.profile`, so give its path
-  with `--remote-castle ~/.cargo/bin/castle` if it is not on the default PATH.
+  with `--remote-castle '~/.cargo/bin/castle'` if it is not on the default
+  PATH (quoted, so that `~` is the home directory there, not here).
 - A relative `PATH` (or `~/...`) is in the home directory there.
 - Both ends must speak the same replication protocol; a castle there that is
   missing, too old or newer is an error, before anything is written.
@@ -137,7 +138,8 @@ Tags and corrections:
   fails at once (waiting could deadlock with a replicate the other way). Try
   again later.
 - Progress bars from there are drawn here.
-- Write `./a:b` for a local path with a colon before any slash.
+- Write `./a:b` for a local path with a colon before any slash, and an IPv6
+  address in brackets: `user@[2001:db8::1]:castle`.
 
 ## export, open
 

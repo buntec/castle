@@ -35,8 +35,10 @@ impl Fixture {
         let f = Fixture(dir);
         f.script(
             "ssh",
-            r#"[ "$1" = "--" ] && shift
-echo "$1" >> "$(dirname "$0")/../hosts"
+            r#"echo "$*" >> "$(dirname "$0")/../ssh-args"
+while [ $# -gt 0 ]; do
+    case "$1" in --) shift; break ;; -*) shift ;; *) break ;; esac
+done
 shift
 exec sh -c "$*""#,
         );
@@ -126,11 +128,11 @@ fn replicates_to_a_store_over_ssh() {
     assert!(said.contains("copied 2 log records, 2 blobs"), "{said}");
     assert!(!said.contains("castle-progress"), "{said}");
     assert_eq!(blobs(&b), blobs(&f.path("a")));
+    // Never a terminal: it would mangle the bytes.
+    let args = fs::read_to_string(f.path("ssh-args")).unwrap();
     assert!(
-        fs::read_to_string(f.path("hosts"))
-            .unwrap()
-            .lines()
-            .all(|h| h == "user@fake")
+        args.lines().all(|a| a.starts_with("-T -- user@fake ")),
+        "{args}"
     );
     let out = f.castle_in(&b, &["verify", "--full"]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -202,6 +204,63 @@ fn an_incompatible_remote_castle_is_reported() {
 
 #[test]
 fn a_store_in_use_there_is_not_waited_for() {
+    let f = Fixture::new("busy-other");
+    let out = f.castle(&["replicate", &format!("fake:{}", f.path("b").display())]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // Another castle command changes it meanwhile.
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(f.path("b/lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let to = format!("fake:{}", f.path("b").display());
+    for dry_run in [true, false] {
+        let mut args = vec!["replicate", &to];
+        if dry_run {
+            args.insert(1, "--dry-run");
+        }
+        let out = f.castle(&args);
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("in use by another castle command"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    drop(lock);
+}
+
+#[test]
+fn ssh_failing_is_reported() {
+    let f = Fixture::new("ssh-fails");
+    f.script(
+        "ssh",
+        "echo 'ssh: connect to host fake port 22: Connection refused' >&2; exit 255",
+    );
+    let out = f.castle(&["replicate", &format!("fake:{}", f.path("b").display())]);
+    assert!(!out.status.success());
+    let said = stderr(&out);
+    assert!(said.contains("Connection refused"), "{said}");
+    assert!(said.contains("ssh to fake failed"), "{said}");
+}
+
+#[test]
+fn remote_castle_is_only_for_another_machine() {
+    let f = Fixture::new("local-remote-castle");
+    let local = f.path("nas/castle");
+    let out = f.castle(&[
+        "replicate",
+        "--remote-castle",
+        "castle",
+        local.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("only for a store on another machine"));
+    assert!(!f.path("nas").exists());
+}
+
+#[test]
+fn the_source_itself_is_in_use() {
     let f = Fixture::new("busy");
     // Replicating to the source itself: it holds the shared lock, so the
     // other end cannot take the exclusive one.

@@ -32,7 +32,7 @@ use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::log::Record;
+use crate::log::{self, Record};
 use crate::progress;
 use crate::replicate::Source;
 use crate::store::{self, Store};
@@ -49,8 +49,9 @@ pub struct Target {
 }
 
 impl Target {
-    /// `HOST:PATH` if `to` is one: a colon before any slash, as `scp` has it.
-    /// Write `./a:b` for a local path with a colon.
+    /// `HOST:PATH` if `to` is one: a colon before any slash, as `scp` has it,
+    /// with an IPv6 address in brackets (`user@[::1]:castle`). Write `./a:b`
+    /// for a local path with a colon.
     pub fn parse(to: &Path) -> Result<Option<Target>> {
         let Some(to) = to.to_str() else {
             return Ok(None);
@@ -61,6 +62,17 @@ impl Target {
         if host.is_empty() || host.contains('/') {
             return Ok(None);
         }
+        // `[` before the first colon: an IPv6 address up to `]:`, which ssh
+        // takes without its brackets.
+        let (host, path) = match host.split_once('[') {
+            Some((user, _)) => {
+                let Some((addr, path)) = to[user.len() + 1..].split_once("]:") else {
+                    bail!("{to}: write an IPv6 address as [ADDRESS]:PATH");
+                };
+                (format!("{user}{addr}"), path)
+            }
+            None => (host.to_string(), path),
+        };
         if host.starts_with('-') {
             bail!("{host:?} is not a host name");
         }
@@ -68,7 +80,7 @@ impl Target {
             bail!("give the path of the store on {host}: {host}:PATH");
         }
         Ok(Some(Target {
-            host: host.to_string(),
+            host,
             path: path.to_string(),
         }))
     }
@@ -112,22 +124,39 @@ struct BlobHeader {
     size: Option<u64>,
 }
 
-/// One line, without its newline; None at the end of the input. A line
-/// without its newline was cut off.
-fn read_line(input: &mut dyn BufRead) -> Result<Option<String>> {
-    let mut line = String::new();
-    if input.read_line(&mut line)? == 0 {
-        return Ok(None);
-    }
-    if line.pop() != Some('\n') {
-        bail!("the connection broke off");
-    }
-    Ok(Some(line))
+/// A line read from the other end.
+enum Line {
+    /// With its newline, which is taken off.
+    Whole(String),
+    /// Without one: the input ended in the middle of it.
+    Cut(String),
+    /// The input ended.
+    End,
 }
 
+/// The next line, as text: bytes that are not UTF-8 are replaced (and make
+/// it fail to parse).
+fn read_line(input: &mut dyn BufRead) -> Result<Line> {
+    let mut line = Vec::new();
+    if input.read_until(b'\n', &mut line)? == 0 {
+        return Ok(Line::End);
+    }
+    let whole = line.pop_if(|b| *b == b'\n').is_some();
+    let line = String::from_utf8(line)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    Ok(if whole {
+        Line::Whole(line)
+    } else {
+        Line::Cut(line)
+    })
+}
+
+/// Serialized first, then written: a broken pipe is then an `io::Error`
+/// (`is_broken_pipe`), not hidden inside a `serde_json::Error`.
 fn send(output: &mut dyn Write, message: &impl Serialize) -> Result<()> {
-    serde_json::to_writer(&mut *output, message)?;
-    output.write_all(b"\n")?;
+    let mut line = serde_json::to_vec(message)?;
+    line.push(b'\n');
+    output.write_all(&line)?;
     Ok(())
 }
 
@@ -146,8 +175,10 @@ pub enum Served {
 /// Answer the requests of `castle replicate-receive` on the other end, from
 /// `source`. Call under `source`'s shared lock.
 pub fn serve(source: &Store, input: &mut dyn BufRead, output: &mut dyn Write) -> Result<Served> {
-    let Some(line) = read_line(input)? else {
-        return Ok(Served::NoHello(None));
+    let line = match read_line(input)? {
+        Line::Whole(line) => line,
+        Line::Cut(line) => return Ok(Served::NoHello(Some(line))),
+        Line::End => return Ok(Served::NoHello(None)),
     };
     let Ok(Request::Hello { protocol, version }) = serde_json::from_str(&line) else {
         return Ok(Served::NoHello(Some(line)));
@@ -175,7 +206,7 @@ pub fn serve(source: &Store, input: &mut dyn BufRead, output: &mut dyn Write) ->
         }
     };
     loop {
-        let Some(line) = read_line(input)? else {
+        let Line::Whole(line) = read_line(input)? else {
             return Ok(Served::Disconnected);
         };
         let request: Request = serde_json::from_str(&line)
@@ -231,6 +262,7 @@ pub struct Peer {
     name: String,
     /// Asked for once: the source is locked meanwhile.
     records: RefCell<Option<Vec<(String, Record)>>>,
+    ocr_hashes: RefCell<Option<HashSet<String>>>,
 }
 
 impl Peer {
@@ -247,6 +279,7 @@ impl Peer {
             io: RefCell::new((input, output)),
             name: "the source".to_string(),
             records: RefCell::new(None),
+            ocr_hashes: RefCell::new(None),
         };
         let hello: Hello = peer.call(&Request::Hello {
             protocol: PROTOCOL,
@@ -282,7 +315,7 @@ impl Peer {
     /// The next line of the answer, parsed.
     fn answer<T: DeserializeOwned>(&self) -> Result<T> {
         let mut io = self.io.borrow_mut();
-        let Some(line) = read_line(&mut io.0)? else {
+        let Line::Whole(line) = read_line(&mut io.0)? else {
             bail!("lost the connection to the source");
         };
         serde_json::from_str(&line)
@@ -310,15 +343,34 @@ impl Source for Peer {
             return Ok(records.clone());
         }
         let records: Vec<(String, Record)> = self.call(&Request::Records)?;
+        // Checked as a log read here would check them, before anything is
+        // written: they are copied into the log as they are.
+        for (file, r) in &records {
+            if !log::is_log_name(file) {
+                bail!("the source sent a record of log file {file:?}, which is not a log name");
+            }
+            r.check().context("the source sent a damaged log record")?;
+        }
         *self.records.borrow_mut() = Some(records.clone());
         Ok(records)
     }
 
     fn ocr_hashes(&self) -> Result<HashSet<String>> {
-        self.call(&Request::OcrHashes)
+        if let Some(hashes) = &*self.ocr_hashes.borrow() {
+            return Ok(hashes.clone());
+        }
+        let hashes: HashSet<String> = self.call(&Request::OcrHashes)?;
+        if let Some(h) = hashes.iter().find(|h| !store::is_hash(h)) {
+            bail!("the source sent {h:?} as a blob hash");
+        }
+        *self.ocr_hashes.borrow_mut() = Some(hashes.clone());
+        Ok(hashes)
     }
 
     fn sizes(&self, hashes: &[String]) -> Result<Vec<Option<u64>>> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
         let sizes: Vec<Option<u64>> = self.call(&Request::Sizes {
             hashes: hashes.to_vec(),
         })?;
@@ -329,6 +381,9 @@ impl Source for Peer {
     }
 
     fn ocr_texts(&self, hashes: &[String]) -> Result<Vec<Option<String>>> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
         let texts: Vec<Option<String>> = self.call(&Request::Ocr {
             hashes: hashes.to_vec(),
         })?;
@@ -394,7 +449,10 @@ pub fn push(source: &Store, target: &Target, castle: &str, dry_run: bool) -> Res
     }
     command.push_str(" -- ");
     command.push_str(&quote(&target.path));
+    // No terminal, even if ~/.ssh/config asks for one (`RequestTTY`): it
+    // would mangle the bytes and mix stderr into stdout.
     let mut child = Command::new("ssh")
+        .arg("-T")
         .arg("--")
         .arg(&target.host)
         .arg(&command)
@@ -463,14 +521,19 @@ fn explain(
                      path with --remote-castle (ssh does not read ~/.profile)"
                 );
             }
-            if said.iter().any(|l| l.contains("replicate-receive")) {
+            if code == Some(255) {
+                bail!("ssh to {host} failed; see its message above");
+            }
+            // How clap answers a subcommand it does not know.
+            if code == Some(2)
+                && said.iter().any(|l| {
+                    l.contains("unrecognized subcommand") && l.contains("replicate-receive")
+                })
+            {
                 bail!(
                     "castle on {host} is too old to replicate over SSH; install castle {VERSION} \
                      there"
                 );
-            }
-            if code == Some(255) {
-                bail!("ssh to {host} failed; see its message above");
             }
             if let Some(first) = first {
                 bail!(
@@ -508,6 +571,14 @@ mod tests {
         assert_eq!(t(":x"), None);
         assert!(Target::parse(Path::new("-oProxyCommand=x:y")).is_err());
         assert!(Target::parse(Path::new("host:")).is_err());
+        // IPv6 addresses in brackets, which ssh takes without them.
+        let v6 = t("user@[2001:db8::1]:castle").unwrap();
+        assert_eq!(
+            (v6.host.as_str(), v6.path.as_str()),
+            ("user@2001:db8::1", "castle")
+        );
+        assert_eq!(t("[::1]:/srv/castle").unwrap().host, "::1");
+        assert!(Target::parse(Path::new("[::1/x")).is_err());
     }
 
     #[test]
@@ -523,12 +594,22 @@ mod tests {
     /// after that many bytes from the source. Returns what each end got and
     /// how many bytes the source sent.
     fn over_pipes(source: &Store, dest: &Store, cut: u64) -> (Result<()>, Result<Served>, u64) {
+        over_link(source, dest, cut, None)
+    }
+
+    /// `over_pipes`, with the byte at `flip` damaged on the way.
+    fn over_link(
+        source: &Store,
+        dest: &Store,
+        cut: u64,
+        flip: Option<u64>,
+    ) -> (Result<()>, Result<Served>, u64) {
         let (to_peer_r, to_peer_w) = io::pipe().unwrap();
         let (to_source_r, to_source_w) = io::pipe().unwrap();
         std::thread::scope(|s| {
             let server = s.spawn(move || {
                 let mut input = BufReader::new(to_source_r);
-                let mut output = Cut(to_peer_w, cut, 0);
+                let mut output = Cut(to_peer_w, cut, 0, flip);
                 let served = serve(source, &mut input, &mut output);
                 let sent = output.2;
                 drop(output);
@@ -549,8 +630,8 @@ mod tests {
     }
 
     /// Writes the first `.1` bytes, then fails, as a connection breaking
-    /// does. Counts what it wrote in `.2`.
-    struct Cut<W>(W, u64, u64);
+    /// does. Counts what it wrote in `.2`. Flips the bits of the byte at `.3`.
+    struct Cut<W>(W, u64, u64, Option<u64>);
 
     impl<W: Write> Write for Cut<W> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -558,8 +639,13 @@ mod tests {
             if left == 0 {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
-            let n = buf.len().min(left as usize);
-            let n = self.0.write(&buf[..n])?;
+            let mut buf = buf[..buf.len().min(left as usize)].to_vec();
+            if let Some(at) = self.3
+                && (self.2..self.2 + buf.len() as u64).contains(&at)
+            {
+                buf[(at - self.2) as usize] ^= 0xff;
+            }
+            let n = self.0.write(&buf)?;
             self.2 += n as u64;
             Ok(n)
         }
@@ -581,15 +667,106 @@ mod tests {
         assert!(err.contains("uses format 99"), "{err}");
     }
 
+    /// What `serve` answers to `requests`, one per line, after a hello.
+    fn served(source: &Store, requests: &[&str]) -> (Result<Served>, String) {
+        let hello = serde_json::to_string(&Request::Hello {
+            protocol: PROTOCOL,
+            version: VERSION.into(),
+        })
+        .unwrap();
+        let input: String = std::iter::once(hello.as_str())
+            .chain(requests.iter().copied())
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let mut output = Vec::new();
+        let result = serve(source, &mut io::Cursor::new(input), &mut output);
+        (result, String::from_utf8_lossy(&output).into_owned())
+    }
+
+    #[test]
+    fn serving_refuses_what_is_not_a_blob_hash_or_out_of_turn() {
+        let (_dir, a, _ca) = setup("remote-serve");
+        let other = |requests: &[&str]| served(&a, requests).0.unwrap_err().to_string();
+        let err = other(&[r#"{"op":"sizes","hashes":["../../etc/passwd"]}"#]);
+        assert!(err.contains("not a blob hash"), "{err}");
+        let err = other(&[r#"{"op":"blobs","hashes":["ab"]}"#]);
+        assert!(err.contains("not a blob hash"), "{err}");
+        let err = other(&[r#"{"op":"hello","protocol":1,"version":"x"}"#]);
+        assert!(err.contains("hello twice"), "{err}");
+        let err = other(&["nonsense"]);
+        assert!(err.contains("unexpected message"), "{err}");
+        // Ends without `done`, or in the middle of a request.
+        assert_eq!(served(&a, &[]).0.unwrap(), Served::Disconnected);
+        let mut cut = Vec::new();
+        let input = format!(
+            "{}\n{{\"op\":\"siz",
+            serde_json::to_string(&Request::Hello {
+                protocol: PROTOCOL,
+                version: VERSION.into(),
+            })
+            .unwrap()
+        );
+        let result = serve(&a, &mut io::Cursor::new(input), &mut cut);
+        assert_eq!(result.unwrap(), Served::Disconnected);
+    }
+
+    #[test]
+    fn something_else_instead_of_hello_is_told() {
+        let (_dir, a, _ca) = setup("remote-no-hello");
+        for (input, first) in [
+            (&b""[..], None),
+            (b"Welcome\n", Some("Welcome")),
+            // Cut off, and not UTF-8.
+            (b"\xffno newline", Some("\u{fffd}no newline")),
+        ] {
+            let mut output = Vec::new();
+            let result = serve(&a, &mut io::Cursor::new(input), &mut output).unwrap();
+            assert_eq!(result, Served::NoHello(first.map(String::from)));
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    fn damaged_records_from_the_source_are_refused() {
+        let hello = serde_json::json!({
+            "protocol": PROTOCOL, "version": VERSION, "format": 2, "name": "x"
+        });
+        let good = crate::log::tests::ingest_record(&"a".repeat(64), "d", "/x", 1);
+        let bad_hash = crate::log::tests::ingest_record("../x", "d", "/x", 1);
+        for (file, record, expected) in [
+            ("d.jsonl", &bad_hash, "damaged log record"),
+            ("../d.jsonl", &good, "not a log name"),
+        ] {
+            let records = serde_json::to_string(&[(file, record)]).unwrap();
+            let input = format!("{hello}\n{records}\n");
+            let peer =
+                Peer::connect(Box::new(io::Cursor::new(input)), Box::new(io::sink())).unwrap();
+            let err = format!("{:#}", peer.records().unwrap_err());
+            assert!(err.contains(expected), "{err}");
+        }
+        // Nor are hashes of OCR text that are not hashes.
+        let input = format!("{hello}\n[\"../x\"]\n");
+        let peer = Peer::connect(Box::new(io::Cursor::new(input)), Box::new(io::sink())).unwrap();
+        assert!(peer.ocr_hashes().is_err());
+    }
+
     #[test]
     fn replicates_over_the_protocol_as_locally() {
         let (dir, a, mut ca) = setup("remote-protocol");
         ingest(&a, &mut ca, &[dir.join("src")], &opts()).unwrap();
+        // Tags (store format 2) and kept OCR text go too.
+        let fox = crate::maintenance::tests::hash_of(&ca, "note.txt");
+        let tags =
+            crate::annotate::tag_records(&ca, "trip", std::slice::from_ref(&fox), true).unwrap();
+        crate::annotate::record(&a, &mut ca, "test", &tags).unwrap();
+        a.write_ocr(&fox, "kept text").unwrap();
         let b = Store::open_or_create(&dir.join("b")).unwrap();
         let (result, served, _) = over_pipes(&a, &b, u64::MAX);
         result.unwrap();
         assert_eq!(served.unwrap(), Served::Done);
         assert_eq!(b.list_blobs().unwrap().blobs, a.list_blobs().unwrap().blobs);
+        assert_eq!(b.format().unwrap(), store::FORMAT_ANNOTATIONS);
+        assert_eq!(b.read_ocr(&fox).as_deref(), Some("kept text"));
         let c = Store::open_or_create(&dir.join("c")).unwrap();
         let mut cc = db::open(&c.index_path()).unwrap();
         replicate::run(&a, &c, &mut cc).unwrap();
@@ -647,5 +824,33 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn a_blob_damaged_on_the_way_never_gets_in() {
+        let (dir, a, mut ca) = setup("remote-flip");
+        ingest(&a, &mut ca, &[dir.join("src")], &opts()).unwrap();
+        let blobs = a.list_blobs().unwrap().blobs;
+        let full = Store::open_or_create(&dir.join("full")).unwrap();
+        let (_, _, total) = over_pipes(&a, &full, u64::MAX);
+        let mut refused = 0;
+        // Every byte of the last blob, the last thing sent (blobs go in the
+        // order of their hashes). Damage elsewhere, to the framing, is what
+        // ssh's own integrity checks rule out.
+        let last = std::fs::metadata(a.blob_path(blobs.last().unwrap()))
+            .unwrap()
+            .len();
+        for (i, at) in (total - last..total).enumerate() {
+            let b = Store::open_or_create(&dir.join(format!("b{i}"))).unwrap();
+            let (result, _, _) = over_link(&a, &b, u64::MAX, Some(at));
+            for h in b.list_blobs().unwrap().blobs {
+                assert_eq!(store::hash_file(&b.blob_path(&h)).unwrap(), h);
+            }
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("arrived incomplete or corrupted"), "{err}");
+            assert!(crate::log::read_all(&b).unwrap().is_empty());
+            refused += 1;
+        }
+        assert_eq!(refused, last);
     }
 }

@@ -135,9 +135,9 @@ enum Cmd {
         /// Only report what would be copied; write nothing
         #[arg(long)]
         dry_run: bool,
-        /// The castle command on the other machine, for HOST:PATH
-        #[arg(long, value_name = "COMMAND", default_value = "castle")]
-        remote_castle: String,
+        /// The castle command on the other machine, for HOST:PATH [default: castle]
+        #[arg(long, value_name = "COMMAND")]
+        remote_castle: Option<String>,
     },
     /// The other end of `replicate HOST:PATH`, run there over SSH: replicates
     /// into the store at `to` from the store at the other end of stdin and
@@ -271,7 +271,14 @@ fn main() -> Result<()> {
         if let Some(target) = remote::Target::parse(to)? {
             let source = Store::open(&root)?;
             let _lock = source.lock_shared()?;
-            return remote::push(&source, &target, remote_castle, *dry_run);
+            let castle = remote_castle.as_deref().unwrap_or("castle");
+            return remote::push(&source, &target, castle, *dry_run);
+        }
+        if remote_castle.is_some() {
+            anyhow::bail!(
+                "--remote-castle is only for a store on another machine, HOST:PATH; {} is a local path",
+                to.display()
+            );
         }
         return replicate_cmd(&root, to, *dry_run);
     }
@@ -407,11 +414,17 @@ fn replicate_cmd(root: &Path, to: &Path, dry_run: bool) -> Result<()> {
 fn receive_cmd(to: &Path, dry_run: bool) -> Result<()> {
     progress::forward();
     let source = remote::Peer::stdio()?;
-    let busy = || {
-        format!(
-            "{} is in use by another castle command; try again when it is done",
-            to.display()
-        )
+    // Only `Busy` is: other errors (permissions, no locking there) are told
+    // as they are.
+    let busy = |e: anyhow::Error| {
+        if e.is::<store::Busy>() {
+            e.context(format!(
+                "{} is in use by another castle command; try again when it is done",
+                to.display()
+            ))
+        } else {
+            e
+        }
     };
     let existed = Store::at(to).exists();
     if !existed {
@@ -423,12 +436,12 @@ fn receive_cmd(to: &Path, dry_run: bool) -> Result<()> {
         }
     } else if dry_run {
         let dest = Store::open(to)?;
-        let _lock = dest.try_lock_shared().with_context(busy)?;
+        let _lock = dest.try_lock_shared().map_err(busy)?;
         replicate::report(&replicate::plan(&source, Some(&dest))?, &dest);
         return source.done();
     }
     let dest = Store::open_or_create(to)?;
-    let _lock = dest.try_lock_exclusive().with_context(busy)?;
+    let _lock = dest.try_lock_exclusive().map_err(busy)?;
     if existed {
         // Before a rebuild there changes anything.
         replicate::plan(&source, Some(&dest))?;
