@@ -62,7 +62,7 @@ async function loadAll({ store, parseData, renderMarkdown, generateDigest }: Loa
 			description: readme.tagline,
 			template: 'splash',
 			hero: {
-				title: readme.title,
+				title: escapeHtml(readme.title),
 				tagline: escapeHtml(readme.tagline),
 				actions: [
 					{ text: 'Get started', link: `${BASE}/install/`, icon: 'right-arrow' },
@@ -74,6 +74,7 @@ async function loadAll({ store, parseData, renderMarkdown, generateDigest }: Loa
 	});
 
 	for (const { slug, path } of docFiles()) {
+		if (slug === 'index') throw new Error('docs/index.md would replace the landing page (the README): rename it');
 		const { title, body } = splitTitle(rewriteLinks(read(path), path), path);
 		pages.push({ id: slug, path, data: { title }, body });
 	}

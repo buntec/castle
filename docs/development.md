@@ -37,6 +37,8 @@ Packaging and releases: [Installing](install.md).
   go to GitHub. Nothing is copied, so editing a doc is enough.
 - Sidebar groups are in `site/astro.config.ts`; a doc not listed there shows
   under "More".
+- `just docs` reloads pages as docs change, but the sidebar only on restart:
+  restart it after adding or removing a doc.
 - The build fails on a broken link or anchor, a relative image (not served
   yet), or anything loaded from another host (`site/scripts/check-site.ts`).
   Astro's telemetry is off.

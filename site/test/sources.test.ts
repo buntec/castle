@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
-import { BASE, DOCS_DIR, README, REPO_URL, ROOT, landing, nextFence, plainText, rewriteLinks, splitTitle } from '../src/sources';
+import { BASE, DOCS_DIR, README, REPO_URL, ROOT, landing, nextFence, plainText, read, rewriteLinks, splitTitle } from '../src/sources';
 
 // A doc that need not exist: links resolve against the real repo around it.
 const DOC = join(DOCS_DIR, 'example.md');
@@ -14,6 +14,9 @@ describe('splitTitle', () => {
 	});
 	test('skips headings in code blocks', () => {
 		expect(splitTitle('```sh\n# a comment\n```\n# Real', DOC).title).toBe('Real');
+	});
+	test('an indented heading counts', () => {
+		expect(splitTitle('  # Title\ntext', DOC)).toEqual({ title: 'Title', body: 'text' });
 	});
 	test('falls back to the file name', () => {
 		expect(splitTitle('no heading', DOC).title).toBe('example');
@@ -71,6 +74,10 @@ describe('rewriteLinks', () => {
 		expect(() => rw('![a map](map.png)')).toThrow('relative image');
 		expect(rw('![a map](https://example.com/map.png)')).toBe('![a map](https://example.com/map.png)');
 	});
+	test('titles in single quotes or parentheses; footnotes stay', () => {
+		expect(rw("[a](store.md 'S') [b](store.md (S))")).toBe(`[a](${BASE}/store/ 'S') [b](${BASE}/store/ (S))`);
+		expect(rw('[^1]: A note.')).toBe('[^1]: A note.');
+	});
 	test('a missing file is named as written', () => {
 		expect(() => rw('[x](no%20such.md)')).toThrow('no such file: no%20such.md');
 	});
@@ -97,8 +104,11 @@ describe('landing', () => {
 			body: '## Install\n\ntext',
 		});
 	});
+	test('blank lines in code blocks are kept', () => {
+		expect(landing('# c\n\nintro\n\n```\na\n\n\nb\n```').body).toBe('```\na\n\n\nb\n```');
+	});
 	test('the real README has an intro and sections', () => {
-		const l = landing(rewriteLinks(require('node:fs').readFileSync(README, 'utf8'), README));
+		const l = landing(rewriteLinks(read(README), README));
 		expect(l.title).toBe('castle');
 		expect(l.tagline.length).toBeGreaterThan(20);
 		expect(l.body).toContain('## Install');

@@ -35,8 +35,8 @@ export function splitTitle(markdown: string, path: string): { title: string; bod
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i];
 		fence = nextFence(fence, line);
-		if (fence === null && /^# /.test(line)) {
-			const title = line.slice(2).replace(/\s+#*\s*$/, '').trim();
+		if (fence === null && /^ {0,3}#[ \t]/.test(line)) {
+			const title = line.replace(/^ {0,3}#[ \t]+/, '').replace(/\s+#*\s*$/, '').trim();
 			lines.splice(i, 1);
 			return { title, body: lines.join('\n') };
 		}
@@ -111,7 +111,8 @@ export function rewriteLinks(markdown: string, path: string): string {
 		fence = nextFence(fence, line);
 		if (wasFenced || fence !== null) return line;
 		// Reference definitions: `[label]: target`.
-		const def = /^( {0,3}\[[^\]]+\]:\s*)(<[^>]+>|\S+)(.*)$/.exec(line);
+		// Footnotes (`[^1]: text`) are not link definitions.
+		const def = /^( {0,3}\[(?!\^)[^\]]+\]:\s*)(<[^>]+>|\S+)(.*)$/.exec(line);
 		if (def) {
 			const t = def[2].replace(/^<|>$/g, '');
 			return def[1] + fix(t, i + 1) + def[3];
@@ -119,10 +120,10 @@ export function rewriteLinks(markdown: string, path: string): string {
 		return outsideCode(line, (text) => {
 			for (const m of text.matchAll(/!\[[^\]]*\]\(\s*<?([^)\s>]+)/g)) {
 				if (!isUrl(m[1])) {
-					errors.push(`${where(i + 1)}: relative image ${m[1]}: the site cannot show it; use an absolute URL or extend site/`);
+					errors.push(`${where(i + 1)}: relative image ${m[1]}: the site cannot show it (nor images from other hosts); extend site/ to serve it`);
 				}
 			}
-			return text.replace(/\]\(\s*(<[^>]+>|[^)\s]+)(\s+"[^"]*")?\s*\)/g, (_, t: string, title = '') => {
+			return text.replace(/\]\(\s*(<[^>]+>|[^)\s]+)(\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g, (_, t: string, title = '') => {
 				return `](${fix(t.replace(/^<|>$/g, ''), i + 1)}${title})`;
 			});
 		});
@@ -162,7 +163,7 @@ function siteUrl(target: string, from: string): string {
  */
 export function landing(markdown: string): { title: string; tagline: string; body: string } {
 	const { title, body } = splitTitle(markdown, README);
-	const blocks = body.trim().split(/\n{2,}/);
+	const blocks = splitBlocks(body.trim());
 	// Badge lines: only images wrapped in links.
 	const isBadges = (b: string) => /^(\s*\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)\s*)+$/.test(b);
 	// "Also on the web: <this site>" makes no sense on the site itself.
@@ -170,6 +171,22 @@ export function landing(markdown: string): { title: string; tagline: string; bod
 	const rest = blocks.filter((b) => !isBadges(b) && !isSelfLink(b));
 	const intro = rest.shift() ?? '';
 	return { title, tagline: plainText(intro), body: rest.join('\n\n') };
+}
+
+/** Markdown split at blank lines, except those inside fenced code blocks. */
+function splitBlocks(markdown: string): string[] {
+	const blocks: string[][] = [[]];
+	let fence: string | null = null;
+	for (const line of markdown.split('\n')) {
+		const wasFenced = fence !== null;
+		fence = nextFence(fence, line);
+		if (!wasFenced && line.trim() === '') {
+			if (blocks[blocks.length - 1].length) blocks.push([]);
+			continue;
+		}
+		blocks[blocks.length - 1].push(line);
+	}
+	return blocks.filter((b) => b.length).map((b) => b.join('\n'));
 }
 
 /** Markdown inline text as plain text: link text, no emphasis or code marks. */
