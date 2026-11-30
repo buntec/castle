@@ -31,10 +31,13 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/annotate.rs`   | tags and corrections (log records)                      |
 | `src/db.rs`         | SQLite index: derived, rebuilt from blobs + log         |
 | `src/source_path.rs`| source paths as text and exact bytes (non-UTF-8)        |
+| `src/format_tests.rs`| store format 1 against the `testdata/store-v1` fixture |
 | `src/query.rs`      | `find`, `show`, `stats`, `dups`                         |
 | `src/replicate.rs`  | `replicate`: copy what a second store lacks             |
+| `src/remote.rs`     | `replicate HOST:PATH`: over SSH, stdio protocol         |
 | `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |
 | `src/raw.rs`        | camera RAW types and where their EXIF is                |
+| `src/phash.rs`      | perceptual hashes of photos, grouping similar ones      |
 | `src/video.rs`      | video metadata via `ffprobe`                            |
 | `src/ocr.rs`        | OCR via `pdftoppm` + `tesseract`                        |
 | `src/tools.rs`      | external tool invocation                                |
@@ -59,6 +62,10 @@ Guidance for AI coding agents working on castle. Human docs are in
   exports or opens are the only exception.
 - Writes follow: copy, make read-only, sync, hash, link, then log + sync, then index.
   Read [docs/store.md](docs/store.md) before changing this.
+- The store format is frozen as format 1 ([docs/store-format.md](docs/store-format.md)).
+  Any change to the layout, the marker or log records (a new op, field or
+  value form) is a new format: bump `store::FORMAT`, update the spec, add a
+  fixture. Never edit `testdata/store-v1` or loosen its tests to make a change pass.
 - A new store format must be refused by older castle versions, not misread.
 
 ## Output

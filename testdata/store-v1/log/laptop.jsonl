@@ -1,0 +1,3 @@
+{"op":"ingest","seq":16,"hash":"1988ee24a730490f34440ddeaa91d80b25c59dc23559df812f7b8a8a9922a124","size":23,"device":"laptop","path":"/Users/user/Documents/note.txt","mtime":null,"at":1700000040}
+{"op":"remove","seq":17,"hash":"d2a2e3054ce1d37938e27010a81fc1b904766b47d59bfd965446a9acefb83bd9","at":1700000041}
+{"op":"ingest","seq":18,"hash":"d2a2e3054ce1d37938e27010a81fc1b904766b47d59bfd965446a9acefb83bd9","size":27,"device":"laptop","path":"/Users/user/back.txt","mtime":1700000005,"mtime_ns":1700000005000000000,"at":1700000042}

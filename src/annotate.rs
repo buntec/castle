@@ -138,13 +138,14 @@ pub fn parse_taken(raw: &str) -> Result<String> {
     match offset {
         None => {}
         Some("Z") => out.push('Z'),
-        Some(o) => {
+        Some(o) if o.starts_with(['+', '-']) => {
             let (sign, rest) = o.split_at(1);
             let (h, m) = rest.split_once(':').ok_or_else(bad)?;
             let h = num(h, 2).filter(|h| *h <= 14).ok_or_else(bad)?;
             let m = num(m, 2).filter(|m| *m <= 59).ok_or_else(bad)?;
             out.push_str(&format!("{sign}{h:02}:{m:02}"));
         }
+        Some(_) => return Err(bad()),
     }
     Ok(out)
 }
@@ -345,6 +346,58 @@ pub fn correct_records(
     Ok(records)
 }
 
+/// One change to many blobs at once, checked: each tag normalized, once,
+/// and either added or removed.
+#[derive(Debug, Default)]
+pub struct BatchChange {
+    /// Tags with whether they are added (or else removed).
+    tags: Vec<(String, bool)>,
+    corrections: Vec<Correction>,
+}
+
+impl BatchChange {
+    /// Fails on a tag that cannot be one or that is both added and removed.
+    pub fn new(add: &[String], remove: &[String], corrections: Vec<Correction>) -> Result<Self> {
+        // Each tag once: `A` and `a` would otherwise both be added.
+        let mut keys = std::collections::HashMap::new();
+        let mut tags = Vec::new();
+        for (list, add) in [(add, true), (remove, false)] {
+            for raw in list {
+                let tag = normalize_tag(raw)?;
+                match keys.insert(tag_key(&tag), add) {
+                    None => tags.push((tag, add)),
+                    Some(was) if was != add => bail!("{tag:?} is both added and removed"),
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(BatchChange { tags, corrections })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty() && self.corrections.is_empty()
+    }
+}
+
+/// The records that make `change` to each of `hashes` (full hashes of
+/// indexed blobs), leaving out what changes nothing.
+pub fn batch_records(
+    conn: &Connection,
+    hashes: &[String],
+    change: &BatchChange,
+) -> Result<Vec<Record>> {
+    let mut records = Vec::new();
+    for (tag, add) in &change.tags {
+        records.extend(tag_records(conn, tag, hashes, *add)?);
+    }
+    if !change.corrections.is_empty() {
+        for hash in hashes {
+            records.extend(correct_records(conn, hash, &change.corrections)?);
+        }
+    }
+    Ok(records)
+}
+
 /// Hash prefixes from the command line, with `-` replaced by those read from
 /// standard input, one per line (as `castle find --hashes` prints them).
 /// Call before taking the store lock: in `castle find --hashes | castle tag
@@ -481,6 +534,24 @@ mod tests {
     }
 
     #[test]
+    fn batch_changes_are_checked() {
+        let tags = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let c =
+            BatchChange::new(&tags(&["Beach", " beach ", "Sea"]), &tags(&["old"]), vec![]).unwrap();
+        assert_eq!(
+            c.tags,
+            [
+                ("Beach".to_string(), true),
+                ("Sea".to_string(), true),
+                ("old".to_string(), false)
+            ]
+        );
+        assert!(BatchChange::new(&tags(&["Straße"]), &tags(&["STRASSE"]), vec![]).is_err());
+        assert!(BatchChange::new(&tags(&["a,b"]), &[], vec![]).is_err());
+        assert!(BatchChange::new(&[], &[], vec![]).unwrap().is_empty());
+    }
+
+    #[test]
     fn capture_times_are_parsed_into_index_form() {
         for (input, want) in [
             ("2019", "2019"),
@@ -509,6 +580,8 @@ mod tests {
             "2019-06 12:00",
             "2019-06-14 12:30:61",
             "2019-06-14 12:30+2",
+            "2019-06-14T12:30:00Z01:00",
+            "2019-06-14T12:30:00Zulu",
             "2019/06/14",
             "2019-06-14-01",
             "yesterday",
@@ -596,12 +669,10 @@ mod tests {
     fn tags_and_corrections_are_searched_survive_reindex_and_go_with_removal() {
         let (dir, store, mut conn) = setup("annotate");
         ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
-        assert_eq!(store.format().unwrap(), 1, "no annotations, no upgrade");
         let fox = hash_of(&conn, "note.txt");
         let other = hash_of(&conn, "other.txt");
 
         tag(&store, &mut conn, "Lisbon 2019", &[&fox, &other], true);
-        assert_eq!(store.format().unwrap(), crate::store::FORMAT_ANNOTATIONS);
         // The existing spelling wins; already tagged blobs get no record.
         let again = tag_records(&conn, "LISBON  2019", std::slice::from_ref(&fox), true).unwrap();
         assert!(again.is_empty());
