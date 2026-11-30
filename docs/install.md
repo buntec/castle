@@ -37,9 +37,18 @@ tar xzf castle-$v-$t.tar.gz
 mkdir -p ~/.local/bin && install castle-$v-$t/castle ~/.local/bin/
 ```
 
-The binaries are not notarized. Downloaded with a browser, macOS quarantines
-them: `xattr -d com.apple.quarantine castle` lets it run. `curl` and Homebrew
-do not quarantine.
+macOS binaries are signed with a Developer ID and notarized by Apple, once
+the maintainer has set up [signing](#signing-and-notarizing-macos-binaries);
+v0.1.0 is not.
+
+- Downloaded with a browser, macOS quarantines the archive and what it
+  unpacks. A notarized `castle` runs anyway; macOS checks with Apple online
+  on the first run, since a bare binary cannot carry its ticket ("stapling").
+- Offline on that first run, or with an unsigned release:
+  `xattr -d com.apple.quarantine castle` lets it run.
+- `curl` and Homebrew do not quarantine.
+- Check a binary: `spctl -a -vv -t install castle` says
+  `source=Notarized Developer ID`.
 
 ## Homebrew
 
@@ -118,6 +127,9 @@ sudo apt install poppler-utils djvulibre-bin ffmpeg tesseract-ocr     # Debian, 
    (static or system-only linkage; a run against a temporary store), and
    publishes them with `SHA256SUMS` and `castle.rb` as a GitHub release.
    It then updates the tap's formula.
+   With the signing secrets set, the macOS binaries are signed and notarized
+   before they are archived, so the checksums and the formula are of the
+   signed binaries.
 
 - A tag with a `-` (`v0.2.0-rc.1`, with that version in `Cargo.toml`) makes
   a pre-release and leaves the tap alone.
@@ -126,3 +138,59 @@ sudo apt install poppler-utils djvulibre-bin ffmpeg tesseract-ocr     # Debian, 
 Pull requests that change the release workflow or the packaging run the same
 builds without publishing. `scripts/release-build.sh <target>` builds one
 archive locally into `dist/`.
+
+## Signing and notarizing macOS binaries
+
+[`scripts/macos-sign.sh`](../scripts/macos-sign.sh) runs in the macOS builds:
+
+- It imports the certificate into a temporary keychain (deleted afterwards),
+  signs `castle` with the hardened runtime and a secure timestamp, and
+  submits it to Apple's notary service with `xcrun notarytool`. A rejected
+  submission fails the build and prints Apple's log.
+- The smoke test then checks the signature (`codesign --verify --strict`),
+  the Developer ID, the timestamp and Apple's notarization ticket.
+- Without the secrets, the build logs that it left the binaries unsigned and
+  releases work as before. Some but not all of them set fails the build.
+- Pull requests from forks get no secrets and build unsigned; manual runs and
+  pull requests from branches of this repository sign and notarize.
+- Not shipped: a `.pkg` or `.dmg`, which could carry a stapled ticket. It
+  would need a second (Installer) certificate, and Homebrew and `curl`
+  installs never need the ticket.
+- Locally, `MACOS_SIGN_IDENTITY=- scripts/release-build.sh aarch64-apple-darwin`
+  signs ad hoc (no certificate, no notarization), and
+  `scripts/release-smoke.sh <castle> --signed` checks that signature.
+
+One-time setup, by the maintainer:
+
+1. Join the [Apple Developer Program](https://developer.apple.com/programs/)
+   (paid, yearly). Only its Account Holder can create the certificate.
+2. Create a certificate signing request: Keychain Access, Certificate
+   Assistant, *Request a Certificate From a Certificate Authority*, *Saved to
+   disk*.
+3. At [Certificates](https://developer.apple.com/account/resources/certificates/list),
+   add a **Developer ID Application** certificate (G2 Sub-CA) from that
+   request. Download it and open it, which adds it to the login keychain.
+4. In Keychain Access, *My Certificates*, export
+   *Developer ID Application: <name> (<team ID>)* with its private key as a
+   `.p12` file, with a strong password.
+5. In [App Store Connect](https://appstoreconnect.apple.com/access/integrations/api),
+   *Users and Access*, *Integrations*, generate a **Team Key** with the
+   **Developer** role. Download its `.p8` file (possible only once) and note
+   its Key ID and the Issuer ID above the list.
+6. Set the secrets, in a checkout:
+
+   ```sh
+   base64 -i developer-id.p12 | gh secret set MACOS_CERTIFICATE
+   gh secret set MACOS_CERTIFICATE_PASSWORD        # prompts for the password
+   gh secret set APPLE_API_KEY < AuthKey_<key ID>.p8
+   gh secret set APPLE_API_KEY_ID --body '<key ID>'
+   gh secret set APPLE_API_ISSUER_ID --body '<issuer ID>'
+   ```
+
+7. Delete the `.p12` and `.p8` files, or keep them somewhere safe.
+8. Try it without publishing: `gh workflow run release.yml`. The macOS build
+   logs say `signed and notarized castle`.
+
+The certificate is valid for five years. Binaries signed before it expires
+stay valid (the timestamp proves when); renew it and set
+`MACOS_CERTIFICATE` and `MACOS_CERTIFICATE_PASSWORD` again.

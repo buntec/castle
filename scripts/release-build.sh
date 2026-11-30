@@ -5,7 +5,9 @@
 #   scripts/release-build.sh <target> [out-dir]
 #
 # Writes <out-dir>/castle-<version>-<target>.tar.gz (castle, README, LICENSE)
-# and its .sha256. Needs Rust with the target installed and Bun; musl targets
+# and its .sha256. macOS binaries are signed and notarized first when the
+# signing secrets are set (scripts/macos-sign.sh), so the checksums are of
+# the signed binaries. Needs Rust with the target installed and Bun; musl targets
 # need musl-gcc (Debian/Ubuntu: musl-tools).
 set -euo pipefail
 
@@ -36,6 +38,9 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/$name"
 cp "${CARGO_TARGET_DIR:-target}/$target/release/castle" README.md LICENSE "$stage/$name/"
+case "$target" in
+  *-apple-darwin) scripts/macos-sign.sh "$stage/$name/castle" ;;
+esac
 
 mkdir -p "$out"
 # No macOS extended attributes (._* files) in the archive.
