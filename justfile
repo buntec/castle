@@ -61,6 +61,10 @@ check-frontend:
 places:
     python3 scripts/places.py
 
+# Regenerate the web UI's offline world map from Natural Earth (downloads it)
+basemap:
+    python3 scripts/basemap.py
+
 # Delete the dev store
 reset:
     rm -rf '{{justfile_directory()}}/.dev'

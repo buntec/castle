@@ -86,6 +86,6 @@ Good to know:
 
 MIT. See [LICENSE](LICENSE).
 
-Place names in `data/` are from [GeoNames](https://www.geonames.org/)
-([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), trimmed and
-filtered by `scripts/places.py`.
+Place names in `data/` are from [GeoNames](https://www.geonames.org/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)),
+filtered by `scripts/places.py`. The web UI's world map is from [Natural Earth](https://www.naturalearthdata.com/)
+(public domain), simplified by `scripts/basemap.py`.

@@ -438,6 +438,11 @@ struct FindQuery {
     near: Option<String>,
     /// km
     radius: Option<String>,
+    /// `SOUTH,WEST,NORTH,EAST`: captured within this box.
+    within: Option<String>,
+    /// Only blobs with a location.
+    #[serde(default)]
+    located: bool,
     /// taken (the default), name, size, type or added
     sort: Option<String>,
     /// asc (the default) or desc
@@ -456,6 +461,10 @@ impl FindQuery {
         }
         let near = given(self.near)
             .map(|s| query::parse_near(&s))
+            .transpose()
+            .map_err(bad_request)?;
+        let within = given(self.within)
+            .map(|s| query::parse_area(&s))
             .transpose()
             .map_err(bad_request)?;
         let text = given(self.text);
@@ -495,6 +504,8 @@ impl FindQuery {
                 .unwrap_or_default(),
             near,
             radius,
+            within,
+            located: self.located,
             sort,
             desc,
             limit: Some(self.limit.unwrap_or(50).min(MAX_LIMIT)),
@@ -532,7 +543,8 @@ async fn find(State(app): State<Shared>, Query(q): Query<FindQuery>) -> Result<R
         })
     })
     .await?;
-    Ok(axum::Json(reply).into_response())
+    // Paths, dates and locations from the files: never kept by the browser.
+    Ok(([(header::CACHE_CONTROL, NO_STORE)], axum::Json(reply)).into_response())
 }
 
 #[derive(Serialize)]
@@ -1153,7 +1165,22 @@ mod tests {
         let (_, _, body) = call(&app, get("/api/find?near=38.72,-9.14", c)).await;
         let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(reply["near_place"].is_null(), "{body}");
-        for bad in ["sort=nonsense", "order=sideways", "near=Xyzzyville"] {
+        // The map asks only for files with a location; these have none.
+        let (status, _, body) = call(
+            &app,
+            get("/api/find?located=true&within=-90,-180,90,180", c),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(reply["hits"].as_array().unwrap().is_empty(), "{body}");
+        for bad in [
+            "sort=nonsense",
+            "order=sideways",
+            "near=Xyzzyville",
+            "within=1,2,3",
+            "within=10,0,0,10",
+        ] {
             let (status, _, _) = call(&app, get(&format!("/api/find?{bad}"), c)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
         }
@@ -1316,6 +1343,21 @@ mod tests {
             reply["place"].as_str().unwrap().starts_with("Lisbon"),
             "{body}"
         );
+        // The map finds it now, with its coordinates.
+        for q in ["located=true", "located=true&within=38,-10,39,-9"] {
+            let (status, _, body) = call(&app, get(&format!("/api/find?{q}"), c)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let hits = &json(&body)["hits"];
+            assert_eq!(hits.as_array().unwrap().len(), 1, "{q}: {body}");
+            assert!(
+                (hits[0]["lat"].as_f64().unwrap() - 38.72).abs() < 0.1,
+                "{body}"
+            );
+            assert!(
+                (hits[0]["lon"].as_f64().unwrap() + 9.14).abs() < 0.1,
+                "{body}"
+            );
+        }
         let (status, _, body) = call(&app, send("POST", &uri, r#"{"taken_at":"soon"}"#, own)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let (_, _, body) = call(&app, send("POST", &uri, r#"{"taken_at":null}"#, own)).await;

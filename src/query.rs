@@ -62,6 +62,43 @@ pub fn parse_near(s: &str) -> Result<LatLon, String> {
     })
 }
 
+/// A latitude/longitude box: `SOUTH,WEST,NORTH,EAST` in decimal degrees.
+/// West east of east wraps across the antimeridian (`-10,170,10,-170`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub south: f64,
+    pub west: f64,
+    pub north: f64,
+    pub east: f64,
+}
+
+pub fn parse_area(s: &str) -> Result<Area, String> {
+    let n: Vec<f64> = s
+        .split(',')
+        .map(|t| t.trim().parse::<f64>().ok().filter(|x| x.is_finite()))
+        .collect::<Option<_>>()
+        .ok_or("expected SOUTH,WEST,NORTH,EAST in degrees")?;
+    let [south, west, north, east] = n[..] else {
+        return Err("expected SOUTH,WEST,NORTH,EAST in degrees".into());
+    };
+    let lat = -90.0..=90.0;
+    let lon = -180.0..=180.0;
+    if ![south, north].iter().all(|x| lat.contains(x))
+        || ![west, east].iter().all(|x| lon.contains(x))
+    {
+        return Err("coordinates out of range".into());
+    }
+    if south > north {
+        return Err("south is north of north".into());
+    }
+    Ok(Area {
+        south,
+        west,
+        north,
+        east,
+    })
+}
+
 pub fn parse_radius(s: &str) -> Result<f64, String> {
     match s.parse::<f64>() {
         Ok(r) if r.is_finite() && r >= 0.0 => Ok(r),
@@ -170,6 +207,12 @@ pub struct FindArgs {
     /// Export the results into this directory under their original names
     #[arg(long, value_name = "DIR")]
     pub export: Option<std::path::PathBuf>,
+    /// Captured within this box (the web UI's map).
+    #[arg(skip)]
+    pub within: Option<Area>,
+    /// Only content with a location (the web UI's map).
+    #[arg(skip)]
+    pub located: bool,
 }
 
 #[derive(Serialize)]
@@ -183,6 +226,9 @@ pub struct Hit {
     pub paths: Vec<String>,
     /// Sorted, ignoring case.
     pub tags: Vec<String>,
+    /// Where it was captured: as corrected, else as the file says.
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
 }
 
 impl FindArgs {
@@ -294,6 +340,22 @@ fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
         args.extend(values.iter().cloned());
         args.extend(values);
     }
+    if let Some(w) = a.within {
+        // West east of east: the box wraps across the antimeridian.
+        let cond = if w.west <= w.east {
+            "lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?"
+        } else {
+            "lat BETWEEN ? AND ? AND (lon >= ? OR lon <= ?)"
+        };
+        let values = [w.south, w.north, w.west, w.east].map(Value::Real);
+        sql.push_str(&candidates(cond, cond, "lat"));
+        args.extend(values.iter().cloned());
+        args.extend(values);
+    }
+    if a.located && a.near.is_none() && a.within.is_none() {
+        let cond = "lat IS NOT NULL AND lon IS NOT NULL";
+        sql.push_str(&candidates(cond, cond, "lat"));
+    }
     // The hash breaks ties, so a longer page of the same search starts the same.
     let dir = if a.desc { "DESC" } else { "ASC" };
     sql.push_str(&format!(
@@ -308,27 +370,25 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |r| {
-        Ok((
-            Hit {
-                hash: r.get(0)?,
-                size: r.get(1)?,
-                kind: r.get(2)?,
-                mime: r.get(3)?,
-                taken_at: r.get(4)?,
-                paths: Vec::new(),
-                tags: Vec::new(),
-            },
-            r.get::<_, Option<f64>>(5)?,
-            r.get::<_, Option<f64>>(6)?,
-        ))
+        Ok(Hit {
+            hash: r.get(0)?,
+            size: r.get(1)?,
+            kind: r.get(2)?,
+            mime: r.get(3)?,
+            taken_at: r.get(4)?,
+            paths: Vec::new(),
+            tags: Vec::new(),
+            lat: r.get(5)?,
+            lon: r.get(6)?,
+        })
     })?;
 
     let mut paths_stmt =
         conn.prepare("SELECT path FROM provenance WHERE hash = ?1 ORDER BY path")?;
     let mut hits = Vec::new();
     for row in rows {
-        let (mut hit, lat, lon) = row?;
-        if let (Some(c), Some(lat), Some(lon)) = (a.near, lat, lon)
+        let mut hit = row?;
+        if let (Some(c), Some(lat), Some(lon)) = (a.near, hit.lat, hit.lon)
             && haversine_km(c.lat, c.lon, lat, lon) > a.radius
         {
             continue;
@@ -1208,6 +1268,47 @@ mod tests {
     }
 
     #[test]
+    fn within_takes_a_box_that_may_cross_the_antimeridian() {
+        let conn = index_with(&[
+            ("/lisbon.jpg", "image/jpeg", Some((38.72, -9.14))),
+            ("/fiji.jpg", "image/jpeg", Some((-17.7, 178.0))),
+            ("/samoa.jpg", "image/jpeg", Some((-13.8, -172.1))),
+            ("/nowhere.txt", "text/plain", None),
+        ]);
+        let within = |s: &str| {
+            found(
+                &conn,
+                FindArgs {
+                    within: Some(parse_area(s).unwrap()),
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(within("30,-20,50,0"), ["/lisbon.jpg"]);
+        assert_eq!(within("-20,170,-10,-170"), ["/fiji.jpg", "/samoa.jpg"]);
+        assert_eq!(within("-20,170,-10,180"), ["/fiji.jpg"]);
+        assert!(within("0,0,10,10").is_empty());
+        let located = found(
+            &conn,
+            FindArgs {
+                located: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(located.len(), 3, "{located:?}");
+        for bad in [
+            "1,2,3",
+            "1,2,3,x",
+            "10,0,0,10",
+            "0,0,91,10",
+            "0,-181,10,0",
+            "nan,0,1,1",
+        ] {
+            assert!(parse_area(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn photos_without_a_longitude_never_match_near() {
         let conn = index_with(&[("/half.jpg", "image/jpeg", Some((89.99, 0.0)))]);
         conn.execute("UPDATE media SET lon = NULL", []).unwrap();
@@ -1221,6 +1322,22 @@ mod tests {
             ..Default::default()
         };
         assert!(found(&conn, a).is_empty());
+        for a in [
+            FindArgs {
+                within: Some(parse_area("89,-180,90,180").unwrap()),
+                ..Default::default()
+            },
+            FindArgs {
+                within: Some(parse_area("89,170,90,-170").unwrap()),
+                ..Default::default()
+            },
+            FindArgs {
+                located: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(found(&conn, a).is_empty());
+        }
     }
 
     #[test]
@@ -1350,9 +1467,19 @@ mod tests {
             near: Some(parse_near("38.72,-9.14").unwrap()),
             ..Default::default()
         };
+        let within = FindArgs {
+            within: Some(parse_area("30,-20,50,0").unwrap()),
+            ..Default::default()
+        };
+        let across_180 = FindArgs {
+            within: Some(parse_area("-20,170,-10,-170").unwrap()),
+            ..Default::default()
+        };
         for (a, indexes) in [
             (&by_date, ["media_taken", "corrections_taken"]),
             (&near, ["media_geo", "corrections_geo"]),
+            (&within, ["media_geo", "corrections_geo"]),
+            (&across_180, ["media_geo", "corrections_geo"]),
         ] {
             let p = plan(&conn, a);
             for index in indexes {
