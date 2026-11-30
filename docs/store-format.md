@@ -59,7 +59,10 @@ writes into a directory that is not a store.
 ### Prototype stores
 
 Castle before format 1 wrote `{"castle_store": 1}` (no tags or corrections)
-or `{"castle_store": 2}`. Their blobs and logs are format 1 already. Before a
+or `{"castle_store": 2}`. Their blobs and logs are format 1 already, with one
+exception that readers MUST accept: a capture time with `Z` followed by an
+unsigned offset (`2019-06-14T12:30:00Z01:00`), kept as it is. Writers never
+write it. Before a
 castle first appends to the log of such a store, it MUST replace the marker
 with the format 1 marker (write `castle-store.json.new`, sync it, rename it
 over the marker, sync the directory). From then on, castles from before

@@ -48,7 +48,7 @@ pub enum Record {
         /// (it is not valid UTF-8).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path_hex: Option<String>,
-        /// Whole seconds; kept for older readers.
+        /// Whole seconds, `mtime_ns` rounded down; null if unknown, never left out.
         mtime: Option<i64>,
         /// Nanoseconds since the epoch, where the filesystem provides them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,9 +201,11 @@ impl Record {
             }
             Record::Correct { correction, .. } => match correction {
                 // In the one form castle writes, so that equal times are
-                // equal strings.
+                // equal strings, or one castles before format 1 wrote.
                 Correction::TakenAt(Some(t)) => {
-                    if crate::annotate::parse_taken(t).ok().as_deref() != Some(t.as_str()) {
+                    if crate::annotate::parse_taken(t).ok().as_deref() != Some(t.as_str())
+                        && !is_prototype_taken(t)
+                    {
                         bail!("invalid capture time {t:?}");
                     }
                 }
@@ -232,6 +234,19 @@ impl Record {
         }
         Ok(())
     }
+}
+
+/// A capture time as castles before format 1 wrote it for an input like
+/// `2019-06-14 12:30Z01:00`: `Z` followed by an offset without a sign
+/// (`2019-06-14T12:30:00Z01:00`). Read so that such a store stays readable;
+/// never written.
+fn is_prototype_taken(t: &str) -> bool {
+    t.split_once('Z').is_some_and(|(time, offset)| {
+        !offset.is_empty() && {
+            let signed = format!("{time}+{offset}");
+            crate::annotate::parse_taken(&signed).ok() == Some(signed)
+        }
+    })
 }
 
 /// Appends records to this device's log. Open only under the exclusive lock.
@@ -450,12 +465,16 @@ pub fn max_seq(store: &Store) -> Result<u64> {
                                 found = Some(r);
                                 break;
                             }
-                            Err(e) => bail!(
-                                "{}: unreadable log record near its end: {e:#}. The log is the \
-                             source of truth, so castle stops here; repair or remove this \
-                             line by hand.",
-                                path.display()
-                            ),
+                            Err(e) => {
+                                // Reading the whole file names the line, as replay does.
+                                read_placed(std::slice::from_ref(&path), false)?;
+                                bail!(
+                                    "{}: unreadable log record near its end: {e:#}. The log is \
+                                     the source of truth, so castle stops here; repair or \
+                                     remove this line by hand.",
+                                    path.display()
+                                )
+                            }
                         }
                     }
                 }
@@ -986,7 +1005,7 @@ pub mod tests {
                 h('a')
             ),
             format!(
-                r#"{{"op":"correct","hash":"{}","field":"taken_at","value":"2019-06-14T12:30:00Z01:00","at":1}}"#,
+                r#"{{"op":"correct","hash":"{}","field":"taken_at","value":"2019-06-14T12:30:00Z1:00","at":1}}"#,
                 h('a')
             ),
             format!(
@@ -1227,6 +1246,23 @@ pub mod tests {
     }
 
     #[test]
+    fn a_capture_time_castles_before_format_1_wrote_is_read() {
+        let line = format!(
+            r#"{{"op":"correct","seq":1,"hash":"{}","field":"taken_at","value":"2019-06-14T12:30:00Z01:00","at":1}}"#,
+            h('a')
+        );
+        assert!(parse_line(line.as_bytes()).is_ok());
+        assert!(crate::annotate::parse_taken("2019-06-14T12:30:00Z01:00").is_err());
+        for bad in [
+            "2019-06-14Z01:00",
+            "2019-06-14T12:30:00Z",
+            "2019-06-14T12:30:00Z+01:00",
+        ] {
+            assert!(!is_prototype_taken(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_complete_unreadable_last_line_stops_numbering() {
         let dir = temp_dir("log-max-seq");
         let store = Store::open_or_create(&dir.join("store")).unwrap();
@@ -1240,7 +1276,7 @@ pub mod tests {
         writeln!(f, r#"{{"op":"rename","seq":2,"hash":"{}","at":1}}"#, h('a')).unwrap();
         drop(f);
         let err = format!("{:#}", max_seq(&store).unwrap_err());
-        assert!(err.contains("d.jsonl"), "{err}");
+        assert!(err.contains("d.jsonl:2"), "{err}");
         assert!(
             LogWriter::open(&store, "d").is_err(),
             "no seq 2 a second time"
