@@ -2,8 +2,10 @@ import {useEffect, useState} from 'react';
 import {AspectRatio} from '@astryxdesign/core/AspectRatio';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
+import {ClickableCard} from '@astryxdesign/core/ClickableCard';
 import {Code} from '@astryxdesign/core/Code';
 import {CodeBlock} from '@astryxdesign/core/CodeBlock';
+import {Grid} from '@astryxdesign/core/Grid';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
 import {Item} from '@astryxdesign/core/Item';
@@ -20,10 +22,13 @@ import {blob as fetchBlob, contentUrl, hasThumbnail, SignedOut, thumbnailUrl} fr
 import type {Blob} from '../api';
 import {bytes, splitPath, takenAt, unixDate} from '../format';
 import {CorrectionForm, TagEditor} from './Annotations';
+import {Preview} from './Preview';
 
 type Props = {
   hash: string;
   onClose: () => void;
+  /** Show another file's details, such as a similar photo's. */
+  onSelect?: (hash: string) => void;
   /** Search for photos taken near this one. */
   onFindNearby?: (latlon: string) => void;
   /** Its tags or corrections changed. */
@@ -78,6 +83,7 @@ function viewOf(b: Blob, failed: Failed): View | null {
 export function BlobDetail({
   hash,
   onClose,
+  onSelect,
   onFindNearby,
   onChanged,
   onSignedOut,
@@ -331,6 +337,34 @@ export function BlobDetail({
           </List>
         </VStack>
       </Section>
+
+      {blob.similar.length > 0 && (
+        <Section variant="transparent" padding={4} dividers={['top']}>
+          <VStack gap={2}>
+            <Heading level={3}>Similar photos</Heading>
+            <Grid columns={{minWidth: 96}} gap={2} width="100%">
+              {blob.similar.map(p => {
+                const [name] = splitPath(p.sources[0]?.path ?? p.hash);
+                return (
+                  <ClickableCard
+                    key={p.hash}
+                    label={name}
+                    onClick={() => onSelect?.(p.hash)}
+                    isDisabled={onSelect == null}
+                    padding={1}>
+                    <VStack gap={1}>
+                      <Preview hash={p.hash} kind="image" mime={p.mime} alt="" />
+                      <Text type="supporting" color="secondary" maxLines={1} hasTabularNumbers>
+                        {bytes(p.size)}
+                      </Text>
+                    </VStack>
+                  </ClickableCard>
+                );
+              })}
+            </Grid>
+          </VStack>
+        </Section>
+      )}
 
       {blob.text != null && (
         <Section variant="transparent" padding={4} dividers={['top']}>

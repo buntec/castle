@@ -29,9 +29,31 @@ castle --store "/tmp/restored$STORE" verify --full
 ## A second store
 
 `castle replicate /Volumes/Backup/castle` keeps a second, complete store up
-to date (a drive, another machine), ready to use as it is. Unlike a snapshot
+to date (a drive, or another machine: `castle replicate nas:castle`, over
+SSH), ready to use as it is. Unlike a snapshot
 backup, it has no history: a removal is replicated too. See
 [commands](commands.md#replicate).
+
+## A damaged log
+
+A log line that is complete but not a record (a disk error, an edit by hand)
+stops every castle command with its file and line. `castle verify` lists all
+of them. To repair:
+
+1. Keep a copy of the damaged log file.
+2. Then either:
+   - **From a backup of this store:** restore that one log file and run
+     `castle verify`. Blobs ingested since the backup show as "not in the
+     log": ingest their originals again. Tags and corrections made since then
+     are lost.
+   - **From a replica:** delete the damaged line, then copy back what this
+     store now lacks: `castle --store /Volumes/Backup/castle replicate
+     ~/.local/share/castle/store`. Do not copy the replica's log files over:
+     each store numbers its records itself.
+3. Run `castle verify` again.
+
+A line you can read and repair by hand (see [store format](store-format.md))
+is the third option.
 
 ## Removing content from backups
 

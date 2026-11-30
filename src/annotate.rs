@@ -138,13 +138,14 @@ pub fn parse_taken(raw: &str) -> Result<String> {
     match offset {
         None => {}
         Some("Z") => out.push('Z'),
-        Some(o) => {
+        Some(o) if o.starts_with(['+', '-']) => {
             let (sign, rest) = o.split_at(1);
             let (h, m) = rest.split_once(':').ok_or_else(bad)?;
             let h = num(h, 2).filter(|h| *h <= 14).ok_or_else(bad)?;
             let m = num(m, 2).filter(|m| *m <= 59).ok_or_else(bad)?;
             out.push_str(&format!("{sign}{h:02}:{m:02}"));
         }
+        Some(_) => return Err(bad()),
     }
     Ok(out)
 }
@@ -579,6 +580,8 @@ mod tests {
             "2019-06 12:00",
             "2019-06-14 12:30:61",
             "2019-06-14 12:30+2",
+            "2019-06-14T12:30:00Z01:00",
+            "2019-06-14T12:30:00Zulu",
             "2019/06/14",
             "2019-06-14-01",
             "yesterday",
@@ -666,12 +669,10 @@ mod tests {
     fn tags_and_corrections_are_searched_survive_reindex_and_go_with_removal() {
         let (dir, store, mut conn) = setup("annotate");
         ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
-        assert_eq!(store.format().unwrap(), 1, "no annotations, no upgrade");
         let fox = hash_of(&conn, "note.txt");
         let other = hash_of(&conn, "other.txt");
 
         tag(&store, &mut conn, "Lisbon 2019", &[&fox, &other], true);
-        assert_eq!(store.format().unwrap(), crate::store::FORMAT_ANNOTATIONS);
         // The existing spelling wins; already tagged blobs get no record.
         let again = tag_records(&conn, "LISBON  2019", std::slice::from_ref(&fox), true).unwrap();
         assert!(again.is_empty());

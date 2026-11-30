@@ -52,6 +52,7 @@ export function DetailFrame({
         key={`${selected}:${revision}`}
         hash={selected}
         onClose={() => onSelect(null)}
+        onSelect={onSelect}
         onFindNearby={onFindNearby}
         onChanged={onChanged}
         onSignedOut={onSignedOut}

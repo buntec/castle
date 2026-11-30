@@ -541,13 +541,23 @@ struct BlobReply {
     info: query::BlobInfo,
     /// The name `castle export` would give it.
     name: String,
+    /// Photos that look like it, closest first (`castle dups --similar`).
+    similar: Vec<query::SimilarPhoto>,
 }
+
+/// Similar photos shown with a blob's details.
+const SIMILAR_SHOWN: usize = 12;
 
 fn blob_reply(store: &Store, conn: &Connection, hash: &str) -> Result<BlobReply, ApiError> {
     let info = query::blob_info(conn, hash, TEXT_CHARS)?;
     let (name, _) = export::export_name(store, conn, hash)?;
     let name = name.to_string_lossy().into_owned();
-    Ok(BlobReply { info, name })
+    let similar = query::similar_to(conn, hash, crate::phash::DEFAULT_THRESHOLD, SIMILAR_SHOWN)?;
+    Ok(BlobReply {
+        info,
+        name,
+        similar,
+    })
 }
 
 async fn blob(
@@ -1152,6 +1162,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let blob: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(blob["text"], "the quick brown fox");
+        assert_eq!(blob["similar"], serde_json::json!([]), "not a photo");
         assert_eq!(
             call(&app, get("/api/blobs/ffffffff", c)).await.0,
             StatusCode::NOT_FOUND
