@@ -42,11 +42,6 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
-    env:
-      # Sign and notarize the macOS binaries when the secrets are set (see
-      # docs/install.md); without them they stay unsigned, as the log says.
-      # Secrets are not passed to pull requests from forks.
-      SIGN_MACOS: ${{ startsWith(matrix.os, 'macos') && secrets.MACOS_CERTIFICATE != '' }}
     steps:
       - uses: actions/checkout@v7
       - name: Check the tag matches Cargo.toml
@@ -66,25 +61,19 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends musl-tools
       - name: Build
         shell: bash
-        env:
-          MACOS_CERTIFICATE: ${{ startsWith(matrix.os, 'macos') && secrets.MACOS_CERTIFICATE || '' }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ startsWith(matrix.os, 'macos') && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
-          APPLE_API_KEY: ${{ startsWith(matrix.os, 'macos') && secrets.APPLE_API_KEY || '' }}
-          APPLE_API_KEY_ID: ${{ startsWith(matrix.os, 'macos') && secrets.APPLE_API_KEY_ID || '' }}
-          APPLE_API_ISSUER_ID: ${{ startsWith(matrix.os, 'macos') && secrets.APPLE_API_ISSUER_ID || '' }}
         run: scripts/release-build.sh "${{ matrix.target }}" dist
-      # Linkage on every target; the signature and notarization of signed
-      # macOS binaries; a run against a temporary store where the runner can
-      # execute the binary (not x86_64 macOS on Apple silicon).
+      # Linkage on every target; a run against a temporary store where the
+      # runner can execute the binary (not x86_64 macOS on Apple silicon).
       - name: Smoke test
         shell: bash
         run: |
           tar -C dist -xzf dist/castle-*.tar.gz
           bin=$(echo dist/castle-*-"${{ matrix.target }}"/castle)
-          args=()
-          if [ "${{ matrix.target }}" = x86_64-apple-darwin ]; then args+=(--link-only); fi
-          if [ "$SIGN_MACOS" = true ]; then args+=(--notarized); fi
-          scripts/release-smoke.sh "$bin" ${args[@]+"${args[@]}"}
+          if [ "${{ matrix.target }}" = x86_64-apple-darwin ]; then
+            scripts/release-smoke.sh "$bin" --link-only
+          else
+            scripts/release-smoke.sh "$bin"
+          fi
           rm -r dist/castle-*-"${{ matrix.target }}"
       - uses: actions/upload-artifact@v7
         with:
@@ -92,9 +81,69 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # The macOS binaries, signed in a job of their own: the signing secrets are
+  # never in the environment of the build (cargo, build scripts, Bun).
+  # Release tags and manual runs sign with the Developer ID and notarize when
+  # the secrets are set, and replace the build's archives. Pull requests, and
+  # runs without the secrets, sign a copy ad hoc to test this job and ship
+  # the archives unsigned. See docs/install.md.
+  sign:
+    needs: build
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-latest
+    env:
+      DEVELOPER_ID: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE != '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: castle-${{ matrix.target }}
+          path: dist
+      - name: Sign and notarize
+        if: env.DEVELOPER_ID == 'true'
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: scripts/macos-sign.sh dist/castle-*-"${{ matrix.target }}".tar.gz
+      - name: Sign a copy ad hoc
+        if: env.DEVELOPER_ID != 'true'
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            why="a pull request"
+          else
+            why="no MACOS_CERTIFICATE secret"
+          fi
+          echo "::notice::$why: the macOS binaries ship unsigned; signing a copy ad hoc to test"
+          mkdir adhoc
+          cp dist/castle-*-"${{ matrix.target }}".tar.gz adhoc/
+          MACOS_SIGN_IDENTITY=- scripts/macos-sign.sh adhoc/castle-*.tar.gz
+      # The signature (and notarization); a run against a temporary store
+      # where the runner can execute the binary (not x86_64).
+      - name: Smoke test
+        run: |
+          if [ "$DEVELOPER_ID" = true ]; then dir=dist args=(--notarized); else dir=adhoc args=(--signed); fi
+          if [ "${{ matrix.target }}" = x86_64-apple-darwin ]; then args+=(--link-only); fi
+          shasum -a 256 -c "$dir"/castle-*.tar.gz.sha256
+          tar -C "$dir" -xzf "$dir"/castle-*.tar.gz
+          scripts/release-smoke.sh "$dir"/castle-*-"${{ matrix.target }}"/castle "${args[@]}"
+          rm -r "$dir"/castle-*-"${{ matrix.target }}"
+      - if: env.DEVELOPER_ID == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: castle-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
+
   # Checksums and the formula; read-only, so it also runs for pull requests.
   package:
-    needs: build
+    needs: [build, sign]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

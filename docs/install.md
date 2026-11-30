@@ -127,9 +127,9 @@ sudo apt install poppler-utils djvulibre-bin ffmpeg tesseract-ocr     # Debian, 
    (static or system-only linkage; a run against a temporary store), and
    publishes them with `SHA256SUMS` and `castle.rb` as a GitHub release.
    It then updates the tap's formula.
-   With the signing secrets set, the macOS binaries are signed and notarized
-   before they are archived, so the checksums and the formula are of the
-   signed binaries.
+   With the signing secrets set, a separate job signs and notarizes the
+   macOS binaries and rewrites their archives before the checksums and the
+   formula are made, so these are of the signed binaries.
 
 - A tag with a `-` (`v0.2.0-rc.1`, with that version in `Cargo.toml`) makes
   a pre-release and leaves the tap alone.
@@ -141,22 +141,27 @@ archive locally into `dist/`.
 
 ## Signing and notarizing macOS binaries
 
-[`scripts/macos-sign.sh`](../scripts/macos-sign.sh) runs in the macOS builds:
+The release workflow's `sign` job runs
+[`scripts/macos-sign.sh`](../scripts/macos-sign.sh) on each macOS archive:
 
 - It imports the certificate into a temporary keychain (deleted afterwards),
   signs `castle` with the hardened runtime and a secure timestamp, and
   submits it to Apple's notary service with `xcrun notarytool`. A rejected
-  submission fails the build and prints Apple's log.
+  submission fails the run and prints Apple's log. It then rewrites the
+  archive and its `.sha256`.
 - The smoke test then checks the signature (`codesign --verify --strict`),
   the Developer ID, the timestamp and Apple's notarization ticket.
-- Without the secrets, the build logs that it left the binaries unsigned and
-  releases work as before. Some but not all of them set fails the build.
-- Pull requests from forks get no secrets and build unsigned; manual runs and
-  pull requests from branches of this repository sign and notarize.
-- Not shipped: a `.pkg` or `.dmg`, which could carry a stapled ticket. It
-  would need a second (Installer) certificate, and Homebrew and `curl`
+- The job has the secrets; the build job does not, so build scripts and npm
+  packages never see them.
+- Release tags and manual runs sign with the Developer ID. Pull requests
+  sign a copy ad hoc to test the job, and ship unsigned.
+- Without the secrets, the job logs that the binaries ship unsigned, and
+  releases work as before. Some but not all of them set fails the run.
+- Not shipped: a `.dmg` or `.pkg`, which could carry a stapled ticket. A
+  `.dmg` is more to download and unpack for a single binary, a `.pkg` needs a
+  second (Developer ID Installer) certificate, and Homebrew and `curl`
   installs never need the ticket.
-- Locally, `MACOS_SIGN_IDENTITY=- scripts/release-build.sh aarch64-apple-darwin`
+- Locally: `MACOS_SIGN_IDENTITY=- scripts/macos-sign.sh dist/<archive>`
   signs ad hoc (no certificate, no notarization), and
   `scripts/release-smoke.sh <castle> --signed` checks that signature.
 
@@ -180,7 +185,7 @@ One-time setup, by the maintainer:
 6. Set the secrets, in a checkout:
 
    ```sh
-   base64 -i developer-id.p12 | gh secret set MACOS_CERTIFICATE
+   base64 < developer-id.p12 | tr -d '\n' | gh secret set MACOS_CERTIFICATE
    gh secret set MACOS_CERTIFICATE_PASSWORD        # prompts for the password
    gh secret set APPLE_API_KEY < AuthKey_<key ID>.p8
    gh secret set APPLE_API_KEY_ID --body '<key ID>'
