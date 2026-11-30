@@ -50,6 +50,9 @@ const DEFAULT_PORT: u16 = 8071;
 /// Characters of extracted text sent with a blob's details.
 const TEXT_CHARS: usize = 20_000;
 const MAX_LIMIT: usize = 10_000;
+/// Tags added and removed in one change to many files: each is a pass over
+/// all of them, under the exclusive lock.
+const MAX_BATCH_TAGS: usize = 100;
 const KINDS: [&str; 7] = [
     "image", "video", "audio", "document", "text", "archive", "other",
 ];
@@ -719,6 +722,11 @@ async fn batch(
             "at most {MAX_LIMIT} files can be changed at once"
         )));
     }
+    if req.add_tags.len() + req.remove_tags.len() > MAX_BATCH_TAGS {
+        return Err(bad_request(format!(
+            "at most {MAX_BATCH_TAGS} tags can be added or removed at once"
+        )));
+    }
     let (corrections, place) = parse_corrections(req.taken_at, req.location).await?;
     // Checked before taking the lock: a bad request waits for nothing.
     let change = annotate::BatchChange::new(&req.add_tags, &req.remove_tags, corrections)
@@ -1379,6 +1387,10 @@ mod tests {
             serde_json::json!({"hashes": [fox], "location": "Xyzzyville"}),
             serde_json::json!({"hashes": [fox], "remove_tags": ["a,b"]}),
             serde_json::json!({"hashes": vec![fox.clone(); MAX_LIMIT + 1], "add_tags": ["x"]}),
+            serde_json::json!({
+                "hashes": [fox],
+                "add_tags": (0..=MAX_BATCH_TAGS).map(|i| format!("t{i}")).collect::<Vec<_>>(),
+            }),
         ] {
             let (status, _, body) = call(&app, post(bad.clone(), own)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");

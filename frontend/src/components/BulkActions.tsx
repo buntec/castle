@@ -63,7 +63,8 @@ function messageOf(e: unknown): string {
 function distinctTags(tags: string[]): string[] {
   const seen = new Set<string>();
   return tags.filter(t => {
-    const key = t.trim().replace(/\s+/g, ' ').toLowerCase();
+    // Upper then lower case folds more than lower case alone (ß, SS).
+    const key = t.trim().replace(/\s+/g, ' ').normalize('NFD').toUpperCase().toLowerCase().normalize('NFC');
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -186,7 +187,8 @@ export function BulkActions({
                   key={a}
                   label={TITLES[a]}
                   size="sm"
-                  isDisabled={selected.length === 0}
+                  // Not while an undo runs: its outcome would replace this one's.
+                  isDisabled={selected.length === 0 || isUndoing}
                   onClick={() => setAction(a)}
                 />
               ))}
@@ -215,7 +217,7 @@ export function BulkActions({
           status={status}
           title={undoError != null ? 'Undo not finished' : outcome.title}
           description={undoError ?? outcome.description ?? undefined}
-          isDismissable
+          isDismissable={!isUndoing}
           onDismiss={() => {
             setOutcome(null);
             setUndoError(null);

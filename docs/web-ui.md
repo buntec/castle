@@ -34,7 +34,7 @@ Like `castle find ... --hashes | castle tag X -`, for the files picked in the re
 - Tag changes offer Undo, which changes back only the files that changed:
   one request per tag. If one fails, Undo can be tried again for the rest.
 - Corrections of several files, and any change to 50 or more, ask once more first.
-- At most 10,000 files per change.
+- At most 10,000 files and 100 tags per change.
 
 ## Previews
 
