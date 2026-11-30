@@ -33,7 +33,7 @@ just scale 20000 /tmp/castle-20k   # in a directory of your own, kept
 ## Results
 
 An Apple silicon Mac (arm64), APFS, shared with other work: treat small
-differences as noise. "Before" is v0.1.0 (main at `cda4249`).
+differences as noise. "Before" is v0.1.1 (main at `cda4249`).
 
 Before was measured with an earlier version of the generator, whose photos
 differed only in their pixel patterns; the file count, kinds and sizes were
@@ -128,7 +128,7 @@ After, the rest:
 
 ### The old build hangs
 
-v0.1.0 can hang for good during an ingest of many photos. It hung at 100k
+v0.1.1 can hang for good during an ingest of many photos. It hung at 100k
 and at 20k files of this corpus (at 4,500 files), with 0% CPU. `sample` of
 the stuck process showed:
 
@@ -187,4 +187,4 @@ index keeps its schema (version 15).
 - Less work on the single writer thread: prepare index rows
   in the workers.
 - `verify` without the whole replayed log in memory.
-- Why `reindex` of 500k files measured slower than with v0.1.0 (above).
+- Why `reindex` of 500k files measured slower than with v0.1.1 (above).

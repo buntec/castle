@@ -29,7 +29,7 @@ way to get it there.
 - Each archive has a `.sha256` file; `SHA256SUMS` lists them all.
 
 ```sh
-v=0.1.0 t=aarch64-apple-darwin
+v=0.1.1 t=aarch64-apple-darwin
 curl -fLO https://github.com/buntec/castle/releases/download/v$v/castle-$v-$t.tar.gz
 curl -fLO https://github.com/buntec/castle/releases/download/v$v/castle-$v-$t.tar.gz.sha256
 shasum -a 256 -c castle-$v-$t.tar.gz.sha256     # Linux: sha256sum -c
@@ -39,7 +39,7 @@ mkdir -p ~/.local/bin && install castle-$v-$t/castle ~/.local/bin/
 
 macOS binaries are signed with a Developer ID and notarized by Apple, once
 the maintainer has set up [signing](#signing-and-notarizing-macos-binaries);
-v0.1.0 is not.
+v0.1.1 is not.
 
 - Downloaded with a browser, macOS quarantines the archive and what it
   unpacks. A notarized `castle` runs anyway; macOS checks with Apple online
