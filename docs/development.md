@@ -14,6 +14,9 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
 | `just places`         | regenerate `data/places.tsv` and `data/countries.tsv`       |
 | `just reset`          | delete the dev store                                        |
 
+`nix develop` gives a shell with Rust, Bun, `just` and the optional tools.
+Packaging and releases: [Installing](install.md).
+
 ## Frontend
 
 - Lives in [`frontend/`](../frontend): React, TypeScript, Vite and the

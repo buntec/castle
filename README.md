@@ -11,22 +11,14 @@ hash and found by their metadata, not by folder.
 
 ## Install
 
-Needs Rust and [Bun](https://bun.sh) (builds the embedded web UI).
+- Binaries for macOS and Linux (static): [releases](https://github.com/buntec/castle/releases)
+- Homebrew: `brew install buntec/tap/castle`
+- Nix: `nix run github:buntec/castle`, or `nix develop` for a dev shell
+- From source, with Rust and [Bun](https://bun.sh): `cargo install --path . --locked`
 
-```sh
-cargo install --path . --locked
-```
-
-Optional tools, used when on `PATH` (run `castle reindex` after installing one,
-`--ocr` for OCR):
-
-| tool                     | for                             |
-|--------------------------|---------------------------------|
-| `pdftotext` (poppler)    | text of PDFs                    |
-| `djvutxt` (djvulibre)    | text of DjVu files              |
-| `ffprobe` (ffmpeg)       | capture time, GPS, camera of videos |
-| `ffmpeg` (8.1+ for HEIC) | web UI previews of videos and HEIC |
-| poppler + `tesseract`    | OCR of scanned PDFs (`--ocr`)   |
+Optional tools add text of PDFs and DjVu, video metadata, video and HEIC
+previews, and OCR: poppler, djvulibre, ffmpeg, tesseract. See
+[Installing](docs/install.md) for details.
 
 ## Usage
 
@@ -75,6 +67,7 @@ Good to know:
 
 ## Docs
 
+- [Installing](docs/install.md): binaries, Homebrew, Nix, optional tools, releases
 - [Commands](docs/commands.md): ingest, find, `--near`, tags, corrections, export, replicate
 - [Metadata and OCR](docs/metadata.md): what gets indexed and how
 - [Web UI](docs/web-ui.md): `castle serve` and its security model

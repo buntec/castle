@@ -1,0 +1,124 @@
+name: Release
+
+# Push a version tag (`git tag v0.2.0 && git push origin v0.2.0`) to build
+# release binaries and publish them as a GitHub release. The tag must match
+# the version in Cargo.toml. See docs/install.md.
+#
+# Pull requests that change the packaging, and manual runs, build the
+# binaries and the formula without publishing anything.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/release-build.sh
+      - packaging/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          # Cross-compiled on Apple silicon: Apple's toolchain builds both.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          # Static (musl) Linux binaries, built natively on each architecture.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: oven-sh/setup-bun@v2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends musl-tools
+      - name: Build
+        shell: bash
+        run: scripts/release-build.sh "${{ matrix.target }}" dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: castle-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: castle-*
+          merge-multiple: true
+      - name: Checksums and Homebrew formula
+        run: |
+          cd dist
+          cat ./*.tar.gz.sha256 > SHA256SUMS
+          cat SHA256SUMS
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' ../Cargo.toml | head -1)
+          ../packaging/homebrew/render.sh "$version" SHA256SUMS > castle.rb
+          ruby -c castle.rb
+      - if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-metadata
+          path: |
+            dist/SHA256SUMS
+            dist/castle.rb
+      - name: Create the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "castle $GITHUB_REF_NAME" \
+            dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS dist/castle.rb
+      # Optional: with a HOMEBREW_TAP_TOKEN secret (a token that can push to
+      # the tap repository), update the formula in the tap. The tap defaults
+      # to <owner>/homebrew-tap; set the HOMEBREW_TAP variable to change it.
+      - name: Update the Homebrew tap
+        if: github.ref_type == 'tag'
+        env:
+          TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP: ${{ vars.HOMEBREW_TAP || format('{0}/homebrew-tap', github.repository_owner) }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "No HOMEBREW_TAP_TOKEN secret: copy castle.rb from the release into the tap by hand."
+            exit 0
+          fi
+          git clone --depth 1 "https://x-access-token:$TOKEN@github.com/$TAP.git" tap
+          mkdir -p tap/Formula
+          cp dist/castle.rb tap/Formula/castle.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/castle.rb
+          git commit -m "castle ${GITHUB_REF_NAME#v}"
+          git push

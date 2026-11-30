@@ -1,0 +1,58 @@
+{
+  description = "Self-hosted content-addressed archive for immutable personal files";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      systems = [
+        "aarch64-darwin"
+        "x86_64-darwin"
+        "aarch64-linux"
+        "x86_64-linux"
+      ];
+      forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+    in
+    {
+      packages = forAll (pkgs: rec {
+        castle = pkgs.callPackage ./nix/package.nix { };
+        default = castle;
+      });
+
+      apps = forAll (pkgs: rec {
+        castle = {
+          type = "app";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.castle}/bin/castle";
+          meta.description = "Run castle";
+        };
+        default = castle;
+      });
+
+      devShells = forAll (pkgs: {
+        default = pkgs.mkShell {
+          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.castle ];
+          packages = with pkgs; [
+            # development
+            bun
+            cargo
+            clippy
+            rustc
+            rustfmt
+            just
+            # optional tools castle uses when on PATH
+            poppler-utils
+            djvulibre
+            tesseract
+            ffmpeg
+          ];
+        };
+      });
+
+      checks = forAll (pkgs: {
+        castle = self.packages.${pkgs.stdenv.hostPlatform.system}.castle;
+      });
+
+      formatter = forAll (pkgs: pkgs.nixfmt);
+    };
+}

@@ -5,3 +5,6 @@
 /.dev
 /frontend/node_modules
 /frontend/dist
+/result
+/result-*
+/dist
