@@ -5,7 +5,7 @@
 | release binary    | nothing               | download from [releases], see below              |
 | Homebrew          | the tap (see below)   | `brew install buntec/tap/castle`                 |
 | Nix               | flakes enabled        | `nix profile add github:buntec/castle`           |
-| from source       | Rust, [Bun]           | `cargo install --path . --locked`                |
+| from source       | Rust, [Bun], checkout | `cargo install --path . --locked`                |
 
 [releases]: https://github.com/buntec/castle/releases
 [Bun]: https://bun.sh
@@ -53,13 +53,13 @@ brew install buntec/tap/castle
 - If Homebrew refuses an untrusted tap: `brew trust buntec/tap`.
 - The formula's caveats list the optional tools to `brew install`.
 
-Setting up the tap (maintainer, once):
+How the tap stays current:
 
-1. Create the GitHub repository `buntec/homebrew-tap`.
-2. Copy `castle.rb` from a release into it as `Formula/castle.rb`.
-3. Optional: add a `HOMEBREW_TAP_TOKEN` secret to castle (a fine-grained
-   token that can write to the tap). The release workflow then updates the
-   formula itself. The `HOMEBREW_TAP` variable overrides the tap repository.
+- Each release's workflow renders `castle.rb` for it and commits it to the tap
+  as `Formula/castle.rb`, with the `HOMEBREW_TAP_TOKEN` secret (a fine-grained
+  token that can write to the tap). Pre-releases leave the tap alone.
+- The `HOMEBREW_TAP` variable overrides the tap repository. Without the token,
+  copy `castle.rb` from the release into the tap by hand.
 
 The template is [`packaging/homebrew/castle.rb`](../packaging/homebrew/castle.rb);
 `packaging/homebrew/render.sh <version> SHA256SUMS` fills it in.
@@ -86,6 +86,7 @@ nix develop                                # dev shell, in a checkout
 Needs Rust (stable) and Bun: `build.rs` builds the web UI with it.
 
 ```sh
+git clone https://github.com/buntec/castle && cd castle
 cargo install --path . --locked     # or: just install
 ```
 
@@ -116,7 +117,7 @@ sudo apt install poppler-utils djvulibre-bin ffmpeg tesseract-ocr     # Debian, 
    binary with [`scripts/release-smoke.sh`](../scripts/release-smoke.sh)
    (static or system-only linkage; a run against a temporary store), and
    publishes them with `SHA256SUMS` and `castle.rb` as a GitHub release.
-   It then updates the tap, if it has a token.
+   It then updates the tap's formula.
 
 - A tag with a `-` (`v0.2.0-rc.1`, with that version in `Cargo.toml`) makes
   a pre-release and leaves the tap alone.
