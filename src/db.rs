@@ -238,6 +238,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     // Deleted rows are overwritten, not left in free pages: `remove` must not
     // leave the paths or text of removed content in the index file.
     conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;")?;
+    // Large transactions (an ingest's) touch pages all over the index: keep
+    // them in memory rather than spilling them mid-transaction (64 MiB).
+    conn.pragma_update(None, "cache_size", -65536)?;
     prepare(&conn)?;
     Ok(conn)
 }

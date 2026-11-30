@@ -27,7 +27,7 @@ use crate::{db, ocr, source_path, tools};
 /// Skipped by default: Syncthing internals and OS litter.
 const DEFAULT_EXCLUDES: &[&str] = &[".stfolder", ".stversions", ".stignore", ".DS_Store"];
 /// Index transaction size; the log is synced before each commit.
-const BATCH: u64 = 500;
+const BATCH: u64 = 5000;
 
 pub struct Options {
     pub device: String,
@@ -179,16 +179,26 @@ pub fn ingest(
     let cancelled = AtomicBool::new(false);
     // Outlives the workers, which may `say!` something.
     let bar = Progress::bar(total as u64, if dry_run { "checking" } else { "ingesting" });
+    // The workers get a pool of their own. The writer sometimes analyses a
+    // blob itself, and decoding a JPEG runs on rayon's global pool: were the
+    // workers there, all blocked sending to the writer while the channel is
+    // full, the decode would never run and the ingest would hang.
+    let workers = rayon::ThreadPoolBuilder::new()
+        .thread_name(|i| format!("ingest-{i}"))
+        .build()
+        .context("starting worker threads")?;
     std::thread::scope(|scope| -> Result<()> {
         let removed = &removed;
         let cancelled = &cancelled;
         scope.spawn(move || {
-            candidates.into_par_iter().for_each_with(sender, |s, c| {
-                if cancelled.load(Ordering::Relaxed) {
-                    return;
-                }
-                let r = process(store, &c.path, removed, dry_run, opts.ocr.as_ref());
-                let _ = s.send((c, r));
+            workers.install(|| {
+                candidates.into_par_iter().for_each_with(sender, |s, c| {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let r = process(store, &c.path, removed, dry_run, opts.ocr.as_ref());
+                    let _ = s.send((c, r));
+                });
             });
         });
         let result = write_results(

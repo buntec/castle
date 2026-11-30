@@ -219,6 +219,7 @@ dependencies = [
  "infer",
  "jpeg-decoder",
  "kamadak-exif",
+ "libc",
  "memchr",
  "rayon",
  "regex",

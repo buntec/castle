@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Scale test: build a made-up corpus of N files (examples/synth_corpus.rs),
+# then time castle's commands and web API on it, with their peak memory.
+# Writes nothing outside DIR; never touches a real store.
+#
+#   scripts/scale.sh [N] [DIR]      (or `just scale N`)
+#
+# N defaults to 100000. DIR defaults to a new temporary directory, deleted at
+# the end unless KEEP=1. A DIR kept from an earlier run is reused:
+#   - its corpus (DIR/src) is not generated again;
+#   - its store (DIR/store) is deleted and ingested again, unless
+#     REUSE_STORE=1, which skips the ingests and measures everything else.
+# CASTLE_BIN=path/to/castle measures another build (say, one of main).
+# STEP_TIMEOUT (seconds, default 3600) bounds each step; a step that runs
+# longer fails the run.
+#
+# Prints a Markdown table: step, wall time, peak resident memory.
+set -euo pipefail
+
+N=${1:-100000}
+DIR=${2:-}
+STEP_TIMEOUT=${STEP_TIMEOUT:-3600}
+if [ -z "$DIR" ]; then
+    DIR=$(mktemp -d "${TMPDIR:-/tmp}/castle-scale.XXXXXX")
+elif [ -e "$DIR" ] && [ ! -d "$DIR/src" ] && [ -n "$(ls -A "$DIR")" ]; then
+    echo "$DIR is neither empty nor kept from an earlier run" >&2
+    exit 2
+fi
+mkdir -p "$DIR"
+
+# The web server, while it runs: /usr/bin/time's pid and castle's.
+TIME_PID=
+SERVER=
+stop_server() {
+    if [ -n "$SERVER" ]; then
+        # castle, not /usr/bin/time: time ignores SIGINT while it waits.
+        kill -INT "$SERVER" 2>/dev/null || true
+        for _ in $(seq 50); do
+            kill -0 "$SERVER" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -KILL "$SERVER" 2>/dev/null || true
+    fi
+    if [ -n "$TIME_PID" ]; then
+        # Whatever else it started, should castle not have been found.
+        pkill -KILL -P "$TIME_PID" 2>/dev/null || true
+        wait "$TIME_PID" 2>/dev/null || true
+    fi
+    SERVER=
+    TIME_PID=
+}
+cleanup() {
+    stop_server
+    if [ "${KEEP:-0}" != 1 ]; then rm -rf "$DIR"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+cd "$(dirname "$0")/.."
+cargo build --release --quiet --example synth_corpus
+if [ -z "${CASTLE_BIN:-}" ]; then
+    cargo build --release --quiet
+fi
+BIN=${CASTLE_BIN:-$PWD/target/release/castle}
+SRC=$DIR/src
+STORE=$DIR/store
+LOG=$DIR/scale.log
+TIMES=$DIR/time.out
+
+# Run a command with a time limit: alarm() survives exec, so SIGALRM ends the
+# command itself (not just a wrapper) after STEP_TIMEOUT seconds.
+limited() { perl -e 'alarm shift; exec @ARGV or die "exec $ARGV[0]: $!"' "$STEP_TIMEOUT" "$@"; }
+castle() { limited "$BIN" --store "$STORE" "$@"; }
+
+# Wall seconds and peak RSS of a command, from /usr/bin/time.
+timed() {
+    if [ "$(uname)" = Darwin ]; then
+        /usr/bin/time -l -p -o "$TIMES" "$@"
+    else
+        /usr/bin/time -f 'real %e\n%M maximum resident set size' -o "$TIMES" "$@"
+    fi
+}
+wall() { awk '/^real/ {print $2}' "$TIMES"; }
+peak_mib() {
+    local rss
+    rss=$(awk '/maximum resident set size/ {print $1}' "$TIMES")
+    # macOS reports bytes, GNU time KiB.
+    if [ "$(uname)" = Darwin ]; then
+        echo $((rss / 1048576))
+    else
+        echo $((rss / 1024))
+    fi
+}
+row() { printf '| %-34s | %8s | %8s |\n' "$1" "$2" "$3"; }
+fail() {
+    echo "failed: $1 (log: $LOG)" >&2
+    tail -5 "$LOG" >&2
+    exit 1
+}
+# measure LABEL ARGS...: time `castle ARGS...`.
+measure() {
+    local label=$1
+    shift
+    timed perl -e 'alarm shift; exec @ARGV' "$STEP_TIMEOUT" "$BIN" --store "$STORE" "$@" \
+        >>"$LOG" 2>&1 </dev/null || fail "$label"
+    row "$label" "$(wall)" "$(peak_mib)"
+}
+
+if [ -d "$SRC" ]; then
+    echo "reusing the corpus in $SRC ($(du -sh "$SRC" | cut -f1))" >&2
+else
+    echo "generating $N files in $SRC" >&2
+    gen_start=$(date +%s)
+    limited target/release/examples/synth_corpus "$SRC" "$N" >&2
+    echo "generated in $(($(date +%s) - gen_start)) s; corpus $(du -sh "$SRC" | cut -f1)" >&2
+fi
+
+echo
+echo "castle $("$BIN" --version | cut -d' ' -f2) ($(basename "$BIN"), tree $(git describe --always --dirty)), N = $N, $(uname -sm)"
+echo
+row step "wall s" "peak MiB"
+row ---------------------------------- -------: -------:
+if [ "${REUSE_STORE:-0}" = 1 ] && [ -d "$STORE" ]; then
+    echo "reusing the store in $STORE: no ingests" >&2
+else
+    rm -rf "$STORE"
+    measure "ingest" ingest --device bench "$SRC"
+    measure "ingest again (all unchanged)" ingest --device bench "$SRC"
+fi
+
+# Tags: up to 10 000 photos get one through the CLI, a few hundred texts another.
+castle find --kind image --limit 10000 --hashes >"$DIR/photos.txt" 2>>"$LOG"
+castle find --kind text --limit 300 --hashes >"$DIR/texts.txt" 2>>"$LOG"
+timed perl -e 'alarm shift; exec @ARGV' "$STEP_TIMEOUT" "$BIN" --store "$STORE" tag trip - \
+    <"$DIR/photos.txt" >>"$LOG" 2>&1 || fail "tag"
+row "tag 10k files (CLI, stdin)" "$(wall)" "$(peak_mib)"
+castle tag paperwork - <"$DIR/texts.txt" >>"$LOG" 2>&1 || fail "tag paperwork"
+
+measure "reindex" reindex
+measure "verify" verify
+measure "verify --full" verify --full
+measure "find invoice (full text)" find invoice --limit 50
+measure "find zephyrine (rare word)" find zephyrine --limit 50
+measure "find --after 2010 --before 2011" find --after 2010 --before 2011 --limit 50
+measure "find --near Paris" find --near Paris --limit 50
+measure "find --near Paris, all" find --near Paris --hashes
+measure "find --tag trip" find --tag trip --limit 50
+measure "find --tag trip, all" find --tag trip --hashes
+measure "find --path 0042" find --path /0042/ --limit 50
+measure "find --sort name" find --sort name --limit 50
+measure "find (no filter)" find --limit 50
+measure "show (with similar photos)" show "$(head -1 "$DIR/photos.txt")"
+measure "stats" stats
+measure "dups" dups
+measure "dups --similar" dups --similar
+
+# Web API: what the search page, the map, a file's details and bulk tagging
+# ask for. Started without the time limit: it is stopped below, or by the
+# cleanup if anything fails.
+PORT=$((20000 + RANDOM % 20000))
+# /usr/bin/time itself in the background (not the `timed` function, which
+# would add a subshell), so that castle is its child.
+if [ "$(uname)" = Darwin ]; then
+    CASTLE_WEB_TOKEN=scale /usr/bin/time -l -p -o "$TIMES" \
+        "$BIN" --store "$STORE" serve --no-open --port "$PORT" >>"$LOG" 2>&1 </dev/null &
+else
+    CASTLE_WEB_TOKEN=scale /usr/bin/time -f 'real %e\n%M maximum resident set size' -o "$TIMES" \
+        "$BIN" --store "$STORE" serve --no-open --port "$PORT" >>"$LOG" 2>&1 </dev/null &
+fi
+TIME_PID=$!
+for _ in $(seq 100); do
+    SERVER=$(pgrep -P "$TIME_PID" -f "serve --no-open" || true)
+    [ -n "$SERVER" ] && break
+    sleep 0.1
+done
+[ -n "$SERVER" ] || fail "starting serve"
+JAR=$DIR/cookies
+URL=http://127.0.0.1:$PORT/api
+ready=
+for _ in $(seq 100); do
+    if curl -s -f --max-time 5 -o /dev/null -c "$JAR" -H 'Content-Type: application/json' \
+        -d '{"token":"scale"}' "$URL/session"; then
+        ready=1
+        break
+    fi
+    sleep 0.1
+done
+[ -n "$ready" ] || fail "signing in to serve on port $PORT"
+api() {
+    local label=$1
+    shift
+    local t
+    t=$(curl -s -f --max-time "$STEP_TIMEOUT" -o "$DIR/reply.json" -w '%{time_total}' \
+        -b "$JAR" "$@") || {
+        cat "$DIR/reply.json" >>"$LOG" 2>/dev/null || true
+        fail "$label"
+    }
+    row "$label" "$t" ""
+}
+api "GET /api/find (first page)" "$URL/find?sort=taken&order=asc&limit=200"
+api "GET /api/find text=invoice" "$URL/find?text=invoice&sort=taken&order=asc&limit=200"
+api "GET /api/find located (map, 10k)" "$URL/find?located=true&sort=taken&order=asc&limit=10000"
+api "GET /api/find tags=trip" "$URL/find?tags=trip&sort=taken&order=asc&limit=200"
+api "GET /api/blobs/HASH (details)" "$URL/blobs/$(head -1 "$DIR/photos.txt")"
+api "GET /api/stats" "$URL/stats"
+api "GET /api/tags" "$URL/tags"
+hashes=$(head -10000 "$DIR/photos.txt" | awk 'BEGIN {ORS=""} {printf "%s\"%s\"", (NR > 1 ? "," : ""), $0}')
+echo "{\"hashes\":[$hashes],\"add_tags\":[\"album\"]}" >"$DIR/batch.json"
+api "POST /api/batch tag 10k" -H 'Content-Type: application/json' \
+    --data-binary @"$DIR/batch.json" "$URL/batch"
+echo "{\"hashes\":[$hashes],\"remove_tags\":[\"album\"]}" >"$DIR/batch.json"
+api "POST /api/batch untag 10k" -H 'Content-Type: application/json' \
+    --data-binary @"$DIR/batch.json" "$URL/batch"
+stop_server
+row "serve (whole session)" "" "$(peak_mib)"
+
+echo
+echo "corpus $(du -sh "$SRC" | cut -f1), store $(du -sh "$STORE" | cut -f1)" \
+    "(index $(du -h "$STORE/index.sqlite" | cut -f1))"
