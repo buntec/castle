@@ -3,6 +3,7 @@
   stdenvNoCC,
   rustPlatform,
   bun,
+  nodejs,
   pkg-config,
   sqlite,
 }:
@@ -78,9 +79,11 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../Cargo.lock;
 
-  # build.rs builds the web UI with Bun from these packages.
+  # build.rs builds the web UI with Bun from these packages. Their scripts
+  # run on Node (`#!/usr/bin/env node`, which patchShebangs points at it).
   nativeBuildInputs = [
     bun
+    nodejs
     pkg-config
   ];
   # nixpkgs' Rust builds link system libraries instead of bundled ones:
