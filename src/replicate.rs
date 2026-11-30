@@ -561,7 +561,7 @@ mod tests {
         assert_eq!((s.records, s.blobs, s.bytes, s.skipped), (5, 2, 33, 0));
         assert_eq!(b.list_blobs().unwrap().blobs, a.list_blobs().unwrap().blobs);
         assert_eq!(fs::read(b.blob_path(&fox)).unwrap(), b"the quick brown fox");
-        assert_eq!(b.format().unwrap(), crate::store::FORMAT_ANNOTATIONS);
+        assert_eq!(b.format().unwrap(), crate::store::FORMAT);
         // Records keep their log file.
         assert!(b.log_dir().join("test.jsonl").is_file());
         assert_eq!(without_seqs(&cb), without_seqs(&ca));

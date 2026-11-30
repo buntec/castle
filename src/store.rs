@@ -27,14 +27,21 @@ use anyhow::{Context, Result, bail};
 
 const MARKER: &str = "castle-store.json";
 const LOCK: &str = "lock";
-/// The format new stores get. Each format is a superset of the one before;
-/// a store is upgraded when it first needs more (see `upgrade_format`), so
-/// a store that does not need more keeps working with older castles.
-const FORMAT: u64 = 1;
-/// Tags and corrections in the log (`log::Record::Tag` and the like).
-pub const FORMAT_ANNOTATIONS: u64 = 2;
-/// The newest format this castle reads and writes.
-const FORMAT_MAX: u64 = FORMAT_ANNOTATIONS;
+/// The store format this castle reads and writes, specified in
+/// `docs/store-format.md`. A store of a newer format is refused, not misread.
+pub const FORMAT: u64 = 1;
+/// What `format` says for a store from before format 1, whose marker is
+/// `{"castle_store": 1}` or `{"castle_store": 2}`: its blobs and log are
+/// format 1 already, so it is read as it is, and its marker is replaced by a
+/// format 1 marker before castle first appends to its log (`upgrade_format`).
+pub const PROTOTYPE: u64 = 0;
+/// The key of the marker's one field.
+const MARKER_KEY: &str = "castle_store_format";
+
+/// The marker of a store of the current format, byte for byte.
+pub fn marker_text() -> String {
+    format!("{{\"{MARKER_KEY}\": {FORMAT}}}\n")
+}
 
 pub struct Store {
     root: PathBuf,
@@ -130,10 +137,7 @@ impl Store {
         for dir in ["blobs", "log", "tmp"] {
             create_dirs_synced(&root.join(dir))?;
         }
-        write_private(
-            &root.join(MARKER),
-            format!("{{\"castle_store\": {FORMAT}}}\n").as_bytes(),
-        )?;
+        write_private(&root.join(MARKER), marker_text().as_bytes())?;
         sync_dir(root)?;
         say!("created store at {}", root.display());
         Store::open_writable(root)
@@ -143,21 +147,22 @@ impl Store {
         self.format().map(|_| ())
     }
 
-    /// The store's format, from its marker.
+    /// The store's format, from its marker: `FORMAT`, or `PROTOTYPE` for a
+    /// store from before format 1. A newer format, or anything else, is an
+    /// error, so that a store this castle does not understand is never used.
     pub fn format(&self) -> Result<u64> {
         let path = self.root.join(MARKER);
-        let text = fs::read_to_string(&path)?;
-        let version = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| v.get("castle_store")?.as_u64());
-        match version {
-            Some(v @ 1..=FORMAT_MAX) => Ok(v),
-            Some(v) if v > FORMAT_MAX => bail!(
-                "{} uses store format {v}; this castle supports formats up to {FORMAT_MAX}. \
+        let text =
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        match parse_marker(&text) {
+            Some(v @ (PROTOTYPE | FORMAT)) => Ok(v),
+            Some(v) => bail!(
+                "{} uses store format {v}; this castle ({}) reads only format {FORMAT}. \
                  Upgrade castle.",
-                self.root.display()
+                self.root.display(),
+                env!("CARGO_PKG_VERSION"),
             ),
-            _ => bail!(
+            None => bail!(
                 "{} is not a valid castle store marker; refusing to use {}",
                 path.display(),
                 self.root.display()
@@ -411,23 +416,70 @@ impl Store {
     }
 }
 
-/// Raise the store's format to `format`, if it is lower: replaces the marker
-/// atomically and durably, so an older castle refuses the store from then on.
-/// Call under the exclusive lock, before writing anything that needs it.
-pub fn upgrade_format(root: &Path, format: u64) -> Result<()> {
+/// The format a marker names: its `castle_store_format`, or `PROTOTYPE` for
+/// the marker of a store from before format 1. None if it is not a marker:
+/// not a JSON object with exactly one of these keys, as a positive integer.
+fn parse_marker(text: &str) -> Option<u64> {
+    let OneMember(key, value) = serde_json::from_str(text).ok()?;
+    match key.as_str() {
+        MARKER_KEY => value.as_u64().filter(|v| *v >= 1),
+        // Prototype formats: 1 without tags and corrections, 2 with them.
+        "castle_store" => value
+            .as_u64()
+            .filter(|v| matches!(v, 1 | 2))
+            .map(|_| PROTOTYPE),
+        _ => None,
+    }
+}
+
+/// A JSON object with exactly one member. Read entry by entry rather than
+/// as a map, which would keep only the last of repeated keys.
+struct OneMember(String, serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for OneMember {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = OneMember;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object with exactly one member")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<OneMember, A::Error> {
+                use serde::de::Error;
+                let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? else {
+                    return Err(A::Error::custom("no member"));
+                };
+                if map.next_entry::<String, serde_json::Value>()?.is_some() {
+                    return Err(A::Error::custom("more than one member"));
+                }
+                Ok(OneMember(k, v))
+            }
+        }
+        d.deserialize_map(Visitor)
+    }
+}
+
+/// Give a store from before format 1 a format 1 marker: replaces the marker
+/// atomically and durably, so that castles from before format 1 refuse the
+/// store from then on. Call under the exclusive lock, before appending to the
+/// log.
+pub fn upgrade_format(root: &Path) -> Result<()> {
     let store = Store::at(root);
-    if store.format()? >= format {
+    if store.format()? >= FORMAT {
         return Ok(());
     }
     let tmp = root.join(format!("{MARKER}.new"));
     let _ = fs::remove_file(&tmp);
-    write_private(&tmp, format!("{{\"castle_store\": {format}}}\n").as_bytes())?;
+    write_private(&tmp, marker_text().as_bytes())?;
     fs::rename(&tmp, root.join(MARKER))
         .with_context(|| format!("upgrading the store format of {}", root.display()))?;
     sync_dir(root)?;
     say!(
-        "note: upgraded the store to format {format}; castle versions before tags and \
-         corrections can no longer open it"
+        "note: upgraded the store to format {FORMAT}; castle versions from before \
+         format {FORMAT} can no longer open it"
     );
     Ok(())
 }
@@ -712,10 +764,66 @@ pub mod tests {
         let err = Store::open(&dir).err().unwrap().to_string();
         assert!(err.contains("not a valid castle store marker"), "{err}");
         // A store from a newer castle is not silently used.
-        fs::write(dir.join(MARKER), "{\"castle_store\": 3}").unwrap();
+        fs::write(dir.join(MARKER), "{\"castle_store_format\": 2}").unwrap();
         let err = Store::open(&dir).err().unwrap().to_string();
         assert!(err.contains("Upgrade castle"), "{err}");
         assert!(!dir.join("index.sqlite").exists());
+        for bad in [
+            "{\"castle_store_format\": 0}",
+            "{\"castle_store_format\": 1.0}",
+            "{\"castle_store_format\": \"1\"}",
+            "{\"castle_store_format\": 1, \"castle_store\": 2}",
+            "{\"castle_store_format\": 1, \"x\": 1}",
+            "{\"castle_store_format\": 2, \"castle_store_format\": 1}",
+            "{\"castle_store\": 99, \"castle_store\": 1}",
+            "{\"castle_store\": 1, \"castle_store\": 2}",
+            "{}",
+            "{\"castle_store\": 3}",
+            "[1]",
+        ] {
+            fs::write(dir.join(MARKER), bad).unwrap();
+            let err = Store::open(&dir).err().unwrap().to_string();
+            assert!(
+                err.contains("not a valid castle store marker"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn markers() {
+        assert_eq!(marker_text(), "{\"castle_store_format\": 1}\n");
+        assert_eq!(parse_marker(&marker_text()), Some(FORMAT));
+        assert_eq!(parse_marker("{\"castle_store_format\":7}"), Some(7));
+        assert_eq!(parse_marker("{\"castle_store\": 1}\n"), Some(PROTOTYPE));
+        assert_eq!(parse_marker("{\"castle_store\": 2}\n"), Some(PROTOTYPE));
+    }
+
+    #[test]
+    fn a_store_from_before_format_1_is_read_and_upgraded_on_writing() {
+        let dir = temp_dir("store-prototype");
+        let root = dir.join("store");
+        Store::open_or_create(&root).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join(MARKER)).unwrap(),
+            marker_text()
+        );
+        fs::write(root.join(MARKER), "{\"castle_store\": 2}\n").unwrap();
+        let store = Store::open_writable(&root).unwrap();
+        assert_eq!(store.format().unwrap(), PROTOTYPE);
+        // Opening, even for writing, does not change the marker...
+        assert_eq!(
+            fs::read_to_string(root.join(MARKER)).unwrap(),
+            "{\"castle_store\": 2}\n"
+        );
+        // ...appending to the log does.
+        upgrade_format(&root).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join(MARKER)).unwrap(),
+            marker_text()
+        );
+        assert_eq!(store.format().unwrap(), FORMAT);
+        assert!(!root.join(format!("{MARKER}.new")).exists());
     }
 
     #[test]

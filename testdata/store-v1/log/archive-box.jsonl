@@ -1,0 +1,15 @@
+{"op":"ingest","seq":1,"hash":"1988ee24a730490f34440ddeaa91d80b25c59dc23559df812f7b8a8a9922a124","size":23,"device":"archive-box","path":"/home/user/notes/note.txt","mtime":1699999000,"mtime_ns":1699999000123456789,"at":1700000000}
+{"op":"ingest","seq":2,"hash":"85f9d8def36a8677de09024f3b173248461c8e46fe88985f6dad1e8ba055ea35","size":25,"device":"archive-box","path":"/home/user/letters/letter.txt","mtime":1699998000,"mtime_ns":1699998000000000000,"at":1700000000}
+{"op":"ingest","seq":3,"hash":"16c02f2e5ced0cc1a7afb912f1bb8b91585deea6f47a3e2fb0a0fc0c36c9bb5c","size":23,"device":"archive-box","path":"/home/user/caf\\xE9/menu.txt","path_hex":"2f686f6d652f757365722f636166e92f6d656e752e747874","mtime":1699997000,"mtime_ns":1699997000000000005,"at":1700000000}
+{"op":"ingest","seq":4,"hash":"62bf38d358df87c376fa3844d48672b4b43f2538d37e374456cb39f2844a455a","size":327,"device":"archive-box","path":"/home/user/scans/scan.pdf","mtime":1699996000,"mtime_ns":1699996000000000000,"at":1700000000}
+{"op":"tag","seq":5,"hash":"1988ee24a730490f34440ddeaa91d80b25c59dc23559df812f7b8a8a9922a124","tag":"Fixture Trip","at":1700000010}
+{"op":"tag","seq":6,"hash":"85f9d8def36a8677de09024f3b173248461c8e46fe88985f6dad1e8ba055ea35","tag":"Fixture Trip","at":1700000010}
+{"op":"tag","seq":7,"hash":"1988ee24a730490f34440ddeaa91d80b25c59dc23559df812f7b8a8a9922a124","tag":"draft","at":1700000011}
+{"op":"untag","seq":8,"hash":"1988ee24a730490f34440ddeaa91d80b25c59dc23559df812f7b8a8a9922a124","tag":"DRAFT","at":1700000012}
+{"op":"tag","seq":9,"hash":"16c02f2e5ced0cc1a7afb912f1bb8b91585deea6f47a3e2fb0a0fc0c36c9bb5c","tag":"Straße","at":1700000013}
+{"op":"correct","seq":10,"hash":"1988ee24a730490f34440ddeaa91d80b25c59dc23559df812f7b8a8a9922a124","field":"taken_at","value":"2019-06-14T12:30:00+01:00","at":1700000020}
+{"op":"correct","seq":11,"hash":"1988ee24a730490f34440ddeaa91d80b25c59dc23559df812f7b8a8a9922a124","field":"location","value":{"lat":38.72,"lon":-9.14},"at":1700000021}
+{"op":"correct","seq":12,"hash":"85f9d8def36a8677de09024f3b173248461c8e46fe88985f6dad1e8ba055ea35","field":"taken_at","value":"2018-03","at":1700000022}
+{"op":"correct","seq":13,"hash":"85f9d8def36a8677de09024f3b173248461c8e46fe88985f6dad1e8ba055ea35","field":"location","value":{"lat":48.1,"lon":11.5},"at":1700000023}
+{"op":"correct","seq":14,"hash":"85f9d8def36a8677de09024f3b173248461c8e46fe88985f6dad1e8ba055ea35","field":"location","value":null,"at":1700000024}
+{"op":"remove","seq":15,"hash":"b423c4587ad79cf22aba9e3ae37534137cb5f99f506f286081c2c6b8318b847e","at":1700000030}
