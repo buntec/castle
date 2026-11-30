@@ -624,7 +624,7 @@ pub const EXAMPLE: &str = r#"# castle config file. Every setting is optional; th
 # Open the web UI in the default browser (`--no-open`).
 # open_browser = true
 # The web UI's theme: "system", "light" or "dark". A choice made in the
-# browser's header wins.
+# UI's header wins in that browser.
 # theme = "system"
 
 [find]

@@ -21,10 +21,11 @@ function Root() {
   // A choice made in another tab applies here too, as does clearing the
   // site's storage there (an event with no key).
   useEffect(() => {
+    // Read back through readStored: storage may be refused, and an event
+    // from sessionStorage leaves the stored choice as it is.
     const onStorage = (e: StorageEvent) => {
-      if (e.storageArea != null && e.storageArea !== window.localStorage) return;
       if (e.key === THEME_KEY || e.key === null) {
-        setTheme(themeChoice(e.key === null ? null : e.newValue, configuredTheme()));
+        setTheme(themeChoice(readStored(THEME_KEY), configuredTheme()));
       }
     };
     window.addEventListener('storage', onStorage);
