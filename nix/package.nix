@@ -32,8 +32,8 @@ let
 
   # The web UI's npm packages, fetched by Bun. A fixed-output derivation:
   # update `outputHash` when frontend/bun.lock changes (docs/install.md).
-  # `--os`/`--cpu` fetch every platform's native packages, so the hash is the
-  # same on every system.
+  # `--os`/`--cpu`/`--libc` fetch every platform's native packages, so the
+  # hash is the same on every system.
   nodeModules = stdenvNoCC.mkDerivation {
     pname = "castle-frontend-node-modules";
     version = cargoToml.package.version;
@@ -46,7 +46,7 @@ let
       cd frontend
       export HOME=$TMPDIR
       bun install --frozen-lockfile --ignore-scripts --no-progress \
-        --backend=copyfile --os='*' --cpu='*'
+        --backend=copyfile --os='*' --cpu='*' --libc='*'
       runHook postBuild
     '';
     installPhase = ''
