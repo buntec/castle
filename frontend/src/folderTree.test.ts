@@ -237,5 +237,5 @@ test('device and folder rows download as zip, other rows do not', () => {
 
 test('zip summaries', () => {
   expect(zipSummaryLabel(1, 512)).toBe('1 file, 512 B');
-  expect(zipSummaryLabel(1234, 1536)).toBe('1,234 files, 1.5 KiB');
+  expect(zipSummaryLabel(1234, 1536)).toBe(`${(1234).toLocaleString()} files, 1.5 KiB`);
 });

@@ -58,7 +58,10 @@ function ZipForm({
     const controller = new AbortController();
     setSummary({status: 'loading'});
     folderZipSummary(filters, target.device, target.dir, hasVersions, controller.signal)
-      .then(s => setSummary({status: 'done', summary: s}))
+      .then(s => {
+        // A reply for other settings, already on its way when they changed.
+        if (!controller.signal.aborted) setSummary({status: 'done', summary: s});
+      })
       .catch((e: unknown) => {
         if (controller.signal.aborted) return;
         if (e instanceof SignedOut) onSignedOut();
@@ -107,7 +110,13 @@ function ZipForm({
               <Banner
                 status="info"
                 title="Nothing to download"
-                description="No file here matches the search."
+                description={
+                  hasAnyFilter(filters)
+                    ? 'No file here matches the search.'
+                    : summary.summary.skipped > 0
+                      ? 'Every path here has a “.” or “..” part.'
+                      : 'No file is here any more.'
+                }
               />
             )}
             {summary.status === 'error' && (
@@ -130,7 +139,9 @@ function ZipForm({
             )}
             {summary.status === 'done' && summary.summary.skipped > 0 && (
               <Text type="supporting" color="secondary">
-                {count(summary.summary.skipped)} paths with a “.” or “..” part are left out.
+                {summary.summary.skipped === 1
+                  ? '1 path with a “.” or “..” part is left out.'
+                  : `${count(summary.summary.skipped)} paths with a “.” or “..” part are left out.`}
               </Text>
             )}
             <Text type="supporting" color="secondary">

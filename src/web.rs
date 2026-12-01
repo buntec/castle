@@ -60,6 +60,8 @@ struct Assets;
 
 /// Tried first when no `--port` is given; a free port is used if it is taken.
 pub const DEFAULT_PORT: u16 = 8071;
+/// How long stopping `serve` waits for responses still being sent.
+const RESPONSE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long stopping `serve` waits for running OCR jobs to end.
 pub const OCR_SHUTDOWN_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_LIMIT: usize = 10_000;
@@ -250,6 +252,18 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         let until_stopped = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
             let _ = stopped.wait_for(|s| *s).await;
         };
+        // Stopping waits for responses still being sent, but only so long: a
+        // download (a folder's zip, above all) can take hours, or wait on a
+        // paused browser for ever. Then it is cut off.
+        let patiently = |stopped: tokio::sync::watch::Receiver<bool>, serve| async move {
+            tokio::select! {
+                served = serve => served,
+                _ = async {
+                    until_stopped(stopped).await;
+                    tokio::time::sleep(RESPONSE_PATIENCE).await;
+                } => Ok(()),
+            }
+        };
         let on_tailnet = match (&tailnet, tailnet_listener) {
             (Some(t), Some(l)) => {
                 tokio::spawn({
@@ -258,16 +272,17 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
                 });
                 tokio::spawn(announce(Arc::clone(t)));
                 let serve = axum::serve(l, tailnet_router(Arc::clone(&app)))
-                    .with_graceful_shutdown(until_stopped(stopped.clone()));
-                Some(tokio::spawn(async move { serve.await }))
+                    .with_graceful_shutdown(until_stopped(stopped.clone()))
+                    .into_future();
+                Some(tokio::spawn(patiently(stopped.clone(), serve)))
             }
             _ => None,
         };
         let ocr = Arc::clone(&app.ocr);
-        let served = axum::serve(listener, router(app))
-            .with_graceful_shutdown(until_stopped(stopped))
-            .await
-            .context("serving");
+        let serve = axum::serve(listener, router(app))
+            .with_graceful_shutdown(until_stopped(stopped.clone()))
+            .into_future();
+        let served = patiently(stopped, serve).await.context("serving");
         if let Some(t) = tailnet {
             // Stopped otherwise (serving failed): remove it now. A no-op if
             // the signal did.
@@ -1106,7 +1121,9 @@ async fn folder_zip(
         Ok((plan, root))
     })
     .await?;
-    let name = format!("{}.zip", String::from_utf8_lossy(&root));
+    // A folder name may be as long as a file name can be: shortened so the
+    // `.zip` still fits.
+    let name = String::from_utf8_lossy(&export::with_suffix(&root, b".zip", false)).into_owned();
     if summary {
         return Ok(no_store(ZipSummary {
             name,
@@ -1121,29 +1138,10 @@ async fn folder_zip(
     let (tx, rx) = tokio::sync::mpsc::channel(ZIP_CHUNKS);
     let store = Store::at(&app.root);
     tokio::task::spawn_blocking(move || {
-        let out = ChannelWriter {
-            tx: tx.clone(),
-            buf: Vec::with_capacity(ZIP_CHUNK),
-        };
-        let write = || {
-            let out =
-                folder_export::write_archive(&store, &plan, archive::Format::Zip, out, |_| {})?;
-            Ok(std::io::Write::flush(&mut { out })?)
-        };
-        // A panic must cut the download off too, not end it as if complete.
-        let result: Result<()> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("writing the zip panicked")));
-        if let Err(e) = result {
-            // A browser that went away is no error; anything else ends the
-            // download as failed: the response has begun, so it can only
-            // be cut off.
-            if !e.chain().any(|c| {
-                c.downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
-            }) {
-                say!("a zip download failed: {e:#}");
-                let _ = tx.blocking_send(Err(std::io::Error::other(format!("{e:#}"))));
-            }
+        if let Err(e) = stream_zip(&store, &plan, &tx) {
+            // The response has begun, so it can only be cut off.
+            say!("a zip download failed: {e:#}");
+            let _ = tx.blocking_send(Err(std::io::Error::other(format!("{e:#}"))));
         }
     });
     let h = [
@@ -1164,16 +1162,38 @@ async fn folder_zip(
     Ok((h, Body::from_stream(ChunkStream(rx))).into_response())
 }
 
+/// Write `plan` as a zip into `tx`. A browser that went away is no error:
+/// whatever failed then (a write into the closed channel, wherever in the
+/// zip), there is no one to tell.
+fn stream_zip(store: &Store, plan: &folder_export::Plan, tx: &ZipSender) -> Result<()> {
+    let out = ChannelWriter {
+        tx: tx.clone(),
+        buf: Vec::with_capacity(ZIP_CHUNK),
+    };
+    let write = || {
+        let out = folder_export::write_archive(store, plan, archive::Format::Zip, out, |_| {})?;
+        Ok(std::io::Write::flush(&mut { out })?)
+    };
+    // A panic must cut the download off too, not end it as if complete.
+    let result: Result<()> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("writing the zip panicked")));
+    match result {
+        Err(_) if tx.is_closed() => Ok(()),
+        r => r,
+    }
+}
+
 /// A zip download's chunks in flight: at most this many, of this size.
 const ZIP_CHUNKS: usize = 4;
 const ZIP_CHUNK: usize = 64 * 1024;
 
 type Chunk = std::io::Result<Vec<u8>>;
+type ZipSender = tokio::sync::mpsc::Sender<Chunk>;
 
 /// Writes into a channel, in chunks; fails with `BrokenPipe` once the
 /// receiving end (the response) is gone.
 struct ChannelWriter {
-    tx: tokio::sync::mpsc::Sender<Chunk>,
+    tx: ZipSender,
     buf: Vec<u8>,
 }
 
@@ -2447,6 +2467,27 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_browser_going_away_mid_zip_is_no_failure() {
+        // Folders only: every write is the zip's own metadata, which reports
+        // a closed channel as its own error, not as an `io::Error`.
+        let entries = (0..3000)
+            .map(|i| folder_export::Entry {
+                path: format!("root/{i:0>100}").into_bytes(),
+                mtime_ns: None,
+                file: None,
+            })
+            .collect();
+        let plan = folder_export::Plan {
+            entries,
+            ..Default::default()
+        };
+        let store = Store::at(std::path::Path::new("/nonexistent"));
+        let (tx, rx) = tokio::sync::mpsc::channel(ZIP_CHUNKS);
+        drop(rx);
+        stream_zip(&store, &plan, &tx).unwrap();
     }
 
     #[test]

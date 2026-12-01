@@ -155,6 +155,8 @@ by device: the folders as they were on each machine.
   download itself. So the browser knows no total size, and can't resume a
   download that was cut off: it starts over.
 - Closing the tab or cancelling the download stops the server's work.
+- Stopping `serve` (Ctrl-C, `castle service`) gives downloads still running
+  2 seconds, then cuts them off: the browser shows them as failed.
 - The store is locked only to work out what goes in the zip, as for any
   page. Stored files never change, so an ingest can run while it downloads.
   A file [removed](commands.md#remove) meanwhile fails the download (the

@@ -418,6 +418,13 @@ export function FolderView({
     [onSelect, onFilterFolder, loadMore, retryListing],
   );
 
+  // The dialog belongs to the tree: when the tree goes (an error, no
+  // matches), so does it, and it never reopens by itself when the tree is back.
+  const isTreeShown = error == null && devices != null && devices.length > 0;
+  useEffect(() => {
+    if (!isTreeShown) setZip(null);
+  }, [isTreeShown]);
+
   if (error != null) {
     return (
       <Banner
