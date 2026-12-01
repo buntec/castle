@@ -222,6 +222,9 @@ sudo apt install poppler-utils djvulibre-bin ffmpeg tesseract-ocr     # Debian, 
    binary with [`scripts/release-smoke.sh`](../scripts/release-smoke.sh)
    (static or system-only linkage; a run against a temporary store), and
    publishes them with `SHA256SUMS` and `castle.rb` as a GitHub release.
+   It publishes only once CI and the Nix build pass on Linux and macOS
+   (run for the tag; pull requests test Linux only, see
+   [CI](development.md#ci)), so it may wait for a macOS runner.
    It then updates the tap's formula.
    With the signing secrets set, a separate job signs and notarizes the
    macOS binaries and rewrites their archives before the checksums and the
@@ -230,6 +233,8 @@ sudo apt install poppler-utils djvulibre-bin ffmpeg tesseract-ocr     # Debian, 
 - A tag with a `-` (`v0.2.0-rc.1`, with that version in `Cargo.toml`) makes
   a pre-release and leaves the tap alone.
 - If only the tap update fails, re-run its job: the release stays.
+- If the tag's macOS checks fail, nothing is published: fix on `main`, then
+  `git push --delete origin v0.2.0`, re-tag and push.
 
 Pull requests that change the release workflow or the packaging run the same
 builds without publishing. `scripts/release-build.sh <target>` builds one

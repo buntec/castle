@@ -5,8 +5,10 @@ name: Release
 # the version in Cargo.toml. A tag with a "-" (v0.2.0-rc.1) is published as
 # a pre-release and leaves the Homebrew tap alone. See docs/install.md.
 #
-# Pull requests that change the packaging, and manual runs, build the
-# binaries and the formula without publishing anything.
+# A tag also runs CI and the Nix build on Linux and macOS (ci.yml, nix.yml);
+# the release is published only once they pass. Pull requests
+# that change the packaging, and manual runs, build the binaries and the
+# formula without those tests and without publishing anything.
 on:
   push:
     tags: ['v*']
@@ -26,6 +28,22 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The macOS tests pull requests skip (scarce runners). They run alongside
+  # the builds, and `publish` waits for them. Only for pushed tags, as
+  # `publish`: pull requests and manual runs (even on a tag) publish nothing.
+  # The called workflows get this workflow's permissions (contents: read),
+  # all they need.
+  ci:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    uses: ./.github/workflows/ci.yml
+    with:
+      include-macos: true
+  nix:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    uses: ./.github/workflows/nix.yml
+    with:
+      include-macos: true
+
   build:
     strategy:
       fail-fast: true
@@ -172,7 +190,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: package
+    needs: [ci, nix, package]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
