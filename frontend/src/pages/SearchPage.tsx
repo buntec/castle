@@ -46,7 +46,7 @@ import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
 import {BulkActions} from '../components/BulkActions';
 import {DetailFrame} from '../components/DetailFrame';
 import {FolderView} from '../components/FolderView';
-import type {FolderStatus} from '../components/FolderView';
+import type {FolderStatus} from '../folderTree';
 import {OcrJobList} from '../components/Ocr';
 import {MapView} from '../components/MapView';
 import type {Area} from '../components/MapView';
@@ -307,7 +307,8 @@ export function SearchPage({
   const hasFilters = hasAnyFilter(filters);
   // Whether the search shown had filters: after "Clear all", until its search
   // replies, no match is still no match, not an empty store. (The Folders
-  // view's status is not shown while it loads.)
+  // view's status is not shown while a new search loads; files changed, it
+  // stays for the same filters.)
   const hadFilters =
     shown != null && reply != null ? hasAnyFilter(shown.filters) : hasFilters;
   // Once the search for these filters failed, no other reply is coming: an
