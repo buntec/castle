@@ -198,6 +198,9 @@ castle service uninstall
   opens it.
 - The link changes at each start, as for any `serve`: after a restart or a
   reboot, sign in again with `castle service open`.
+- `install` and `restart` wait up to 30 seconds for the service to be up and
+  say `ready`. Otherwise (rebuilding the index, waiting for an ingest,
+  failing) they say it is still starting; `status` and the log say why.
 - After a failure it starts again: on macOS at most once a minute, on Linux
   after 10 seconds, giving up after 5 failures in 5 minutes. A store on a
   drive that is not mounted yet is a failure. `restart` and `install` try

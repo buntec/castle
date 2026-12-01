@@ -376,6 +376,7 @@ pub fn install(store: Option<&Path>, config: Option<&Path>, print: bool) -> Resu
             spec.exe
         );
     }
+    let before = read_link()?;
     match os {
         Os::Macos => {
             let path = plist_path()?;
@@ -393,10 +394,7 @@ pub fn install(store: Option<&Path>, config: Option<&Path>, print: bool) -> Resu
                 "launchctl",
                 &["bootstrap", &domain, &path.to_string_lossy()],
             )?;
-            say!(
-                "started {LABEL}; it starts at login, logging to {}",
-                log.display()
-            );
+            say!("started {LABEL}; it starts at login");
         }
         Os::Linux => {
             let path = unit_path()?;
@@ -405,11 +403,10 @@ pub fn install(store: Option<&Path>, config: Option<&Path>, print: bool) -> Resu
             must("systemctl", &["--user", "daemon-reload"])?;
             must("systemctl", &["--user", "enable", UNIT])?;
             systemd_restart()?;
-            say!("started {UNIT}; it starts at login (journalctl --user -u {UNIT})");
+            say!("started {UNIT}; it starts at login");
         }
     }
-    say!("`castle service open` opens the web UI");
-    Ok(())
+    wait_ready(before.as_deref(), os)
 }
 
 /// Restart the systemd unit, or start it. Forget earlier failures first:
@@ -449,13 +446,67 @@ pub fn uninstall() -> Result<()> {
 
 /// `castle service restart`, e.g. after an upgrade or a config change.
 pub fn restart() -> Result<()> {
-    match os()? {
+    let os = os()?;
+    let before = read_link()?;
+    match os {
         Os::Macos => must("launchctl", &["kickstart", "-k", &launchd_target()]),
         Os::Linux => systemd_restart(),
     }
     .context("restarting the service (`castle service status` shows it)")?;
     say!("restarted");
-    Ok(())
+    wait_ready(before.as_deref(), os)
+}
+
+/// How long `install` and `restart` wait for the service to be up.
+const READY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The link in the link file, if there is one.
+fn read_link() -> Result<Option<String>> {
+    let path = link_file()?;
+    match std::fs::read_to_string(&path) {
+        Ok(s) => Ok(Some(s.trim().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Whether a server answers on the link's port.
+fn answers(url: &str) -> bool {
+    let Some(port) = link_port(url) else {
+        return false;
+    };
+    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).is_ok()
+}
+
+/// Wait for the service just started to write its link, other than `before`
+/// (each start has a new token) and to answer on its port, so that
+/// `castle service open` right after opens the new one. Not up within
+/// `READY_PATIENCE` (rebuilding an index, waiting for an ingest, failing)
+/// is said, not an error.
+fn wait_ready(before: Option<&str>, os: Os) -> Result<()> {
+    let deadline = std::time::Instant::now() + READY_PATIENCE;
+    loop {
+        if let Some(url) = read_link()?
+            && Some(url.as_str()) != before
+            && answers(&url)
+        {
+            say!("ready: `castle service open` opens the web UI");
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            let log = match os {
+                Os::Macos => log_path()?.display().to_string(),
+                Os::Linux => format!("journalctl --user -u {UNIT}"),
+            };
+            say!(
+                "still starting after {} s; `castle service status` and the log ({log}) say why",
+                READY_PATIENCE.as_secs()
+            );
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 /// `castle service status`: the service manager's own report. Exits with its
@@ -489,15 +540,12 @@ pub fn open(theme: crate::config::Theme) -> Result<()> {
              `castle service install` starts it)"
         )
     };
-    let url = match std::fs::read_to_string(&path) {
-        Ok(s) => s.trim().to_string(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_running()),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    let Some(url) = read_link()? else {
+        return Err(not_running());
     };
     let port = link_port(&url).with_context(|| format!("no link in {}", path.display()))?;
     // A link left by a service that crashed leads nowhere.
-    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).is_err() {
+    if !answers(&url) {
         return Err(not_running());
     }
     say!("opening http://127.0.0.1:{port}/");
