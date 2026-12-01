@@ -59,7 +59,12 @@ import {useOcr} from '../ocr';
 import {tagItem, tagSource} from '../tagSource';
 
 const PAGE = 100;
-const NO_FOLDER_STATUS: FolderStatus = {files: null, isLoading: false, nearPlace: null};
+const NO_FOLDER_STATUS: FolderStatus = {
+  files: null,
+  isLoading: false,
+  nearPlace: null,
+  filters: null,
+};
 /** The most points the map shows: the server's limit. */
 const MAP_LIMIT = 10_000;
 /** Typing pauses this long before a search runs. */
@@ -126,9 +131,22 @@ export function SearchPage({
   const isMap = view === 'map';
   // The Folders view asks for folders, not a page of files.
   const isFolders = view === 'folders';
-  const [shown, setShown] = useState<{reply: FindReply; sort: Sort; isMap: boolean} | null>(null);
+  // With the filters they were found with: until another search replies, the
+  // empty state speaks of the search shown.
+  const [shown, setShown] = useState<{
+    reply: FindReply;
+    sort: Sort;
+    isMap: boolean;
+    filters: Filters;
+  } | null>(null);
   const reply = shown != null && shown.isMap === isMap && !isFolders ? shown.reply : null;
-  const [folderStatus, setFolderStatus] = useState<FolderStatus>(NO_FOLDER_STATUS);
+  const [reportedFolderStatus, setFolderStatus] = useState<FolderStatus>(NO_FOLDER_STATUS);
+  // A status for other filters is an earlier search's: the Folders view has
+  // not yet seen these (its effect runs after this render). Searching, then.
+  const folderStatus: FolderStatus =
+    reportedFolderStatus.filters === filters
+      ? reportedFolderStatus
+      : {files: null, isLoading: true, nearPlace: null, filters};
   // Left behind by the Folders view, it would show for a moment on return.
   useEffect(() => {
     if (!isFolders) setFolderStatus(NO_FOLDER_STATUS);
@@ -224,7 +242,7 @@ export function SearchPage({
     const timer = window.setTimeout(() => {
       find(filters, sort, isMap ? MAP_LIMIT : limit, abort.signal, isMap)
         .then(r => {
-          setShown({reply: r, sort, isMap});
+          setShown({reply: r, sort, isMap, filters});
           setError(null);
           // Only files on screen stay picked: a change goes to what is seen.
           const onScreen = new Set(r.hits.map(h => h.hash));
@@ -287,6 +305,14 @@ export function SearchPage({
   );
 
   const hasFilters = hasAnyFilter(filters);
+  // Whether the search shown had filters: after "Clear all", until its search
+  // replies, no match is still no match, not an empty store. (The Folders
+  // view's status is not shown while it loads.)
+  const hadFilters =
+    shown != null && reply != null ? hasAnyFilter(shown.filters) : hasFilters;
+  // Once the search for these filters failed, no other reply is coming: an
+  // earlier search's "No files match" would stay, beside the error.
+  const isEmptyStale = error != null && shown != null && shown.filters !== filters;
   const hits = useMemo(() => reply?.hits ?? [], [reply]);
 
   // A Shift-click range runs through the files of the list clicked in: all
@@ -692,20 +718,21 @@ export function SearchPage({
               Near {nearPlace}
             </Text>
           )}
-          {((reply != null && hits.length === 0) || (isFolders && folderStatus.files === 0)) && (
+          {((reply != null && hits.length === 0 && !isEmptyStale) ||
+            (isFolders && folderStatus.files === 0)) && (
             <EmptyState
               icon={<Icon icon={isMap ? MapIcon : SearchIcon} size="lg" />}
               title={
                 isMap
                   ? 'No files with a location match'
-                  : hasFilters
+                  : hadFilters
                     ? 'No files match'
                     : 'The store is empty'
               }
               description={
-                isMap && !hasFilters
+                isMap && !hadFilters
                   ? 'Photos and videos get a location from their GPS metadata, or from a correction in their details.'
-                  : hasFilters
+                  : hadFilters
                     ? nearPlace != null
                       ? `Searched near ${nearPlace}. Try a larger radius, fewer words or clear a filter.`
                       : isMap
@@ -713,8 +740,10 @@ export function SearchPage({
                         : 'Try fewer words or clear a filter.'
                     : 'Add files with `castle ingest <folder>`, then reload this page.'
               }
+              // Only while there are filters to clear: the search shown may
+              // have had some that are cleared already.
               actions={
-                hasFilters ? (
+                hadFilters && hasFilters ? (
                   <Button label="Clear all" onClick={() => onFiltersChange(NO_FILTERS)} />
                 ) : undefined
               }
