@@ -75,14 +75,19 @@ struct Version {
 #[derive(Default)]
 struct Node {
     dirs: BTreeMap<Vec<u8>, Node>,
-    /// (name, entry); a version's name already says its number.
+    /// (the path's name, entry, mtime); [`file_name`] gives a version's.
     files: Vec<(Vec<u8>, FileEntry, Option<i64>)>,
 }
 
-/// The `-vN` name of version `n` of `name`: before the extension
-/// (`notes-v2.txt`), shortened to fit as `export` shortens names.
-pub fn versioned(name: &[u8], n: u32) -> Vec<u8> {
-    export::with_suffix(name, format!("-v{n}").as_bytes(), true)
+/// The name of a path's content: `name`, or for an older version `-vN`
+/// added before the extension (`notes-v2.txt`), and ` (n)` too for n > 0.
+/// Shortened to fit as `export` shortens names, keeping both numbers.
+fn file_name(name: &[u8], version: Option<u32>, n: u32) -> Vec<u8> {
+    let mut suffix = version.map(|v| format!("-v{v}")).unwrap_or_default();
+    if n > 0 {
+        suffix.push_str(&format!(" ({n})"));
+    }
+    export::with_suffix(name, suffix.as_bytes(), true)
 }
 
 /// A folder's name, with ` (n)` added for n > 0, shortened to fit.
@@ -242,14 +247,10 @@ fn add_path(
             continue;
         }
         let number = (!is_current).then_some(i as u32 + 1);
-        let file_name = match number {
-            Some(n) => versioned(&name, n),
-            None => name.clone(),
-        };
         plan.files += 1;
         plan.bytes += v.size;
         node.files.push((
-            file_name,
+            name.clone(),
             FileEntry {
                 hash: v.hash,
                 size: v.size,
@@ -273,18 +274,20 @@ fn settle(node: &Node, path: Vec<u8>, out: &mut Vec<Entry>) -> Option<i64> {
         file: None,
     });
     let mut used: HashSet<Vec<u8>> = HashSet::new();
-    let mut claim = |name: &[u8], numbered: fn(&[u8], u32) -> Vec<u8>| -> Vec<u8> {
+    let mut claim = |numbered: &dyn Fn(u32) -> Vec<u8>| -> Vec<u8> {
         (0..)
-            .map(|n| numbered(name, n))
+            .map(numbered)
             .find(|c| used.insert(c.clone()))
             .expect("a free name")
     };
     let child = |name: &[u8]| [&path[..], b"/", name].concat();
     let mut files: Vec<&(Vec<u8>, FileEntry, Option<i64>)> = node.files.iter().collect();
-    files.sort_by(|a, b| (a.1.version.is_some(), &a.0).cmp(&(b.1.version.is_some(), &b.0)));
+    files.sort_by_cached_key(|(name, file, _)| {
+        (file.version.is_some(), file_name(name, file.version, 0))
+    });
     let mut newest = None;
     for (name, file, mtime) in files {
-        let name = claim(name, export::numbered);
+        let name = claim(&|n| file_name(name, file.version, n));
         newest = newest.max(*mtime);
         out.push(Entry {
             path: child(&name),
@@ -300,7 +303,7 @@ fn settle(node: &Node, path: Vec<u8>, out: &mut Vec<Entry>) -> Option<i64> {
     let dirs: Vec<(Vec<u8>, &Node)> = node
         .dirs
         .iter()
-        .map(|(name, sub)| (claim(name, numbered_dir), sub))
+        .map(|(name, sub)| (claim(&|n| numbered_dir(name, n)), sub))
         .collect();
     for (name, sub) in dirs {
         newest = newest.max(settle(sub, child(&name), out));
@@ -972,13 +975,18 @@ mod tests {
 
     #[test]
     fn version_names_fit() {
-        assert_eq!(versioned(b"notes.txt", 3), b"notes-v3.txt");
-        assert_eq!(versioned(b".bashrc", 1), b".bashrc-v1");
-        assert_eq!(versioned(b"a.tar.gz", 2), b"a.tar-v2.gz");
+        assert_eq!(file_name(b"notes.txt", Some(3), 0), b"notes-v3.txt");
+        assert_eq!(file_name(b".bashrc", Some(1), 0), b".bashrc-v1");
+        assert_eq!(file_name(b"a.tar.gz", Some(2), 0), b"a.tar-v2.gz");
         let long = [vec![b'x'; 300], b".jpg".to_vec()].concat();
-        let name = versioned(&long, 12);
+        let name = file_name(&long, Some(12), 0);
         assert_eq!(name.len(), export::MAX_NAME);
         assert!(name.ends_with(b"-v12.jpg"));
+        // A version that also needs a number keeps both.
+        let name = file_name(&long, Some(12), 3);
+        assert_eq!(name.len(), export::MAX_NAME);
+        assert!(name.ends_with(b"-v12 (3).jpg"));
+        assert_eq!(file_name(b"notes.txt", Some(1), 1), b"notes-v1 (1).txt");
         assert_eq!(numbered_dir(b"photos.2019", 1), b"photos.2019 (1)");
     }
 
@@ -1309,8 +1317,8 @@ mod tests {
         for f in &files {
             assert!(f.len() <= export::MAX_NAME, "{}", f.len());
         }
-        let numbered = export::numbered(&versioned(&name, 1), 1);
+        let numbered = file_name(&name, Some(1), 1);
         assert!(numbered.len() <= export::MAX_NAME, "{}", numbered.len());
-        assert!(numbered.ends_with(b" (1)"));
+        assert!(numbered.ends_with(b"-v1 (1)"));
     }
 }

@@ -33,10 +33,14 @@ pub fn export(
     dir: &Path,
     json: bool,
 ) -> Result<()> {
-    let hashes = prefixes
+    let mut hashes = prefixes
         .iter()
         .map(|p| db::resolve(conn, p))
         .collect::<Result<Vec<_>>>()?;
+    // A blob named twice is exported once: a second copy would not be reused
+    // (the stager never reuses a file it wrote) but numbered.
+    let mut seen = HashSet::new();
+    hashes.retain(|h| seen.insert(h.clone()));
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let stager = Stager::new(dir)?;
     let mut files = Vec::new();

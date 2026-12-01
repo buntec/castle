@@ -291,6 +291,9 @@ the background, started at login: launchd on macOS, systemd on Linux. See
 - Never overwrites. A different file with the same name gets a numbered name
   (shortened to fit the 255-byte limit); an identical one is reused.
 - Permissions are those of new files in the destination (your umask applies).
+- A blob named twice is exported once.
+- `-o` ending in `.zip`, `.tar.gz` or `.tgz` is refused: archives are for
+  [`--folder`](#--folder). End it in `/` for a directory of that name.
 - `open` exports into a new private temp folder (cleaned up by the OS) and runs
   `open` (macOS) or `xdg-open`, failing if it reports an error. Set
   `CASTLE_OPENER` to use something else. The store is not locked meanwhile.

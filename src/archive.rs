@@ -122,7 +122,7 @@ impl<W: Write> Writer<W> {
                 header.set_mode(0o755);
                 header.set_size(0);
                 header.set_mtime(tar_time(mtime_ns));
-                tar.append_data(&mut header, path_of(path), io::empty())?;
+                append_tar(tar, &mut header, path, io::empty())?;
             }
         }
         Ok(())
@@ -178,7 +178,7 @@ impl<W: Write> Writer<W> {
                     inner: data,
                     left: size,
                 };
-                tar.append_data(&mut header, path_of(path), &mut counted)?;
+                append_tar(tar, &mut header, path, &mut counted)?;
                 counted.check()?;
             }
         }
@@ -195,17 +195,33 @@ impl<W: Write> Writer<W> {
     }
 }
 
-/// `bytes` as a path, exactly.
-fn path_of(bytes: &[u8]) -> &Path {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        Path::new(std::ffi::OsStr::from_bytes(bytes))
+/// Append a tar entry named `path` (exact bytes, already [`check`]ed), with a
+/// GNU long-name entry first when it does not fit the header's 100 bytes.
+/// Not `tar`'s own naming: it needs a long name to start with UTF-8.
+fn append_tar<W: Write>(
+    tar: &mut tar::Builder<W>,
+    header: &mut tar::Header,
+    path: &[u8],
+    data: impl Read,
+) -> Result<()> {
+    let field = &mut header.as_old_mut().name;
+    if path.len() > field.len() {
+        let mut long = tar::Header::new_gnu();
+        let link = b"././@LongLink";
+        long.as_old_mut().name[..link.len()].copy_from_slice(link);
+        long.set_mode(0o644);
+        long.set_mtime(0);
+        // With a NUL at the end, as GNU tar writes it.
+        long.set_size(path.len() as u64 + 1);
+        long.set_entry_type(tar::EntryType::GNULongName);
+        long.set_cksum();
+        tar.append(&long, path.chain(&[0u8][..]))?;
     }
-    #[cfg(not(unix))]
-    {
-        Path::new(std::str::from_utf8(bytes).unwrap_or("_"))
-    }
+    let n = path.len().min(field.len());
+    field[..n].copy_from_slice(&path[..n]);
+    header.set_cksum();
+    tar.append(header, data)?;
+    Ok(())
 }
 
 /// Copy `size` bytes from `data`, failing if it gives more or fewer: the
@@ -362,6 +378,27 @@ pub(crate) mod tests {
         assert_eq!(entries[1].0, long);
         assert_eq!(entries[1].2, b"hi");
         assert_eq!(entries[1].3, 42);
+    }
+
+    #[test]
+    fn tar_gz_keeps_long_names_that_start_with_bytes_that_are_not_utf8() {
+        let mut w = Writer::new(Format::TarGz, Vec::new());
+        w.add_dir(b"\xe9t\xe9", None).unwrap();
+        let long = [b"\xe9t\xe9/".to_vec(), vec![b'x'; 200]].concat();
+        w.add_dir(&long, None).unwrap();
+        let file = [&long[..], b"/a.txt"].concat();
+        w.add_file(&file, 2, None, "text", &mut &b"hi"[..]).unwrap();
+        // Exactly 100 bytes: fits the header, no long name.
+        let hundred = [b"\xe9t\xe9/".to_vec(), vec![b'y'; 96]].concat();
+        assert_eq!(hundred.len(), 100);
+        w.add_file(&hundred, 1, None, "text", &mut &b"!"[..])
+            .unwrap();
+        let entries = read_tar_gz(&w.finish().unwrap());
+        let names: Vec<&[u8]> = entries.iter().map(|e| &e.0[..]).collect();
+        assert_eq!(names, [&b"\xe9t\xe9"[..], &long, &file, &hundred]);
+        assert!(entries[1].1);
+        assert_eq!(entries[2].2, b"hi");
+        assert_eq!(entries[3].2, b"!");
     }
 
     #[test]
