@@ -694,9 +694,18 @@ pub fn open_browser(url: &str, theme: Theme, wait: bool) -> Result<()> {
     crate::store::write_private(&page, html.as_bytes())?;
     let opener = export::default_opener();
     if !wait {
-        export::opener_command(&opener, &page)
+        let mut child = export::opener_command(&opener, &page)
             .spawn()
             .with_context(|| format!("running {opener}"))?;
+        // Reaped off the server's way, so it leaves no zombie, and its
+        // failure is still reported.
+        std::thread::spawn(move || match child.wait() {
+            Ok(status) if !status.success() => {
+                say!("warning: {opener} could not open the browser ({status})");
+            }
+            Err(e) => say!("warning: waiting for {opener}: {e}"),
+            Ok(_) => {}
+        });
         return Ok(());
     }
     let status = export::run_opener(&opener, &page)?;

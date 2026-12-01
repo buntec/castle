@@ -49,12 +49,8 @@ fn the_opener_writes_to_stderr_and_reads_no_stdin() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"next line\n")
-        .unwrap();
+    // castle may already have exited (a broken pipe): then nobody read it.
+    let _ = child.stdin.take().unwrap().write_all(b"next line\n");
     let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
