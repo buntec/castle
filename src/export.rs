@@ -67,16 +67,7 @@ pub fn prepare_open(store: &Store, conn: &Connection, prefixes: &[String]) -> Re
 /// store lock: a viewer that stays open must not block ingests.
 pub fn launch(paths: &[PathBuf], opener: &str) -> Result<()> {
     for path in paths {
-        // Not `output()`: an app the opener starts (as xdg-open may) inherits
-        // captured pipes, and reading them to the end would wait until the app
-        // quits. The opener writes to our stderr, so stdout lists only paths,
-        // and gets no stdin: it must not eat input meant for a caller's loop.
-        let status = Command::new(opener)
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::io::stderr())
-            .status()
-            .with_context(|| format!("running {opener}"))?;
+        let status = run_opener(opener, path)?;
         if !status.success() {
             bail!("{opener} could not open {} ({status})", path.display());
         }
@@ -95,6 +86,28 @@ fn open(
     let paths = prepare_open(store, conn, prefixes)?;
     launch(&paths, opener)?;
     Ok(paths)
+}
+
+/// `opener` on `arg`, with no stdin (it must not eat input meant for a
+/// caller's loop) and its stdout on our stderr (our stdout may be read by a
+/// script). For `serve`, which does not wait for it.
+pub fn opener_command(opener: &str, arg: &Path) -> Command {
+    let mut command = Command::new(opener);
+    command
+        .arg(arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::io::stderr());
+    command
+}
+
+/// Runs `opener` on `arg` (see [`opener_command`]) and returns its exit
+/// status. Not `output()`: an app the opener starts (as xdg-open may start a
+/// browser) inherits captured pipes, and reading them to the end would wait
+/// until the app quits. The app may keep writing to our stderr.
+pub fn run_opener(opener: &str, arg: &Path) -> Result<std::process::ExitStatus> {
+    opener_command(opener, arg)
+        .status()
+        .with_context(|| format!("running {opener}"))
 }
 
 pub fn default_opener() -> String {

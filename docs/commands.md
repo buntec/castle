@@ -221,10 +221,14 @@ the background, started at login: launchd on macOS, systemd on Linux. See
   (shortened to fit the 255-byte limit); an identical one is reused.
 - Permissions are those of new files in the destination (your umask applies).
 - `open` exports into a new private temp folder (cleaned up by the OS) and runs
-  `open` (macOS) or `xdg-open`, failing if it reports an error. It waits for
-  the opener only, not for the app it starts; the opener's output goes to
-  stderr. Set `CASTLE_OPENER` to use something else. The store is not locked
-  meanwhile.
+  `open` (macOS) or `xdg-open`, failing if it reports an error. Set
+  `CASTLE_OPENER` to use something else. The store is not locked meanwhile.
+- It waits for the opener only, not for the app it starts, and prints only
+  the opened paths on stdout. The opener gets no stdin; its output goes to
+  stderr. An app it starts may keep writing to that stderr after castle exits,
+  so a caller that captures stderr (`2>&1`) waits until the app quits.
+- `castle serve` and `castle service open` run the opener the same way on the
+  web UI's link; `serve` does not wait for it.
 
 ## Locking and read-only stores
 
