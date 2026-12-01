@@ -68,9 +68,18 @@ pub fn write_link(path: &Path, url: &str) -> Result<()> {
     let dir = path.parent().context("the link file has no directory")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     crate::store::make_private(dir, 0o700)?;
-    let tmp = path.with_extension("tmp");
+    // Unique: a service stopping may overlap with the next one starting.
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     crate::store::write_private(&tmp, format!("{url}\n").as_bytes())?;
     std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Remove the link file if it still holds `url`: a service started since
+/// (while this one finished its last responses) wrote its own.
+pub fn remove_link(path: &Path, url: &str) {
+    if std::fs::read_to_string(path).is_ok_and(|s| s.trim() == url) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// What `install` puts in the unit.
@@ -91,9 +100,35 @@ fn absolute(p: &Path) -> Result<String> {
     utf8("the path", abs.into_os_string())
 }
 
-fn spec(store: Option<&Path>, config: Option<&Path>) -> Result<Spec> {
+/// The castle executable as it was run: `current_exe` resolves symlinks on
+/// Linux, and a symlink such as `~/.nix-profile/bin/castle` or Homebrew's
+/// stays put across upgrades while what it points to does not.
+fn invoked_exe() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("finding the castle executable")?;
-    let exe = absolute(&exe)?;
+    let real = std::fs::canonicalize(&exe).ok();
+    let arg0 = std::env::args_os().next().map(PathBuf::from);
+    let candidate = arg0.and_then(|a| {
+        if a.components().count() > 1 {
+            std::path::absolute(&a).ok()
+        } else {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .filter(|d| d.is_absolute())
+                .map(|d| d.join(&a))
+                .find(|p| p.is_file())
+        }
+    });
+    Ok(match candidate {
+        Some(c) if real.is_some() && std::fs::canonicalize(&c).ok() == real => c,
+        _ => exe,
+    })
+}
+
+fn spec(store: Option<&Path>, config: Option<&Path>) -> Result<Spec> {
+    let exe = absolute(&invoked_exe()?)?;
+    if exe.contains('$') {
+        // systemd cannot run a program whose path has a `$`.
+        bail!("the castle executable's path has a `$`: {exe}");
+    }
     let mut args = Vec::new();
     if let Some(s) = store {
         args.extend(["--store".to_string(), absolute(s)?]);
@@ -122,6 +157,11 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
 }
+
+/// Seconds launchd and systemd give a stopping service before killing it:
+/// enough for OCR jobs to stop (`web::OCR_SHUTDOWN_PATIENCE`).
+const EXIT_TIMEOUT_SECS: u64 = 45;
+const _: () = assert!(EXIT_TIMEOUT_SECS > crate::web::OCR_SHUTDOWN_PATIENCE.as_secs() + 10);
 
 /// The launchd agent: started at load (and so at login), started again after
 /// a failure, at most once a minute (a store on a drive not yet mounted), not
@@ -166,6 +206,8 @@ fn plist(spec: &Spec, log: &Path) -> String {
     </dict>
     <key>ThrottleInterval</key>
     <integer>60</integer>
+    <key>ExitTimeOut</key>
+    <integer>{EXIT_TIMEOUT_SECS}</integer>
     <key>ProcessType</key>
     <string>Background</string>
     <key>StandardOutPath</key>
@@ -179,28 +221,36 @@ fn plist(spec: &Spec, log: &Path) -> String {
 }
 
 /// One word of a systemd command line or `Environment=` assignment, quoted:
-/// systemd expands `%` specifiers and `$` variables, and splits at spaces.
-fn systemd_quote(s: &str) -> String {
-    let escaped = s
+/// systemd splits at spaces and expands `%` specifiers everywhere, `$`
+/// variables only in a command's arguments (`dollars`).
+fn systemd_quote(s: &str, dollars: bool) -> String {
+    let mut escaped = s
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('%', "%%")
-        .replace('$', "$$")
         .replace('\n', "\\n");
+    if dollars {
+        escaped = escaped.replace('$', "$$");
+    }
     format!("\"{escaped}\"")
 }
 
 /// The systemd user unit: started at login, started again after a failure,
 /// giving up after 5 failures within 5 minutes.
 fn unit(spec: &Spec) -> String {
-    let exec: Vec<String> = std::iter::once(&spec.exe)
-        .chain(&spec.args)
-        .map(|a| systemd_quote(a))
+    // The program itself is never expanded; `spec` refuses a `$` in it.
+    let exec: Vec<String> = std::iter::once(systemd_quote(&spec.exe, false))
+        .chain(spec.args.iter().map(|a| systemd_quote(a, true)))
         .collect();
     let env: String = spec
         .env
         .iter()
-        .map(|(k, v)| format!("Environment={}\n", systemd_quote(&format!("{k}={v}"))))
+        .map(|(k, v)| {
+            format!(
+                "Environment={}\n",
+                systemd_quote(&format!("{k}={v}"), false)
+            )
+        })
         .collect();
     format!(
         "[Unit]\n\
@@ -213,6 +263,7 @@ fn unit(spec: &Spec) -> String {
          {env}\
          Restart=on-failure\n\
          RestartSec=10\n\
+         TimeoutStopSec={EXIT_TIMEOUT_SECS}\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
@@ -247,6 +298,34 @@ fn uid() -> u32 {
 
 fn launchd_target() -> String {
     format!("gui/{}/{LABEL}", uid())
+}
+
+/// Whether launchd has the agent loaded.
+fn launchd_loaded() -> Result<bool> {
+    Ok(run("launchctl", &["print", &launchd_target()])?.is_ok())
+}
+
+/// Unload the agent if loaded, and wait until it is gone: `bootout` may
+/// return before the process has stopped, and a new one cannot be loaded
+/// until it has.
+fn launchd_unload() -> Result<()> {
+    if !launchd_loaded()? {
+        return Ok(());
+    }
+    // An agent stopping meanwhile is fine; one still loaded is checked below.
+    let bootout = run("launchctl", &["bootout", &launchd_target()])?;
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(EXIT_TIMEOUT_SECS + 15);
+    while launchd_loaded()? {
+        if std::time::Instant::now() > deadline {
+            bail!(
+                "{LABEL} did not stop{}",
+                bootout.err().map(|e| format!(" ({e})")).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Ok(())
 }
 
 /// Run a service manager command quietly; its error output on failure.
@@ -304,25 +383,16 @@ pub fn install(store: Option<&Path>, config: Option<&Path>, print: bool) -> Resu
             let dir = log.parent().expect("the log has a directory");
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
             let target = launchd_target();
-            // Replace an earlier install; none is fine.
-            let _ = run("launchctl", &["bootout", &target])?;
+            // Replace an earlier install, once it has stopped.
+            launchd_unload()?;
             write_file(&path, &content)?;
             say!("wrote {}", path.display());
             let _ = run("launchctl", &["enable", &target])?;
             let domain = format!("gui/{}", uid());
-            let path_str = path.to_string_lossy();
-            // Bootout finishes in the background: bootstrap fails until it has.
-            let mut tries = 0;
-            loop {
-                match run("launchctl", &["bootstrap", &domain, &path_str])? {
-                    Ok(()) => break,
-                    Err(_) if tries < 10 => {
-                        tries += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                    }
-                    Err(e) => bail!("{e}"),
-                }
-            }
+            must(
+                "launchctl",
+                &["bootstrap", &domain, &path.to_string_lossy()],
+            )?;
             say!(
                 "started {LABEL}; it starts at login, logging to {}",
                 log.display()
@@ -334,8 +404,7 @@ pub fn install(store: Option<&Path>, config: Option<&Path>, print: bool) -> Resu
             say!("wrote {}", path.display());
             must("systemctl", &["--user", "daemon-reload"])?;
             must("systemctl", &["--user", "enable", UNIT])?;
-            // Restart, not start: an earlier install may be running.
-            must("systemctl", &["--user", "restart", UNIT])?;
+            systemd_restart()?;
             say!("started {UNIT}; it starts at login (journalctl --user -u {UNIT})");
         }
     }
@@ -343,26 +412,35 @@ pub fn install(store: Option<&Path>, config: Option<&Path>, print: bool) -> Resu
     Ok(())
 }
 
-/// `castle service uninstall`: stop the service and remove its unit.
+/// Restart the systemd unit, or start it. Forget earlier failures first:
+/// after 5 in 5 minutes (a store not mounted yet) systemd refuses even a
+/// manual start until then.
+fn systemd_restart() -> Result<()> {
+    let _ = run("systemctl", &["--user", "reset-failed", UNIT])?;
+    must("systemctl", &["--user", "restart", UNIT])
+}
+
+/// `castle service uninstall`: stop the service and remove its unit. Keeps
+/// the unit if the service could not be stopped, so that it can be tried again.
 pub fn uninstall() -> Result<()> {
-    let path = match os()? {
-        Os::Macos => {
-            let _ = run("launchctl", &["bootout", &launchd_target()])?;
-            plist_path()?
-        }
-        Os::Linux => {
-            let _ = run("systemctl", &["--user", "disable", "--now", UNIT])?;
-            unit_path()?
-        }
+    let os = os()?;
+    let path = match os {
+        Os::Macos => plist_path()?,
+        Os::Linux => unit_path()?,
     };
-    match std::fs::remove_file(&path) {
-        Ok(()) => say!("removed {}", path.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            say!("not installed: no {}", path.display());
-        }
-        Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+    if os == Os::Macos {
+        launchd_unload()?;
     }
-    if os()? == Os::Linux {
+    if !path.exists() {
+        say!("not installed: no {}", path.display());
+        return Ok(());
+    }
+    if os == Os::Linux {
+        must("systemctl", &["--user", "disable", "--now", UNIT])?;
+    }
+    std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    say!("removed {}", path.display());
+    if os == Os::Linux {
         must("systemctl", &["--user", "daemon-reload"])?;
     }
     let _ = std::fs::remove_file(link_file()?);
@@ -372,11 +450,10 @@ pub fn uninstall() -> Result<()> {
 /// `castle service restart`, e.g. after an upgrade or a config change.
 pub fn restart() -> Result<()> {
     match os()? {
-        Os::Macos => must("launchctl", &["kickstart", "-k", &launchd_target()])
-            .context("restarting the service; is it installed (`castle service install`)?")?,
-        Os::Linux => must("systemctl", &["--user", "restart", UNIT])
-            .context("restarting the service; is it installed (`castle service install`)?")?,
+        Os::Macos => must("launchctl", &["kickstart", "-k", &launchd_target()]),
+        Os::Linux => systemd_restart(),
     }
+    .context("restarting the service (`castle service status` shows it)")?;
     say!("restarted");
     Ok(())
 }
@@ -424,7 +501,7 @@ pub fn open(theme: crate::config::Theme) -> Result<()> {
         return Err(not_running());
     }
     say!("opening http://127.0.0.1:{port}/");
-    crate::web::open_browser(&url, theme)
+    crate::web::open_browser(&url, theme, true)
 }
 
 #[cfg(test)]
@@ -456,6 +533,7 @@ mod tests {
         assert!(p.contains("<key>PATH</key>\n        <string>/usr/bin:/opt/100%$x</string>"));
         assert!(p.contains("<key>SuccessfulExit</key>\n        <false/>"));
         assert!(p.contains("<string>/home/a/serve.log</string>"));
+        assert!(p.contains("<key>ExitTimeOut</key>\n    <integer>45</integer>"));
     }
 
     #[test]
@@ -464,10 +542,13 @@ mod tests {
         assert!(u.contains(
             "ExecStart=\"/opt/castle & co/castle\" \"--store\" \"/data/my store\" \"serve\" \"--service\"\n"
         ));
-        assert!(u.contains("Environment=\"PATH=/usr/bin:/opt/100%%$$x\"\n"));
+        assert!(u.contains("Environment=\"PATH=/usr/bin:/opt/100%%$x\"\n"));
+        assert!(u.contains("TimeoutStopSec=45\n"));
         assert!(u.contains("Restart=on-failure\n"));
         assert!(u.contains("WantedBy=default.target\n"));
-        assert_eq!(systemd_quote(r#"a"b\c"#), r#""a\"b\\c""#);
+        assert_eq!(systemd_quote(r#"a"b\c"#, false), r#""a\"b\\c""#);
+        assert_eq!(systemd_quote("a$b%c", true), r#""a$$b%%c""#);
+        assert_eq!(systemd_quote("a$b%c", false), r#""a$b%%c""#);
     }
 
     #[test]
@@ -483,6 +564,8 @@ mod tests {
         let path = dir.join("castle/serve-url");
         write_link(&path, "http://127.0.0.1:1/#token=a").unwrap();
         write_link(&path, "http://127.0.0.1:2/#token=b").unwrap();
+        // An earlier service stopping leaves the next one's link alone.
+        remove_link(&path, "http://127.0.0.1:1/#token=a");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "http://127.0.0.1:2/#token=b\n"
@@ -494,6 +577,8 @@ mod tests {
             assert_eq!(mode(&path), 0o600);
             assert_eq!(mode(path.parent().unwrap()), 0o700);
         }
+        remove_link(&path, "http://127.0.0.1:2/#token=b");
+        assert!(!path.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

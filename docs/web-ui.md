@@ -186,8 +186,10 @@ castle service uninstall
   `CASTLE_CONFIG` set then) are kept in the unit, as are `PATH`, so tools
   like `tesseract` are found, and the XDG directories castle looks in.
   Run `install` again to change them; `install --print` shows the unit.
-- `install` refuses a store that is not there. Install from a castle binary
-  that stays where it is: not a build directory.
+- `install` refuses a store that is not there, and `[tools]` that are not.
+  It keeps the path castle was run by, symlinks included
+  (`~/.nix-profile/bin/castle` stays): run it from a castle that stays where
+  it is, not a build directory.
 - It listens on `serve.port` (8071 by default) and never on another port: if
   that is taken, it fails and says so in the log.
 - It never opens a browser, and prints no sign-in link. It writes the link to
@@ -198,8 +200,12 @@ castle service uninstall
   reboot, sign in again with `castle service open`.
 - After a failure it starts again: on macOS at most once a minute, on Linux
   after 10 seconds, giving up after 5 failures in 5 minutes. A store on a
-  drive that is not mounted yet is a failure.
-- When stopped (`uninstall`, logout, shutdown), OCR jobs stop as with Ctrl-C.
+  drive that is not mounted yet is a failure. `restart` and `install` try
+  again at once.
+- When stopped (`uninstall`, `install` again, logout, shutdown), OCR jobs stop
+  as with Ctrl-C. It gets 45 seconds before it is killed.
+- `uninstall` keeps the unit if the service could not be stopped, so it can
+  be run again.
 
 ## Security
 

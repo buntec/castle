@@ -372,6 +372,17 @@ fn main() -> Result<()> {
     }
 
     let env = config::Env::from_process();
+    if let Cmd::Service {
+        action: ServiceCmd::Open,
+    } = &cli.cmd
+    {
+        // The config only colors the page the browser opens on: a broken
+        // one must not keep the UI from opening.
+        let theme = Config::load(cli.config.as_deref(), cli.store.as_deref(), &env)
+            .map(|c| c.serve_theme.value)
+            .unwrap_or(config::Theme::System);
+        return service::open(theme);
+    }
     // Before loading: the file need not exist, and one that does (valid or
     // not) is left alone.
     if let Cmd::Config {
@@ -399,9 +410,10 @@ fn main() -> Result<()> {
                 };
                 let store = given(&config.store.source).then_some(config.store.value.as_path());
                 let file = config.file.as_ref().filter(|f| given(&f.source));
+                // Refuse what would stop `serve` at each start.
+                config.apply_tools()?;
                 service::install(store, file.map(|f| f.path.as_path()), *print)
             }
-            ServiceCmd::Open => service::open(config.serve_theme.value),
             _ => unreachable!("handled before loading the config"),
         };
     }

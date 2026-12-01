@@ -26,7 +26,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, Request, State};
@@ -53,7 +53,7 @@ struct Assets;
 /// Tried first when no `--port` is given; a free port is used if it is taken.
 pub const DEFAULT_PORT: u16 = 8071;
 /// How long stopping `serve` waits for running OCR jobs to end.
-const OCR_SHUTDOWN_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+pub const OCR_SHUTDOWN_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 /// Characters of extracted text sent with a blob's details.
 const TEXT_CHARS: usize = 20_000;
 const MAX_LIMIT: usize = 10_000;
@@ -181,7 +181,7 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
             say!("(the link signs this browser in; press Ctrl-C to stop)");
         }
         if opts.open
-            && let Err(e) = open_browser(&url, opts.theme)
+            && let Err(e) = open_browser(&url, opts.theme, false)
         {
             say!("warning: could not open a browser: {e:#}");
         }
@@ -191,7 +191,7 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
             .await
             .context("serving");
         if let Some(file) = &opts.link_file {
-            let _ = std::fs::remove_file(file);
+            crate::service::remove_link(file, &url);
         }
         // OCR jobs stop with the server: their tools are killed, and a job
         // keeping its result gets a moment to finish writing it.
@@ -395,16 +395,33 @@ fn redirect_page(url: &str, theme: Theme) -> String {
     )
 }
 
-pub fn open_browser(url: &str, theme: Theme) -> Result<()> {
+/// With `wait`, wait for the opener and fail if it does (as `castle open`).
+pub fn open_browser(url: &str, theme: Theme, wait: bool) -> Result<()> {
     let dir = export::private_temp_dir()?;
     let page = dir.join("castle.html");
     let html = redirect_page(url, theme);
     crate::store::write_private(&page, html.as_bytes())?;
     let opener = export::default_opener();
-    std::process::Command::new(&opener)
-        .arg(&page)
-        .spawn()
+    let mut command = std::process::Command::new(&opener);
+    command.arg(&page);
+    if !wait {
+        command
+            .spawn()
+            .with_context(|| format!("running {opener}"))?;
+        return Ok(());
+    }
+    let out = command
+        .output()
         .with_context(|| format!("running {opener}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "{opener} could not open the browser ({}){}{}",
+            out.status,
+            if stderr.trim().is_empty() { "" } else { ": " },
+            stderr.trim()
+        );
+    }
     Ok(())
 }
 
