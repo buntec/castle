@@ -25,6 +25,12 @@ const CLICK_SLOP = 4;
 const HINT_MS = 1500;
 
 /** The key that, held while scrolling, zooms the map: ⌘ on Apple devices. */
+/**
+ * Safari's pinch: a trackpad pinch on a Mac comes as these (WebKit only),
+ * not as wheel events. `scale` is the pinch's size against its start.
+ */
+type GestureEvent = UIEvent & {scale: number; clientX?: number; clientY?: number};
+
 const ZOOM_KEY = (() => {
   const nav = navigator as Navigator & {userAgentData?: {platform: string}};
   // A browser that withholds the platform hint gives "": not an answer.
@@ -85,6 +91,8 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
   /** Hides the hint. Not the wheel effect's: that one reruns on resize. */
   const hideHint = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(hideHint.current), []);
+  /** The scale of the Safari pinch under way, as last applied; null if none. */
+  const pinch = useRef<number | null>(null);
   const {token} = useTheme();
 
   useEffect(() => {
@@ -375,7 +383,7 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
 
   // Zoom with a pinch or Ctrl/⌘ + wheel, keeping the place under the
   // pointer where it is. Browsers send a trackpad pinch as a wheel event
-  // with ctrlKey set. A plain wheel or two-finger swipe scrolls the page, as
+  // with ctrlKey set; Safari sends gesture events instead. A plain wheel or two-finger swipe scrolls the page, as
   // anywhere else, and only shows how to zoom. Not a React handler: those
   // are passive and cannot keep the page still.
   const zoomAt = useCallback(
@@ -401,6 +409,12 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
     const canvas = canvasRef.current;
     if (canvas == null) return;
     const onWheel = (e: WheelEvent) => {
+      // A Safari pinch zooms through its gesture events alone. A plain
+      // scroll still scrolls the page, should a gesture never end.
+      if (pinch.current != null && e.ctrlKey) {
+        e.preventDefault();
+        return;
+      }
       if (!e.ctrlKey && !e.metaKey) {
         setHint(true);
         clearTimeout(hideHint.current);
@@ -416,8 +430,43 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
         e.deltaMode === 2 ? e.deltaY : e.deltaMode === 1 ? e.deltaY * 0.05 : e.deltaY * 0.002;
       zoomAt(e.clientX - rect.left, e.clientY - rect.top, z => z - step);
     };
+    // Safari sends a touch pinch on an iPhone or iPad as gesture events
+    // too. Touch stays as it is: only with a mouse or trackpad.
+    const onGestureStart = (e: Event) => {
+      if (!matchMedia('(hover: hover) and (pointer: fine)').matches) return;
+      e.preventDefault();
+      clearTimeout(hideHint.current);
+      setHint(false);
+      pinch.current = (e as GestureEvent).scale;
+    };
+    const onGestureChange = (e: Event) => {
+      const last = pinch.current;
+      if (last == null) return;
+      // Else Safari zooms the page.
+      e.preventDefault();
+      const g = e as GestureEvent;
+      if (!(g.scale > 0) || !(last > 0)) return;
+      pinch.current = g.scale;
+      const rect = canvas.getBoundingClientRect();
+      const sx = g.clientX != null ? g.clientX - rect.left : rect.width / 2;
+      const sy = g.clientY != null ? g.clientY - rect.top : rect.height / 2;
+      zoomAt(sx, sy, z => z + Math.log2(g.scale / last));
+    };
+    const onGestureEnd = (e: Event) => {
+      if (pinch.current == null) return;
+      e.preventDefault();
+      pinch.current = null;
+    };
     canvas.addEventListener('wheel', onWheel, {passive: false});
-    return () => canvas.removeEventListener('wheel', onWheel);
+    canvas.addEventListener('gesturestart', onGestureStart);
+    canvas.addEventListener('gesturechange', onGestureChange);
+    canvas.addEventListener('gestureend', onGestureEnd);
+    return () => {
+      canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('gesturestart', onGestureStart);
+      canvas.removeEventListener('gesturechange', onGestureChange);
+      canvas.removeEventListener('gestureend', onGestureEnd);
+    };
   }, [zoomAt]);
 
   const clusterAt = (sx: number, sy: number): Cluster | null => {
@@ -616,7 +665,7 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
         />
       </HStack>
       {/* The hint after a plain scroll over the map. The theme lets the
-          pointer through it to the map (appTheme.ts). */}
+          pointer through it to the map (src/themes/castle). */}
       <Overlay
         isOpen={hint}
         align="center"
