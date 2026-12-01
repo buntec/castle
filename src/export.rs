@@ -8,6 +8,8 @@
 //! replacing an existing file, so a competing writer is never overwritten and a
 //! failed copy never leaves a partial file under the final name.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -17,18 +19,44 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension};
+use serde::Serialize;
 
 use crate::store::{self, Store};
 use crate::{db, source_path};
 
-/// Export blobs (hash prefixes) into `dir` and print the exported paths.
-pub fn export(store: &Store, conn: &Connection, prefixes: &[String], dir: &Path) -> Result<()> {
-    let hashes = prefixes
+/// Export blobs (hash prefixes) into `dir` and print the exported paths, or
+/// with `json` an [`ExportReply`].
+pub fn export(
+    store: &Store,
+    conn: &Connection,
+    prefixes: &[String],
+    dir: &Path,
+    json: bool,
+) -> Result<()> {
+    let mut hashes = prefixes
         .iter()
         .map(|p| db::resolve(conn, p))
         .collect::<Result<Vec<_>>>()?;
-    for path in export_hashes(store, conn, &hashes, dir)? {
-        println!("{}", path.display());
+    // A blob named twice is exported once: a second copy would not be reused
+    // (the stager never reuses a file it wrote) but numbered.
+    let mut seen = HashSet::new();
+    hashes.retain(|h| seen.insert(h.clone()));
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let stager = Stager::new(dir)?;
+    let mut files = Vec::new();
+    for hash in &hashes {
+        let (path, reused) = export_one(store, conn, &stager, hash, dir)?;
+        files.push(Exported::new(hash, &source_path::raw(&path), None, reused));
+        if !json {
+            println!("{}", path.display());
+        }
+    }
+    if json {
+        let bytes = hashes
+            .iter()
+            .map(|h| fs::metadata(store.blob_path(h)).map_or(0, |m| m.len()))
+            .sum();
+        crate::query::print_json(&ExportReply::new(dir, false, files, bytes))?;
     }
     Ok(())
 }
@@ -40,10 +68,68 @@ pub fn export_hashes(
     dir: &Path,
 ) -> Result<Vec<PathBuf>> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let stager = Stager::new(dir)?;
     hashes
         .iter()
-        .map(|h| export_one(store, conn, h, dir))
+        .map(|h| Ok(export_one(store, conn, &stager, h, dir)?.0))
         .collect()
+}
+
+/// What `export --json` prints.
+#[derive(Serialize)]
+pub struct ExportReply {
+    /// The directory exported into (with `--folder`: the folder it made, or
+    /// reused, for the exported one), or the archive.
+    pub to: String,
+    /// The exact bytes of `to` in hex, only when `to` does not say them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_hex: Option<String>,
+    /// Whether `to` is an archive.
+    pub archive: bool,
+    pub files: Vec<Exported>,
+    /// The size of the files, together.
+    pub bytes: u64,
+}
+
+impl ExportReply {
+    pub fn new(to: &Path, archive: bool, files: Vec<Exported>, bytes: u64) -> Self {
+        let raw = source_path::raw(to);
+        let text = source_path::text(&raw);
+        ExportReply {
+            to_hex: source_path::hex_if_needed(&text, &raw),
+            to: text,
+            archive,
+            files,
+            bytes,
+        }
+    }
+}
+
+/// One exported file.
+#[derive(Serialize)]
+pub struct Exported {
+    pub hash: String,
+    /// Where it was written: its path, or its name in the archive.
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_hex: Option<String>,
+    /// With `--all-versions`: the number of an older version, in its name.
+    pub version: Option<u32>,
+    /// Whether an identical file was already there (and kept).
+    pub reused: bool,
+}
+
+impl Exported {
+    pub fn new(hash: &str, path: &[u8], version: Option<u32>, reused: bool) -> Self {
+        let text = source_path::text(path);
+        Exported {
+            hash: hash.to_string(),
+            path_hex: source_path::hex_if_needed(&text, path),
+            path: text,
+            version,
+            reused,
+        }
+    }
 }
 
 /// Export blobs for `castle open`: each into a new private temporary folder.
@@ -56,7 +142,10 @@ pub fn prepare_open(store: &Store, conn: &Connection, prefixes: &[String]) -> Re
         .collect::<Result<Vec<_>>>()?;
     hashes
         .iter()
-        .map(|h| export_one(store, conn, h, &private_temp_dir()?))
+        .map(|h| {
+            let dir = private_temp_dir()?;
+            Ok(export_one(store, conn, &Stager::new(&dir)?, h, &dir)?.0)
+        })
         .collect()
 }
 
@@ -143,32 +232,176 @@ pub(crate) fn private_temp_dir() -> Result<PathBuf> {
     }
 }
 
-fn export_one(store: &Store, conn: &Connection, hash: &str, dir: &Path) -> Result<PathBuf> {
-    let blob = store.blob_path(hash);
-    if !blob.is_file() {
-        bail!(
-            "blob {} is missing from the store (run `castle verify`)",
-            &hash[..12]
-        );
-    }
+/// Export one blob into `dir` under its [`export_name`]: its path, and
+/// whether an identical file was there already.
+fn export_one(
+    store: &Store,
+    conn: &Connection,
+    stager: &Stager,
+    hash: &str,
+    dir: &Path,
+) -> Result<(PathBuf, bool)> {
     let (name, mtime_ns) = export_name(store, conn, hash)?;
-    let staging = staging_dir(dir)?;
-    let result = stage(&blob, &staging, mtime_ns).and_then(|staged| {
-        let raw = source_path::raw(Path::new(&name));
-        let text = name.to_string_lossy();
-        match publish(&staged, dir, &raw, hash) {
-            Ok(path) => Ok(path),
-            // A name that is not valid UTF-8 is refused by some filesystems
-            // (APFS, many network shares): fall back to it as text.
-            Err(Unpublished::Name(e)) if text.as_bytes() != raw => {
-                publish(&staged, dir, text.as_bytes(), hash)
-                    .map_err(|again| e.context(format!("and as text: {:#}", again.error())))
+    let size = fs::metadata(store.blob_path(hash)).map_or(0, |m| m.len());
+    stager.put(
+        store,
+        hash,
+        size,
+        mtime_ns,
+        dir,
+        &source_path::raw(Path::new(&name)),
+    )
+}
+
+/// Copies blobs into a destination: each is staged in a private directory
+/// there (one for the whole export), then published under its final name.
+/// The staging directory is removed when this is dropped.
+pub(crate) struct Stager {
+    dir: PathBuf,
+    /// What a new file gets by default (the umask applies).
+    perms: fs::Permissions,
+    /// The files this export has written or reused: never reused again for
+    /// another, though a name may lead to one (a case-insensitive
+    /// filesystem, a name that became text).
+    taken: RefCell<HashSet<FileId>>,
+}
+
+/// A file, whatever name leads to it.
+type FileId = (u64, u64);
+
+fn file_id(md: &fs::Metadata) -> FileId {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (md.dev(), md.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        (0, 0)
+    }
+}
+
+impl Stager {
+    /// A stager for exports into `dest` (and folders below it, on the same
+    /// filesystem).
+    pub(crate) fn new(dest: &Path) -> Result<Self> {
+        let dir = staging_dir(dest)?;
+        // Creating a file reveals the default mode for new files.
+        let probe = dir.join("probe");
+        let perms = File::create(&probe)
+            .and_then(|_| fs::metadata(&probe))
+            .map(|m| m.permissions());
+        let _ = fs::remove_file(&probe);
+        match perms {
+            Ok(perms) => Ok(Stager {
+                dir,
+                perms,
+                taken: RefCell::default(),
+            }),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&dir);
+                Err(e).with_context(|| format!("writing to {}", dest.display()))
             }
-            Err(e) => Err(e.error()),
         }
-    });
-    let _ = fs::remove_dir_all(&staging);
-    result
+    }
+
+    /// Copy blob `hash` (`size` bytes) into `dir` as `name` (exact bytes),
+    /// with mtime `mtime_ns`, never replacing a file: an identical one is
+    /// reused (unless this export wrote or reused it for another), a
+    /// different one makes it `stem (1).ext`, ... Only a name the filesystem
+    /// refuses (not UTF-8, on APFS) is tried as text. Returns the path, and
+    /// whether an identical file was there already.
+    pub(crate) fn put(
+        &self,
+        store: &Store,
+        hash: &str,
+        size: u64,
+        mtime_ns: Option<i64>,
+        dir: &Path,
+        name: &[u8],
+    ) -> Result<(PathBuf, bool)> {
+        let blob = store.blob_path(hash);
+        if !blob.is_file() {
+            bail!(
+                "blob {} is missing from the store (run `castle verify`)",
+                &hash[..12]
+            );
+        }
+        if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+            bail!(
+                "cannot write a file named {:?}",
+                name.escape_ascii().to_string()
+            );
+        }
+        let text = String::from_utf8_lossy(name);
+        let taken = &mut *self.taken.borrow_mut();
+        let result = existing(dir, name, hash, size, taken)
+            .map(|path| Ok((path, true)))
+            .unwrap_or_else(|| {
+                let staged = self.dir.join("file");
+                let _ = fs::remove_file(&staged);
+                let result = stage(&blob, &staged, self.perms.clone(), mtime_ns).and_then(|()| {
+                    match publish(&staged, dir, name, hash, size, taken) {
+                        Ok(done) => Ok(done),
+                        // A name that is not valid UTF-8 is refused by some
+                        // filesystems (APFS, many network shares): fall back to
+                        // it as text, there already or not.
+                        Err(Unpublished::Name(e)) if text.as_bytes() != name => {
+                            match existing(dir, text.as_bytes(), hash, size, taken) {
+                                Some(path) => Ok((path, true)),
+                                None => publish(&staged, dir, text.as_bytes(), hash, size, taken)
+                                    .map_err(|again| {
+                                        e.context(format!("and as text: {:#}", again.error()))
+                                    }),
+                            }
+                        }
+                        Err(e) => Err(e.error()),
+                    }
+                });
+                // Not left linked to the published file: the next copy goes here.
+                let _ = fs::remove_file(&staged);
+                result
+            })?;
+        if let Ok(md) = fs::metadata(&result.0) {
+            taken.insert(file_id(&md));
+        }
+        Ok(result)
+    }
+}
+
+impl Drop for Stager {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// An identical file already under `name` or its numbered names in `dir`
+/// (up to the first name that is free), other than the `taken` ones.
+fn existing(
+    dir: &Path,
+    name: &[u8],
+    hash: &str,
+    size: u64,
+    taken: &HashSet<FileId>,
+) -> Option<PathBuf> {
+    for n in 0.. {
+        let candidate = dir.join(source_path::os_string(&numbered(name, n)));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return None;
+        }
+        if identical(&candidate, hash, size, taken) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Whether `path` is a regular file with this content, not one of `taken`.
+fn identical(path: &Path, hash: &str, size: u64, taken: &HashSet<FileId>) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && m.len() == size && !taken.contains(&file_id(&m)))
+        && store::hash_file(path).ok().as_deref() == Some(hash)
 }
 
 /// A new hidden directory inside `dir`, created atomically with mode 0700: no
@@ -192,18 +425,12 @@ fn staging_dir(dir: &Path) -> Result<PathBuf> {
     }
 }
 
-/// Copy the blob into `staging`, with the permissions a new file gets by
-/// default (the umask applies) and the source's mtime.
-fn stage(blob: &Path, staging: &Path, mtime_ns: Option<i64>) -> Result<PathBuf> {
-    // Creating a file reveals the default mode for new files.
-    let probe = staging.join("probe");
-    File::create(&probe)?;
-    let default_perms = fs::metadata(&probe)?.permissions();
-    let staged = staging.join("file");
+/// Copy the blob to `staged`, with permissions `perms` and the source's mtime.
+fn stage(blob: &Path, staged: &Path, perms: fs::Permissions, mtime_ns: Option<i64>) -> Result<()> {
     // Copying to a path that does not exist lets the OS clone the file.
-    fs::copy(blob, &staged)?;
-    finish_copy(&staged, default_perms, mtime_ns);
-    Ok(staged)
+    fs::copy(blob, staged)?;
+    finish_copy(staged, perms, mtime_ns);
+    Ok(())
 }
 
 /// Permissions and mtime for an exported copy. Filesystems that cannot store
@@ -236,16 +463,23 @@ impl Unpublished {
 
 /// Give the staged file its final name without ever replacing a file: try
 /// `name`, then `stem (1).ext`, ...; an identical existing file is reused.
-fn publish(staged: &Path, dir: &Path, name: &[u8], hash: &str) -> Result<PathBuf, Unpublished> {
-    let identical = |p: &Path| p.is_file() && store::hash_file(p).ok().as_deref() == Some(hash);
+/// Returns the path, and whether it was reused.
+fn publish(
+    staged: &Path,
+    dir: &Path,
+    name: &[u8],
+    hash: &str,
+    size: u64,
+    taken: &HashSet<FileId>,
+) -> Result<(PathBuf, bool), Unpublished> {
     for n in 0.. {
         let candidate = dir.join(source_path::os_string(&numbered(name, n)));
         let writing = || format!("writing {}", candidate.display());
         match fs::hard_link(staged, &candidate) {
-            Ok(()) => return Ok(candidate),
+            Ok(()) => return Ok((candidate, false)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if identical(&candidate) {
-                    return Ok(candidate);
+                if identical(&candidate, hash, size, taken) {
+                    return Ok((candidate, true));
                 }
             }
             // No hard links here (e.g. FAT/exFAT): fall back to an exclusive create.
@@ -256,13 +490,13 @@ fn publish(staged: &Path, dir: &Path, name: &[u8], hash: &str) -> Result<PathBuf
             {
                 Ok(out) => {
                     return copy_into(staged, out, &candidate)
-                        .map(|()| candidate.clone())
+                        .map(|()| (candidate.clone(), false))
                         .with_context(writing)
                         .map_err(Unpublished::Other);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if identical(&candidate) {
-                        return Ok(candidate);
+                    if identical(&candidate, hash, size, taken) {
+                        return Ok((candidate, true));
                     }
                 }
                 Err(e) => return Err(Unpublished::Name(anyhow::Error::from(e).context(writing()))),
@@ -295,26 +529,37 @@ fn copy_into(from: &Path, mut out: File, to: &Path) -> io::Result<()> {
 }
 
 /// Most filesystems limit a name to 255 bytes.
-const MAX_NAME: usize = 255;
+pub(crate) const MAX_NAME: usize = 255;
 
 /// `name` (bytes, not necessarily UTF-8), or `stem (n).ext` for n > 0,
 /// shortened (not inside a UTF-8 sequence) to fit `MAX_NAME` bytes; the
 /// extension and number are kept.
-fn numbered(name: &[u8], n: u32) -> Vec<u8> {
-    let (stem, ext) = split_name(name);
+pub(crate) fn numbered(name: &[u8], n: u32) -> Vec<u8> {
     let suffix = if n == 0 {
         String::new()
     } else {
         format!(" ({n})")
     };
+    with_suffix(name, suffix.as_bytes(), true)
+}
+
+/// `name` with `suffix` added, before the extension if `before_ext`,
+/// shortened (not inside a UTF-8 sequence) to fit `MAX_NAME` bytes. The
+/// suffix is always kept, and so is the extension unless it is too long to
+/// leave room for it.
+pub(crate) fn with_suffix(name: &[u8], suffix: &[u8], before_ext: bool) -> Vec<u8> {
+    let (stem, ext) = match split_name(name) {
+        (stem, ext) if before_ext && suffix.len() + ext.len() < MAX_NAME => (stem, ext),
+        _ => (name, &b""[..]),
+    };
     let room = MAX_NAME.saturating_sub(suffix.len() + ext.len());
     let end = cut(stem, room);
-    [&stem[..end], suffix.as_bytes(), ext].concat()
+    [&stem[..end], suffix, ext].concat()
 }
 
 /// Where to shorten `name` to at most `room` bytes: not inside a valid UTF-8
 /// character, but anywhere in bytes that are not valid UTF-8.
-fn cut(name: &[u8], room: usize) -> usize {
+pub(crate) fn cut(name: &[u8], room: usize) -> usize {
     if name.len() <= room {
         return name.len();
     }
@@ -384,7 +629,7 @@ fn sniff_extension(path: &Path) -> Option<&'static str> {
 }
 
 /// `photo.tar.gz` → ("photo.tar", ".gz"); `notes` → ("notes", "").
-fn split_name(name: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn split_name(name: &[u8]) -> (&[u8], &[u8]) {
     match name.iter().rposition(|&b| b == b'.') {
         Some(i) if i > 0 => name.split_at(i),
         _ => (name, b""),
@@ -678,5 +923,78 @@ mod tests {
         );
         assert_eq!(split_name(b"notes"), (&b"notes"[..], &b""[..]));
         assert_eq!(split_name(b".bashrc"), (&b".bashrc"[..], &b""[..]));
+    }
+
+    /// Whether this filesystem takes names that are not UTF-8 (APFS does not).
+    fn takes_bytes(dir: &Path) -> bool {
+        let probe = dir.join(source_path::os_string(b"probe-\xff"));
+        let ok = File::create(&probe).is_ok();
+        let _ = fs::remove_file(&probe);
+        ok
+    }
+
+    #[test]
+    fn exact_names_come_before_their_text() {
+        let (dir, store, mut conn) = setup("export-exact-first");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        // A file named as the text of the name, with the same content.
+        fs::write(out.join("caf\u{fffd}.txt"), "the quick brown fox").unwrap();
+        let stager = Stager::new(&out).unwrap();
+        let (path, reused) = stager
+            .put(&store, &fox, 19, None, &out, b"caf\xff.txt")
+            .unwrap();
+        if takes_bytes(&out) {
+            assert_eq!(path, out.join(source_path::os_string(b"caf\xff.txt")));
+            assert!(!reused);
+        } else {
+            // The name is refused: its text is the next best, and is there.
+            assert_eq!(path, out.join("caf\u{fffd}.txt"));
+            assert!(reused);
+        }
+    }
+
+    #[test]
+    fn a_file_written_by_this_export_is_not_reused_for_another() {
+        let (dir, store, mut conn) = setup("export-same-run");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        // Two paths that end up under one name (as `README` and `readme` do
+        // on a case-insensitive filesystem): both are written.
+        let stager = Stager::new(&out).unwrap();
+        let first = stager.put(&store, &fox, 19, None, &out, b"a.txt").unwrap();
+        let second = stager.put(&store, &fox, 19, None, &out, b"a.txt").unwrap();
+        assert_eq!(first, (out.join("a.txt"), false));
+        assert_eq!(second, (out.join("a (1).txt"), false));
+        drop(stager);
+        // A later export reuses each once.
+        let stager = Stager::new(&out).unwrap();
+        let again = [
+            stager.put(&store, &fox, 19, None, &out, b"a.txt").unwrap(),
+            stager.put(&store, &fox, 19, None, &out, b"a.txt").unwrap(),
+        ];
+        assert_eq!(
+            again,
+            [(out.join("a.txt"), true), (out.join("a (1).txt"), true)]
+        );
+        assert!(stager.put(&store, &fox, 19, None, &out, b"..").is_err());
+    }
+
+    #[test]
+    fn a_long_extension_does_not_push_a_name_past_the_limit() {
+        let name = [b"1.".to_vec(), vec![b'x'; 252]].concat();
+        for n in [0, 1, 99] {
+            let numbered = numbered(&name, n);
+            assert!(numbered.len() <= MAX_NAME, "{}", numbered.len());
+        }
+        assert!(numbered(&name, 3).ends_with(b" (3)"));
+        // An ordinary extension is still kept.
+        assert!(
+            numbered(&[vec![b'y'; 300], b".jpeg".to_vec()].concat(), 2).ends_with(b" (2).jpeg")
+        );
     }
 }

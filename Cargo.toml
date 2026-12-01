@@ -16,6 +16,7 @@ blake3 = "1.8.8"
 caseless = "0.2.2"
 clap = { version = "4.6.10", features = ["derive"] }
 encoding_rs = "0.8.44"
+flate2 = "1.1.11"
 gethostname = "1.1.0"
 getrandom = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "tiff", "bmp"] }
@@ -25,12 +26,14 @@ jpeg-decoder = "0.3"
 kamadak-exif = "0.6.2"
 memchr = "2.8.3"
 qrcode = { version = "0.15.0", default-features = false }
+rawzip = "0.5.3"
 rayon = "1.12.0"
 regex = "1.13.2"
 rusqlite = { version = "0.43.0", features = ["bundled", "functions"] }
 rust-embed = { version = "8", features = ["mime-guess"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+tar = { version = "0.4.46", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "sync", "process", "time", "io-util"] }
 toml = { version = "0.9.12", default-features = false, features = ["parse", "std"] }
 tower = { version = "0.5", features = ["util"] }

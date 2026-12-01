@@ -643,7 +643,7 @@ mod tests {
     use crate::log::LogWriter;
     use crate::maintenance::tests::{hash_of, snapshot};
     use crate::maintenance::{self, reindex};
-    use crate::query::{self, FindArgs};
+    use crate::query::{self, FilterArgs, FindArgs};
 
     fn found(conn: &Connection, a: FindArgs) -> Vec<String> {
         let mut paths: Vec<String> = query::search(conn, &a)
@@ -700,9 +700,11 @@ mod tests {
             ]
         );
 
-        let by_tags = |tags: &[&str]| FindArgs {
-            tags: tags.iter().map(|t| t.to_string()).collect(),
-            ..Default::default()
+        let by_tags = |tags: &[&str]| {
+            FindArgs::from(FilterArgs {
+                tags: tags.iter().map(|t| t.to_string()).collect(),
+                ..Default::default()
+            })
         };
         assert_eq!(found(&conn, by_tags(&["Beach"])), ["note.txt", "other.txt"]);
         assert_eq!(
@@ -731,10 +733,12 @@ mod tests {
             0,
             "no change, no record"
         );
-        let when = |after: Option<&str>, before: Option<&str>| FindArgs {
-            after: after.map(Into::into),
-            before: before.map(Into::into),
-            ..Default::default()
+        let when = |after: Option<&str>, before: Option<&str>| {
+            FindArgs::from(FilterArgs {
+                after: after.map(Into::into),
+                before: before.map(Into::into),
+                ..Default::default()
+            })
         };
         assert_eq!(
             found(&conn, when(Some("1987"), Some("1988"))),
@@ -777,20 +781,24 @@ mod tests {
             &other,
             &[Correction::TakenAt(Some("1987-03-01".into()))],
         );
-        let near = FindArgs {
+        let near = FindArgs::from(FilterArgs {
             near: Some(query::parse_near("38.7,-9.1").unwrap()),
             radius: 10.0,
             ..Default::default()
-        };
+        });
         assert_eq!(found(&conn, near), ["other.txt"]);
         // The map's box and its "has a location" go by the correction too.
-        let within = |area: &str| FindArgs {
-            within: Some(query::parse_area(area).unwrap()),
-            ..Default::default()
+        let within = |area: &str| {
+            FindArgs::from(FilterArgs {
+                within: Some(query::parse_area(area).unwrap()),
+                ..Default::default()
+            })
         };
-        let located = || FindArgs {
-            located: true,
-            ..Default::default()
+        let located = || {
+            FindArgs::from(FilterArgs {
+                located: true,
+                ..Default::default()
+            })
         };
         assert_eq!(found(&conn, within("38,-10,39,-9")), ["other.txt"]);
         assert!(found(&conn, located()).contains(&"other.txt".to_string()));
@@ -942,9 +950,11 @@ mod tests {
                 count: 2
             }]
         );
-        let by = |t: &str| FindArgs {
-            tags: vec![t.into()],
-            ..Default::default()
+        let by = |t: &str| {
+            FindArgs::from(FilterArgs {
+                tags: vec![t.into()],
+                ..Default::default()
+            })
         };
         assert_eq!(found(&conn, by("strasse")).len(), 2);
 

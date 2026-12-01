@@ -487,7 +487,7 @@ pub mod tests {
     use crate::extract;
     use crate::ingest::tests::{count, opts, setup};
     use crate::maintenance;
-    use crate::query::{FindArgs, search};
+    use crate::query::{FilterArgs, FindArgs, search};
     use crate::store::tests::mode;
     use crate::tools::tests::scanned_pdf;
 
@@ -533,17 +533,17 @@ pub mod tests {
     }
 
     fn hofgut() -> FindArgs {
-        FindArgs {
+        FindArgs::from(FilterArgs {
             text: Some("Hofgut".into()),
             ..Default::default()
-        }
+        })
     }
 
     fn no_text() -> FindArgs {
-        FindArgs {
+        FindArgs::from(FilterArgs {
             no_text: true,
             ..Default::default()
-        }
+        })
     }
 
     fn pdf_hash(conn: &rusqlite::Connection) -> String {

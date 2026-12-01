@@ -1132,10 +1132,10 @@ pub mod tests {
         drop(conn);
         assert_eq!(state(&path).unwrap(), State::Stale);
         let conn = open_read_only(&path).unwrap();
-        let args = crate::query::FindArgs {
+        let args = crate::query::FindArgs::from(crate::query::FilterArgs {
             tags: vec!["x".into()],
             ..Default::default()
-        };
+        });
         assert!(crate::query::search(&conn, &args).unwrap().0.is_empty());
         let all = crate::query::search(&conn, &Default::default()).unwrap().0;
         assert_eq!(all.len(), 1);
