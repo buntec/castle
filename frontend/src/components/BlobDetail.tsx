@@ -319,8 +319,8 @@ export function BlobDetail({
         <VStack gap={2}>
           <Heading level={3}>
             {blob.sources.length === 1
-              ? 'Ingested from'
-              : `Ingested from ${blob.sources.length} paths`}
+              ? 'Added from'
+              : `Added from ${blob.sources.length} paths`}
           </Heading>
           <List density="compact" edge="flush">
             {blob.sources.map(s => {
