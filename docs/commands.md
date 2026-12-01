@@ -314,11 +314,14 @@ castle export --folder laptop:/home/sam/notes --all-versions -o notes.tar.gz
 castle export --folder laptop:/home/sam/Pictures --kind image --after 2019 -o out
 ```
 
-- `PATH` is a folder, absolute, as ingested; a trailing `/` is optional.
+- `PATH` is a folder, absolute, as ingested, without `.` or `..` parts; a
+  trailing `/` is optional.
   `DEVICE:` can be left out when the store has files from one device only.
 - The export is rooted at the folder's own name: `--folder laptop:/a/b/baz -o
   DIR` writes `DIR/baz/...`. The device's root (`laptop:/`) is named after the
-  device.
+  device (`/` in its name as `_`; a device named `.` or `..` as `_` or `__`).
+- Nothing is ever written outside the destination, and no archive entry
+  leads outside the folder it is extracted into.
 - Each path gets its current content (its latest ingest) under its own name,
   exactly: no extension is added.
 - `--all-versions` also writes older contents, as `notes-v1.txt`,
@@ -328,7 +331,7 @@ castle export --folder laptop:/home/sam/Pictures --kind image --after 2019 -o ou
 - Each file gets its path's recorded mtime (of that version).
 - Names that clash get a number: a path named like a version
   (`notes-v1 (1).txt`), or a file where a folder goes (the folder becomes
-  `b (1)`).
+  `b (1)`). Names are shortened to 255 bytes, keeping any number.
 - Paths with a `.` or `..` part are skipped, with a note.
 - `find`'s filters narrow it: `--text QUERY` (the full-text query), `--path`,
   `--mime`, `--no-text`, `--kind`, `--after`, `--before`, `--tag`, `--near`,
@@ -343,10 +346,12 @@ Into a directory:
   where the filesystem refuses them), never overwriting, permissions of new
   files.
 - An existing folder is added to, and an identical file is reused, so running
-  it again resumes an interrupted export.
+  it again resumes an interrupted export. A file this export wrote is not
+  reused for another path whose name leads to it (`README` and `readme` on a
+  case-insensitive filesystem): that one gets a number.
 - Prints each file's path on stdout, and a summary on stderr.
 
-Into an archive, when `-o` ends in `.zip`, `.tar.gz` or `.tgz`:
+Into an archive, when `-o` ends in `.zip`, `.tar.gz` or `.tgz` (not `/`):
 
 - The archive holds the same tree (`baz/...`). It is never replaced: an
   existing file is an error. A failed export deletes its archive; one cut off

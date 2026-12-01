@@ -24,6 +24,10 @@ pub enum Format {
 impl Format {
     /// The archive a file name asks for: `.zip`, `.tar.gz` or `.tgz` (any case).
     pub fn of(path: &Path) -> Option<Format> {
+        // `out.zip/` is a directory.
+        if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+            return None;
+        }
         let name = path.file_name()?.to_string_lossy().to_lowercase();
         if name.ends_with(".zip") {
             Some(Format::Zip)
@@ -63,6 +67,22 @@ fn tar_time(mtime_ns: Option<i64>) -> u64 {
     mtime_ns.unwrap_or(0).div_euclid(1_000_000_000).max(0) as u64
 }
 
+/// Refuse a path that could land outside the folder an archive is
+/// extracted into: absolute, empty, or with an empty, `.` or `..` part.
+fn check(path: &[u8]) -> Result<()> {
+    if path.is_empty()
+        || path
+            .split(|&c| c == b'/')
+            .any(|p| p.is_empty() || p == b"." || p == b"..")
+    {
+        anyhow::bail!(
+            "refusing an archive entry named {:?}",
+            path.escape_ascii().to_string()
+        );
+    }
+    Ok(())
+}
+
 fn zip_name(path: &[u8]) -> Result<&str> {
     std::str::from_utf8(path).context("a zip entry's name must be UTF-8")
 }
@@ -86,6 +106,7 @@ impl<W: Write> Writer<W> {
 
     /// A folder (without a trailing `/`).
     pub fn add_dir(&mut self, path: &[u8], mtime_ns: Option<i64>) -> Result<()> {
+        check(path)?;
         match &mut self.inner {
             Inner::Zip(zip) => {
                 let name = format!("{}/", zip_name(path)?);
@@ -117,6 +138,7 @@ impl<W: Write> Writer<W> {
         kind: &str,
         data: &mut dyn Read,
     ) -> Result<()> {
+        check(path)?;
         match &mut self.inner {
             Inner::Zip(zip) => {
                 let deflate = !STORED_KINDS.contains(&kind);
@@ -283,6 +305,9 @@ pub(crate) mod tests {
         assert_eq!(Format::of(Path::new("b.tgz")), Some(Format::TarGz));
         assert_eq!(Format::of(Path::new("b.tar")), None);
         assert_eq!(Format::of(Path::new("photos")), None);
+        // A trailing `/` says it is a directory.
+        assert_eq!(Format::of(Path::new("out.zip/")), None);
+        assert_eq!(Format::of(Path::new("out.tgz/")), None);
     }
 
     #[test]
@@ -337,5 +362,28 @@ pub(crate) mod tests {
         assert_eq!(entries[1].0, long);
         assert_eq!(entries[1].2, b"hi");
         assert_eq!(entries[1].3, 42);
+    }
+
+    #[test]
+    fn entries_cannot_leave_the_archive_folder() {
+        for format in [Format::Zip, Format::TarGz] {
+            let mut w = Writer::new(format, Vec::new());
+            for bad in [
+                &b"../x"[..],
+                b"/abs",
+                b"a/../b",
+                b"a//b",
+                b"./a",
+                b"",
+                b"..",
+            ] {
+                assert!(w.add_dir(bad, None).is_err(), "{}", bad.escape_ascii());
+                assert!(
+                    w.add_file(bad, 0, None, "text", &mut io::empty()).is_err(),
+                    "{}",
+                    bad.escape_ascii()
+                );
+            }
+        }
     }
 }

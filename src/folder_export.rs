@@ -82,21 +82,36 @@ struct Node {
 /// The `-vN` name of version `n` of `name`: before the extension
 /// (`notes-v2.txt`), shortened to fit as `export` shortens names.
 pub fn versioned(name: &[u8], n: u32) -> Vec<u8> {
-    let (stem, ext) = export::split_name(name);
-    let suffix = format!("-v{n}");
-    let room = export::MAX_NAME.saturating_sub(suffix.len() + ext.len());
-    let end = export::cut(stem, room);
-    [&stem[..end], suffix.as_bytes(), ext].concat()
+    export::with_suffix(name, format!("-v{n}").as_bytes(), true)
 }
 
-/// A folder's name with ` (n)` added for n > 0, shortened to fit.
+/// A folder's name, with ` (n)` added for n > 0, shortened to fit.
 fn numbered_dir(name: &[u8], n: u32) -> Vec<u8> {
-    if n == 0 {
-        return name.to_vec();
-    }
-    let suffix = format!(" ({n})");
-    let end = export::cut(name, export::MAX_NAME.saturating_sub(suffix.len()));
-    [&name[..end], suffix.as_bytes()].concat()
+    let suffix = if n == 0 {
+        String::new()
+    } else {
+        format!(" ({n})")
+    };
+    export::with_suffix(name, suffix.as_bytes(), false)
+}
+
+/// Whether `part` can be one part of a path written below the destination:
+/// not empty, `.` or `..`, and without `/`.
+fn safe_part(part: &[u8]) -> bool {
+    !(part.is_empty() || part == b"." || part == b".." || part.contains(&b'/'))
+}
+
+/// The root folder's name for a device's whole tree: the device's name,
+/// with `/` as `_`, and `_` for the dots of `.` or `..`, so that it is one
+/// folder below the destination.
+fn device_root(device: &str) -> Vec<u8> {
+    let name = device.replace('/', "_");
+    let name = if name == "." || name == ".." {
+        name.replace('.', "_")
+    } else {
+        name
+    };
+    name.into_bytes()
 }
 
 /// A part of a path as an archive's text name: bytes that are not UTF-8 as
@@ -359,6 +374,12 @@ fn write_dir(
 /// there; a name taken by something else gets a number (`name (1)`). A name
 /// the filesystem refuses (not UTF-8, on APFS) is tried as text.
 fn make_dir(parent: &Path, name: &[u8]) -> Result<PathBuf> {
+    if !safe_part(name) {
+        bail!(
+            "cannot make a folder named {:?}",
+            name.escape_ascii().to_string()
+        );
+    }
     let text = String::from_utf8_lossy(name);
     let mut first_error = None;
     for name in [name, text.as_bytes()] {
@@ -491,6 +512,9 @@ fn parse_folder(arg: &OsStr) -> Result<(Option<String>, Vec<u8>)> {
     if !path.starts_with(b"/") {
         bail!("--folder takes an absolute path, as ingested (DEVICE:/path/to/folder)");
     }
+    if path.split(|&c| c == b'/').any(|p| p == b"." || p == b"..") {
+        bail!("--folder takes a path without `.` or `..` parts, as ingested");
+    }
     Ok((device, path))
 }
 
@@ -521,8 +545,15 @@ fn resolve_folder(conn: &Connection, arg: &OsStr) -> Result<(String, Vec<u8>, Ve
     }
     let root = match path.iter().rposition(|&c| c == b'/') {
         Some(i) if i + 1 < path.len() => path[i + 1..].to_vec(),
-        _ => device.clone().into_bytes(),
+        _ => device_root(&device),
     };
+    let root = numbered_dir(&root, 0);
+    if !safe_part(&root) {
+        bail!(
+            "internal error: unsafe folder name {:?}",
+            root.escape_ascii().to_string()
+        );
+    }
     let file: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM provenance WHERE device = ?1 AND raw = ?2)",
         params![device, path],
@@ -566,7 +597,11 @@ pub fn run(store: &Store, conn: &Connection, args: Args) -> Result<()> {
     let (device, prefix, root) = resolve_folder(conn, &args.folder)?;
     let format = Format::of(&args.to);
     let text_names = format.is_some_and(Format::text_names);
-    let root = if text_names { text_name(&root) } else { root };
+    let root = if text_names {
+        numbered_dir(&text_name(&root), 0)
+    } else {
+        root
+    };
     let filter = Filter::of(conn, args.filter)?;
     let plan = plan(
         conn,
@@ -1169,5 +1204,113 @@ mod tests {
         a.filter.tags = vec!["nope".into()];
         run(&store, &conn, a).unwrap();
         assert!(!out.exists());
+    }
+
+    /// Every entry directly in `dir`, by name.
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut out: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn dot_parts_in_the_folder_are_refused() {
+        let conn = index(&[(b"/f/../x", "a", 10, 1), (b"/f/./y", "b", 10, 2)]);
+        for arg in ["d:/f/..", "d:/f/../", "d:/f/.", "/f/..", "d:/../f"] {
+            let err = resolve_folder(&conn, OsStr::new(arg)).unwrap_err();
+            assert!(err.to_string().contains("`..`"), "{arg}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_device_root_stays_inside_the_destination() {
+        for (device, root) in [("..", "__"), (".", "_"), ("work/laptop", "work_laptop")] {
+            let (dir, store, mut conn) = setup("folder-device-root");
+            let o = crate::ingest::Options {
+                device: device.into(),
+                ..opts()
+            };
+            ingest(&store, &mut conn, &[dir.join("src/a")], &o).unwrap();
+            let around = listing(&dir);
+            let out = dir.join("out");
+            run(&store, &conn, args(format!("{device}:/").into(), &out)).unwrap();
+            assert_eq!(listing(&out), [root], "{device}");
+            let mut expected = [around, vec!["out".into()]].concat();
+            expected.sort();
+            assert_eq!(listing(&dir), expected, "nothing written beside `out`");
+            let zip = dir.join("out.zip");
+            run(&store, &conn, args(format!("{device}:/").into(), &zip)).unwrap();
+            let names: Vec<String> = read_zip(&fs::read(&zip).unwrap())
+                .into_iter()
+                .map(|e| e.0)
+                .collect();
+            assert!(
+                names.iter().all(|n| n.starts_with(&format!("{root}/"))),
+                "{names:?}"
+            );
+            let tgz = dir.join("out.tgz");
+            run(&store, &conn, args(format!("{device}:/").into(), &tgz)).unwrap();
+            let names: Vec<Vec<u8>> = read_tar_gz(&fs::read(&tgz).unwrap())
+                .into_iter()
+                .map(|e| e.0)
+                .collect();
+            assert!(
+                names.iter().all(|n| n.starts_with(root.as_bytes())),
+                "{names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_folder_names_are_shortened_even_without_a_number() {
+        let lossy = String::from_utf8_lossy(&[0xe9; 100]).into_owned();
+        assert_eq!(lossy.len(), 300);
+        let name = numbered_dir(lossy.as_bytes(), 0);
+        assert!(name.len() <= export::MAX_NAME, "{}", name.len());
+        assert!(
+            std::str::from_utf8(&name).is_ok(),
+            "not cut inside a character"
+        );
+        assert!(numbered_dir(lossy.as_bytes(), 2).ends_with(b" (2)"));
+        // As a zip's root and folders.
+        let long_dir = [b"/f/".to_vec(), vec![0xe9; 100], b"/a.txt".to_vec()].concat();
+        let conn = index(&[(&long_dir, "a", 10, 1)]);
+        let p = make_plan(&conn, "d", b"/f/", b"f", &Filter::default(), false, true).unwrap();
+        for e in &p.entries {
+            for part in e.path.split(|&c| c == b'/') {
+                assert!(part.len() <= export::MAX_NAME, "{}", part.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_extension_keeps_the_version_and_fits() {
+        // The only `.` is near the start: the "extension" is most of the name.
+        let name = [b"1.".to_vec(), vec![b'x'; 252]].concat();
+        let conn = index(&[
+            (&[b"/f/".to_vec(), name.clone()].concat(), "a", 10, 1),
+            (&[b"/f/".to_vec(), name.clone()].concat(), "b", 20, 2),
+            (&[b"/f/".to_vec(), name.clone()].concat(), "c", 30, 3),
+        ]);
+        let p = make_plan(&conn, "d", b"/f/", b"f", &Filter::default(), true, false).unwrap();
+        let files: Vec<&[u8]> = p
+            .entries
+            .iter()
+            .filter(|e| e.file.is_some())
+            .map(|e| &e.path[2..])
+            .collect();
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0], &name[..]);
+        assert!(files[1].ends_with(b"-v1"), "{}", files[1].escape_ascii());
+        assert!(files[2].ends_with(b"-v2"), "{}", files[2].escape_ascii());
+        for f in &files {
+            assert!(f.len() <= export::MAX_NAME, "{}", f.len());
+        }
+        let numbered = export::numbered(&versioned(&name, 1), 1);
+        assert!(numbered.len() <= export::MAX_NAME, "{}", numbered.len());
+        assert!(numbered.ends_with(b" (1)"));
     }
 }

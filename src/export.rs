@@ -8,6 +8,8 @@
 //! replacing an existing file, so a competing writer is never overwritten and a
 //! failed copy never leaves a partial file under the final name.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -254,6 +256,26 @@ pub(crate) struct Stager {
     dir: PathBuf,
     /// What a new file gets by default (the umask applies).
     perms: fs::Permissions,
+    /// The files this export has written or reused: never reused again for
+    /// another, though a name may lead to one (a case-insensitive
+    /// filesystem, a name that became text).
+    taken: RefCell<HashSet<FileId>>,
+}
+
+/// A file, whatever name leads to it.
+type FileId = (u64, u64);
+
+fn file_id(md: &fs::Metadata) -> FileId {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (md.dev(), md.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        (0, 0)
+    }
 }
 
 impl Stager {
@@ -268,7 +290,11 @@ impl Stager {
             .map(|m| m.permissions());
         let _ = fs::remove_file(&probe);
         match perms {
-            Ok(perms) => Ok(Stager { dir, perms }),
+            Ok(perms) => Ok(Stager {
+                dir,
+                perms,
+                taken: RefCell::default(),
+            }),
             Err(e) => {
                 let _ = fs::remove_dir_all(&dir);
                 Err(e).with_context(|| format!("writing to {}", dest.display()))
@@ -278,9 +304,10 @@ impl Stager {
 
     /// Copy blob `hash` (`size` bytes) into `dir` as `name` (exact bytes),
     /// with mtime `mtime_ns`, never replacing a file: an identical one is
-    /// reused, a different one makes it `stem (1).ext`, ... A name the
-    /// filesystem refuses (not UTF-8, on APFS) is tried as text. Returns the
-    /// path, and whether an identical file was there already.
+    /// reused (unless this export wrote or reused it for another), a
+    /// different one makes it `stem (1).ext`, ... Only a name the filesystem
+    /// refuses (not UTF-8, on APFS) is tried as text. Returns the path, and
+    /// whether an identical file was there already.
     pub(crate) fn put(
         &self,
         store: &Store,
@@ -297,30 +324,45 @@ impl Stager {
                 &hash[..12]
             );
         }
-        let text = String::from_utf8_lossy(name);
-        // Already there, from an earlier export: no need to copy it again.
-        for n in [name, text.as_bytes()] {
-            if let Some(path) = existing(dir, n, hash, size) {
-                return Ok((path, true));
-            }
+        if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+            bail!(
+                "cannot write a file named {:?}",
+                name.escape_ascii().to_string()
+            );
         }
-        let staged = self.dir.join("file");
-        let _ = fs::remove_file(&staged);
-        let result = stage(&blob, &staged, self.perms.clone(), mtime_ns).and_then(|()| {
-            match publish(&staged, dir, name, hash, size) {
-                Ok(done) => Ok(done),
-                // A name that is not valid UTF-8 is refused by some filesystems
-                // (APFS, many network shares): fall back to it as text.
-                Err(Unpublished::Name(e)) if text.as_bytes() != name => {
-                    publish(&staged, dir, text.as_bytes(), hash, size)
-                        .map_err(|again| e.context(format!("and as text: {:#}", again.error())))
-                }
-                Err(e) => Err(e.error()),
-            }
-        });
-        // Not left linked to the published file: the next copy goes here.
-        let _ = fs::remove_file(&staged);
-        result
+        let text = String::from_utf8_lossy(name);
+        let taken = &mut *self.taken.borrow_mut();
+        let result = existing(dir, name, hash, size, taken)
+            .map(|path| Ok((path, true)))
+            .unwrap_or_else(|| {
+                let staged = self.dir.join("file");
+                let _ = fs::remove_file(&staged);
+                let result = stage(&blob, &staged, self.perms.clone(), mtime_ns).and_then(|()| {
+                    match publish(&staged, dir, name, hash, size, taken) {
+                        Ok(done) => Ok(done),
+                        // A name that is not valid UTF-8 is refused by some
+                        // filesystems (APFS, many network shares): fall back to
+                        // it as text, there already or not.
+                        Err(Unpublished::Name(e)) if text.as_bytes() != name => {
+                            match existing(dir, text.as_bytes(), hash, size, taken) {
+                                Some(path) => Ok((path, true)),
+                                None => publish(&staged, dir, text.as_bytes(), hash, size, taken)
+                                    .map_err(|again| {
+                                        e.context(format!("and as text: {:#}", again.error()))
+                                    }),
+                            }
+                        }
+                        Err(e) => Err(e.error()),
+                    }
+                });
+                // Not left linked to the published file: the next copy goes here.
+                let _ = fs::remove_file(&staged);
+                result
+            })?;
+        if let Ok(md) = fs::metadata(&result.0) {
+            taken.insert(file_id(&md));
+        }
+        Ok(result)
     }
 }
 
@@ -331,23 +373,30 @@ impl Drop for Stager {
 }
 
 /// An identical file already under `name` or its numbered names in `dir`
-/// (up to the first name that is free).
-fn existing(dir: &Path, name: &[u8], hash: &str, size: u64) -> Option<PathBuf> {
+/// (up to the first name that is free), other than the `taken` ones.
+fn existing(
+    dir: &Path,
+    name: &[u8],
+    hash: &str,
+    size: u64,
+    taken: &HashSet<FileId>,
+) -> Option<PathBuf> {
     for n in 0.. {
         let candidate = dir.join(source_path::os_string(&numbered(name, n)));
         if fs::symlink_metadata(&candidate).is_err() {
             return None;
         }
-        if identical(&candidate, hash, size) {
+        if identical(&candidate, hash, size, taken) {
             return Some(candidate);
         }
     }
     None
 }
 
-/// Whether `path` is a regular file with this content.
-fn identical(path: &Path, hash: &str, size: u64) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
+/// Whether `path` is a regular file with this content, not one of `taken`.
+fn identical(path: &Path, hash: &str, size: u64, taken: &HashSet<FileId>) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && m.len() == size && !taken.contains(&file_id(&m)))
         && store::hash_file(path).ok().as_deref() == Some(hash)
 }
 
@@ -417,6 +466,7 @@ fn publish(
     name: &[u8],
     hash: &str,
     size: u64,
+    taken: &HashSet<FileId>,
 ) -> Result<(PathBuf, bool), Unpublished> {
     for n in 0.. {
         let candidate = dir.join(source_path::os_string(&numbered(name, n)));
@@ -424,7 +474,7 @@ fn publish(
         match fs::hard_link(staged, &candidate) {
             Ok(()) => return Ok((candidate, false)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if identical(&candidate, hash, size) {
+                if identical(&candidate, hash, size, taken) {
                     return Ok((candidate, true));
                 }
             }
@@ -441,7 +491,7 @@ fn publish(
                         .map_err(Unpublished::Other);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if identical(&candidate, hash, size) {
+                    if identical(&candidate, hash, size, taken) {
                         return Ok((candidate, true));
                     }
                 }
@@ -481,15 +531,26 @@ pub(crate) const MAX_NAME: usize = 255;
 /// shortened (not inside a UTF-8 sequence) to fit `MAX_NAME` bytes; the
 /// extension and number are kept.
 pub(crate) fn numbered(name: &[u8], n: u32) -> Vec<u8> {
-    let (stem, ext) = split_name(name);
     let suffix = if n == 0 {
         String::new()
     } else {
         format!(" ({n})")
     };
+    with_suffix(name, suffix.as_bytes(), true)
+}
+
+/// `name` with `suffix` added, before the extension if `before_ext`,
+/// shortened (not inside a UTF-8 sequence) to fit `MAX_NAME` bytes. The
+/// suffix is always kept, and so is the extension unless it is too long to
+/// leave room for it.
+pub(crate) fn with_suffix(name: &[u8], suffix: &[u8], before_ext: bool) -> Vec<u8> {
+    let (stem, ext) = match split_name(name) {
+        (stem, ext) if before_ext && suffix.len() + ext.len() < MAX_NAME => (stem, ext),
+        _ => (name, &b""[..]),
+    };
     let room = MAX_NAME.saturating_sub(suffix.len() + ext.len());
     let end = cut(stem, room);
-    [&stem[..end], suffix.as_bytes(), ext].concat()
+    [&stem[..end], suffix, ext].concat()
 }
 
 /// Where to shorten `name` to at most `room` bytes: not inside a valid UTF-8
@@ -858,5 +919,78 @@ mod tests {
         );
         assert_eq!(split_name(b"notes"), (&b"notes"[..], &b""[..]));
         assert_eq!(split_name(b".bashrc"), (&b".bashrc"[..], &b""[..]));
+    }
+
+    /// Whether this filesystem takes names that are not UTF-8 (APFS does not).
+    fn takes_bytes(dir: &Path) -> bool {
+        let probe = dir.join(source_path::os_string(b"probe-\xff"));
+        let ok = File::create(&probe).is_ok();
+        let _ = fs::remove_file(&probe);
+        ok
+    }
+
+    #[test]
+    fn exact_names_come_before_their_text() {
+        let (dir, store, mut conn) = setup("export-exact-first");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        // A file named as the text of the name, with the same content.
+        fs::write(out.join("caf\u{fffd}.txt"), "the quick brown fox").unwrap();
+        let stager = Stager::new(&out).unwrap();
+        let (path, reused) = stager
+            .put(&store, &fox, 19, None, &out, b"caf\xff.txt")
+            .unwrap();
+        if takes_bytes(&out) {
+            assert_eq!(path, out.join(source_path::os_string(b"caf\xff.txt")));
+            assert!(!reused);
+        } else {
+            // The name is refused: its text is the next best, and is there.
+            assert_eq!(path, out.join("caf\u{fffd}.txt"));
+            assert!(reused);
+        }
+    }
+
+    #[test]
+    fn a_file_written_by_this_export_is_not_reused_for_another() {
+        let (dir, store, mut conn) = setup("export-same-run");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        // Two paths that end up under one name (as `README` and `readme` do
+        // on a case-insensitive filesystem): both are written.
+        let stager = Stager::new(&out).unwrap();
+        let first = stager.put(&store, &fox, 19, None, &out, b"a.txt").unwrap();
+        let second = stager.put(&store, &fox, 19, None, &out, b"a.txt").unwrap();
+        assert_eq!(first, (out.join("a.txt"), false));
+        assert_eq!(second, (out.join("a (1).txt"), false));
+        drop(stager);
+        // A later export reuses each once.
+        let stager = Stager::new(&out).unwrap();
+        let again = [
+            stager.put(&store, &fox, 19, None, &out, b"a.txt").unwrap(),
+            stager.put(&store, &fox, 19, None, &out, b"a.txt").unwrap(),
+        ];
+        assert_eq!(
+            again,
+            [(out.join("a.txt"), true), (out.join("a (1).txt"), true)]
+        );
+        assert!(stager.put(&store, &fox, 19, None, &out, b"..").is_err());
+    }
+
+    #[test]
+    fn a_long_extension_does_not_push_a_name_past_the_limit() {
+        let name = [b"1.".to_vec(), vec![b'x'; 252]].concat();
+        for n in [0, 1, 99] {
+            let numbered = numbered(&name, n);
+            assert!(numbered.len() <= MAX_NAME, "{}", numbered.len());
+        }
+        assert!(numbered(&name, 3).ends_with(b" (3)"));
+        // An ordinary extension is still kept.
+        assert!(
+            numbered(&[vec![b'y'; 300], b".jpeg".to_vec()].concat(), 2).ends_with(b" (2).jpeg")
+        );
     }
 }
