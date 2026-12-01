@@ -177,7 +177,7 @@ castle service uninstall
 | | macOS | Linux |
 |-|-|-|
 | runs as | launchd agent `com.castle.serve` | systemd user unit `castle-serve.service` |
-| unit file | `~/Library/LaunchAgents/com.castle.serve.plist` | `$XDG_CONFIG_HOME/systemd/user/castle-serve.service` |
+| unit file | `~/Library/LaunchAgents/com.castle.serve.plist` | `~/.config/systemd/user/castle-serve.service`, under systemd's `XDG_CONFIG_HOME` if it has one |
 | log | `~/Library/Logs/castle/serve.log` | `journalctl --user -u castle-serve.service` |
 
 - It runs `castle serve` as your user. It reads the [config file](config.md)
@@ -196,7 +196,7 @@ castle service uninstall
 - It never opens a browser, and prints no sign-in link. It writes the link to
   `$XDG_STATE_HOME/castle/serve-url` (else `~/.local/state/castle/serve-url`),
   readable by you only, and removes it when it stops. `castle service open`
-  opens it.
+  opens it once the server has accepted its token, as the browser will.
 - The link changes at each start, as for any `serve`: after a restart or a
   reboot, sign in again with `castle service open`.
 - `install` and `restart` wait up to 30 seconds for the service to be up and

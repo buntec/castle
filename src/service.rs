@@ -208,8 +208,6 @@ fn plist(spec: &Spec, log: &Path) -> String {
     <integer>60</integer>
     <key>ExitTimeOut</key>
     <integer>{EXIT_TIMEOUT_SECS}</integer>
-    <key>ProcessType</key>
-    <string>Background</string>
     <key>StandardOutPath</key>
     <string>{log}</string>
     <key>StandardErrorPath</key>
@@ -287,10 +285,46 @@ fn log_path() -> Result<PathBuf> {
     Ok(home()?.join("Library/Logs/castle/serve.log"))
 }
 
+/// Where systemd looks for the unit: under the user manager's
+/// `XDG_CONFIG_HOME`, which need not be the shell's, else `~/.config`.
 fn unit_path() -> Result<PathBuf> {
-    Ok(xdg_dir("XDG_CONFIG_HOME", ".config")?
-        .join("systemd/user")
-        .join(UNIT))
+    let out = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+        .context("running systemctl")?;
+    if !out.status.success() {
+        bail!(
+            "systemctl --user show-environment: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let config_home = match manager_config_home(&String::from_utf8_lossy(&out.stdout))? {
+        Some(dir) => dir,
+        None => home()?.join(".config"),
+    };
+    Ok(config_home.join("systemd/user").join(UNIT))
+}
+
+/// `XDG_CONFIG_HOME` in `systemctl --user show-environment` output, if set
+/// to an absolute path (a relative one counts as unset, as in the XDG spec).
+/// systemd quotes values with special characters: `'...'` is undone, other
+/// quoting refused rather than misread.
+fn manager_config_home(env: &str) -> Result<Option<PathBuf>> {
+    let Some(value) = env.lines().find_map(|l| l.strip_prefix("XDG_CONFIG_HOME=")) else {
+        return Ok(None);
+    };
+    let value = match value.strip_prefix('\'') {
+        Some(rest) => match rest.strip_suffix('\'') {
+            Some(inner) if !inner.contains('\'') => inner,
+            _ => bail!("cannot read systemd's XDG_CONFIG_HOME: {value}"),
+        },
+        None if value.starts_with("$'") || value.contains(['"', '\\']) => {
+            bail!("cannot read systemd's XDG_CONFIG_HOME: {value}")
+        }
+        None => value,
+    };
+    let path = PathBuf::from(value);
+    Ok(path.is_absolute().then_some(path))
 }
 
 #[cfg(target_os = "macos")]
@@ -480,17 +514,51 @@ fn read_link() -> Result<Option<String>> {
     }
 }
 
-/// Whether a server answers on the link's port.
-fn answers(url: &str) -> bool {
-    let Some(port) = link_port(url) else {
+/// The token of a link written by `write_link`.
+fn link_token(url: &str) -> Option<&str> {
+    url.split_once("#token=").map(|(_, t)| t)
+}
+
+/// Whether the server on the link's port takes its token: is the one that
+/// wrote it, not another `serve` on that port since (one killed leaves its
+/// link behind). Asks the sign-in endpoint, as the browser will.
+fn accepts(url: &str) -> bool {
+    use std::io::{Read, Write};
+    let (Some(port), Some(token)) = (link_port(url), link_token(url)) else {
         return false;
     };
+    let timeout = std::time::Duration::from_secs(2);
     let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).is_ok()
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let body = serde_json::json!({ "token": token }).to_string();
+    let request = format!(
+        "POST /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut response = Vec::new();
+    let _ = stream.take(4096).read_to_end(&mut response);
+    signed_in(&response)
+}
+
+/// Whether an HTTP response to a sign-in says it worked (204).
+fn signed_in(response: &[u8]) -> bool {
+    let line = response.split(|&b| b == b'\n').next().unwrap_or_default();
+    let mut words = line.split(|&b| b == b' ');
+    words.next().is_some_and(|v| v.starts_with(b"HTTP/1."))
+        && words.next() == Some(b"204".as_slice())
 }
 
 /// Wait for the service just started to write its link, other than `before`
-/// (each start has a new token) and to answer on its port, so that
+/// (each start has a new token), and to take its token, so that
 /// `castle service open` right after opens the new one. Not up within
 /// `READY_PATIENCE` (rebuilding an index, waiting for an ingest, failing)
 /// is said, not an error.
@@ -499,7 +567,7 @@ fn wait_ready(before: Option<&str>, os: Os) -> Result<()> {
     loop {
         if let Some(url) = read_link()?
             && Some(url.as_str()) != before
-            && answers(&url)
+            && accepts(&url)
         {
             say!("ready: `castle service open` opens the web UI");
             return Ok(());
@@ -555,7 +623,7 @@ pub fn open(theme: crate::config::Theme) -> Result<()> {
     };
     let port = link_port(&url).with_context(|| format!("no link in {}", path.display()))?;
     // A link left by a service that crashed leads nowhere.
-    if !answers(&url) {
+    if !accepts(&url) {
         return Err(not_running());
     }
     say!("opening http://127.0.0.1:{port}/");
@@ -610,6 +678,31 @@ mod tests {
         assert_eq!(systemd_quote(r#"a"b\c"#, false), r#""a\"b\\c""#);
         assert_eq!(systemd_quote("a$b%c", true), r#""a$$b%%c""#);
         assert_eq!(systemd_quote("a$b%c", false), r#""a$b%%c""#);
+    }
+
+    #[test]
+    fn manager_config_homes() {
+        let env = "HOME=/home/a\nXDG_CONFIG_HOME=/home/a/cfg\n";
+        assert_eq!(
+            manager_config_home(env).unwrap(),
+            Some(PathBuf::from("/home/a/cfg"))
+        );
+        assert_eq!(
+            manager_config_home("XDG_CONFIG_HOME='/home/a/my cfg'\n").unwrap(),
+            Some(PathBuf::from("/home/a/my cfg"))
+        );
+        assert_eq!(manager_config_home("HOME=/home/a\n").unwrap(), None);
+        assert_eq!(manager_config_home("XDG_CONFIG_HOME=cfg\n").unwrap(), None);
+        assert!(manager_config_home("XDG_CONFIG_HOME=$'/a\\nb'\n").is_err());
+    }
+
+    #[test]
+    fn sign_in_responses() {
+        assert!(signed_in(b"HTTP/1.1 204 No Content\r\n\r\n"));
+        assert!(!signed_in(b"HTTP/1.1 401 Unauthorized\r\n\r\n"));
+        assert!(!signed_in(b""));
+        assert_eq!(link_token("http://127.0.0.1:1/#token=ab"), Some("ab"));
+        assert_eq!(link_token("http://127.0.0.1:1/"), None);
     }
 
     #[test]
