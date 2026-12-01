@@ -366,6 +366,9 @@ Into an archive, when `-o` ends in `.zip`, `.tar.gz` or `.tgz` (not `/`):
   in zip names) become `_`; names that then clash get a number. Times are in
   UTC (the DOS time field, read by Windows, has no time zone; unzip and macOS
   read the extended Unix timestamp).
+- zip entries are streamed (sizes after the data): unzip, macOS and Windows
+  read them, but some streaming readers (Java's `ZipInputStream`) reject
+  stored ones; use tar.gz there.
 - tar.gz: names exactly as ingested, bytes that are not UTF-8 too (use it to
   keep such names). gzip at its fastest level, since photos and videos hardly
   compress. Times in whole seconds.
