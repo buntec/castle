@@ -3,8 +3,8 @@ import {createRoot} from 'react-dom/client';
 import {Theme} from '@astryxdesign/core/theme';
 import '@astryxdesign/core/reset.css';
 import '@astryxdesign/core/astryx.css';
-import {themes, defaultThemeSlug} from './astryx-themes';
 import {App} from './App';
+import {appTheme} from './appTheme';
 import {readStored, writeStored} from './storage';
 import {THEME_KEY, configuredTheme, themeChoice} from './theme';
 import type {ThemeChoice} from './theme';
@@ -32,7 +32,7 @@ function Root() {
     return () => window.removeEventListener('storage', onStorage);
   }, []);
   return (
-    <Theme theme={themes[defaultThemeSlug]} mode={theme}>
+    <Theme theme={appTheme} mode={theme}>
       <App theme={theme} onThemeChange={changeTheme} />
     </Theme>
   );
