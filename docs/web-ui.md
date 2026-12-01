@@ -4,12 +4,14 @@
 castle serve               # 127.0.0.1:8071 (or a free port), opens the browser
 castle serve --port 9000
 castle serve --no-open     # only print the link
+castle serve --tailscale   # also on your tailnet, over HTTPS (see below)
 ```
 
 `serve.port` and `serve.open_browser` in the [config file](config.md) set
 defaults for `--port` and `--no-open`; `--open` overrides the latter.
-`serve.theme` sets the default [theme](#theme). To keep it running, started
-at login, see [in the background](#in-the-background).
+`serve.theme` sets the default [theme](#theme), `serve.tailscale` whether it
+serves the [tailnet](#over-tailscale) (`--no-tailscale` overrides it). To keep
+it running, started at login, see [in the background](#in-the-background).
 
 ## What it does
 
@@ -211,11 +213,64 @@ castle service uninstall
 - `uninstall` keeps the unit if the service could not be stopped, so it can
   be run again.
 
+## Over Tailscale
+
+`castle serve --tailscale` serves the UI to your other devices (a phone, a
+tablet, another computer) at `https://<machine>.<tailnet>.ts.net:<port>`, the
+same port as on 127.0.0.1.
+
+1. Install [Tailscale](https://tailscale.com) on this machine and the other
+   devices. Turn on [MagicDNS](https://tailscale.com/kb/1081/magicdns) and
+   [HTTPS certificates](https://tailscale.com/kb/1153/enabling-https) for the
+   tailnet. castle runs the `tailscale` CLI: on `PATH`, or on macOS the one
+   inside the Tailscale app.
+2. Start `castle serve --tailscale`. It prints the tailnet URL once it is
+   up and, in a terminal, a QR code that signs one device in.
+3. In the UI on a device that is signed in (this machine's browser, say),
+   choose the **Connect a device** button in the header. It shows a QR code
+   and a code such as `ABCDE-FGHJK`.
+4. On the new device, scan the QR code and press **Sign in**, or open the
+   tailnet URL and type the code.
+
+| one-time code             |                                               |
+|---------------------------|-----------------------------------------------|
+| works                     | once, for two minutes; **New code** makes another |
+| typing                    | case, spaces and dashes don't matter; `O`, `I`, `L` count as `0`, `1`, `1` |
+| opening the QR code's link | doesn't use it up: only **Sign in** does, so a link preview can't |
+| signed in                 | for 400 days (a cookie), across restarts of `serve` |
+
+- `castle serve --tailscale-reset` signs every device out: it makes a new
+  login token, kept in `~/.local/share/castle/tailnet-token`
+  (`$XDG_DATA_HOME/castle/`), outside the store, for any store.
+- A device signed in on the tailnet can do what this machine's browser can,
+  including making codes for other devices.
+- With no `--port`, a taken 8071 means another port, and so another tailnet
+  URL: set `--port` or `serve.port` for one that stays the same.
+
+What `--tailscale` does with `tailscale serve`:
+
+- It forwards HTTPS for the tailnet name and port to a second listener of
+  castle's, on 127.0.0.1. Tailscale terminates TLS.
+- It never replaces another route on that port: castle keeps serving
+  locally and says why. Remove that route or choose another `--port`.
+- If Tailscale isn't running, or the route disappears (Tailscale restarted),
+  castle says so, keeps serving locally and tries again every 10 seconds.
+- Stopping `serve` removes only the route castle created. A route left by a
+  castle that was killed is recorded in `tailscale-routes/` beside the token,
+  and the next start on that port replaces it.
+
 ## Security
 
 - Answers only requests for `localhost`, `127.0.0.1` or `[::1]`.
 - The printed link (for the [service](#in-the-background), the link file)
   carries a random token that signs a browser in until the server stops. Only signed-in browsers get the API.
+- With `--tailscale`, the tailnet's listener answers only requests for the
+  machine's tailnet name and port, and serves the API only to browsers
+  signed in with a one-time code. That signs them in to the tailnet only, not
+  on 127.0.0.1, and the startup link doesn't sign in there. The listeners are
+  told apart by the connection, so no forwarded header is trusted.
+- Codes are 10 random characters (50 bits), work once and briefly, and at most
+  16 wait at once. The cookie is `HttpOnly`, `Secure` and `SameSite=Strict`.
 - Changes, one file's or many at once, must also come from the UI's own page.
   That covers all three kinds: tags, corrections and starting or cancelling OCR.
 - OCR runs `pdftoppm` and `tesseract` as other commands do: directly, never

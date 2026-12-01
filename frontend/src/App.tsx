@@ -1,6 +1,7 @@
 import {useCallback, useEffect, useState} from 'react';
 import {AppShell} from '@astryxdesign/core/AppShell';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {HStack} from '@astryxdesign/core/Layout';
 import {Center} from '@astryxdesign/core/Center';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {TopNav, TopNavHeading, TopNavItem} from '@astryxdesign/core/TopNav';
@@ -11,7 +12,10 @@ import {DupsPage} from './pages/DupsPage';
 import {SearchPage} from './pages/SearchPage';
 import type {ResultView} from './pages/SearchPage';
 import {StatsPage} from './pages/StatsPage';
+import {ConnectDevice} from './components/ConnectDevice';
+import {TailnetSignIn} from './components/TailnetSignIn';
 import {ThemeToggle} from './components/ThemeToggle';
+import {access, codeFromUrl} from './tailnet';
 import {readStored, writeStored} from './storage';
 import type {ThemeChoice} from './theme';
 
@@ -47,6 +51,9 @@ function tokenFromUrl(): string | null {
   return match ? match[1] : null;
 }
 
+/** Served on the tailnet (`castle serve --tailscale`), or on 127.0.0.1. */
+const ACCESS = access();
+
 export function App({
   theme,
   onThemeChange,
@@ -54,8 +61,12 @@ export function App({
   theme: ThemeChoice;
   onThemeChange: (choice: ThemeChoice) => void;
 }) {
+  // A pairing link (a scanned QR code) carries a code to confirm.
+  const [pairCode] = useState(() =>
+    ACCESS === 'tailnet' ? codeFromUrl(window.location.pathname, window.location.hash) : null,
+  );
   const [session, setSession] = useState<Session>(() =>
-    tokenFromUrl() != null ? 'signing-in' : 'ready',
+    pairCode != null ? 'signed-out' : tokenFromUrl() != null ? 'signing-in' : 'ready',
   );
   const [page, setPage] = useState<Page>(() => pageOf(window.location.hash));
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
@@ -75,6 +86,18 @@ export function App({
   }, []);
 
   useEffect(() => {
+    // The code is in the sign-in form now: drop it from the address bar.
+    if (pairCode != null) window.history.replaceState(null, '', '/pair');
+  }, [pairCode]);
+
+  const onPaired = useCallback(() => {
+    window.history.replaceState(null, '', '/#/');
+    setPage('search');
+    setSession('ready');
+  }, []);
+
+  useEffect(() => {
+    if (ACCESS === 'tailnet') return;
     const token = tokenFromUrl();
     if (token == null) return;
     // Drop the token from the address bar and history right away.
@@ -116,7 +139,12 @@ export function App({
           <TopNavItem label="Duplicates" href="#/dups" isSelected={page === 'dups'} />
         </>
       }
-      endContent={<ThemeToggle value={theme} onChange={onThemeChange} />}
+      endContent={
+        <HStack gap={2} vAlign="center">
+          {session === 'ready' && <ConnectDevice onSignedOut={onSignedOut} />}
+          <ThemeToggle value={theme} onChange={onThemeChange} />
+        </HStack>
+      }
     />
   );
 
@@ -125,6 +153,12 @@ export function App({
     body = (
       <Center>
         <Spinner size="lg" label="Signing in" />
+      </Center>
+    );
+  } else if (ACCESS === 'tailnet' && session !== 'ready') {
+    body = (
+      <Center>
+        <TailnetSignIn initialCode={pairCode} onSignedIn={onPaired} />
       </Center>
     );
   } else if (session === 'signed-out' || typeof session === 'object') {

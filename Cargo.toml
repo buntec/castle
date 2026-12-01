@@ -24,13 +24,14 @@ infer = "0.22.0"
 jpeg-decoder = "0.3"
 kamadak-exif = "0.6.2"
 memchr = "2.8.3"
+qrcode = { version = "0.15.0", default-features = false }
 rayon = "1.12.0"
 regex = "1.13.2"
 rusqlite = { version = "0.43.0", features = ["bundled", "functions"] }
 rust-embed = { version = "8", features = ["mime-guess"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "sync", "process", "time", "io-util"] }
 toml = { version = "0.9.12", default-features = false, features = ["parse", "std"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["fs"] }

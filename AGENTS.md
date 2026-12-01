@@ -49,6 +49,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/export.rs`     | `export`, `open`                                        |
 | `src/web.rs`        | `serve`                                                 |
 | `src/service.rs`    | `service`: `serve` under launchd / systemd              |
+| `src/tailscale.rs`  | `serve --tailscale`: route, one-time codes, login token |
 | `src/thumb.rs`      | in-memory photo previews                                |
 | `src/progress.rs`   | progress bars on stderr, `say!`                         |
 | `frontend/`         | web UI; follow [`frontend/AGENTS.md`](frontend/AGENTS.md) |

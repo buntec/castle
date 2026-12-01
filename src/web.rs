@@ -10,7 +10,11 @@
 //! answers only requests addressed to a loopback host name (no DNS
 //! rebinding), and serves the API only to a browser that has presented the
 //! random token printed at startup (or, run by `castle service`, written to
-//! an owner-only file), which it exchanges for a cookie. Stored
+//! an owner-only file), which it exchanges for a cookie.
+//! With `--tailscale`, a second listener on 127.0.0.1 serves the tailnet
+//! through `tailscale serve` (`tailscale.rs`): it answers only requests for
+//! the machine's tailnet name, from browsers signed in with a one-time code.
+//! Stored
 //! files are served sandboxed and, unless they are media a browser shows
 //! without running anything, as downloads.
 //!
@@ -44,6 +48,7 @@ use crate::config::Theme;
 use crate::log::{Correction, Record};
 use crate::query::{self, FindArgs, SortKey};
 use crate::store::{Busy, Store};
+use crate::tailscale::{self, Tailnet};
 use crate::{annotate, db, export, maintenance, ocr, ocr_jobs, thumb};
 
 #[derive(Embed)]
@@ -79,6 +84,9 @@ pub struct Options {
     /// Run as `castle service` does: write the sign-in link to this file
     /// rather than print it, and never move to another port.
     pub link_file: Option<PathBuf>,
+    /// Serve the tailnet too, with the login kept in this directory
+    /// (castle's data directory).
+    pub tailscale: Option<PathBuf>,
 }
 
 struct App {
@@ -95,6 +103,8 @@ struct App {
     ocr_installed: std::sync::OnceLock<Vec<String>>,
     /// The UI's default theme, written into index.html.
     theme: Theme,
+    /// With `--tailscale`.
+    tailnet: Option<Arc<Tailnet>>,
 }
 
 impl App {
@@ -110,6 +120,7 @@ impl App {
             ocr_langs: crate::config::DEFAULT_OCR_LANG.to_string(),
             ocr_installed: std::sync::OnceLock::new(),
             theme: Theme::System,
+            tailnet: None,
         }
     }
 
@@ -124,6 +135,20 @@ impl App {
         self.theme = theme;
         self
     }
+
+    fn with_tailnet(mut self, tailnet: Arc<Tailnet>) -> App {
+        self.tailnet = Some(tailnet);
+        self
+    }
+}
+
+/// Which listener a request came in on: what it must present.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side {
+    /// 127.0.0.1, from this machine's browsers: the startup token.
+    Local,
+    /// From `tailscale serve`: a one-time code, then the tailnet token.
+    Tailnet,
 }
 
 type Shared = Arc<App>;
@@ -147,6 +172,11 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         _ => random_token()?,
     };
 
+    let tailnet_token = match &opts.tailscale {
+        Some(dir) => Some(tailscale::load_token(dir, false)?),
+        None => None,
+    };
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -157,16 +187,25 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
             None => bind(opts.port).await?,
         };
         let port = listener.local_addr()?.port();
-        let app = Arc::new(
-            App::new(
-                root.clone(),
-                opts.device,
-                token,
-                format!("castle_session_{port}"),
-            )
-            .with_ocr(opts.ocr_langs, opts.ocr_jobs)
-            .with_theme(opts.theme),
-        );
+        let mut app = App::new(
+            root.clone(),
+            opts.device,
+            token,
+            format!("castle_session_{port}"),
+        )
+        .with_ocr(opts.ocr_langs, opts.ocr_jobs)
+        .with_theme(opts.theme);
+        // `tailscale serve` forwards to a listener of its own, on any free port.
+        let mut tailnet_listener = None;
+        if let (Some(dir), Some(tailnet_token)) = (&opts.tailscale, tailnet_token) {
+            let l = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .context("listening for the tailnet")?;
+            let target = l.local_addr()?.port();
+            app = app.with_tailnet(Arc::new(Tailnet::new(dir, port, target, tailnet_token)));
+            tailnet_listener = Some(l);
+        }
+        let app = Arc::new(app);
         let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
         if let Some(file) = &opts.link_file {
             // Not in the log: the link signs in.
@@ -185,13 +224,45 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         {
             say!("warning: could not open a browser: {e:#}");
         }
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            stop_signal().await;
+            let _ = stop.send(true);
+        });
+        let until_stopped = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
+            let _ = stopped.wait_for(|s| *s).await;
+        };
+        let tailnet = app.tailnet.clone();
+        let on_tailnet = match (&tailnet, tailnet_listener) {
+            (Some(t), Some(l)) => {
+                tokio::spawn({
+                    let t = Arc::clone(t);
+                    async move { t.run().await }
+                });
+                tokio::spawn(announce(Arc::clone(t)));
+                let serve = axum::serve(l, tailnet_router(Arc::clone(&app)))
+                    .with_graceful_shutdown(until_stopped(stopped.clone()));
+                Some(tokio::spawn(async move { serve.await }))
+            }
+            _ => None,
+        };
         let ocr = Arc::clone(&app.ocr);
         let served = axum::serve(listener, router(app))
-            .with_graceful_shutdown(stop_signal())
+            .with_graceful_shutdown(until_stopped(stopped))
             .await
             .context("serving");
+        if let Some(t) = tailnet {
+            // Remove the route before anything else, while Tailscale still
+            // has somewhere to forward to.
+            t.stop().await;
+        }
         if let Some(file) = &opts.link_file {
             crate::service::remove_link(file, &url);
+        }
+        if let Some(s) = on_tailnet
+            && let Ok(Err(e)) = s.await
+        {
+            say!("warning: serving the tailnet: {e}");
         }
         // OCR jobs stop with the server: their tools are killed, and a job
         // keeping its result gets a moment to finish writing it.
@@ -230,6 +301,51 @@ async fn bind_exactly(port: u16) -> Result<tokio::net::TcpListener> {
         .with_context(|| format!("listening on {at}"))
 }
 
+/// Say when the UI is on the tailnet, and why not when it fails. The first
+/// time, show a QR code that signs a phone in, if a terminal shows it.
+async fn announce(tailnet: Arc<Tailnet>) {
+    use std::io::IsTerminal;
+    let mut status = tailnet.subscribe();
+    let mut shown_qr = false;
+    loop {
+        let now = status.borrow_and_update().clone();
+        match now {
+            tailscale::Status::Starting => {}
+            tailscale::Status::Serving { url } => {
+                say!("on the tailnet at {url}");
+                if !shown_qr && std::io::stderr().is_terminal() {
+                    shown_qr = true;
+                    if let Ok(code) = tailnet.create_code() {
+                        let link = pairing_link(&url, &code);
+                        if let Some(qr) = tailscale::terminal_qr(&link) {
+                            for line in qr.lines() {
+                                say!("{line}");
+                            }
+                        }
+                        say!(
+                            "scan it, or open {url} and enter {}, to sign a device in \
+                             (once, within {} minutes; the UI's Connect button makes new codes)",
+                            tailscale::display_code(&code),
+                            tailscale::CODE_TTL.as_secs() / 60
+                        );
+                    }
+                }
+            }
+            tailscale::Status::Error { message } => {
+                say!("not on the tailnet yet: {message} (trying again)");
+            }
+        }
+        if status.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The link a QR code holds: opening it alone does not use the code up.
+fn pairing_link(url: &str, code: &str) -> String {
+    format!("{url}/pair#code={code}")
+}
+
 async fn bind(port: Option<u16>) -> Result<tokio::net::TcpListener> {
     let at = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     match tokio::net::TcpListener::bind(at(port.unwrap_or(DEFAULT_PORT))).await {
@@ -241,7 +357,17 @@ async fn bind(port: Option<u16>) -> Result<tokio::net::TcpListener> {
     }
 }
 
+/// The UI on 127.0.0.1, for this machine's browsers.
 fn router(app: Shared) -> Router {
+    router_for(app, Side::Local)
+}
+
+/// The UI for the tailnet, behind `tailscale serve`.
+fn tailnet_router(app: Shared) -> Router {
+    router_for(app, Side::Tailnet)
+}
+
+fn router_for(app: Shared, side: Side) -> Router {
     let api = Router::new()
         .route("/find", get(find))
         .route("/blobs/{hash}", get(blob))
@@ -258,14 +384,29 @@ fn router(app: Shared) -> Router {
         .route("/ocr/languages", get(ocr_languages))
         .route("/ocr/cancel-waiting", post(ocr_cancel_waiting))
         .route("/ocr/{id}/cancel", post(ocr_cancel))
-        .layer(middleware::from_fn_with_state(app.clone(), require_session))
-        .layer(middleware::from_fn(require_same_origin_for_changes))
-        // The one API route a browser without the cookie may use.
-        .route("/session", post(session));
+        .route("/tailnet", get(tailnet_status))
+        .route("/tailnet/codes", post(tailnet_code))
+        .layer(middleware::from_fn_with_state(
+            (app.clone(), side),
+            require_session,
+        ));
+    // The one API route a browser without the cookie may use.
+    let api = match side {
+        Side::Local => api.route("/session", post(session)),
+        Side::Tailnet => api.route("/pair", post(pair)),
+    }
+    .layer(middleware::from_fn_with_state(
+        side,
+        require_same_origin_for_changes,
+    ));
     Router::new()
         .nest("/api", api)
         .fallback(asset)
-        .layer(middleware::from_fn(require_loopback_host))
+        .layer(axum::Extension(side))
+        .layer(middleware::from_fn_with_state(
+            (app.clone(), side),
+            require_own_host,
+        ))
         .with_state(app)
 }
 
@@ -275,19 +416,34 @@ fn router(app: Shared) -> Router {
 
 /// A page from another site may reach this server through a host name it
 /// controls that resolves to 127.0.0.1 (DNS rebinding); its requests then
-/// carry that name. Answer only requests for a loopback name.
-async fn require_loopback_host(req: Request, next: Next) -> Response {
+/// carry that name. Answer only requests for a loopback name, or on the
+/// tailnet's listener, for the machine's tailnet name.
+async fn require_own_host(
+    State((app, side)): State<(Shared, Side)>,
+    req: Request,
+    next: Next,
+) -> Response {
     let host = req
         .headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    if is_loopback_host(host) {
+    let own = match (side, &app.tailnet) {
+        (Side::Local, _) => is_loopback_host(host),
+        (Side::Tailnet, Some(t)) => t.is_own_host(host),
+        (Side::Tailnet, None) => false,
+    };
+    if own {
         next.run(req).await
-    } else {
+    } else if side == Side::Local {
         error(
             StatusCode::FORBIDDEN,
             "castle serve only answers requests for localhost",
+        )
+    } else {
+        error(
+            StatusCode::FORBIDDEN,
+            "castle serve only answers requests for its tailnet name",
         )
     }
 }
@@ -295,13 +451,24 @@ async fn require_loopback_host(req: Request, next: Next) -> Response {
 /// Browsers send `Origin` with every request that can change something. One
 /// from another page (another port of localhost, say) is refused, although
 /// the session cookie and the JSON body already keep such pages out.
-async fn require_same_origin_for_changes(req: Request, next: Next) -> Response {
+async fn require_same_origin_for_changes(
+    State(side): State<Side>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let scheme = match side {
+        Side::Local => "http",
+        // Tailscale terminates TLS.
+        Side::Tailnet => "https",
+    };
     let reads = [axum::http::Method::GET, axum::http::Method::HEAD].contains(req.method());
     let same = reads || {
         let header_str = |name| req.headers().get(name).and_then(|h| h.to_str().ok());
         match (header_str(header::ORIGIN), header_str(header::HOST)) {
             (None, _) => true,
-            (Some(origin), Some(host)) => origin == format!("http://{host}"),
+            (Some(origin), Some(host)) => {
+                origin.eq_ignore_ascii_case(&format!("{scheme}://{host}"))
+            }
             (Some(_), None) => false,
         }
     };
@@ -323,15 +490,29 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(name, "localhost" | "127.0.0.1" | "::1")
 }
 
-async fn require_session(State(app): State<Shared>, req: Request, next: Next) -> Response {
-    let presented = cookie(req.headers(), &app.cookie);
-    if presented.is_some_and(|t| same(t.as_bytes(), app.token.as_bytes())) {
+async fn require_session(
+    State((app, side)): State<(Shared, Side)>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let (name, token, hint) = match (side, &app.tailnet) {
+        (Side::Local, _) => (
+            app.cookie.as_str(),
+            app.token.as_str(),
+            "open the link that `castle serve` printed to sign in",
+        ),
+        (Side::Tailnet, Some(t)) => (
+            t.cookie(),
+            t.token(),
+            "sign in with a code from a device that is signed in",
+        ),
+        (Side::Tailnet, None) => return error(StatusCode::NOT_FOUND, "not on the tailnet"),
+    };
+    let presented = cookie(req.headers(), name);
+    if presented.is_some_and(|t| same(t.as_bytes(), token.as_bytes())) {
         next.run(req).await
     } else {
-        error(
-            StatusCode::UNAUTHORIZED,
-            "open the link that `castle serve` printed to sign in",
-        )
+        error(StatusCode::UNAUTHORIZED, hint)
     }
 }
 
@@ -356,6 +537,85 @@ async fn session(
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
 }
 
+#[derive(Deserialize)]
+struct PairRequest {
+    code: String,
+}
+
+/// How long a device stays signed in to the tailnet: 400 days, the most
+/// browsers keep a cookie.
+const TAILNET_COOKIE_MAX_AGE: u64 = 400 * 24 * 60 * 60;
+
+/// Trade a one-time code for the tailnet's session cookie.
+async fn pair(State(app): State<Shared>, axum::Json(req): axum::Json<PairRequest>) -> Response {
+    let Some(t) = &app.tailnet else {
+        return error(StatusCode::NOT_FOUND, "not on the tailnet");
+    };
+    if !t.redeem_code(&req.code) {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "this code is not valid: it was used, has expired or was mistyped",
+        );
+    }
+    let cookie = format!(
+        "{}={}; Path=/; Max-Age={TAILNET_COOKIE_MAX_AGE}; HttpOnly; Secure; SameSite=Strict",
+        t.cookie(),
+        t.token()
+    );
+    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+enum TailnetReply {
+    /// `serve` runs without `--tailscale`.
+    Off,
+    #[serde(untagged)]
+    On(tailscale::Status),
+}
+
+/// Whether the UI is on the tailnet, and its URL there.
+async fn tailnet_status(State(app): State<Shared>) -> Response {
+    no_store(match &app.tailnet {
+        None => TailnetReply::Off,
+        Some(t) => TailnetReply::On(t.status()),
+    })
+}
+
+#[derive(Serialize)]
+struct CodeReply {
+    /// As typed: `ABCDE-FGHJK`.
+    code: String,
+    /// Opens the sign-in page with the code filled in, for a QR code.
+    link: String,
+    /// The tailnet URL, to type the code into.
+    url: String,
+    expires_in: u64,
+}
+
+/// A new one-time code for signing a device in on the tailnet.
+async fn tailnet_code(State(app): State<Shared>) -> Result<Response, ApiError> {
+    let t = app
+        .tailnet
+        .as_ref()
+        .ok_or_else(|| not_found("castle serve runs without --tailscale"))?;
+    let tailscale::Status::Serving { url } = t.status() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "castle is not on the tailnet yet",
+        ));
+    };
+    let code = t
+        .create_code()
+        .map_err(|e| ApiError::new(StatusCode::TOO_MANY_REQUESTS, e))?;
+    Ok(no_store(CodeReply {
+        link: pairing_link(&url, &code),
+        code: tailscale::display_code(&code),
+        url,
+        expires_in: tailscale::CODE_TTL.as_secs(),
+    }))
+}
+
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
@@ -372,7 +632,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn random_token() -> Result<String> {
+pub(crate) fn random_token() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no random numbers: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -1357,6 +1617,11 @@ const APP_CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src
 /// before the first paint when the browser has no choice stored.
 const THEME_META: &str = r#"<meta name="castle-theme" content="system" />"#;
 
+/// index.html says in this tag which listener served it: on the tailnet, a
+/// browser that is not signed in is asked for a one-time code.
+const ACCESS_META: &str = r#"<meta name="castle-access" content="local" />"#;
+const TAILNET_ACCESS_META: &str = r#"<meta name="castle-access" content="tailnet" />"#;
+
 /// index.html with the configured default theme in its `castle-theme` tag.
 fn with_theme(html: &[u8], theme: Theme) -> Vec<u8> {
     let html = String::from_utf8_lossy(html);
@@ -1367,7 +1632,11 @@ fn with_theme(html: &[u8], theme: Theme) -> Vec<u8> {
     html.replacen(THEME_META, &tag, 1).into_bytes()
 }
 
-async fn asset(State(app): State<Shared>, req: Request) -> Response {
+async fn asset(
+    State(app): State<Shared>,
+    axum::Extension(side): axum::Extension<Side>,
+    req: Request,
+) -> Response {
     let path = req.uri().path().trim_start_matches('/');
     let (path, file) = match Assets::get(path) {
         Some(file) if !path.is_empty() => (path, file),
@@ -1406,7 +1675,13 @@ async fn asset(State(app): State<Shared>, req: Request) -> Response {
             ),
         ],
         if path == "index.html" {
-            Body::from(with_theme(&file.data, app.theme))
+            let html = with_theme(&file.data, app.theme);
+            Body::from(match side {
+                Side::Local => html,
+                Side::Tailnet => String::from_utf8_lossy(&html)
+                    .replacen(ACCESS_META, TAILNET_ACCESS_META, 1)
+                    .into_bytes(),
+            })
         } else {
             Body::from(file.data)
         },
@@ -1472,6 +1747,185 @@ mod tests {
                 .unwrap()
                 .contains("javascript")
         );
+    }
+
+    /// The local and the tailnet router of one server.
+    fn tailnet_apps() -> (Router, Router) {
+        let app = Arc::new(
+            App::new(
+                PathBuf::from("/nonexistent"),
+                "test".into(),
+                "local-secret".into(),
+                "castle_session_8071".into(),
+            )
+            .with_tailnet(Arc::new(Tailnet::serving_for_tests(
+                "box.tail1.ts.net",
+                8071,
+                "tailnet-secret",
+            ))),
+        );
+        (router(app.clone()), tailnet_router(app))
+    }
+
+    const TAILNET_HOST: &str = "box.tail1.ts.net:8071";
+
+    fn tailnet_req(method: &str, uri: &str, cookie: Option<&str>, body: &str) -> Request<Body> {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, TAILNET_HOST)
+            .header(header::CONTENT_TYPE, "application/json");
+        if method != "GET" {
+            b = b.header(header::ORIGIN, format!("https://{TAILNET_HOST}"));
+        }
+        if let Some(c) = cookie {
+            b = b.header(header::COOKIE, c);
+        }
+        b.body(Body::from(body.to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn tailnet_listener_signs_devices_in_with_one_time_codes() {
+        let (local, tailnet) = tailnet_apps();
+        let local_cookie = "castle_session_8071=local-secret";
+
+        // The tailnet listener answers only for the tailnet name; the local
+        // one only for loopback names.
+        let (status, _, _) = call(&tailnet, get("/", None)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, _) = call(&local, tailnet_req("GET", "/", None, "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Its page says where it is served, for the UI to ask for a code.
+        let (status, _, body) = call(&tailnet, tailnet_req("GET", "/pair", None, "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(TAILNET_ACCESS_META), "{body}");
+        let (_, _, body) = call(&local, get("/", None)).await;
+        assert!(body.contains(ACCESS_META), "{body}");
+
+        // Neither the local cookie nor the startup token sign in there.
+        let (status, _, _) = call(
+            &tailnet,
+            tailnet_req("GET", "/api/stats", Some(local_cookie), ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let token = r#"{"token":"local-secret"}"#;
+        let (status, _, _) = call(&tailnet, tailnet_req("POST", "/api/session", None, token)).await;
+        assert_ne!(status, StatusCode::NO_CONTENT);
+        // Nor can a browser without the cookie make codes.
+        let (status, _, _) = call(
+            &tailnet,
+            tailnet_req("POST", "/api/tailnet/codes", None, ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // A browser signed in locally makes a code.
+        let req = Request::post("/api/tailnet/codes")
+            .header(header::HOST, "127.0.0.1:8071")
+            .header(header::COOKIE, local_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, body) = call(&local, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let code = reply["code"].as_str().unwrap().to_string();
+        assert_eq!(code.len(), 11, "grouped: {code}");
+        assert_eq!(reply["url"], "https://box.tail1.ts.net:8071");
+        assert_eq!(
+            reply["link"],
+            format!(
+                "https://box.tail1.ts.net:8071/pair#code={}",
+                code.replace('-', "")
+            )
+        );
+
+        // From another origin, the code is refused, and not used up.
+        let mut req = tailnet_req(
+            "POST",
+            "/api/pair",
+            None,
+            &format!(r#"{{"code":"{code}"}}"#),
+        );
+        req.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        let (status, _, _) = call(&tailnet, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // The device trades it for a long-lived, secure cookie.
+        let pair = |code: &str| {
+            tailnet_req(
+                "POST",
+                "/api/pair",
+                None,
+                &format!(r#"{{"code":"{code}"}}"#),
+            )
+        };
+        let (status, headers, _) = call(&tailnet, pair(&code)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            set.starts_with("castle_tailnet_8071=tailnet-secret;"),
+            "{set}"
+        );
+        for part in ["HttpOnly", "Secure", "SameSite=Strict", "Max-Age=34560000"] {
+            assert!(set.contains(part), "{set}");
+        }
+        // Once.
+        let (status, _, _) = call(&tailnet, pair(&code)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let cookie = "castle_tailnet_8071=tailnet-secret";
+        let (status, _, body) = call(
+            &tailnet,
+            tailnet_req("GET", "/api/tailnet", Some(cookie), ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            r#"{"state":"serving","url":"https://box.tail1.ts.net:8071"}"#
+        );
+        // The tailnet cookie does not sign in locally.
+        let (status, _, _) = call(&local, get("/api/tailnet", Some(cookie))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Changes must come from the https origin.
+        let mut req = tailnet_req("POST", "/api/tailnet/codes", Some(cookie), "");
+        req.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://box.tail1.ts.net:8071"),
+        );
+        let (status, _, _) = call(&tailnet, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, _) = call(
+            &tailnet,
+            tailnet_req("POST", "/api/tailnet/codes", Some(cookie), ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn without_tailscale_the_tailnet_is_off() {
+        let app = router(Arc::new(App::new(
+            PathBuf::from("/nonexistent"),
+            "test".into(),
+            "s".into(),
+            "c".into(),
+        )));
+        let (status, _, body) = call(&app, get("/api/tailnet", Some("c=s"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, r#"{"state":"off"}"#);
+        let req = Request::post("/api/tailnet/codes")
+            .header(header::HOST, "127.0.0.1:1")
+            .header(header::COOKIE, "c=s")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = call(&app, req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     fn get(uri: &str, cookie: Option<&str>) -> Request<Body> {

@@ -1,4 +1,4 @@
-// The castle serve API. Every call but `signIn` needs the session cookie.
+// The castle serve API. Every call but `signIn` and `pair` needs the session cookie.
 
 export type Kind =
   | 'image'
@@ -249,6 +249,45 @@ export async function signIn(token: string): Promise<void> {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({token}),
+  });
+  if (!res.ok) {
+    throw new ApiError(res.status, await errorMessage(res));
+  }
+}
+
+/** Whether `castle serve --tailscale` serves the tailnet, and where. */
+export type TailnetStatus =
+  | {state: 'off'}
+  | {state: 'starting'}
+  | {state: 'serving'; url: string}
+  | {state: 'error'; message: string};
+
+export function tailnetStatus(signal?: AbortSignal): Promise<TailnetStatus> {
+  return get<TailnetStatus>('/api/tailnet', signal);
+}
+
+/** A one-time code that signs a device in on the tailnet. */
+export type PairingCode = {
+  /** As typed: `ABCDE-FGHJK`. */
+  code: string;
+  /** Opens the sign-in page with the code filled in: the QR code's content. */
+  link: string;
+  /** The tailnet URL, to type the code into. */
+  url: string;
+  /** Seconds it works for. */
+  expires_in: number;
+};
+
+export function newPairingCode(): Promise<PairingCode> {
+  return send<PairingCode>('POST', '/api/tailnet/codes', {});
+}
+
+/** On the tailnet: trade a one-time code for the session cookie. */
+export async function pair(code: string): Promise<void> {
+  const res = await fetch('/api/pair', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({code}),
   });
   if (!res.ok) {
     throw new ApiError(res.status, await errorMessage(res));
