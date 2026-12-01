@@ -9,7 +9,8 @@
 //! The store is private, so is the server: it listens on 127.0.0.1 only,
 //! answers only requests addressed to a loopback host name (no DNS
 //! rebinding), and serves the API only to a browser that has presented the
-//! random token printed at startup, which it exchanges for a cookie. Stored
+//! random token printed at startup (or, run by `castle service`, written to
+//! an owner-only file), which it exchanges for a cookie. Stored
 //! files are served sandboxed and, unless they are media a browser shows
 //! without running anything, as downloads.
 //!
@@ -75,6 +76,9 @@ pub struct Options {
     pub ocr_jobs: usize,
     /// The UI's theme where the browser has not chosen one.
     pub theme: Theme,
+    /// Run as `castle service` does: write the sign-in link to this file
+    /// rather than print it, and never move to another port.
+    pub link_file: Option<PathBuf>,
 }
 
 struct App {
@@ -147,7 +151,11 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        let listener = bind(opts.port).await?;
+        let listener = match &opts.link_file {
+            // A service stays where it can be found, or fails.
+            Some(_) => bind_exactly(opts.port.unwrap_or(DEFAULT_PORT)).await?,
+            None => bind(opts.port).await?,
+        };
         let port = listener.local_addr()?.port();
         let app = Arc::new(
             App::new(
@@ -160,9 +168,18 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
             .with_theme(opts.theme),
         );
         let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
-        say!("serving {} at", root.display());
-        println!("{url}");
-        say!("(the link signs this browser in; press Ctrl-C to stop)");
+        if let Some(file) = &opts.link_file {
+            // Not in the log: the link signs in.
+            crate::service::write_link(file, &url)?;
+            say!(
+                "serving {} at http://127.0.0.1:{port}/ (`castle service open` signs a browser in)",
+                root.display()
+            );
+        } else {
+            say!("serving {} at", root.display());
+            println!("{url}");
+            say!("(the link signs this browser in; press Ctrl-C to stop)");
+        }
         if opts.open
             && let Err(e) = open_browser(&url, opts.theme)
         {
@@ -170,16 +187,47 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         }
         let ocr = Arc::clone(&app.ocr);
         let served = axum::serve(listener, router(app))
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+            .with_graceful_shutdown(stop_signal())
             .await
             .context("serving");
+        if let Some(file) = &opts.link_file {
+            let _ = std::fs::remove_file(file);
+        }
         // OCR jobs stop with the server: their tools are killed, and a job
         // keeping its result gets a moment to finish writing it.
         let _ = tokio::task::spawn_blocking(move || ocr.shutdown(OCR_SHUTDOWN_PATIENCE)).await;
         served
     })
+}
+
+/// Ctrl-C, or SIGTERM as launchd and systemd send to stop a service.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn bind_exactly(port: u16) -> Result<tokio::net::TcpListener> {
+    let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    tokio::net::TcpListener::bind(at)
+        .await
+        .with_context(|| format!("listening on {at}"))
 }
 
 async fn bind(port: Option<u16>) -> Result<tokio::net::TcpListener> {
@@ -347,7 +395,7 @@ fn redirect_page(url: &str, theme: Theme) -> String {
     )
 }
 
-fn open_browser(url: &str, theme: Theme) -> Result<()> {
+pub fn open_browser(url: &str, theme: Theme) -> Result<()> {
     let dir = export::private_temp_dir()?;
     let page = dir.join("castle.html");
     let html = redirect_page(url, theme);

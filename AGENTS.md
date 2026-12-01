@@ -48,6 +48,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/places.rs`     | offline gazetteer for `--near`                          |
 | `src/export.rs`     | `export`, `open`                                        |
 | `src/web.rs`        | `serve`                                                 |
+| `src/service.rs`    | `service`: `serve` under launchd / systemd              |
 | `src/thumb.rs`      | in-memory photo previews                                |
 | `src/progress.rs`   | progress bars on stderr, `say!`                         |
 | `frontend/`         | web UI; follow [`frontend/AGENTS.md`](frontend/AGENTS.md) |

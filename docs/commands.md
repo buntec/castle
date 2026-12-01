@@ -204,6 +204,12 @@ castle ocr --lang deu+eng 6d941b40
 - Write `./a:b` for a local path with a colon before any slash, and an IPv6
   address in brackets: `user@[2001:db8::1]:castle`.
 
+## service
+
+`castle service install|uninstall|restart|status|open` runs `castle serve` in
+the background, started at login: launchd on macOS, systemd on Linux. See
+[web UI](web-ui.md#in-the-background).
+
 ## export, open
 
 - `castle export HASH... -o DIR` (default: the current directory).

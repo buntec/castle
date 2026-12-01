@@ -19,6 +19,7 @@ mod query;
 mod raw;
 mod remote;
 mod replicate;
+mod service;
 mod source_path;
 mod store;
 mod thumb;
@@ -210,6 +211,16 @@ enum Cmd {
         /// in the config file says not to
         #[arg(long, overrides_with = "no_open")]
         open: bool,
+        /// Run as `castle service` installs it: no browser, a fixed port,
+        /// the sign-in link written for `castle service open`
+        #[arg(long, hide = true)]
+        service: bool,
+    },
+    /// Run `serve` in the background, started at login: a launchd agent on
+    /// macOS, a systemd user unit on Linux
+    Service {
+        #[command(subcommand)]
+        action: ServiceCmd,
     },
     /// Show the settings in effect and where each comes from (`config show`),
     /// or write an example config file (`config init`)
@@ -233,6 +244,26 @@ enum ConfigCmd {
     Show,
     /// Write a commented example config file; never replaces one
     Init,
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Install the service and start it. It runs `castle serve`, reading the
+    /// config file at each start; `--store` and `--config` given now are
+    /// kept. Run it again to update the service.
+    Install {
+        /// Print the launchd plist or systemd unit instead of installing it
+        #[arg(long)]
+        print: bool,
+    },
+    /// Stop the service and remove it
+    Uninstall,
+    /// Restart the service, e.g. after an upgrade or a config change
+    Restart,
+    /// Show whether the service runs, as launchd or systemd see it
+    Status,
+    /// Open the service's web UI in the default browser, signed in
+    Open,
 }
 
 #[derive(clap::Args)]
@@ -330,6 +361,16 @@ fn main() -> Result<()> {
         return receive_cmd(to, *dry_run);
     }
 
+    // Without the config file: a broken one must not keep a service running.
+    if let Cmd::Service { action } = &cli.cmd {
+        match action {
+            ServiceCmd::Uninstall => return service::uninstall(),
+            ServiceCmd::Restart => return service::restart(),
+            ServiceCmd::Status => return service::status(),
+            ServiceCmd::Install { .. } | ServiceCmd::Open => {}
+        }
+    }
+
     let env = config::Env::from_process();
     // Before loading: the file need not exist, and one that does (valid or
     // not) is left alone.
@@ -346,6 +387,23 @@ fn main() -> Result<()> {
     if let Cmd::Config { .. } = &cli.cmd {
         print!("{}", config.show());
         return Ok(());
+    }
+    if let Cmd::Service { action } = &cli.cmd {
+        return match action {
+            ServiceCmd::Install { print } => {
+                // Refuse a store that is not there now, rather than at each start.
+                store::Store::open(&config.store.value)?;
+                // What came from the config file is read again at each start.
+                let given = |s: &config::Source| {
+                    matches!(s, config::Source::Flag(_) | config::Source::Env(_))
+                };
+                let store = given(&config.store.source).then_some(config.store.value.as_path());
+                let file = config.file.as_ref().filter(|f| given(&f.source));
+                service::install(store, file.map(|f| f.path.as_path()), *print)
+            }
+            ServiceCmd::Open => service::open(config.serve_theme.value),
+            _ => unreachable!("handled before loading the config"),
+        };
     }
     config.apply_tools()?;
     // Before any lock is taken: see `annotate::read_stdin_hashes`.
@@ -465,6 +523,7 @@ fn main() -> Result<()> {
         port,
         no_open,
         open,
+        service,
     } = cli.cmd
     {
         let (port, open) = serve_settings(&config, port, no_open, open);
@@ -472,7 +531,8 @@ fn main() -> Result<()> {
             root,
             web::Options {
                 port: port.value,
-                open: open.value,
+                open: open.value && !service,
+                link_file: service.then(service::link_file).transpose()?,
                 device: hostname,
                 ocr_langs: config.ocr_languages.value.join("+"),
                 ocr_jobs: config.ocr_jobs.value,
@@ -801,6 +861,7 @@ fn run(
         Cmd::Reindex { .. }
         | Cmd::Locked { .. }
         | Cmd::Serve { .. }
+        | Cmd::Service { .. }
         | Cmd::Ocr { .. }
         | Cmd::Replicate { .. }
         | Cmd::ReplicateReceive { .. }
