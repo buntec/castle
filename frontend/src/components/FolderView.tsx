@@ -26,6 +26,7 @@ import {
   isExpandable,
   listingKey,
   listingRowId,
+  loadingStatus,
   markStale,
   moreLabel,
   onlyFolder,
@@ -33,7 +34,7 @@ import {
   toLoad,
   versionsLabel,
 } from '../folderTree';
-import type {Loaded, Row} from '../folderTree';
+import type {FolderStatus, Loaded, Row} from '../folderTree';
 import {KindIcon} from './KindIcon';
 
 /** Typing pauses this long before the tree loads again, as for a search. */
@@ -46,19 +47,9 @@ type Props = {
   onSelect: (hash: string) => void;
   /** Search only this folder: its path as text, ending in `/`. */
   onFilterFolder: (path: string) => void;
-  /** How many files match (paths, on all devices), once known; loading or
-   *  not; the place Near named, as /api/find says; for which filters. */
+  /** What the search found, as far as known (`FolderStatus`). */
   onStatus: (status: FolderStatus) => void;
   onSignedOut: () => void;
-};
-
-export type FolderStatus = {
-  files: number | null;
-  isLoading: boolean;
-  nearPlace: string | null;
-  /** The filters this status is for: until the view has seen others, a
-   *  status kept from before speaks of an earlier search. */
-  filters: Filters | null;
 };
 
 function asApiError(e: unknown): ApiError {
@@ -91,10 +82,16 @@ export function FolderView({
   const loadedFilters = useRef<Filters | null>(null);
   // Folders opened because they were all there was in theirs: once each.
   const autoOpened = useRef(new Set<string>());
+  // The status reported last: a reload with the same filters keeps its numbers.
+  const reported = useRef<FolderStatus | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
-    onStatus({files: null, isLoading: true, nearPlace: null, filters});
+    const report = (status: FolderStatus) => {
+      reported.current = status;
+      onStatus(status);
+    };
+    report(loadingStatus(reported.current, filters));
     const timer = window.setTimeout(() => {
       folderDevices(filters, controller.signal)
         .then(({devices: found, near_place}) => {
@@ -112,7 +109,7 @@ export function FolderView({
             autoOpened.current = new Set();
             setExpanded(new Set(found.map(d => listingRowId(listingKey(d.name, '')))));
           }
-          onStatus({
+          report({
             files: found.reduce((n, d) => n + d.files, 0),
             isLoading: false,
             nearPlace: near_place,
@@ -124,7 +121,7 @@ export function FolderView({
           if (e instanceof SignedOut) onSignedOut();
           else {
             setError(asApiError(e));
-            onStatus({files: null, isLoading: false, nearPlace: null, filters});
+            report({files: null, isLoading: false, nearPlace: null, filters});
           }
         });
     }, DEBOUNCE_MS);

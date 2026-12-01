@@ -122,7 +122,8 @@ by device: the folders as they were on each machine.
   version simply disappears, and the one before it becomes the path's
   current content. A path with nothing else ingested disappears too.
 - After a change to files (tags, corrections, OCR), what is open loads again
-  in place: open folders, versions and pages of files stay open.
+  in place: open folders, versions and pages of files stay open, and so do
+  the file count and "No files match" until the new ones arrive.
 - The search's filters apply: only files whose current content matches show,
   folders without any are hidden, and counts are of matches. *Path contains*
   tests each path itself, not the other paths of its content.

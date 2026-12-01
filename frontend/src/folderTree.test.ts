@@ -1,5 +1,5 @@
 import {expect, test} from 'bun:test';
-import {ApiError} from './api';
+import {ApiError, NO_FILTERS} from './api';
 import type {FileVersion, FolderListing} from './api';
 import {
   appendPage,
@@ -7,6 +7,7 @@ import {
   isExpandable,
   listingKey,
   listingRowId,
+  loadingStatus,
   markStale,
   moreLabel,
   onlyFolder,
@@ -14,7 +15,7 @@ import {
   toLoad,
   versionsLabel,
 } from './folderTree';
-import type {Loaded, Row} from './folderTree';
+import type {FolderStatus, Loaded, Row} from './folderTree';
 
 const version = (hash: string, first_at = 1): FileVersion => ({
   hash,
@@ -181,4 +182,26 @@ test('pages of files add up; a folder alone in its folder opens', () => {
   expect(moreLabel(200)).toBe('Show 200 more');
   expect(moreLabel(700)).toBe('Show 500 more of 700');
   expect(versionsLabel(1200)).toBe(`${(1200).toLocaleString()} versions`);
+});
+
+test('files changed: the status keeps its numbers while the same search loads again', () => {
+  const filters = {...NO_FILTERS, words: 'invoice', near: 'Springfield'};
+  const found: FolderStatus = {files: 0, isLoading: false, nearPlace: 'Springfield, US', filters};
+  // The same filters: "No files match" and the place stay, loading.
+  expect(loadingStatus(found, filters)).toEqual({...found, isLoading: true});
+  expect(loadingStatus({...found, files: 12}, filters).files).toBe(12);
+  // Another search knows nothing yet, nor does the first load.
+  const other = {...filters, words: 'receipt'};
+  expect(loadingStatus(found, other)).toEqual({
+    files: null,
+    isLoading: true,
+    nearPlace: null,
+    filters: other,
+  });
+  expect(loadingStatus(null, filters).files).toBeNull();
+  // Filters alike but set anew (another search) are not the same filters.
+  expect(loadingStatus(found, {...filters}).files).toBeNull();
+  // Loading again after a failure: still nothing known.
+  const failed: FolderStatus = {files: null, isLoading: false, nearPlace: null, filters};
+  expect(loadingStatus(failed, filters).files).toBeNull();
 });

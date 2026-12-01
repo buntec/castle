@@ -4,6 +4,7 @@
 import type {
   ApiError,
   FileVersion,
+  Filters,
   Folder,
   FolderDevice,
   FolderFile,
@@ -204,4 +205,26 @@ export function onlyFolder(listing: FolderListing): Folder | null {
   return listing.files.length === 0 && listing.folders.length === 1
     ? listing.folders[0]
     : null;
+}
+
+/** How many files match (paths, on all devices), once known; loading or
+ *  not; the place Near named, as /api/find says; for which filters. */
+export type FolderStatus = {
+  files: number | null;
+  isLoading: boolean;
+  nearPlace: string | null;
+  /** The filters this status is for: until the view has seen others, a
+   *  status kept from before speaks of an earlier search. */
+  filters: Filters | null;
+};
+
+/**
+ * The status while the tree loads for `filters`, after `last` was reported.
+ * Files changed (the same filters): the numbers stay until the new ones
+ * arrive, as the tree does. A new search knows none yet.
+ */
+export function loadingStatus(last: FolderStatus | null, filters: Filters): FolderStatus {
+  return last != null && last.filters === filters
+    ? {...last, isLoading: true}
+    : {files: null, isLoading: true, nearPlace: null, filters};
 }
