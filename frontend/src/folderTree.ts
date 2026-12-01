@@ -10,6 +10,7 @@ import type {
   FolderFile,
   FolderListing,
 } from './api';
+import {bytes} from './format';
 
 /** A folder's contents, as far as they are loaded. */
 export type Loaded =
@@ -227,4 +228,24 @@ export function loadingStatus(last: FolderStatus | null, filters: Filters): Fold
   return last != null && last.filters === filters
     ? {...last, isLoading: true}
     : {files: null, isLoading: true, nearPlace: null, filters};
+}
+
+/** What a device or folder row downloads as a zip: the folder (`dir` in
+ *  hex; empty for the whole device) and how the dialog names it. */
+export type ZipTarget = {device: string; dir: string; title: string};
+
+export function zipTarget(row: Row): ZipTarget | null {
+  switch (row.type) {
+    case 'device':
+      return {device: row.device.name, dir: '', title: row.device.name};
+    case 'folder':
+      return {device: row.device, dir: row.folder.dir, title: row.folder.path};
+    default:
+      return null;
+  }
+}
+
+/** "3 files, 1.5 KiB" */
+export function zipSummaryLabel(files: number, size: number): string {
+  return `${files.toLocaleString()} ${files === 1 ? 'file' : 'files'}, ${bytes(size)}`;
 }

@@ -387,7 +387,8 @@ Into an archive, when `-o` ends in `.zip`, `.tar.gz` or `.tgz` (not `/`):
 - `castle locked -- <cmd>` holds a shared lock while `<cmd>` runs, holding off
   changes (see [backups](backups.md)). It needs a writable store.
 - `castle serve` waits for the store at startup. Once running, a request that
-  finds the store busy gets an error. Saving tags or corrections takes the exclusive lock,
+  finds the store busy gets an error. A folder's zip download holds the lock
+  only while working out its contents, not while it streams. Saving tags or corrections takes the exclusive lock,
   as does an OCR job keeping its result (it waits for it, up to 10 minutes).
 - Exception: an index that is stale (from an older castle, or behind the log)
   is rebuilt first if the store is writable. On a read-only copy, or if the

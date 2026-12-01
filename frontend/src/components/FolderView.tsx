@@ -16,7 +16,7 @@ import {
 } from '@astryxdesign/core/Table';
 import type {TableColumn} from '@astryxdesign/core/Table';
 import {Text} from '@astryxdesign/core/Text';
-import {CircleAlert, Folder as FolderIcon, HardDrive, ListFilter} from 'lucide-react';
+import {CircleAlert, Download, Folder as FolderIcon, HardDrive, ListFilter} from 'lucide-react';
 import {ApiError, SignedOut, folderDevices, folderListing} from '../api';
 import type {Filters, FolderDevice, FolderListing} from '../api';
 import {bytes, count, unixDate} from '../format';
@@ -33,9 +33,11 @@ import {
   parseKey,
   toLoad,
   versionsLabel,
+  zipTarget,
 } from '../folderTree';
-import type {FolderStatus, Loaded, Row} from '../folderTree';
+import type {FolderStatus, Loaded, Row, ZipTarget} from '../folderTree';
 import {KindIcon} from './KindIcon';
+import {ZipDownload} from './ZipDownload';
 
 /** Typing pauses this long before the tree loads again, as for a search. */
 const DEBOUNCE_MS = 250;
@@ -76,6 +78,8 @@ export function FolderView({
   const [listings, setListings] = useState<ReadonlyMap<string, Loaded>>(() => new Map());
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [attempt, setAttempt] = useState(0);
+  // The folder the "Download as zip" dialog is open for.
+  const [zip, setZip] = useState<ZipTarget | null>(null);
   // The requests of the tree shown: aborted when it loads again.
   const abort = useRef(new AbortController());
   // The filters of the latest devices loaded: whether a reply is a new search.
@@ -143,6 +147,7 @@ export function FolderView({
   }, []);
 
   const shownFilters = shown?.filters ?? filters;
+  const closeZip = useCallback(() => setZip(null), []);
   const loadMore = useCallback(
     (key: string) => {
       const loaded = listings.get(key);
@@ -277,6 +282,7 @@ export function FolderView({
                   <Text type="supporting" color="secondary" textWrap="nowrap">
                     {filesLabel(row.device.files)}
                   </Text>
+                  <ZipButton name={row.device.name} onClick={() => setZip(zipTarget(row))} />
                 </HStack>
               );
             case 'folder':
@@ -297,6 +303,7 @@ export function FolderView({
                     size="sm"
                     onClick={() => onFilterFolder(row.folder.path)}
                   />
+                  <ZipButton name={row.folder.path} onClick={() => setZip(zipTarget(row))} />
                 </HStack>
               );
             case 'file': {
@@ -411,6 +418,13 @@ export function FolderView({
     [onSelect, onFilterFolder, loadMore, retryListing],
   );
 
+  // The dialog belongs to the tree: when the tree goes (an error, no
+  // matches), so does it, and it never reopens by itself when the tree is back.
+  const isTreeShown = error == null && devices != null && devices.length > 0;
+  useEffect(() => {
+    if (!isTreeShown) setZip(null);
+  }, [isTreeShown]);
+
   if (error != null) {
     return (
       <Banner
@@ -427,14 +441,35 @@ export function FolderView({
   }
   if (devices == null || devices.length === 0) return null;
   return (
-    <Table<Row>
-      data={visibleData}
-      columns={columns}
-      idKey="id"
-      plugins={{tree}}
-      density="compact"
-      dividers="rows"
-      hasHover
+    <>
+      <Table<Row>
+        data={visibleData}
+        columns={columns}
+        idKey="id"
+        plugins={{tree}}
+        density="compact"
+        dividers="rows"
+        hasHover
+      />
+      <ZipDownload
+        target={zip}
+        filters={shownFilters}
+        onClose={closeZip}
+        onSignedOut={onSignedOut}
+      />
+    </>
+  );
+}
+
+function ZipButton({name, onClick}: {name: string; onClick: () => void}) {
+  return (
+    <IconButton
+      label={`Download ${name} as zip`}
+      tooltip="Download as zip"
+      icon={<Icon icon={Download} size="sm" />}
+      variant="ghost"
+      size="sm"
+      onClick={onClick}
     />
   );
 }

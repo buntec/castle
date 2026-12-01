@@ -405,6 +405,54 @@ export function folderListing(
   return get(`/api/folders?${params.toString()}`, signal);
 }
 
+/** What a folder's zip would hold (`folderZipSummary`). */
+export type ZipSummary = {
+  /** The archive's file name: the folder's (or device's) name, `.zip`. */
+  name: string;
+  files: number;
+  bytes: number;
+  /** Paths left out: a part of them is `.` or `..`. */
+  skipped: number;
+};
+
+/** The query of a folder's zip: the tree's filters, the folder (`dir` in
+ *  hex; empty: the whole device) and whether older versions come along. */
+function zipParams(
+  filters: Filters,
+  device: string,
+  dir: string,
+  versions: boolean,
+): URLSearchParams {
+  const params = filterParams(filters, false);
+  params.set('device', device);
+  if (dir !== '') params.set('dir', dir);
+  if (versions) params.set('versions', 'true');
+  return params;
+}
+
+/** How many files a folder's zip holds and their size, without making it. */
+export function folderZipSummary(
+  filters: Filters,
+  device: string,
+  dir: string,
+  versions: boolean,
+  signal?: AbortSignal,
+): Promise<ZipSummary> {
+  const params = zipParams(filters, device, dir, versions);
+  params.set('summary', 'true');
+  return get(`/api/folders/zip?${params.toString()}`, signal);
+}
+
+/** Where to download a folder's zip: streamed, so it cannot be resumed. */
+export function folderZipUrl(
+  filters: Filters,
+  device: string,
+  dir: string,
+  versions: boolean,
+): string {
+  return `/api/folders/zip?${zipParams(filters, device, dir, versions).toString()}`;
+}
+
 export function find(
   filters: Filters,
   sort: Sort,
