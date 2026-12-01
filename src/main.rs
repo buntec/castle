@@ -390,7 +390,8 @@ fn main() -> Result<()> {
             ServiceCmd::Uninstall => return service::uninstall(),
             ServiceCmd::Restart => return service::restart(),
             ServiceCmd::Status => return service::status(),
-            ServiceCmd::Install { .. } | ServiceCmd::Open => {}
+            ServiceCmd::Install { print: false } => service::check_unmanaged()?,
+            ServiceCmd::Install { print: true } | ServiceCmd::Open => {}
         }
     }
 

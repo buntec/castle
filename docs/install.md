@@ -142,6 +142,49 @@ Nix store, so they are not added to your `PATH`.
   leaves it alone. Move an existing `config.toml` into `settings` first.
 - Run `castle reindex` after adding a tool (`--ocr` for OCR), as without Nix.
 
+#### The web UI in the background
+
+`service.enable = true` runs `castle serve` in the background, started at
+login, as [`castle service install`](web-ui.md#in-the-background) would:
+
+```nix
+programs.castle.service = {
+  enable = true;
+  tailscale = true;                  # serve the tailnet too: --tailscale
+};
+```
+
+| option                | default | what                                             |
+|-----------------------|---------|--------------------------------------------------|
+| `service.enable`      | `false` | the launchd agent or systemd user unit           |
+| `service.tailscale`   | `false` | `--tailscale` for the service only; `false` leaves it to `settings.serve.tailscale` |
+| `service.environment` | `{ }`   | more environment variables, or other values for those below |
+
+- Same label (`com.castle.serve`), unit (`castle-serve.service`), restart
+  policy, stop timeout, log and sign-in link file as `castle service`:
+  `castle service open`, `status` and `restart` work with it.
+- `castle service install` and `uninstall` refuse it: Home Manager owns it.
+  Turn it off with `service.enable = false`. The marker they look for is
+  `CASTLE_SERVICE_MANAGER=home-manager` in its environment.
+- It runs castle from the Nix store with `--config` naming the config file
+  in the store: `home-manager switch` restarts it after a new castle or a
+  config change (on Linux, with `systemd.user.startServices` on, the
+  default). Each restart makes a new sign-in link: sign in again with
+  `castle service open`.
+- Its `PATH` is your Home Manager profile's `bin`, then the system's (on
+  Linux, NixOS's `/run/wrappers/bin` first), so `tailscale` and tools left
+  to the `PATH` are found.
+- With `xdg.enable = true` it gets `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and
+  `XDG_STATE_HOME` from Home Manager's `xdg`, as your session does. Without,
+  none of them (castle's defaults). If you export any yourself (say in
+  `.zshrc`), set them in `service.environment` too: otherwise the service
+  keeps its sign-in link, login token and default store elsewhere than
+  `castle service open` and the other commands look. The same goes for
+  `CASTLE_STORE`, which `castle service install` passes on as `--store`.
+- Needs `package` (not `null`). macOS and Linux only.
+- Before turning it on, remove a service from `castle service install` with
+  `castle service uninstall`: its unit file is in Home Manager's way.
+
 ## From source
 
 Needs Rust (stable) and Bun: `build.rs` builds the web UI with it.

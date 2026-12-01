@@ -74,6 +74,77 @@ let
     cp ${rawConfigFile} $out
   '';
 
+  svc = cfg.service;
+  # Without a package, only the assertion below: not an error from
+  # `lib.getExe null` wherever the unit is evaluated first.
+  runService = svc.enable && cfg.package != null;
+  inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
+
+  # As `castle service` (src/service.rs) runs it, but from the Nix store, with
+  # the config file Home Manager writes: a new castle or config changes the
+  # unit, and Home Manager restarts the service.
+  serviceArgs = [
+    (lib.getExe cfg.package)
+    "--config"
+    "${configFile}"
+    "serve"
+    "--service"
+  ]
+  ++ lib.optional svc.tailscale "--tailscale";
+
+  # The XDG directories castle looks in, as your session has them: Home
+  # Manager exports them only with `xdg.enable`. Otherwise castle's defaults,
+  # which are also Home Manager's.
+  xdgVars = [
+    "XDG_CONFIG_HOME"
+    "XDG_DATA_HOME"
+    "XDG_STATE_HOME"
+  ];
+  xdgEnvironment = lib.optionalAttrs config.xdg.enable {
+    XDG_CONFIG_HOME = config.xdg.configHome;
+    XDG_DATA_HOME = config.xdg.dataHome;
+    XDG_STATE_HOME = config.xdg.stateHome;
+  };
+
+  # `castle service install` keeps `PATH` and the XDG directories castle looks
+  # in. `CASTLE_SERVICE_MANAGER` tells it to leave this service alone.
+  serviceEnvironment = {
+    PATH = lib.concatStringsSep ":" (
+      lib.optional isLinux "/run/wrappers/bin"
+      ++ [
+        "${config.home.profileDirectory}/bin"
+        "/etc/profiles/per-user/${config.home.username}/bin"
+        "/run/current-system/sw/bin"
+        "/nix/var/nix/profiles/default/bin"
+        # As `brew shellenv` orders them on Apple silicon.
+        "/opt/homebrew/bin"
+        "/usr/local/bin"
+        "/usr/bin"
+        "/bin"
+        "/usr/sbin"
+        "/sbin"
+      ]
+    );
+  }
+  // xdgEnvironment
+  // svc.environment
+  // {
+    CASTLE_SERVICE_MANAGER = "home-manager";
+  };
+
+  # Seconds a stopping service gets before it is killed: `EXIT_TIMEOUT_SECS`.
+  exitTimeout = 45;
+  logDir = "${config.home.homeDirectory}/Library/Logs/castle";
+
+  # systemd's quoting: double quotes with C escapes, `%` (specifiers) doubled,
+  # and `$` too in a command's arguments (`systemd_quote` in src/service.rs).
+  systemdQuote =
+    dollars: s:
+    let
+      escaped = lib.replaceStrings [ "\\" "\"" "%" "\n" ] [ "\\\\" "\\\"" "%%" "\\n" ] s;
+    in
+    ''"${if dollars then lib.replaceStrings [ "$" ] [ "$$" ] escaped else escaped}"'';
+
   toolOption =
     name: default: provides:
     lib.mkOption {
@@ -137,11 +208,112 @@ in
       ffmpeg = toolOption "ffmpeg" pkgs.ffmpeg "`ffprobe` and `ffmpeg`";
       tesseract = toolOption "tesseract" pkgs.tesseract "`tesseract`";
     };
+
+    service = {
+      enable = lib.mkEnableOption ''
+        `castle serve` in the background, started at login: the launchd agent
+        `com.castle.serve` (macOS) or systemd user unit `castle-serve.service`
+        (Linux) that `castle service install` would install. `castle service
+        open`, `status` and `restart` work with it; `install` and `uninstall`
+        leave it alone'';
+
+      tailscale = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Serve the web UI on the tailnet too (`castle serve --tailscale`), for
+          the service only. `false` leaves it to `settings.serve.tailscale`.
+          Requires the `tailscale` CLI, MagicDNS and HTTPS certificates for
+          the tailnet.
+        '';
+      };
+
+      environment = lib.mkOption {
+        type = with lib.types; attrsOf str;
+        default = { };
+        example = {
+          PATH = "/opt/tools/bin:/usr/bin:/bin";
+        };
+        description = ''
+          Environment variables for the service. `PATH` (Home Manager's
+          profile, then the system's) is set and can be overridden here. So
+          are `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME`, from
+          Home Manager's `xdg`, but only with `xdg.enable`, which exports them
+          to your session too. Repeat here any of them you export yourself
+          (say in {file}`.zshrc`), and `CASTLE_STORE`: the service must use
+          the same ones as `castle service open` and the other commands.
+        '';
+      };
+    };
   };
 
-  config = lib.mkIf cfg.enable {
-    home.packages = lib.optional (cfg.package != null) cfg.package;
+  config = lib.mkIf cfg.enable (
+    lib.mkMerge [
+      {
+        home.packages = lib.optional (cfg.package != null) cfg.package;
 
-    xdg.configFile."castle/config.toml".source = configFile;
-  };
+        xdg.configFile."castle/config.toml".source = configFile;
+      }
+
+      (lib.mkIf svc.enable {
+        assertions = [
+          {
+            assertion = cfg.package != null;
+            message = "programs.castle.service needs programs.castle.package (not null)";
+          }
+          {
+            assertion = isDarwin || isLinux;
+            message = "programs.castle.service is supported only on macOS and Linux";
+          }
+        ];
+
+        # Like `castle service install` (src/service.rs): started at load,
+        # again after a failure at most once a minute, not after a clean exit.
+        launchd.agents.castle-serve = lib.mkIf (runService && isDarwin) {
+          enable = true;
+          config = {
+            # Also the plist's name, so `castle service` finds it.
+            Label = "com.castle.serve";
+            ProgramArguments = serviceArgs;
+            EnvironmentVariables = serviceEnvironment;
+            RunAtLoad = true;
+            KeepAlive.SuccessfulExit = false;
+            ThrottleInterval = 60;
+            ExitTimeOut = exitTimeout;
+            StandardOutPath = "${logDir}/serve.log";
+            StandardErrorPath = "${logDir}/serve.log";
+          };
+        };
+
+        # launchd does not create the log's directory.
+        home.activation.castleServeLogs = lib.mkIf (runService && isDarwin) (
+          lib.hm.dag.entryBetween [ "setupLaunchAgents" ] [ "writeBoundary" ] ''
+            run mkdir -p ${lib.escapeShellArg logDir}
+          ''
+        );
+
+        # Started again after a failure, giving up after 5 within 5 minutes.
+        systemd.user.services.castle-serve = lib.mkIf (runService && isLinux) {
+          Unit = {
+            Description = "castle web UI (castle serve)";
+            StartLimitIntervalSec = 300;
+            StartLimitBurst = 5;
+          };
+          Service = {
+            ExecStart = lib.concatStringsSep " " (
+              [ (systemdQuote false (lib.head serviceArgs)) ] ++ map (systemdQuote true) (lib.tail serviceArgs)
+            );
+            Environment = lib.mapAttrsToList (k: v: systemdQuote false "${k}=${v}") serviceEnvironment;
+            # Not from the user manager's environment (environment.d) either,
+            # as `castle service install` does.
+            UnsetEnvironment = lib.filter (v: !(serviceEnvironment ? ${v})) xdgVars;
+            Restart = "on-failure";
+            RestartSec = 10;
+            TimeoutStopSec = exitTimeout;
+          };
+          Install.WantedBy = [ "default.target" ];
+        };
+      })
+    ]
+  );
 }
