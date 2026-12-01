@@ -65,8 +65,8 @@ Output: a table, or `--paths` (stored files), `--hashes` (full hashes, for
 `castle tag NAME -`), `--json` (see [JSON output](#json-output)) or `--export DIR`.
 
 - Shows 50 results (`find.limit` in the [config file](config.md)) unless you
-  pass `--limit`. `--export`, `--paths` and
-  `--hashes` give all matches unless you pass one.
+  pass `--limit`. `--export`, `--paths`, `--hashes` and `--json` give all
+  matches unless you pass one.
 - `--after` / `--before`: a capture time known only to the year or month stands
   for that whole period, and matches if it overlaps the range.
 - `--tag` can be repeated; files must have all of them.
@@ -182,6 +182,7 @@ castle show 6d941b40 --json | jq .stored_at
 | `dups`            | `[{"hash", "size", "copies", "sources": [source]}]`       |
 | `dups --similar`  | groups: `[[photo]]`, largest file first in each           |
 
+- `find --json` gives all matches unless you pass `--limit`.
 - `truncated`: more matched than `--limit`. `near_place`: the place a
   `--near` name resolved to, else `null`.
 - A hit: `hash`, `size`, `kind`, `mime`, `first_seen` (Unix seconds of the

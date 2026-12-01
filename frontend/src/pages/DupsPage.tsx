@@ -50,7 +50,7 @@ export function DupsPage({selected, onSelect, onSignedOut}: Props) {
               </Link>
               {d.sources.map(s => (
                 <Text
-                  key={`${s.device}:${s.path}`}
+                  key={`${s.device}:${s.path}:${s.path_hex ?? ''}`}
                   type="supporting"
                   color="secondary"
                   maxLines={1}>

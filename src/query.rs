@@ -195,7 +195,7 @@ pub struct FindArgs {
     #[arg(long)]
     pub desc: bool,
     /// Maximum number of results [default: `find.limit` in the config file,
-    /// else 50; all with --export, --paths or --hashes]
+    /// else 50; all with --export, --paths, --hashes or --json]
     #[arg(long)]
     pub limit: Option<usize>,
     /// Print the stored file of each result and nothing else (for piping)
@@ -245,14 +245,15 @@ pub struct Hit {
 
 impl FindArgs {
     /// Results to return: `--limit`, else all when exporting or printing
-    /// for a pipe (`--paths`, `--hashes`), else 50.
+    /// for a pipe (`--paths`, `--hashes`, `--json`), else 50.
     pub fn limit(&self) -> usize {
-        self.limit
-            .unwrap_or(if self.export.is_some() || self.paths || self.hashes {
+        self.limit.unwrap_or(
+            if self.export.is_some() || self.paths || self.hashes || self.json {
                 usize::MAX
             } else {
                 crate::config::DEFAULT_FIND_LIMIT
-            })
+            },
+        )
     }
 }
 

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 struct Castle {
     dir: std::path::PathBuf,
+    config: std::path::PathBuf,
 }
 
 impl Castle {
@@ -16,7 +17,10 @@ impl Castle {
         let dir = std::env::temp_dir().join(format!("castle-cli-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src/copies")).unwrap();
-        Castle { dir }
+        Castle {
+            dir,
+            config: "/dev/null".into(),
+        }
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -25,7 +29,7 @@ impl Castle {
             .arg(self.dir.join("store"))
             .args(args)
             .env_remove("CASTLE_STORE")
-            .env("CASTLE_CONFIG", "/dev/null")
+            .env("CASTLE_CONFIG", &self.config)
             .output()
             .unwrap()
     }
@@ -82,6 +86,16 @@ fn read_commands_print_json() {
     let (found, stderr) = c.json(&["find", "--json", "--limit", "1"]);
     assert_eq!(found["truncated"], json!(true));
     assert!(stderr.contains("--limit"), "{stderr}");
+    // Without --limit, all matches: `find.limit` is for the table.
+    let mut c = c;
+    c.config = c.dir.join("config.toml");
+    fs::write(&c.config, "[find]\nlimit = 1\n").unwrap();
+    let (found, _) = c.json(&["find", "--json"]);
+    assert_eq!(found["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(found["truncated"], json!(false));
+    let table = c.run(&["find"]);
+    assert_eq!(String::from_utf8(table.stdout).unwrap().lines().count(), 1);
+    c.config = "/dev/null".into();
     let (found, stderr) = c.json(&["find", "--json", "zebra"]);
     assert_eq!(found["hits"], json!([]));
     assert!(stderr.contains("no matches"), "{stderr}");

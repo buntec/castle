@@ -59,8 +59,8 @@ ffmpeg = "/opt/ffmpeg/bin/ffmpeg"
   by that browser and wins over it. See [web UI](web-ui.md#theme).
 - `serve.tailscale`: see [web UI over Tailscale](web-ui.md#over-tailscale).
 - `ocr.jobs`: each job keeps a core busy (tesseract runs single-threaded).
-- `find.limit` does not apply to `--export`, `--paths` and `--hashes`, which
-  give all matches.
+- `find.limit` does not apply to `--export`, `--paths`, `--hashes` and
+  `--json`, which give all matches.
 
 ## Strict
 

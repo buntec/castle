@@ -878,7 +878,12 @@ fn run(
         }
         Cmd::Find(mut args) => {
             // Output for a pipe or an export is not cut off by the default.
-            if args.limit.is_none() && args.export.is_none() && !args.paths && !args.hashes {
+            if args.limit.is_none()
+                && args.export.is_none()
+                && !args.paths
+                && !args.hashes
+                && !args.json
+            {
                 args.limit = Some(config.find_limit.value);
             }
             query::find(store, conn, &args)

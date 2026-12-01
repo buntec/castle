@@ -327,7 +327,7 @@ export function BlobDetail({
               const [name, dir] = splitPath(s.path);
               return (
                 <Item
-                  key={`${s.device}:${s.path}`}
+                  key={`${s.device}:${s.path}:${s.path_hex ?? ''}`}
                   as="li"
                   label={name}
                   description={`${s.device}:${dir}`}
