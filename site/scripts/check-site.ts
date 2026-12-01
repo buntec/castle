@@ -1,5 +1,6 @@
 // Checks the built site in dist/:
-// - every internal link and anchor points at a page and an id that exist;
+// - every internal link and anchor points at a page and an id that exist,
+//   and so does every link to the site from skills/*/SKILL.md;
 // - every file a page loads exists, and none comes from another host
 //   (fonts, scripts, styles, images).
 // Exits non-zero on any problem, so `bun run build` fails.
@@ -7,7 +8,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BASE } from '../src/sources';
+import { BASE, ROOT, SITE } from '../src/sources';
 
 function walk(dir: string): string[] {
 	return readdirSync(dir).flatMap((f) => {
@@ -22,8 +23,11 @@ const decodeEntities = (s: string) =>
 const external = (url: string) => /^([a-z][a-z0-9+.-]*:)?\/\//i.test(url);
 const inline = (url: string) => /^(data|blob):/i.test(url);
 
-/** The problems in the site built into `dist`, for `base`. */
-export function checkSite(dist: string, base = BASE): string[] {
+/**
+ * The problems in the site built into `dist`, for `base`, and in the links to
+ * it (`site` + `base` + path) in `linkingIn`: file name → Markdown.
+ */
+export function checkSite(dist: string, base = BASE, linkingIn: Record<string, string> = {}, site = SITE): string[] {
 	const problems: string[] = [];
 	const files = walk(dist);
 	const html = files.filter((f) => f.endsWith('.html'));
@@ -56,6 +60,52 @@ export function checkSite(dist: string, base = BASE): string[] {
 		return { file };
 	};
 
+	/** What is wrong with a link `href` on the page `file`, if anything. */
+	const linkProblem = (href: string, file: string): string | null => {
+		const hashAt = href.indexOf('#');
+		const path = hashAt < 0 ? href : href.slice(0, hashAt);
+		const hash = hashAt < 0 ? '' : href.slice(hashAt + 1);
+		let target = file;
+		if (path) {
+			const r = resolvePath(path);
+			if ('error' in r) return `broken link (${r.error}): ${href}`;
+			target = r.file;
+		}
+		if (!hash || !target.endsWith('.html')) return null;
+		let id: string;
+		try {
+			id = decodeURIComponent(hash);
+		} catch {
+			return `malformed anchor: ${href}`;
+		}
+		return idsOf(target).has(id) ? null : `broken anchor: ${href}`;
+	};
+
+	// Links to the site from outside it, such as from the agent skill.
+	for (const [name, markdown] of Object.entries(linkingIn)) {
+		// Brackets and emphasis end a URL: `[url](url)`, `**url**`.
+		for (const m of markdown.matchAll(/https?:\/\/[^\s()<>[\]*`'"]+/g)) {
+			const url = m[0].replace(/[.,;:!?]+$/, '');
+			// The site is `site` + `base`, then a path, a query, an anchor or nothing.
+			const at = /^https?:\/\/[^/?#]*/.exec(url)![0].length;
+			const host = url.slice(0, at).replace(/^http:/, 'https:');
+			const path = url.slice(at);
+			const onSite = host === site && path.startsWith(base) && /^([/?#]|$)/.test(path.slice(base.length));
+			if (!onSite) continue;
+			if (url.startsWith('http:')) {
+				problems.push(`${name}: not https: ${url}`);
+				continue;
+			}
+			// `site` + `base` alone is a directory without its trailing slash.
+			if (!path.startsWith(`${base}/`)) {
+				problems.push(`${name}: no / after ${base}: ${url}`);
+				continue;
+			}
+			const problem = linkProblem(path, join(dist, 'index.html'));
+			if (problem) problems.push(`${name}: ${problem}`);
+		}
+	}
+
 	for (const file of html) {
 		const page = relative(dist, file);
 		const text = readFileSync(file, 'utf8');
@@ -63,27 +113,8 @@ export function checkSite(dist: string, base = BASE): string[] {
 		for (const m of text.matchAll(/<a\s(?:[^>]*\s)?href="([^"]*)"/g)) {
 			const href = decodeEntities(m[1]);
 			if (external(href) || /^[a-z][a-z0-9+.-]*:/i.test(href)) continue;
-			const hashAt = href.indexOf('#');
-			const path = hashAt < 0 ? href : href.slice(0, hashAt);
-			const hash = hashAt < 0 ? '' : href.slice(hashAt + 1);
-			let target = file;
-			if (path) {
-				const r = resolvePath(path);
-				if ('error' in r) {
-					problems.push(`${page}: broken link (${r.error}): ${href}`);
-					continue;
-				}
-				target = r.file;
-			}
-			if (!hash || !target.endsWith('.html')) continue;
-			let id: string;
-			try {
-				id = decodeURIComponent(hash);
-			} catch {
-				problems.push(`${page}: malformed anchor: ${href}`);
-				continue;
-			}
-			if (!idsOf(target).has(id)) problems.push(`${page}: broken anchor: ${href}`);
+			const problem = linkProblem(href, file);
+			if (problem) problems.push(`${page}: ${problem}`);
 		}
 
 		// Anything the browser fetches by itself must come from this site.
@@ -135,11 +166,18 @@ function cssLoads(css: string): string[] {
 
 if (import.meta.main) {
 	const dist = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
-	const problems = checkSite(dist);
+	const skills = join(ROOT, 'skills');
+	const linkingIn = Object.fromEntries(
+		(existsSync(skills) ? readdirSync(skills) : [])
+			.map((s) => join('skills', s, 'SKILL.md'))
+			.filter((f) => existsSync(join(ROOT, f)))
+			.map((f) => [f, readFileSync(join(ROOT, f), 'utf8')]),
+	);
+	const problems = checkSite(dist, BASE, linkingIn);
 	if (problems.length) {
 		console.error(problems.join('\n'));
 		console.error(`\n${problems.length} problem(s) in the built site`);
 		process.exit(1);
 	}
-	console.log(`checked ${walk(dist).filter((f) => f.endsWith('.html')).length} pages: links, anchors, no third-party requests`);
+	console.log(`checked ${walk(dist).filter((f) => f.endsWith('.html')).length} pages: links, anchors, no third-party requests; links from ${Object.keys(linkingIn).join(', ') || 'no skills'}`);
 }

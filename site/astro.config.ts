@@ -7,7 +7,7 @@ import { BASE, REPO_URL, SITE, docFiles } from './src/sources';
 // show up under "More", so adding a doc never needs a change to the site.
 const groups: [string, string[]][] = [
 	['Getting started', ['install', 'commands']],
-	['Using', ['web-ui', 'metadata', 'config', 'backups']],
+	['Using', ['web-ui', 'metadata', 'config', 'backups', 'agent-skill']],
 	['Internals', ['store', 'store-format', 'performance', 'development']],
 ];
 

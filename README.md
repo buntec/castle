@@ -81,6 +81,7 @@ Also on the web: [buntec.github.io/castle](https://buntec.github.io/castle/).
 - [Store](docs/store.md): layout, crash safety, log, index, verify, remove;
   the frozen [format 1](docs/store-format.md)
 - [Backups](docs/backups.md): restic, a second store, `castle locked`
+- [Agent skill](docs/agent-skill.md): let a coding agent use castle: `npx skills add buntec/castle`
 - [Development](docs/development.md): building, testing, the frontend,
   [done so far](docs/development.md#done-so-far)
 
