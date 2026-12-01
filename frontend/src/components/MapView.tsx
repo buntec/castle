@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import type {KeyboardEvent, PointerEvent as ReactPointerEvent} from 'react';
 import {AspectRatio} from '@astryxdesign/core/AspectRatio';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -23,14 +23,35 @@ const MAX_ZOOM = 17;
 const CLICK_SLOP = 4;
 /** How long the zoom hint shows after the last plain scroll over the map. */
 const HINT_MS = 1500;
+/**
+ * How long after a Safari pinch's last change Ctrl + wheel events count as
+ * part of it. Not until its end: a pinch whose end never comes would leave
+ * Ctrl + wheel dead.
+ */
+const PINCH_MS = 300;
 
-/** The key that, held while scrolling, zooms the map: ⌘ on Apple devices. */
+/**
+ * A mouse or trackpad: scrolling and a trackpad pinch zoom. Without one (a
+ * touch screen) only the buttons and keys do.
+ */
+const FINE_POINTER = '(hover: hover) and (pointer: fine)';
+const useFinePointer = () =>
+  useSyncExternalStore(
+    onChange => {
+      const query = matchMedia(FINE_POINTER);
+      query.addEventListener('change', onChange);
+      return () => query.removeEventListener('change', onChange);
+    },
+    () => matchMedia(FINE_POINTER).matches,
+  );
+
 /**
  * Safari's pinch: a trackpad pinch on a Mac comes as these (WebKit only),
  * not as wheel events. `scale` is the pinch's size against its start.
  */
 type GestureEvent = UIEvent & {scale: number; clientX?: number; clientY?: number};
 
+/** The key that, held while scrolling, zooms the map: ⌘ on Apple devices. */
 const ZOOM_KEY = (() => {
   const nav = navigator as Navigator & {userAgentData?: {platform: string}};
   // A browser that withholds the platform hint gives "": not an answer.
@@ -91,8 +112,9 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
   /** Hides the hint. Not the wheel effect's: that one reruns on resize. */
   const hideHint = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(hideHint.current), []);
-  /** The scale of the Safari pinch under way, as last applied; null if none. */
-  const pinch = useRef<number | null>(null);
+  /** The Safari pinch under way: its scale as last applied, and when. */
+  const pinch = useRef<{scale: number; at: number} | null>(null);
+  const finePointer = useFinePointer();
   const {token} = useTheme();
 
   useEffect(() => {
@@ -383,9 +405,10 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
 
   // Zoom with a pinch or Ctrl/⌘ + wheel, keeping the place under the
   // pointer where it is. Browsers send a trackpad pinch as a wheel event
-  // with ctrlKey set; Safari sends gesture events instead. A plain wheel or two-finger swipe scrolls the page, as
-  // anywhere else, and only shows how to zoom. Not a React handler: those
-  // are passive and cannot keep the page still.
+  // with ctrlKey set; Safari sends gesture events instead. A plain wheel or
+  // two-finger swipe scrolls the page, as anywhere else, and only shows how
+  // to zoom. Not a React handler: those are passive and cannot keep the
+  // page still.
   const zoomAt = useCallback(
     (sx: number, sy: number, to: (zoom: number) => number) => {
       // From the view as it is when React applies it: wheel events can
@@ -411,7 +434,8 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
     const onWheel = (e: WheelEvent) => {
       // A Safari pinch zooms through its gesture events alone. A plain
       // scroll still scrolls the page, should a gesture never end.
-      if (pinch.current != null && e.ctrlKey) {
+      const p = pinch.current;
+      if (p != null && e.ctrlKey && performance.now() - p.at < PINCH_MS) {
         e.preventDefault();
         return;
       }
@@ -433,20 +457,20 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
     // Safari sends a touch pinch on an iPhone or iPad as gesture events
     // too. Touch stays as it is: only with a mouse or trackpad.
     const onGestureStart = (e: Event) => {
-      if (!matchMedia('(hover: hover) and (pointer: fine)').matches) return;
+      if (!matchMedia(FINE_POINTER).matches) return;
       e.preventDefault();
       clearTimeout(hideHint.current);
       setHint(false);
-      pinch.current = (e as GestureEvent).scale;
+      pinch.current = {scale: (e as GestureEvent).scale, at: performance.now()};
     };
     const onGestureChange = (e: Event) => {
-      const last = pinch.current;
-      if (last == null) return;
+      if (pinch.current == null) return;
+      const last = pinch.current.scale;
       // Else Safari zooms the page.
       e.preventDefault();
       const g = e as GestureEvent;
       if (!(g.scale > 0) || !(last > 0)) return;
-      pinch.current = g.scale;
+      pinch.current = {scale: g.scale, at: performance.now()};
       const rect = canvas.getBoundingClientRect();
       const sx = g.clientX != null ? g.clientX - rect.left : rect.width / 2;
       const sy = g.clientY != null ? g.clientY - rect.top : rect.height / 2;
@@ -629,7 +653,9 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
           <Text type="supporting" color="secondary" maxLines={1}>
             {hoverText ??
               (tool === 'move'
-                ? `Drag to move, ${ZOOM_KEY} + scroll or pinch a trackpad to zoom. Click a point to open the file.`
+                ? finePointer
+                  ? `Drag to move, ${ZOOM_KEY} + scroll or pinch to zoom. Click a point to open it.`
+                  : 'Drag to move, + and − to zoom. Click a point to open it.'
                 : tool === 'box'
                   ? 'Drag a box to search in it.'
                   : 'Drag from the middle of a circle to search in it.')}
@@ -680,7 +706,11 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
             ref={canvasRef}
             tabIndex={0}
             role="application"
-            aria-label={`Map of the results. Arrow keys move it, plus and minus zoom; so do ${ZOOM_KEY} + scroll and a pinch on a trackpad.`}
+            aria-label={
+              finePointer
+                ? `Map of the results. Arrow keys move it, plus and minus zoom; so do ${ZOOM_KEY} + scroll and a pinch on a trackpad.`
+                : 'Map of the results. Arrow keys move it, plus and minus zoom.'
+            }
             // A drag on a touch screen moves the map, not the page. No prop
             // or token says this.
             style={{touchAction: 'none'}}
