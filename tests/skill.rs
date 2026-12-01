@@ -37,13 +37,13 @@ fn without_substitutions(text: &str) -> String {
     out + rest
 }
 
-/// Whether `help` lists `flag` as an option.
+/// Whether `help` lists `flag` as an option: exactly one of the names that
+/// start an option's line (`-o, --to <TO>` names `-o` and `--to`).
 fn lists(help: &str, flag: &str) -> bool {
     help.lines().any(|l| {
-        let l = l.trim_start();
-        l.starts_with(flag)
-            && !l[flag.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
-            || l.starts_with("-") && l.contains(&format!(", {flag}"))
+        l.split_whitespace()
+            .map_while(|w| w.starts_with('-').then(|| w.trim_end_matches(',')))
+            .any(|name| name == flag)
     })
 }
 
@@ -88,12 +88,15 @@ fn skill_names_real_commands_and_flags() {
             for g in globals {
                 assert!(lists(&top, &g), "castle has no option {g}");
             }
-            // `castle <command> --help` names no command.
-            if let Some(sub) = words.next().filter(|w| !w.starts_with('<')) {
-                given
-                    .entry(sub.to_string())
-                    .or_default()
-                    .extend(flags(&words.collect::<Vec<_>>().join(" ")));
+            let sub = words.next();
+            let fs = flags(&words.collect::<Vec<_>>().join(" "));
+            match sub {
+                // `castle <command> --help` names no command: its flags are
+                // checked against all of them.
+                Some(sub) if !sub.starts_with('<') => {
+                    given.entry(sub.to_string()).or_default().extend(fs)
+                }
+                _ => elsewhere.extend(fs),
             }
             rest = &cmd[end..];
         }

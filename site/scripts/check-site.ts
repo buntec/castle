@@ -85,8 +85,17 @@ export function checkSite(dist: string, base = BASE, linkingIn: Record<string, s
 	for (const [name, markdown] of Object.entries(linkingIn)) {
 		for (const m of markdown.matchAll(/https?:\/\/[^\s)>`'"]+/g)) {
 			const url = m[0].replace(/[.,;:]+$/, '');
-			if (!url.startsWith(`${site}${base}`)) continue;
-			const problem = linkProblem(url.slice(site.length), join(dist, 'index.html'));
+			// The site is `site` + `base`, then a path, a query, an anchor or nothing.
+			const at = /^https?:\/\/[^/?#]*/.exec(url)![0].length;
+			const host = url.slice(0, at).replace(/^http:/, 'https:');
+			const path = url.slice(at);
+			const onSite = host === site && path.startsWith(base) && /^([/?#]|$)/.test(path.slice(base.length));
+			if (!onSite) continue;
+			if (url.startsWith('http:')) {
+				problems.push(`${name}: not https: ${url}`);
+				continue;
+			}
+			const problem = linkProblem(path, join(dist, 'index.html'));
 			if (problem) problems.push(`${name}: ${problem}`);
 		}
 	}

@@ -24,8 +24,8 @@ of the installed version.
 
 | commands | rule |
 |---|---|
-| `find`, `show`, `stats`, `dups`, `tags`, `config`, `ingest --dry-run`, `replicate --dry-run` | read only: run freely |
-| `tag`, `untag`, `correct`, `ocr`, `ingest`, `export`, `open`, `replicate` | change the store or write files: first say what you will run and on how many files, then run it |
+| `find` (without `--export`), `show`, `stats`, `dups`, `tags`, `config`, `ingest --dry-run`, `replicate --dry-run` | read only: run freely |
+| `tag`, `untag`, `correct`, `ocr`, `ingest`, `export`, `find --export`, `open`, `replicate` | change the store or write files: first say what you will run and on how many files, then run it |
 | `remove` | only after the user confirms, naming the files (names and hashes) |
 
 - `remove` deletes content for good and scrubs it from the log. It cannot be
@@ -78,8 +78,10 @@ castle open HASH...
 castle find --mime application/pdf --no-text --hashes | castle ocr -
 ```
 
-- `--hashes` prints full hashes, one per line; `-` reads them from stdin. Run
-  the same `find` with `--json` first to see what you will act on. If it
+- `--hashes` prints full hashes, one per line. Only `tag`, `untag` and `ocr`
+  read them from stdin with `-`; `export`, `open` and `remove` take hashes as
+  arguments only (to export what `find` matches, use `find --export`).
+- Run the same `find` with `--json` first to see what you will act on. If it
   matches nothing, the piped command fails with `no hashes given`.
 - Tags ignore case, take no commas, at most 100 characters.
 - Exports never overwrite: clashing names get a number. They keep the
@@ -96,10 +98,14 @@ castle find --mime application/pdf --no-text --hashes | castle ocr -
 - Absent values are `null`. Ignore fields you do not know.
 - `find`: `{"hits": [...], "truncated", "near_place"}`. A hit has `hash`,
   `size`, `kind`, `mime`, `taken_at`, `paths`, `tags`, `lat`, `lon`.
-- `show` adds `sources` (`device`, `path`), `text`, `camera`, `name` and
-  where a date or place came from (`taken_source`, `location_corrected`).
-- Paths and names that are not UTF-8: a field `X` (`path`, `paths`, `name`,
+- `show` has no `paths`: it has `sources` (`device`, `path`) instead, plus
+  `text`, `camera`, `name`, `stored_at` and where a date or place came from
+  (`taken_source`, `location_corrected`).
+- Paths and names that are not UTF-8: a field `X` (`path`, `name`,
   `stored_at`) shows each invalid byte as `\xNN`, which is ambiguous. When
   `X_hex` is present, it holds the exact bytes in hex; use it, not `X`, to
   rebuild the real path. Without `X_hex`, `X` is exact.
+- `paths_hex` goes with the list `paths`, position by position: for each
+  `null` in it, the path at that position in `paths` is exact. It is left out
+  when every path is exact.
 - All fields: https://buntec.github.io/castle/commands/#json-output

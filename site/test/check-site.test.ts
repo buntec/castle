@@ -55,11 +55,13 @@ test('links to the site from outside it', () => {
 	const skill = [
 		'Docs: https://buntec.github.io/castle/ ; see https://buntec.github.io/castle/commands/#--near.',
 		'(https://buntec.github.io/castle/commands/#nope) `https://buntec.github.io/castle/gone/`',
-		'https://example.com/castle/nope/',
+		'https://example.com/castle/nope/ https://buntec.github.io/castle-extras/',
+		'http://buntec.github.io/castle/commands/',
 	].join('\n');
 	expect(checkSite(d, '/castle', { 'SKILL.md': skill })).toEqual([
 		'SKILL.md: broken anchor: /castle/commands/#nope',
 		'SKILL.md: broken link (missing): /castle/gone/',
+		'SKILL.md: not https: http://buntec.github.io/castle/commands/',
 	]);
 });
 

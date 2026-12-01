@@ -23,9 +23,11 @@ npx skills add buntec/castle -a claude-code -y
 
 ## What the agent does
 
-- Runs read-only commands (`find`, `show`, `stats`, `dups`, `tags`) freely, with `--json`.
+- Runs read-only commands (`find` without `--export`, `show`, `stats`, `dups`,
+  `tags`) freely, with `--json`.
 - Says what it will run before anything that changes the store or writes files:
-  `tag`, `untag`, `correct`, `ocr`, `ingest`, `export`, `open`, `replicate`.
+  `tag`, `untag`, `correct`, `ocr`, `ingest`, `export`, `find --export`, `open`,
+  `replicate`.
 - Runs `remove` only after you confirm, naming the files: it cannot be undone.
 - Never sends file contents, names or paths to outside services.
 - Uses the store `castle config` shows. Experiments go to a throwaway store
