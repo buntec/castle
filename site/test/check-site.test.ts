@@ -50,6 +50,19 @@ test('broken links and anchors', () => {
 	expect(problems.join('\n')).toContain('/castle/missing/');
 });
 
+test('links to the site from outside it', () => {
+	const d = site({ 'index.html': '', 'commands/index.html': page });
+	const skill = [
+		'Docs: https://buntec.github.io/castle/ ; see https://buntec.github.io/castle/commands/#--near.',
+		'(https://buntec.github.io/castle/commands/#nope) `https://buntec.github.io/castle/gone/`',
+		'https://example.com/castle/nope/',
+	].join('\n');
+	expect(checkSite(d, '/castle', { 'SKILL.md': skill })).toEqual([
+		'SKILL.md: broken anchor: /castle/commands/#nope',
+		'SKILL.md: broken link (missing): /castle/gone/',
+	]);
+});
+
 test('loads from other hosts or outside the base', () => {
 	const d = site({
 		'index.html': [

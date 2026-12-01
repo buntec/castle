@@ -55,6 +55,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/test_script.rs`| tests: write scripts they run (no ETXTBSY)             |
 | `frontend/`         | web UI; follow [`frontend/AGENTS.md`](frontend/AGENTS.md) |
 | `site/`             | docs website (Astro Starlight), rendered from `docs/`  |
+| `skills/castle/`   | agent skill for users' agents; `tests/skill.rs` checks its flags |
 
 ## Invariants
 
