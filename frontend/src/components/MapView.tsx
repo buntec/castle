@@ -27,7 +27,8 @@ const HINT_MS = 1500;
 /** The key that, held while scrolling, zooms the map: ⌘ on Apple devices. */
 const ZOOM_KEY = (() => {
   const nav = navigator as Navigator & {userAgentData?: {platform: string}};
-  const platform = nav.userAgentData?.platform ?? nav.platform;
+  // A browser that withholds the platform hint gives "": not an answer.
+  const platform = nav.userAgentData?.platform || nav.platform;
   return /mac|iphone|ipad/i.test(platform) ? '⌘' : 'Ctrl';
 })();
 
@@ -81,6 +82,9 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
   const [hover, setHover] = useState<Cluster | null>(null);
   const press = useRef<Press | null>(null);
   const [hint, setHint] = useState(false);
+  /** Hides the hint. Not the wheel effect's: that one reruns on resize. */
+  const hideHint = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(hideHint.current), []);
   const {token} = useTheme();
 
   useEffect(() => {
@@ -396,15 +400,14 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
   useEffect(() => {
     const canvas = canvasRef.current;
     if (canvas == null) return;
-    let hideHint: ReturnType<typeof setTimeout> | undefined;
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) {
         setHint(true);
-        clearTimeout(hideHint);
-        hideHint = setTimeout(() => setHint(false), HINT_MS);
+        clearTimeout(hideHint.current);
+        hideHint.current = setTimeout(() => setHint(false), HINT_MS);
         return;
       }
-      clearTimeout(hideHint);
+      clearTimeout(hideHint.current);
       setHint(false);
       e.preventDefault();
       const rect = canvas.getBoundingClientRect();
@@ -414,10 +417,7 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
       zoomAt(e.clientX - rect.left, e.clientY - rect.top, z => z - step);
     };
     canvas.addEventListener('wheel', onWheel, {passive: false});
-    return () => {
-      canvas.removeEventListener('wheel', onWheel);
-      clearTimeout(hideHint);
-    };
+    return () => canvas.removeEventListener('wheel', onWheel);
   }, [zoomAt]);
 
   const clusterAt = (sx: number, sy: number): Cluster | null => {
@@ -580,7 +580,7 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
           <Text type="supporting" color="secondary" maxLines={1}>
             {hoverText ??
               (tool === 'move'
-                ? `Drag to move, pinch or ${ZOOM_KEY} + scroll to zoom. Click a point to open the file.`
+                ? `Drag to move, ${ZOOM_KEY} + scroll or pinch a trackpad to zoom. Click a point to open the file.`
                 : tool === 'box'
                   ? 'Drag a box to search in it.'
                   : 'Drag from the middle of a circle to search in it.')}
@@ -631,7 +631,7 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
             ref={canvasRef}
             tabIndex={0}
             role="application"
-            aria-label={`Map of the results. Arrow keys move it, plus and minus zoom; so do a pinch and ${ZOOM_KEY} + scroll.`}
+            aria-label={`Map of the results. Arrow keys move it, plus and minus zoom; so do ${ZOOM_KEY} + scroll and a pinch on a trackpad.`}
             // A drag on a touch screen moves the map, not the page. No prop
             // or token says this.
             style={{touchAction: 'none'}}
