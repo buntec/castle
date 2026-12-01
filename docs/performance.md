@@ -16,7 +16,7 @@ just scale 20000 /tmp/castle-20k   # in a directory of your own, kept
   near-duplicates (resized, re-encoded), exact copies, text notes, PDFs.
 - `scripts/scale.sh` ingests it into a new store in the same directory and
   times each command, re-ingest, `reindex`, `verify`, and the web API's
-  search, timeline, map and bulk tagging calls. It prints a table: wall
+  search, timeline, map, folders and bulk tagging calls. It prints a table: wall
   time, CPU (user + system time, as a share of one core) and peak memory.
   Peak memory is at least the timeout wrapper's (Perl, 5–8 MiB).
 - It never uses a real store, nor your config file: castle runs with its
@@ -81,6 +81,23 @@ the same (corpus 391 MB at 100k).
 - `reindex` measured 7.7–10.4 s across runs of the new build: within the
   noise of a shared machine.
 - Store 583 MB (index 161 MB) for a 391 MB corpus.
+
+### The Folders view, 100k files
+
+Measured later, on the same kind of machine, with the corpus's 100k paths on
+one device. A folder's listing reads every path under it (a range of the
+primary key of `provenance`, no index of its own), so the top of a device is
+the slowest; a folder of files reads only its own.
+
+| request | wall s |
+|---------|-------:|
+| GET /api/folders (devices) | 0.12 |
+| GET /api/folders (a device's top) | 0.12 |
+| GET /api/folders (corpus folder, all paths) | 0.12 |
+| GET /api/folders (one folder of files) | 0.01 |
+| GET /api/folders text=invoice | 0.13 |
+| GET /api/find (first page), same run | 0.08 |
+| GET /api/stats, same run | 0.11 |
 
 ### 500k files
 

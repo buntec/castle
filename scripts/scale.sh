@@ -247,6 +247,14 @@ api "GET /api/find located (map, 10k)" "$URL/find?located=true&sort=taken&order=
 api "GET /api/timeline (by month)" "$URL/timeline?unit=month"
 api "GET /api/find tags=trip" "$URL/find?tags=trip&sort=taken&order=asc&limit=200"
 api "GET /api/blobs/HASH (details)" "$URL/blobs/$(head -1 "$DIR/photos.txt")"
+# The Folders view: the devices, a device's top, the corpus's folders (each
+# reads every path under it), one folder of files, and a filtered listing.
+hex() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
+api "GET /api/folders (devices)" "$URL/folders"
+api "GET /api/folders (a device's top)" "$URL/folders?device=bench"
+api "GET /api/folders (corpus folder, all paths)" "$URL/folders?device=bench&dir=$(hex "$SRC/")"
+api "GET /api/folders (one folder of files)" "$URL/folders?device=bench&dir=$(hex "$SRC/photos/0042/")"
+api "GET /api/folders text=invoice" "$URL/folders?device=bench&dir=$(hex "$SRC/")&text=invoice"
 api "GET /api/stats" "$URL/stats"
 api "GET /api/tags" "$URL/tags"
 hashes=$(head -10000 "$DIR/photos.txt" | awk 'BEGIN {ORS=""} {printf "%s\"%s\"", (NR > 1 ? "," : ""), $0}')

@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod export;
 mod extract;
+mod folders;
 #[cfg(test)]
 mod format_tests;
 mod fsync;

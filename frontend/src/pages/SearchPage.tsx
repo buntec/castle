@@ -26,6 +26,7 @@ import {Tokenizer} from '@astryxdesign/core/Tokenizer';
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
+  FolderTree,
   LayoutGrid,
   List as ListIcon,
   Map as MapIcon,
@@ -44,6 +45,7 @@ import {
 import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
 import {BulkActions} from '../components/BulkActions';
 import {DetailFrame} from '../components/DetailFrame';
+import {FolderView} from '../components/FolderView';
 import {OcrJobList} from '../components/Ocr';
 import {MapView} from '../components/MapView';
 import type {Area} from '../components/MapView';
@@ -76,7 +78,7 @@ type Props = {
   onSignedOut: () => void;
 };
 
-export type ResultView = 'list' | 'grid' | 'map';
+export type ResultView = 'list' | 'grid' | 'map' | 'folders';
 
 /**
  * Whether Shift was held for the latest click or key press. A checkbox's
@@ -120,8 +122,14 @@ export function SearchPage({
   // request for a new sort succeeds, the headers keep describing these rows.
   // The map asks only for files with a location: its replies are not the list's.
   const isMap = view === 'map';
+  // The Folders view asks for folders, not a page of files.
+  const isFolders = view === 'folders';
   const [shown, setShown] = useState<{reply: FindReply; sort: Sort; isMap: boolean} | null>(null);
-  const reply = shown != null && shown.isMap === isMap ? shown.reply : null;
+  const reply = shown != null && shown.isMap === isMap && !isFolders ? shown.reply : null;
+  const [folderStatus, setFolderStatus] = useState<{files: number | null; isLoading: boolean}>({
+    files: null,
+    isLoading: false,
+  });
   // Files at one spot of the map, listed by clicking them.
   const [spot, setSpot] = useState<Hit[] | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
@@ -193,6 +201,10 @@ export function SearchPage({
   });
 
   useEffect(() => {
+    if (isFolders) {
+      setIsLoading(false);
+      return;
+    }
     const abort = new AbortController();
     setIsLoading(true);
     const timer = window.setTimeout(() => {
@@ -217,7 +229,7 @@ export function SearchPage({
       window.clearTimeout(timer);
       abort.abort();
     };
-  }, [filters, sort, limit, isMap, retry, onSignedOut]);
+  }, [filters, sort, limit, isMap, isFolders, retry, onSignedOut]);
   // A new search closes the files picked at one spot; a change made in a
   // file's details (retry) does not.
   useEffect(() => setSpot(null), [filters, sort, isMap]);
@@ -391,7 +403,7 @@ export function SearchPage({
   const header = (
     <LayoutHeader hasDivider label="Search">
       <VStack gap={0}>
-        {isLoading && <ProgressBar label="Searching" isLabelHidden isIndeterminate />}
+        {(isFolders ? folderStatus.isLoading : isLoading) && <ProgressBar label="Searching" isLabelHidden isIndeterminate />}
         <Section variant="transparent" padding={4}>
           <VStack gap={3}>
             <HStack gap={3} vAlign="end" wrap="wrap">
@@ -558,6 +570,11 @@ export function SearchPage({
           {/* Wraps in a narrow pane instead of squeezing the controls. */}
           <HStack gap={3} vAlign="center" wrap="wrap">
             <StackItem size="fill">
+              {isFolders && folderStatus.files != null && folderStatus.files > 0 && (
+                <Heading level={1}>
+                  {`${count(folderStatus.files)} ${folderStatus.files === 1 ? 'file' : 'files'}`}
+                </Heading>
+              )}
               {reply != null && hits.length > 0 && (
                 <Heading level={1}>
                   {reply.truncated
@@ -566,7 +583,7 @@ export function SearchPage({
                 </Heading>
               )}
             </StackItem>
-            {!isMap && (
+            {!isMap && !isFolders && (
               <HStack gap={1} vAlign="center">
                 <Selector
                   label="Sort by"
@@ -632,6 +649,11 @@ export function SearchPage({
                 label="Map"
                 icon={<Icon icon={MapIcon} size="sm" />}
               />
+              <SegmentedControlItem
+                value="folders"
+                label="Folders"
+                icon={<Icon icon={FolderTree} size="sm" />}
+              />
             </SegmentedControl>
           </HStack>
           {/* All files the search finds, over time; a period picked narrows it. */}
@@ -652,7 +674,7 @@ export function SearchPage({
               Near {nearPlace}
             </Text>
           )}
-          {reply != null && hits.length === 0 && (
+          {((reply != null && hits.length === 0) || (isFolders && folderStatus.files === 0)) && (
             <EmptyState
               icon={<Icon icon={isMap ? MapIcon : SearchIcon} size="lg" />}
               title={
@@ -680,7 +702,16 @@ export function SearchPage({
               }
             />
           )}
-          {isMap ? (
+          {isFolders ? (
+            <FolderView
+              filters={filters}
+              revision={retry}
+              onSelect={onSelect}
+              onFilterFolder={path => set('path', path)}
+              onStatus={setFolderStatus}
+              onSignedOut={onSignedOut}
+            />
+          ) : isMap ? (
             // Shown even with no results: the areas searched stay on it, and
             // another can be drawn.
             <VStack gap={4}>

@@ -1,0 +1,131 @@
+import {expect, test} from 'bun:test';
+import {ApiError} from './api';
+import type {FileVersion, FolderListing} from './api';
+import {
+  appendPage,
+  buildRows,
+  isExpandable,
+  listingKey,
+  listingRowId,
+  moreLabel,
+  onlyFolder,
+  parseKey,
+  toLoad,
+  versionsLabel,
+} from './folderTree';
+import type {Loaded, Row} from './folderTree';
+
+const version = (hash: string, first_at = 1): FileVersion => ({
+  hash,
+  size: 1,
+  mtime: null,
+  first_at,
+  last_at: first_at,
+  kind: 'text',
+  mime: 'text/plain',
+});
+
+const done = (listing: FolderListing): Loaded => ({
+  status: 'done',
+  listing,
+  isLoadingMore: false,
+  moreError: null,
+});
+
+const top: FolderListing = {
+  folders: [{name: '/home/sam', dir: '2f686f6d652f73616d2f', path: '/home/sam/', files: 3, bytes: 3}],
+  files: [],
+  more_files: 0,
+};
+const sam: FolderListing = {
+  folders: [],
+  files: [
+    {name: 'notes.txt', path: '/home/sam/notes.txt', versions: [version('b', 2), version('a', 1)]},
+    {name: 'todo.txt', path: '/home/sam/todo.txt', versions: [version('c')]},
+  ],
+  more_files: 600,
+};
+
+/** Each row as `type id`, children indented. */
+function shape(rows: Row[], depth = 0): string[] {
+  return rows.flatMap(r => [
+    `${'  '.repeat(depth)}${r.type}`,
+    ...('children' in r ? shape(r.children, depth + 1) : []),
+  ]);
+}
+
+test('keys round-trip, whatever a device is called', () => {
+  for (const device of ['laptop', 'a:b', 'dir:x', '']) {
+    expect(parseKey(listingKey(device, '2f61'))).toEqual({device, dir: '2f61'});
+  }
+});
+
+test('rows show what is loaded, loading and failed', () => {
+  const devices = [
+    {name: 'laptop', files: 3, bytes: 3},
+    {name: 'phone', files: 1, bytes: 1},
+    {name: 'tablet', files: 1, bytes: 1},
+  ];
+  const listings = new Map<string, Loaded>([
+    [listingKey('laptop', ''), done(top)],
+    [listingKey('laptop', top.folders[0].dir), done(sam)],
+    [listingKey('phone', ''), {status: 'loading'}],
+    [listingKey('tablet', ''), {status: 'error', error: new ApiError(503, 'busy')}],
+  ]);
+  const rows = buildRows(devices, listings);
+  expect(shape(rows)).toEqual([
+    'device',
+    '  folder',
+    '    file',
+    '      version',
+    '      version',
+    '    file',
+    '    more',
+    'device',
+    '  loading',
+    'device',
+    '  error',
+  ]);
+  const folder = rows[0].type === 'device' ? rows[0].children[0] : null;
+  expect(folder?.id).toBe(listingRowId(listingKey('laptop', top.folders[0].dir)));
+  // Only files with several versions expand.
+  const files = folder != null && 'children' in folder ? folder.children : [];
+  expect(files.map(isExpandable)).toEqual([true, false, false]);
+  const versions = files[0].type === 'file' ? files[0].children : [];
+  expect(versions.map(v => (v.type === 'version' ? [v.version.hash, v.isCurrent] : null))).toEqual(
+    [
+      ['b', true],
+      ['a', false],
+    ],
+  );
+  expect(files[2].type === 'more' ? files[2].count : null).toBe(600);
+  // Ids are unique.
+  const ids = new Set<string>();
+  const walk = (rs: Row[]) =>
+    rs.forEach(r => {
+      expect(ids.has(r.id)).toBe(false);
+      ids.add(r.id);
+      if ('children' in r) walk(r.children);
+    });
+  walk(rows);
+});
+
+test('only open folders that are not loaded or loading are loaded', () => {
+  const laptop = listingKey('laptop', '');
+  const phone = listingKey('phone', '');
+  const open = new Set([listingRowId(laptop), listingRowId(phone), 'file:x:0']);
+  expect(toLoad(open, new Map())).toEqual([laptop, phone]);
+  expect(toLoad(open, new Map([[laptop, {status: 'loading'} as Loaded]]))).toEqual([phone]);
+});
+
+test('pages of files add up; a folder alone in its folder opens', () => {
+  const more = appendPage(sam, {folders: [], files: sam.files.slice(0, 1), more_files: 100});
+  expect(more.files.length).toBe(3);
+  expect(more.more_files).toBe(100);
+  expect(onlyFolder(top)).toBe(top.folders[0]);
+  expect(onlyFolder(sam)).toBeNull();
+  expect(versionsLabel(3)).toBe('3 versions');
+  expect(moreLabel(200)).toBe('Show 200 more');
+  expect(moreLabel(700)).toBe('Show 500 more of 700');
+  expect(versionsLabel(1200)).toBe(`${(1200).toLocaleString()} versions`);
+});

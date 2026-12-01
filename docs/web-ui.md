@@ -16,14 +16,16 @@ it running, started at login, see [in the background](#in-the-background).
 ## What it does
 
 - Searches with the same filters as `find`, plus a box drawn on the map, as a
-  list, a grid of photo and video previews, or a [map](#map).
+  list, a grid of photo and video previews, a [map](#map), or by the
+  [folders](#folders) files were ingested from.
 - The list shows each file's name, *Taken* (capture time), *Added*, type and
   size. Click a column header to sort by it, as the sort control does.
 - The list's *Thumbnails* switch adds a preview of each file. Off (the
   default), rows are compact and no previews are loaded.
 - *Added* is when the content was first ingested (since its last `remove`),
   in the browser's local time: what `find --sort added` sorts by. The grid
-  and map don't show it; a file's details do.
+  and map don't show it; a file's details do. (In [Folders](#folders),
+  *Added* is per path.)
 - A [timeline](#timeline) shows when the files found were taken; a period
   picked on it narrows the search.
 - Shows photos, videos, audio and PDFs; downloads files under their original names.
@@ -47,9 +49,9 @@ system's setting, followed as it changes). Arrow keys move between them.
 
 - The choice is kept in the browser's `localStorage` (`castle-theme`), per
   browser and per address (`127.0.0.1:8071` and `localhost:8071` differ),
-  beside the list/grid/map view, the sort order, the list's thumbnails
-  switch and the width of the details panel. The theme applies to the
-  browser's other tabs at once; the others when a tab is opened or reloaded.
+  beside the list/grid/map/folders view, the sort order, the list's
+  thumbnails switch and the width of the details panel. The theme applies to
+  the browser's other tabs at once; the others when a tab is opened or reloaded.
 - These are UI preferences, not derived from stored files, so keeping them
   is no exception to `remove` leaving no copies behind.
 - It is applied before the page is first drawn: a dark choice never flashes
@@ -98,6 +100,34 @@ and on the map only those with a location.
   nothing of any other server: no tiles, no CDN, no geocoding.
 - Only the *Map* link in a file's details goes to OpenStreetMap, and only
   when clicked.
+
+## Folders
+
+The Folders view shows the paths files were ingested from, as folders, device
+by device: the folders as they were on each machine.
+
+- The top level is the device (`ingest --device`). Folders that hold nothing
+  but one folder show as one row: `/home/sam/Pictures`, not one level each.
+- A folder's contents load when it is opened, never the whole tree. A folder
+  shows how many files it holds and their size, at every depth below it.
+  Files come by name, 500 at a time (*Show 500 more*).
+- A file shows its current content: what was last ingested from its path
+  (after A, B, then A again: A). Click its name to open it.
+- A path that had other content shows *N versions*. Open it to list them,
+  newest first, each with *Added* (when this path first had it), *Modified*
+  (the file's time then) and size. Click one to open it. Any content ever
+  ingested from the path counts, even if it is also stored from another.
+- The same content ingested from several paths is at each of them.
+- The search's filters apply: only files whose current content matches show,
+  folders without any are hidden, and counts are of matches. *Path contains*
+  tests each path itself, not the other paths of its content.
+- The filter button of a folder (*Show only this folder*) sets *Path
+  contains* to its path, ending in `/`.
+- The [timeline](#timeline) counts contents, so its numbers can differ from
+  the tree's paths: content at two paths is one file there, two here.
+- Paths that are not UTF-8 show their other bytes as `\xNN`; castle still
+  tells them apart from a path with those characters.
+- No picking files for a change to many at once in this view yet.
 
 ## OCR
 

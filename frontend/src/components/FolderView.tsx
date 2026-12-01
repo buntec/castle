@@ -1,0 +1,409 @@
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {Badge} from '@astryxdesign/core/Badge';
+import {Banner} from '@astryxdesign/core/Banner';
+import {Button} from '@astryxdesign/core/Button';
+import {Icon} from '@astryxdesign/core/Icon';
+import {IconButton} from '@astryxdesign/core/IconButton';
+import {HStack, StackItem} from '@astryxdesign/core/Layout';
+import {Link} from '@astryxdesign/core/Link';
+import {Spinner} from '@astryxdesign/core/Spinner';
+import {
+  Table,
+  pixel,
+  proportional,
+  useTableTreeData,
+  useTableTreeState,
+} from '@astryxdesign/core/Table';
+import type {TableColumn} from '@astryxdesign/core/Table';
+import {Text} from '@astryxdesign/core/Text';
+import {CircleAlert, Folder as FolderIcon, HardDrive, ListFilter} from 'lucide-react';
+import {ApiError, SignedOut, folderDevices, folderListing} from '../api';
+import type {Filters, FolderDevice, FolderListing} from '../api';
+import {bytes, count, unixDate} from '../format';
+import {
+  appendPage,
+  buildRows,
+  isExpandable,
+  listingKey,
+  listingRowId,
+  moreLabel,
+  onlyFolder,
+  parseKey,
+  toLoad,
+  versionsLabel,
+} from '../folderTree';
+import type {Loaded, Row} from '../folderTree';
+import {KindIcon} from './KindIcon';
+
+/** Typing pauses this long before the tree loads again, as for a search. */
+const DEBOUNCE_MS = 250;
+
+type Props = {
+  filters: Filters;
+  /** Bumped when files changed: what is loaded loads again, as it was opened. */
+  revision: number;
+  onSelect: (hash: string) => void;
+  /** Search only this folder: its path as text, ending in `/`. */
+  onFilterFolder: (path: string) => void;
+  /** How many files match (paths, on all devices), once known; loading or not. */
+  onStatus: (status: {files: number | null; isLoading: boolean}) => void;
+  onSignedOut: () => void;
+};
+
+function asApiError(e: unknown): ApiError {
+  return e instanceof ApiError ? e : new ApiError(0, String(e));
+}
+
+/**
+ * The files the search finds, by the folders they were ingested from, device
+ * by device. A folder's contents load when it is opened.
+ */
+export function FolderView({
+  filters,
+  revision,
+  onSelect,
+  onFilterFolder,
+  onStatus,
+  onSignedOut,
+}: Props) {
+  const [devices, setDevices] = useState<FolderDevice[] | null>(null);
+  const [error, setError] = useState<ApiError | null>(null);
+  const [listings, setListings] = useState<ReadonlyMap<string, Loaded>>(() => new Map());
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const [attempt, setAttempt] = useState(0);
+  // The requests of the tree shown: aborted when it loads again.
+  const abort = useRef(new AbortController());
+  // The filters the tree shown was loaded with.
+  const loadedFilters = useRef<Filters | null>(null);
+  // Folders opened because they were all there was in theirs: once each.
+  const autoOpened = useRef(new Set<string>());
+
+  useEffect(() => {
+    const controller = new AbortController();
+    onStatus({files: null, isLoading: true});
+    const timer = window.setTimeout(() => {
+      folderDevices(filters, controller.signal)
+        .then(({devices: found}) => {
+          abort.current.abort();
+          abort.current = controller;
+          const isNewSearch = loadedFilters.current !== filters;
+          loadedFilters.current = filters;
+          setDevices(found);
+          setError(null);
+          // Everything loads again; a new search starts with its devices open.
+          setListings(new Map());
+          if (isNewSearch) {
+            autoOpened.current = new Set();
+            setExpanded(new Set(found.map(d => listingRowId(listingKey(d.name, '')))));
+          }
+          onStatus({files: found.reduce((n, d) => n + d.files, 0), isLoading: false});
+        })
+        .catch((e: unknown) => {
+          if (controller.signal.aborted) return;
+          if (e instanceof SignedOut) onSignedOut();
+          else {
+            setError(asApiError(e));
+            onStatus({files: null, isLoading: false});
+          }
+        });
+    }, DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      // Only the devices' request: the tree shown keeps loading until replaced.
+      if (abort.current !== controller) controller.abort();
+    };
+  }, [filters, revision, attempt, onStatus, onSignedOut]);
+  // Stop everything when the view goes away.
+  useEffect(() => () => abort.current.abort(), []);
+
+  // Load the folders that are open but not loaded.
+  useEffect(() => {
+    if (devices == null) return;
+    const keys = toLoad(expanded, listings);
+    if (keys.length === 0) return;
+    const signal = abort.current.signal;
+    const shownFilters = filters;
+    setListings(m => {
+      const next = new Map(m);
+      for (const k of keys) next.set(k, {status: 'loading'});
+      return next;
+    });
+    for (const key of keys) {
+      const {device, dir} = parseKey(key);
+      folderListing(shownFilters, device, dir, 0, signal)
+        .then(listing => {
+          if (signal.aborted) return;
+          setListings(m =>
+            new Map(m).set(key, {status: 'done', listing, isLoadingMore: false, moreError: null}),
+          );
+          // A folder that holds only one folder: open that one too.
+          const only = onlyFolder(listing);
+          if (only != null) {
+            const id = listingRowId(listingKey(device, only.dir));
+            if (!autoOpened.current.has(id)) {
+              autoOpened.current.add(id);
+              setExpanded(e => new Set(e).add(id));
+            }
+          }
+        })
+        .catch((e: unknown) => {
+          if (signal.aborted) return;
+          if (e instanceof SignedOut) onSignedOut();
+          else setListings(m => new Map(m).set(key, {status: 'error', error: asApiError(e)}));
+        });
+    }
+  }, [devices, expanded, listings, filters, onSignedOut]);
+
+  const retryListing = useCallback((key: string) => {
+    setListings(m => {
+      const next = new Map(m);
+      next.delete(key);
+      return next;
+    });
+  }, []);
+
+  const loadMore = useCallback(
+    (key: string) => {
+      const loaded = listings.get(key);
+      if (loaded?.status !== 'done' || loaded.isLoadingMore) return;
+      const signal = abort.current.signal;
+      const update = (f: (l: Extract<Loaded, {status: 'done'}>) => Loaded) =>
+        setListings(m => {
+          const now = m.get(key);
+          return now?.status === 'done' ? new Map(m).set(key, f(now)) : m;
+        });
+      update(l => ({...l, isLoadingMore: true, moreError: null}));
+      const {device, dir} = parseKey(key);
+      folderListing(filters, device, dir, loaded.listing.files.length, signal)
+        .then((page: FolderListing) => {
+          if (signal.aborted) return;
+          update(l => ({
+            ...l,
+            listing: appendPage(l.listing, page),
+            isLoadingMore: false,
+          }));
+        })
+        .catch((e: unknown) => {
+          if (signal.aborted) return;
+          if (e instanceof SignedOut) onSignedOut();
+          else update(l => ({...l, isLoadingMore: false, moreError: asApiError(e)}));
+        });
+    },
+    [listings, filters, onSignedOut],
+  );
+
+  const data = useMemo(() => buildRows(devices ?? [], listings), [devices, listings]);
+  const {visibleData, treeConfig} = useTableTreeState<Row>({
+    data,
+    idKey: 'id',
+    expandedIds: expanded,
+    onExpandedIdsChange: setExpanded,
+    isItemExpandable: isExpandable,
+    indent: 'md',
+  });
+  const tree = useTableTreeData<Row>({
+    ...treeConfig,
+    getRowLabel: row => {
+      switch (row.type) {
+        case 'device':
+          return row.device.name;
+        case 'folder':
+          return row.folder.name;
+        case 'file':
+          return `${row.file.name}, ${versionsLabel(row.file.versions.length)}`;
+        default:
+          return '';
+      }
+    },
+  });
+
+  const columns = useMemo<TableColumn<Row>[]>(
+    () => [
+      {
+        key: 'name',
+        header: 'Name',
+        width: proportional(3, {minWidth: 280}),
+        renderCell: row => {
+          switch (row.type) {
+            case 'device':
+              return (
+                <HStack gap={2} vAlign="center">
+                  <Icon icon={HardDrive} size="sm" color="secondary" />
+                  <StackItem size="fill">
+                    <Text weight="medium" wordBreak="break-word">
+                      {row.device.name}
+                    </Text>
+                  </StackItem>
+                  <Text type="supporting" color="secondary" textWrap="nowrap">
+                    {filesLabel(row.device.files)}
+                  </Text>
+                </HStack>
+              );
+            case 'folder':
+              return (
+                <HStack gap={2} vAlign="center">
+                  <Icon icon={FolderIcon} size="sm" color="secondary" />
+                  <StackItem size="fill">
+                    <Text wordBreak="break-word">{row.folder.name}</Text>
+                  </StackItem>
+                  <Text type="supporting" color="secondary" textWrap="nowrap">
+                    {filesLabel(row.folder.files)}
+                  </Text>
+                  <IconButton
+                    label={`Show only ${row.folder.path}`}
+                    tooltip="Show only this folder"
+                    icon={<Icon icon={ListFilter} size="sm" />}
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => onFilterFolder(row.folder.path)}
+                  />
+                </HStack>
+              );
+            case 'file': {
+              const current = row.file.versions[0];
+              return (
+                <HStack gap={2} vAlign="center">
+                  <KindIcon kind={current.kind} size="sm" />
+                  <Link onClick={() => onSelect(current.hash)} weight="medium">
+                    {row.file.name}
+                  </Link>
+                  {row.file.versions.length > 1 && (
+                    <Badge label={versionsLabel(row.file.versions.length)} />
+                  )}
+                </HStack>
+              );
+            }
+            case 'version':
+              return (
+                <HStack gap={2} vAlign="center">
+                  <KindIcon kind={row.version.kind} size="sm" />
+                  <Link onClick={() => onSelect(row.version.hash)}>
+                    {row.isCurrent ? 'Current version' : 'Earlier version'}
+                  </Link>
+                </HStack>
+              );
+            case 'more':
+              return (
+                <HStack gap={2} vAlign="center">
+                  <Button
+                    label={moreLabel(row.count)}
+                    size="sm"
+                    isLoading={row.isLoading}
+                    onClick={() => loadMore(row.key)}
+                  />
+                  {row.error != null && (
+                    <>
+                      <Icon icon={CircleAlert} size="sm" color="error" />
+                      <Text color="secondary">{row.error.message}</Text>
+                    </>
+                  )}
+                </HStack>
+              );
+            case 'loading':
+              return (
+                <HStack gap={2} vAlign="center">
+                  <Spinner size="sm" />
+                  <Text color="secondary">Loading…</Text>
+                </HStack>
+              );
+            case 'error':
+              return (
+                <HStack gap={2} vAlign="center" wrap="wrap">
+                  <Icon icon={CircleAlert} size="sm" color="error" />
+                  <Text color="secondary">
+                    {row.error.status === 503 ? 'The store is busy' : row.error.message}
+                  </Text>
+                  <Button label="Retry" size="sm" onClick={() => retryListing(row.key)} />
+                </HStack>
+              );
+          }
+        },
+      },
+      {
+        key: 'added',
+        header: 'Added',
+        width: pixel(180),
+        renderCell: row => {
+          const v = versionOf(row);
+          return v == null ? null : <Text hasTabularNumbers>{unixDate(v.first_at)}</Text>;
+        },
+      },
+      {
+        key: 'modified',
+        header: 'Modified',
+        width: pixel(180),
+        renderCell: row => {
+          const v = versionOf(row);
+          return v == null ? null : (
+            <Text hasTabularNumbers>{v.mtime == null ? '–' : unixDate(v.mtime)}</Text>
+          );
+        },
+      },
+      {
+        key: 'type',
+        header: 'MIME type',
+        width: proportional(1, {minWidth: 140}),
+        renderCell: row => {
+          const v = versionOf(row);
+          return v == null ? null : (
+            <Text color="secondary" maxLines={1}>
+              {v.mime ?? 'Unknown'}
+            </Text>
+          );
+        },
+      },
+      {
+        key: 'size',
+        header: 'Size',
+        width: pixel(100),
+        align: 'end',
+        renderCell: row => {
+          const n =
+            row.type === 'device'
+              ? row.device.bytes
+              : row.type === 'folder'
+                ? row.folder.bytes
+                : versionOf(row)?.size;
+          return n == null ? null : <Text hasTabularNumbers>{bytes(n)}</Text>;
+        },
+      },
+    ],
+    [onSelect, onFilterFolder, loadMore, retryListing],
+  );
+
+  if (error != null) {
+    return (
+      <Banner
+        status={error.status === 503 ? 'warning' : 'error'}
+        title={error.status === 503 ? 'The store is busy' : 'Search failed'}
+        description={error.message}
+        endContent={
+          error.status === 400 ? undefined : (
+            <Button label="Retry" size="sm" onClick={() => setAttempt(a => a + 1)} />
+          )
+        }
+      />
+    );
+  }
+  if (devices == null || devices.length === 0) return null;
+  return (
+    <Table<Row>
+      data={visibleData}
+      columns={columns}
+      idKey="id"
+      plugins={{tree}}
+      density="compact"
+      dividers="rows"
+      hasHover
+    />
+  );
+}
+
+function filesLabel(n: number): string {
+  return `${count(n)} ${n === 1 ? 'file' : 'files'}`;
+}
+
+/** The content a file or version row shows: a file's current one. */
+function versionOf(row: Row) {
+  return row.type === 'file' ? row.file.versions[0] : row.type === 'version' ? row.version : null;
+}
