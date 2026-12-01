@@ -410,17 +410,14 @@ pub fn open_browser(url: &str, theme: Theme, wait: bool) -> Result<()> {
             .with_context(|| format!("running {opener}"))?;
         return Ok(());
     }
-    let out = command
-        .output()
+    // Not `output()`: a browser the opener starts (as xdg-open may) inherits
+    // captured pipes, and reading them to the end would wait until the
+    // browser quits. The opener's errors go straight to the terminal.
+    let status = command
+        .status()
         .with_context(|| format!("running {opener}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "{opener} could not open the browser ({}){}{}",
-            out.status,
-            if stderr.trim().is_empty() { "" } else { ": " },
-            stderr.trim()
-        );
+    if !status.success() {
+        bail!("{opener} could not open the browser ({status})");
     }
     Ok(())
 }

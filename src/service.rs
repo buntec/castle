@@ -242,7 +242,7 @@ fn unit(spec: &Spec) -> String {
     let exec: Vec<String> = std::iter::once(systemd_quote(&spec.exe, false))
         .chain(spec.args.iter().map(|a| systemd_quote(a, true)))
         .collect();
-    let env: String = spec
+    let mut env: String = spec
         .env
         .iter()
         .map(|(k, v)| {
@@ -252,6 +252,14 @@ fn unit(spec: &Spec) -> String {
             )
         })
         .collect();
+    // An XDG directory not set at install must not come from the user
+    // manager's environment (environment.d) either: the service would use
+    // another store, config or link file than `install` and `open` do.
+    for var in ENV_VARS.iter().filter(|v| v.starts_with("XDG_")) {
+        if !spec.env.iter().any(|(k, _)| k == var) {
+            env.push_str(&format!("UnsetEnvironment={var}\n"));
+        }
+    }
     format!(
         "[Unit]\n\
          Description=castle web UI (castle serve)\n\
@@ -384,10 +392,12 @@ pub fn install(store: Option<&Path>, config: Option<&Path>, print: bool) -> Resu
             let dir = log.parent().expect("the log has a directory");
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
             let target = launchd_target();
-            // Replace an earlier install, once it has stopped.
-            launchd_unload()?;
+            // Written first: a plist that cannot be written leaves an
+            // earlier install running. launchd reads it at `bootstrap`.
             write_file(&path, &content)?;
             say!("wrote {}", path.display());
+            // Replace an earlier install, once it has stopped.
+            launchd_unload()?;
             let _ = run("launchctl", &["enable", &target])?;
             let domain = format!("gui/{}", uid());
             must(
@@ -536,8 +546,8 @@ pub fn open(theme: crate::config::Theme) -> Result<()> {
     let path = link_file()?;
     let not_running = || {
         anyhow::anyhow!(
-            "the service is not running (`castle service status` says why; \
-             `castle service install` starts it)"
+            "the service is not running, or still starting (`castle service status` \
+             says which and why; `castle service install` starts it)"
         )
     };
     let Some(url) = read_link()? else {
@@ -591,6 +601,9 @@ mod tests {
             "ExecStart=\"/opt/castle & co/castle\" \"--store\" \"/data/my store\" \"serve\" \"--service\"\n"
         ));
         assert!(u.contains("Environment=\"PATH=/usr/bin:/opt/100%%$x\"\n"));
+        // Not set at install, so not taken from the user manager either.
+        assert!(u.contains("UnsetEnvironment=XDG_DATA_HOME\n"));
+        assert!(!u.contains("UnsetEnvironment=PATH"));
         assert!(u.contains("TimeoutStopSec=45\n"));
         assert!(u.contains("Restart=on-failure\n"));
         assert!(u.contains("WantedBy=default.target\n"));

@@ -184,7 +184,8 @@ castle service uninstall
   at each start: `castle service restart` applies a change.
 - `--store` and `--config` given to `install` (or `CASTLE_STORE` and
   `CASTLE_CONFIG` set then) are kept in the unit, as are `PATH`, so tools
-  like `tesseract` are found, and the XDG directories castle looks in.
+  like `tesseract` are found, and the XDG directories castle looks in (those
+  not set then are not taken from systemd's environment either).
   Run `install` again to change them; `install --print` shows the unit.
 - `install` refuses a store that is not there, and `[tools]` that are not.
   It keeps the path castle was run by, symlinks included
