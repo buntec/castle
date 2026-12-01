@@ -7,6 +7,7 @@ import {
   isExpandable,
   listingKey,
   listingRowId,
+  markStale,
   moreLabel,
   onlyFolder,
   parseKey,
@@ -30,6 +31,7 @@ const done = (listing: FolderListing): Loaded => ({
   listing,
   isLoadingMore: false,
   moreError: null,
+  isStale: false,
 });
 
 const top: FolderListing = {
@@ -134,6 +136,34 @@ test('only open, shown folders that are not loaded or loading are loaded', () =>
   const onlyTop = buildRows(devices, loaded);
   expect(toLoad(onlyTop, closed, new Map([[laptop, done(top)]]))).toEqual([]);
   expect(toLoad(buildRows([], new Map()), open, new Map())).toEqual([]);
+  // Files changed: what was loaded stays, and loads again; the rest from scratch.
+  const stale = markStale(new Map<string, Loaded>([...loaded, [sub, done(sam)]]));
+  expect([...stale.keys()]).toEqual([laptop, sub]);
+  expect(shape(buildRows(devices, stale)).slice(0, 3)).toEqual(['device', '  folder', '    file']);
+  expect(toLoad(rows(stale), open, stale)).toEqual([laptop, sub, phone]);
+});
+
+test('a file keeps its row when its folder loads again with other files', () => {
+  const devices = [{name: 'laptop', files: 3, bytes: 3}];
+  const fileIds = (listing: FolderListing) => {
+    const rows = buildRows(
+      devices,
+      new Map<string, Loaded>([
+        [listingKey('laptop', ''), done(top)],
+        [listingKey('laptop', top.folders[0].dir), done(listing)],
+      ]),
+    );
+    const folder = rows[0].type === 'device' ? rows[0].children[0] : null;
+    return folder != null && 'children' in folder
+      ? folder.children.flatMap(r => (r.type === 'file' ? [[r.file.name, r.id]] : []))
+      : [];
+  };
+  const before = new Map(fileIds(sam).map(([name, id]) => [name, id]));
+  const after = new Map(fileIds({...sam, files: sam.files.slice(1)}).map(([name, id]) => [name, id]));
+  expect(after.get('todo.txt')).toBe(before.get('todo.txt'));
+  // Two paths with the same text still get rows of their own.
+  const twice = fileIds({...sam, files: [sam.files[0], sam.files[0]]});
+  expect(new Set(twice.map(([, id]) => id)).size).toBe(2);
 });
 
 test('pages of files add up; a folder alone in its folder opens', () => {

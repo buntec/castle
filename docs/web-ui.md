@@ -118,6 +118,11 @@ by device: the folders as they were on each machine.
   (the file's time then) and size. Click one to open it. Any content ever
   ingested from the path counts, even if it is also stored from another.
 - The same content ingested from several paths is at each of them.
+- Content that was [removed](commands.md#remove) leaves no trace here: its
+  version simply disappears, and the one before it becomes the path's
+  current content. A path with nothing else ingested disappears too.
+- After a change to files (tags, corrections, OCR), what is open loads again
+  in place: open folders, versions and pages of files stay open.
 - The search's filters apply: only files whose current content matches show,
   folders without any are hidden, and counts are of matches. *Path contains*
   tests each path itself, not the other paths of its content.

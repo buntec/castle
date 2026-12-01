@@ -156,6 +156,15 @@ export function SearchPage({
     setLimit(PAGE);
     onFiltersChange({...filters, [key]: value});
   };
+  // Stable while the filters are, so the Folders view's columns are not
+  // made anew on every render.
+  const filterFolder = useCallback(
+    (path: string) => {
+      setLimit(PAGE);
+      onFiltersChange({...filters, path});
+    },
+    [filters, onFiltersChange],
+  );
 
   // A tag in the results adds itself to the filter.
   const filterByTag = useCallback(
@@ -716,7 +725,7 @@ export function SearchPage({
               filters={filters}
               revision={retry}
               onSelect={onSelect}
-              onFilterFolder={path => set('path', path)}
+              onFilterFolder={filterFolder}
               onStatus={setFolderStatus}
               onSignedOut={onSignedOut}
             />

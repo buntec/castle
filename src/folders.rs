@@ -112,7 +112,8 @@ struct PathRow {
 ///
 /// The current row is the latest ingest by `last_seq`, then `last_at` (log
 /// records from before sequence numbers all have 0), then hash: the order of
-/// `versions` and of `db::last_ingest`.
+/// `versions`. (`db::last_ingest` orders by the first two only, so on a full
+/// tie it may pick another.)
 fn for_each_path(
     conn: &Connection,
     device: Option<&str>,

@@ -21,6 +21,8 @@ export type Loaded =
       /** A further page of files is loading, or failed to. */
       isLoadingMore: boolean;
       moreError: ApiError | null;
+      /** Loaded before files changed: shown until it is loaded again. */
+      isStale: boolean;
     };
 
 export type Row =
@@ -78,8 +80,14 @@ function contents(key: string, device: string, dir: string, loaded: Loaded | und
       children: contents(k, device, folder.dir, listings.get(k), listings),
     };
   });
+  // By path (no path holds NUL), so a file keeps its row, and whether it is
+  // open, when its folder loads again. Paths shown alike get their place too.
+  const seen = new Set<string>();
   listing.files.forEach((file, i) => {
-    const id = `file:${key}:${i}`;
+    const id = seen.has(file.path)
+      ? `file:${key}\u0000${file.path}\u0000${i}`
+      : `file:${key}\u0000${file.path}`;
+    seen.add(file.path);
     rows.push({
       type: 'file',
       id,
@@ -89,7 +97,7 @@ function contents(key: string, device: string, dir: string, loaded: Loaded | und
         file.versions.length > 1
           ? file.versions.map((version, j) => ({
               type: 'version',
-              id: `${id}:${j}`,
+              id: `${id}\u0000${j}`,
               version,
               isCurrent: j === 0,
             }))
@@ -163,20 +171,33 @@ export function versionsLabel(n: number): string {
 
 /**
  * The listings to load: of the rows shown (none under a closed row), the
- * devices and folders that are open but neither loaded nor loading.
+ * devices and folders that are open but neither loaded nor loading, or
+ * loaded before files changed.
  */
 export function toLoad(
   shown: readonly Row[],
   expanded: ReadonlySet<string>,
   listings: ReadonlyMap<string, Loaded>,
 ): string[] {
-  return shown.flatMap(row =>
-    (row.type === 'device' || row.type === 'folder') &&
-    expanded.has(row.id) &&
-    !listings.has(row.key)
-      ? [row.key]
-      : [],
-  );
+  return shown.flatMap(row => {
+    if ((row.type !== 'device' && row.type !== 'folder') || !expanded.has(row.id)) return [];
+    const loaded = listings.get(row.key);
+    return loaded == null || (loaded.status === 'done' && loaded.isStale) ? [row.key] : [];
+  });
+}
+
+/**
+ * The listings kept when files changed: loaded ones, marked to load again
+ * (with as many files), and shown until then. Others load again from scratch.
+ */
+export function markStale(listings: ReadonlyMap<string, Loaded>): Map<string, Loaded> {
+  const next = new Map<string, Loaded>();
+  for (const [key, loaded] of listings) {
+    if (loaded.status === 'done') {
+      next.set(key, {...loaded, isStale: true, isLoadingMore: false, moreError: null});
+    }
+  }
+  return next;
 }
 
 /** A listing that holds just one folder: opened at once, as a chain would be. */

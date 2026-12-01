@@ -26,6 +26,7 @@ import {
   isExpandable,
   listingKey,
   listingRowId,
+  markStale,
   moreLabel,
   onlyFolder,
   parseKey,
@@ -100,8 +101,10 @@ export function FolderView({
           loadedFilters.current = filters;
           setShown({devices: found, filters});
           setError(null);
-          // Everything loads again; a new search starts with its devices open.
-          setListings(new Map());
+          // A new search loads everything again and starts with its devices
+          // open. Files changed: what is loaded stays shown, with the pages
+          // of files opened, until it has loaded again.
+          setListings(m => (isNewSearch ? new Map() : markStale(m)));
           if (isNewSearch) {
             autoOpened.current = new Set();
             setExpanded(new Set(found.map(d => listingRowId(listingKey(d.name, '')))));
@@ -182,24 +185,41 @@ export function FolderView({
   });
 
   // Load the folders that are open, shown (not under a closed one) and not
-  // loaded, with the filters of the tree shown.
+  // loaded (or loaded before files changed), with the filters of the tree shown.
   useEffect(() => {
     if (shown == null) return;
     const keys = toLoad(visibleData, expanded, listings);
     if (keys.length === 0) return;
     const signal = abort.current.signal;
+    // As many files as were shown: the pages opened stay open.
+    const want = new Map(
+      keys.map(k => {
+        const l = listings.get(k);
+        return [k, l?.status === 'done' ? l.listing.files.length : 0];
+      }),
+    );
     setListings(m => {
       const next = new Map(m);
-      for (const k of keys) next.set(k, {status: 'loading'});
+      for (const k of keys) {
+        const l = m.get(k);
+        // A stale listing stays shown while it loads again.
+        next.set(k, l?.status === 'done' ? {...l, isStale: false} : {status: 'loading'});
+      }
       return next;
     });
     for (const key of keys) {
       const {device, dir} = parseKey(key);
-      folderListing(shown.filters, device, dir, 0, signal)
+      loadListing(shown.filters, device, dir, want.get(key) ?? 0, signal)
         .then(listing => {
           if (signal.aborted) return;
           setListings(m =>
-            new Map(m).set(key, {status: 'done', listing, isLoadingMore: false, moreError: null}),
+            new Map(m).set(key, {
+              status: 'done',
+              listing,
+              isLoadingMore: false,
+              moreError: null,
+              isStale: false,
+            }),
           );
           // A folder that holds only one folder: open that one too.
           const only = onlyFolder(listing);
@@ -227,7 +247,9 @@ export function FolderView({
         case 'folder':
           return row.folder.name;
         case 'file':
-          return `${row.file.name}, ${versionsLabel(row.file.versions.length)}`;
+          return row.file.versions.length > 1
+            ? `${row.file.name}, ${versionsLabel(row.file.versions.length)}`
+            : row.file.name;
         default:
           return '';
       }
@@ -414,6 +436,24 @@ export function FolderView({
       hasHover
     />
   );
+}
+
+/** A folder's listing with at least `want` files, where it has that many:
+ *  the first page, then the next ones. */
+async function loadListing(
+  filters: Filters,
+  device: string,
+  dir: string,
+  want: number,
+  signal: AbortSignal,
+): Promise<FolderListing> {
+  let listing = await folderListing(filters, device, dir, 0, signal);
+  while (listing.more_files > 0 && listing.files.length < want) {
+    const page = await folderListing(filters, device, dir, listing.files.length, signal);
+    if (page.files.length === 0) break;
+    listing = appendPage(listing, page);
+  }
+  return listing;
 }
 
 function filesLabel(n: number): string {
