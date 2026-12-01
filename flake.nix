@@ -63,5 +63,7 @@
         castle = import ./nix/home-manager.nix { inherit (self) packages; };
         default = castle;
       };
+      # The name Home Manager's own flake-parts module uses.
+      homeModules = self.homeManagerModules;
     };
 }

@@ -96,9 +96,10 @@ nix develop                                # dev shell, in a checkout
 
 ### Home Manager
 
-The flake has a Home Manager module, `homeManagerModules.default`. It
-installs castle, writes its [config file](config.md) and points `[tools]` at
-the optional tools in the Nix store, so they are not added to your `PATH`.
+The flake has a Home Manager module, `homeManagerModules.default` (also
+`homeModules.default`). It installs castle, writes its
+[config file](config.md) and points `[tools]` at the optional tools in the
+Nix store, so they are not added to your `PATH`.
 
 ```nix
 {
@@ -134,6 +135,9 @@ the optional tools in the Nix store, so they are not added to your `PATH`.
   with `package = null`.
 - So is each tool path from `tools.*`: a package without that executable
   (say `pkgs.poppler`, not `pkgs.poppler-utils`) fails the build.
+- It goes in Home Manager's `xdg.configHome`, but castle reads
+  `$XDG_CONFIG_HOME`, else `~/.config`. If you change `xdg.configHome`, set
+  `xdg.enable = true` too, which exports `XDG_CONFIG_HOME`.
 - Home Manager owns the file: it is read-only, and `castle config init`
   leaves it alone. Move an existing `config.toml` into `settings` first.
 - Run `castle reindex` after adding a tool (`--ocr` for OCR), as without Nix.
