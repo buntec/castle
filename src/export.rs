@@ -67,19 +67,16 @@ pub fn prepare_open(store: &Store, conn: &Connection, prefixes: &[String]) -> Re
 /// store lock: a viewer that stays open must not block ingests.
 pub fn launch(paths: &[PathBuf], opener: &str) -> Result<()> {
     for path in paths {
-        let out = Command::new(opener)
+        // Not `output()`: an app the opener starts (as xdg-open may) inherits
+        // captured pipes, and reading them to the end would wait until the app
+        // quits. The opener writes to our stderr, so stdout lists only paths.
+        let status = Command::new(opener)
             .arg(path)
-            .output()
+            .stdout(std::io::stderr())
+            .status()
             .with_context(|| format!("running {opener}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            bail!(
-                "{opener} could not open {} ({}){}{}",
-                path.display(),
-                out.status,
-                if stderr.trim().is_empty() { "" } else { ": " },
-                stderr.trim()
-            );
+        if !status.success() {
+            bail!("{opener} could not open {} ({status})", path.display());
         }
         println!("{}", path.display());
     }
@@ -564,6 +561,42 @@ mod tests {
         for p in [&opened[0], &second[0]] {
             fs::remove_dir_all(p.parent().unwrap()).unwrap();
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An opener that leaves an app running with its stdout and stderr (as
+    /// xdg-open may start a browser) must not make `open` wait for the app.
+    #[cfg(unix)]
+    #[test]
+    fn open_waits_for_the_opener_not_the_app_it_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, store, mut conn) = setup("open-app");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        let pid_file = dir.join("app.pid");
+        let opener = dir.join("opener");
+        fs::write(
+            &opener,
+            format!(
+                "#!/bin/sh\nsleep 60 &\necho $! > '{}'\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&opener, fs::Permissions::from_mode(0o755)).unwrap();
+        let start = std::time::Instant::now();
+        let opened = open(
+            &store,
+            &conn,
+            &[fox[..8].to_string()],
+            opener.to_str().unwrap(),
+        );
+        let elapsed = start.elapsed();
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        let _ = Command::new("kill").arg(pid.trim()).status();
+        let opened = opened.unwrap();
+        assert!(elapsed.as_secs() < 30, "waited {elapsed:?}");
+        fs::remove_dir_all(opened[0].parent().unwrap()).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
