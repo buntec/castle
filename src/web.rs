@@ -46,7 +46,7 @@ use tower::ServiceExt;
 
 use crate::config::Theme;
 use crate::log::{Correction, Record};
-use crate::query::{self, BlobReply, FindArgs, FindReply, SortKey};
+use crate::query::{self, BlobReply, FilterArgs, FindArgs, FindReply, SortKey};
 use crate::store::{Busy, Store};
 use crate::tailscale::{self, Tailnet};
 use crate::{annotate, db, export, folders, maintenance, ocr, ocr_jobs, source_path, thumb};
@@ -909,26 +909,28 @@ impl FindQuery {
             Some(o) => return Err(bad_request(format!("unknown order {o}"))),
         };
         Ok(FindArgs {
-            text,
-            no_text: self.no_text,
-            path: given(self.path),
-            mime: given(self.mime),
-            kind,
-            after: given(self.after),
-            before: given(self.before),
-            tags: given(self.tags)
-                .map(|t| {
-                    t.split(',')
-                        .map(str::trim)
-                        .filter(|t| !t.is_empty())
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            near,
-            radius,
-            within,
-            located: self.located,
+            filter: FilterArgs {
+                text,
+                no_text: self.no_text,
+                path: given(self.path),
+                mime: given(self.mime),
+                kind,
+                after: given(self.after),
+                before: given(self.before),
+                tags: given(self.tags)
+                    .map(|t| {
+                        t.split(',')
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                near,
+                radius,
+                within,
+                located: self.located,
+            },
             sort,
             desc,
             limit: Some(self.limit.unwrap_or(50).min(MAX_LIMIT)),
@@ -1006,7 +1008,7 @@ async fn folders(
     }
     let offset = q.offset.take().unwrap_or(0);
     (q.sort, q.order, q.limit, q.unit) = (None, None, None, None);
-    let mut args = tokio::task::spawn_blocking(move || q.into_args())
+    let args = tokio::task::spawn_blocking(move || q.into_args())
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))??;
     let near_place = args
@@ -1014,18 +1016,8 @@ async fn folders(
         .filter(|at| at.place.is_some())
         .map(|at| at.to_string());
     let reply = with_index(&app, move |_, conn| {
-        let filter = folders::Filter {
-            path: args.path.take().map(|p| p.to_lowercase()),
-            blobs: if args.filters_content() {
-                // Errors here are nearly always the query's, such as FTS5 syntax.
-                Some(
-                    query::matching_hashes(conn, &args)
-                        .map_err(|e| bad_request(format!("{e:#}")))?,
-                )
-            } else {
-                None
-            },
-        };
+        let filter =
+            folders::Filter::of(conn, args.filter).map_err(|e| bad_request(format!("{e:#}")))?;
         Ok(match device {
             None => serde_json::to_value(FoldersReply {
                 devices: folders::devices(conn, &filter)?,

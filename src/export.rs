@@ -17,18 +17,40 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension};
+use serde::Serialize;
 
 use crate::store::{self, Store};
 use crate::{db, source_path};
 
-/// Export blobs (hash prefixes) into `dir` and print the exported paths.
-pub fn export(store: &Store, conn: &Connection, prefixes: &[String], dir: &Path) -> Result<()> {
+/// Export blobs (hash prefixes) into `dir` and print the exported paths, or
+/// with `json` an [`ExportReply`].
+pub fn export(
+    store: &Store,
+    conn: &Connection,
+    prefixes: &[String],
+    dir: &Path,
+    json: bool,
+) -> Result<()> {
     let hashes = prefixes
         .iter()
         .map(|p| db::resolve(conn, p))
         .collect::<Result<Vec<_>>>()?;
-    for path in export_hashes(store, conn, &hashes, dir)? {
-        println!("{}", path.display());
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let stager = Stager::new(dir)?;
+    let mut files = Vec::new();
+    for hash in &hashes {
+        let (path, reused) = export_one(store, conn, &stager, hash, dir)?;
+        files.push(Exported::new(hash, &source_path::raw(&path), None, reused));
+        if !json {
+            println!("{}", path.display());
+        }
+    }
+    if json {
+        let bytes = hashes
+            .iter()
+            .map(|h| fs::metadata(store.blob_path(h)).map_or(0, |m| m.len()))
+            .sum();
+        crate::query::print_json(&ExportReply::new(dir, false, files, bytes))?;
     }
     Ok(())
 }
@@ -40,10 +62,68 @@ pub fn export_hashes(
     dir: &Path,
 ) -> Result<Vec<PathBuf>> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let stager = Stager::new(dir)?;
     hashes
         .iter()
-        .map(|h| export_one(store, conn, h, dir))
+        .map(|h| Ok(export_one(store, conn, &stager, h, dir)?.0))
         .collect()
+}
+
+/// What `export --json` prints.
+#[derive(Serialize)]
+pub struct ExportReply {
+    /// The directory exported into (with `--folder`: the folder it made, or
+    /// reused, for the exported one), or the archive.
+    pub to: String,
+    /// The exact bytes of `to` in hex, only when `to` does not say them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_hex: Option<String>,
+    /// Whether `to` is an archive.
+    pub archive: bool,
+    pub files: Vec<Exported>,
+    /// The size of the files, together.
+    pub bytes: u64,
+}
+
+impl ExportReply {
+    pub fn new(to: &Path, archive: bool, files: Vec<Exported>, bytes: u64) -> Self {
+        let raw = source_path::raw(to);
+        let text = source_path::text(&raw);
+        ExportReply {
+            to_hex: source_path::hex_if_needed(&text, &raw),
+            to: text,
+            archive,
+            files,
+            bytes,
+        }
+    }
+}
+
+/// One exported file.
+#[derive(Serialize)]
+pub struct Exported {
+    pub hash: String,
+    /// Where it was written: its path, or its name in the archive.
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_hex: Option<String>,
+    /// With `--all-versions`: the number of an older version, in its name.
+    pub version: Option<u32>,
+    /// Whether an identical file was already there (and kept).
+    pub reused: bool,
+}
+
+impl Exported {
+    pub fn new(hash: &str, path: &[u8], version: Option<u32>, reused: bool) -> Self {
+        let text = source_path::text(path);
+        Exported {
+            hash: hash.to_string(),
+            path_hex: source_path::hex_if_needed(&text, path),
+            path: text,
+            version,
+            reused,
+        }
+    }
 }
 
 /// Export blobs for `castle open`: each into a new private temporary folder.
@@ -56,7 +136,10 @@ pub fn prepare_open(store: &Store, conn: &Connection, prefixes: &[String]) -> Re
         .collect::<Result<Vec<_>>>()?;
     hashes
         .iter()
-        .map(|h| export_one(store, conn, h, &private_temp_dir()?))
+        .map(|h| {
+            let dir = private_temp_dir()?;
+            Ok(export_one(store, conn, &Stager::new(&dir)?, h, &dir)?.0)
+        })
         .collect()
 }
 
@@ -143,32 +226,129 @@ pub(crate) fn private_temp_dir() -> Result<PathBuf> {
     }
 }
 
-fn export_one(store: &Store, conn: &Connection, hash: &str, dir: &Path) -> Result<PathBuf> {
-    let blob = store.blob_path(hash);
-    if !blob.is_file() {
-        bail!(
-            "blob {} is missing from the store (run `castle verify`)",
-            &hash[..12]
-        );
-    }
+/// Export one blob into `dir` under its [`export_name`]: its path, and
+/// whether an identical file was there already.
+fn export_one(
+    store: &Store,
+    conn: &Connection,
+    stager: &Stager,
+    hash: &str,
+    dir: &Path,
+) -> Result<(PathBuf, bool)> {
     let (name, mtime_ns) = export_name(store, conn, hash)?;
-    let staging = staging_dir(dir)?;
-    let result = stage(&blob, &staging, mtime_ns).and_then(|staged| {
-        let raw = source_path::raw(Path::new(&name));
-        let text = name.to_string_lossy();
-        match publish(&staged, dir, &raw, hash) {
-            Ok(path) => Ok(path),
-            // A name that is not valid UTF-8 is refused by some filesystems
-            // (APFS, many network shares): fall back to it as text.
-            Err(Unpublished::Name(e)) if text.as_bytes() != raw => {
-                publish(&staged, dir, text.as_bytes(), hash)
-                    .map_err(|again| e.context(format!("and as text: {:#}", again.error())))
+    let size = fs::metadata(store.blob_path(hash)).map_or(0, |m| m.len());
+    stager.put(
+        store,
+        hash,
+        size,
+        mtime_ns,
+        dir,
+        &source_path::raw(Path::new(&name)),
+    )
+}
+
+/// Copies blobs into a destination: each is staged in a private directory
+/// there (one for the whole export), then published under its final name.
+/// The staging directory is removed when this is dropped.
+pub(crate) struct Stager {
+    dir: PathBuf,
+    /// What a new file gets by default (the umask applies).
+    perms: fs::Permissions,
+}
+
+impl Stager {
+    /// A stager for exports into `dest` (and folders below it, on the same
+    /// filesystem).
+    pub(crate) fn new(dest: &Path) -> Result<Self> {
+        let dir = staging_dir(dest)?;
+        // Creating a file reveals the default mode for new files.
+        let probe = dir.join("probe");
+        let perms = File::create(&probe)
+            .and_then(|_| fs::metadata(&probe))
+            .map(|m| m.permissions());
+        let _ = fs::remove_file(&probe);
+        match perms {
+            Ok(perms) => Ok(Stager { dir, perms }),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&dir);
+                Err(e).with_context(|| format!("writing to {}", dest.display()))
             }
-            Err(e) => Err(e.error()),
         }
-    });
-    let _ = fs::remove_dir_all(&staging);
-    result
+    }
+
+    /// Copy blob `hash` (`size` bytes) into `dir` as `name` (exact bytes),
+    /// with mtime `mtime_ns`, never replacing a file: an identical one is
+    /// reused, a different one makes it `stem (1).ext`, ... A name the
+    /// filesystem refuses (not UTF-8, on APFS) is tried as text. Returns the
+    /// path, and whether an identical file was there already.
+    pub(crate) fn put(
+        &self,
+        store: &Store,
+        hash: &str,
+        size: u64,
+        mtime_ns: Option<i64>,
+        dir: &Path,
+        name: &[u8],
+    ) -> Result<(PathBuf, bool)> {
+        let blob = store.blob_path(hash);
+        if !blob.is_file() {
+            bail!(
+                "blob {} is missing from the store (run `castle verify`)",
+                &hash[..12]
+            );
+        }
+        let text = String::from_utf8_lossy(name);
+        // Already there, from an earlier export: no need to copy it again.
+        for n in [name, text.as_bytes()] {
+            if let Some(path) = existing(dir, n, hash, size) {
+                return Ok((path, true));
+            }
+        }
+        let staged = self.dir.join("file");
+        let _ = fs::remove_file(&staged);
+        let result = stage(&blob, &staged, self.perms.clone(), mtime_ns).and_then(|()| {
+            match publish(&staged, dir, name, hash, size) {
+                Ok(done) => Ok(done),
+                // A name that is not valid UTF-8 is refused by some filesystems
+                // (APFS, many network shares): fall back to it as text.
+                Err(Unpublished::Name(e)) if text.as_bytes() != name => {
+                    publish(&staged, dir, text.as_bytes(), hash, size)
+                        .map_err(|again| e.context(format!("and as text: {:#}", again.error())))
+                }
+                Err(e) => Err(e.error()),
+            }
+        });
+        // Not left linked to the published file: the next copy goes here.
+        let _ = fs::remove_file(&staged);
+        result
+    }
+}
+
+impl Drop for Stager {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// An identical file already under `name` or its numbered names in `dir`
+/// (up to the first name that is free).
+fn existing(dir: &Path, name: &[u8], hash: &str, size: u64) -> Option<PathBuf> {
+    for n in 0.. {
+        let candidate = dir.join(source_path::os_string(&numbered(name, n)));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return None;
+        }
+        if identical(&candidate, hash, size) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Whether `path` is a regular file with this content.
+fn identical(path: &Path, hash: &str, size: u64) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
+        && store::hash_file(path).ok().as_deref() == Some(hash)
 }
 
 /// A new hidden directory inside `dir`, created atomically with mode 0700: no
@@ -192,18 +372,12 @@ fn staging_dir(dir: &Path) -> Result<PathBuf> {
     }
 }
 
-/// Copy the blob into `staging`, with the permissions a new file gets by
-/// default (the umask applies) and the source's mtime.
-fn stage(blob: &Path, staging: &Path, mtime_ns: Option<i64>) -> Result<PathBuf> {
-    // Creating a file reveals the default mode for new files.
-    let probe = staging.join("probe");
-    File::create(&probe)?;
-    let default_perms = fs::metadata(&probe)?.permissions();
-    let staged = staging.join("file");
+/// Copy the blob to `staged`, with permissions `perms` and the source's mtime.
+fn stage(blob: &Path, staged: &Path, perms: fs::Permissions, mtime_ns: Option<i64>) -> Result<()> {
     // Copying to a path that does not exist lets the OS clone the file.
-    fs::copy(blob, &staged)?;
-    finish_copy(&staged, default_perms, mtime_ns);
-    Ok(staged)
+    fs::copy(blob, staged)?;
+    finish_copy(staged, perms, mtime_ns);
+    Ok(())
 }
 
 /// Permissions and mtime for an exported copy. Filesystems that cannot store
@@ -236,16 +410,22 @@ impl Unpublished {
 
 /// Give the staged file its final name without ever replacing a file: try
 /// `name`, then `stem (1).ext`, ...; an identical existing file is reused.
-fn publish(staged: &Path, dir: &Path, name: &[u8], hash: &str) -> Result<PathBuf, Unpublished> {
-    let identical = |p: &Path| p.is_file() && store::hash_file(p).ok().as_deref() == Some(hash);
+/// Returns the path, and whether it was reused.
+fn publish(
+    staged: &Path,
+    dir: &Path,
+    name: &[u8],
+    hash: &str,
+    size: u64,
+) -> Result<(PathBuf, bool), Unpublished> {
     for n in 0.. {
         let candidate = dir.join(source_path::os_string(&numbered(name, n)));
         let writing = || format!("writing {}", candidate.display());
         match fs::hard_link(staged, &candidate) {
-            Ok(()) => return Ok(candidate),
+            Ok(()) => return Ok((candidate, false)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if identical(&candidate) {
-                    return Ok(candidate);
+                if identical(&candidate, hash, size) {
+                    return Ok((candidate, true));
                 }
             }
             // No hard links here (e.g. FAT/exFAT): fall back to an exclusive create.
@@ -256,13 +436,13 @@ fn publish(staged: &Path, dir: &Path, name: &[u8], hash: &str) -> Result<PathBuf
             {
                 Ok(out) => {
                     return copy_into(staged, out, &candidate)
-                        .map(|()| candidate.clone())
+                        .map(|()| (candidate.clone(), false))
                         .with_context(writing)
                         .map_err(Unpublished::Other);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if identical(&candidate) {
-                        return Ok(candidate);
+                    if identical(&candidate, hash, size) {
+                        return Ok((candidate, true));
                     }
                 }
                 Err(e) => return Err(Unpublished::Name(anyhow::Error::from(e).context(writing()))),
@@ -295,12 +475,12 @@ fn copy_into(from: &Path, mut out: File, to: &Path) -> io::Result<()> {
 }
 
 /// Most filesystems limit a name to 255 bytes.
-const MAX_NAME: usize = 255;
+pub(crate) const MAX_NAME: usize = 255;
 
 /// `name` (bytes, not necessarily UTF-8), or `stem (n).ext` for n > 0,
 /// shortened (not inside a UTF-8 sequence) to fit `MAX_NAME` bytes; the
 /// extension and number are kept.
-fn numbered(name: &[u8], n: u32) -> Vec<u8> {
+pub(crate) fn numbered(name: &[u8], n: u32) -> Vec<u8> {
     let (stem, ext) = split_name(name);
     let suffix = if n == 0 {
         String::new()
@@ -314,7 +494,7 @@ fn numbered(name: &[u8], n: u32) -> Vec<u8> {
 
 /// Where to shorten `name` to at most `room` bytes: not inside a valid UTF-8
 /// character, but anywhere in bytes that are not valid UTF-8.
-fn cut(name: &[u8], room: usize) -> usize {
+pub(crate) fn cut(name: &[u8], room: usize) -> usize {
     if name.len() <= room {
         return name.len();
     }
@@ -384,7 +564,7 @@ fn sniff_extension(path: &Path) -> Option<&'static str> {
 }
 
 /// `photo.tar.gz` → ("photo.tar", ".gz"); `notes` → ("notes", "").
-fn split_name(name: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn split_name(name: &[u8]) -> (&[u8], &[u8]) {
     match name.iter().rposition(|&b| b == b'.') {
         Some(i) if i > 0 => name.split_at(i),
         _ => (name, b""),

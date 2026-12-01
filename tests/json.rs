@@ -157,3 +157,63 @@ fn read_commands_print_json() {
         assert!(out.stdout.is_empty(), "{other}");
     }
 }
+
+#[test]
+fn export_prints_json() {
+    let c = Castle::new("json-export");
+    let src = c.dir.join("src");
+    fs::write(src.join("copies/lease.txt"), "the lease for the flat\n").unwrap();
+    fs::write(src.join("recipe.txt"), "pancakes with syrup\n").unwrap();
+    let out = c.run(&["ingest", "--device", "laptop", src.to_str().unwrap()]);
+    assert!(out.status.success());
+    let (found, _) = c.json(&["find", "pancakes", "--json"]);
+    let hash = found["hits"][0]["hash"].as_str().unwrap().to_string();
+    // The ingested path (the temp dir may be behind a symlink).
+    let ingested = found["hits"][0]["paths"][0].as_str().unwrap();
+    let folder = format!("laptop:{}", ingested.trim_end_matches("/recipe.txt"));
+
+    let to = c.dir.join("out");
+    let (exported, _) = c.json(&["export", &hash[..8], "-o", to.to_str().unwrap(), "--json"]);
+    assert_eq!(exported["archive"], json!(false));
+    assert_eq!(exported["bytes"], json!(20));
+    assert_eq!(exported["files"][0]["hash"], json!(hash));
+    assert_eq!(exported["files"][0]["reused"], json!(false));
+    assert_eq!(exported["files"][0]["version"], Value::Null);
+
+    let (tree, stderr) = c.json(&[
+        "export",
+        "--folder",
+        &folder,
+        "-o",
+        to.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(stderr.contains("exported 2 files"), "{stderr}");
+    assert!(tree["to"].as_str().unwrap().ends_with("/out/src"));
+    let files = tree["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|f| f["reused"] == json!(false)));
+
+    let zip = c.dir.join("src.zip");
+    let (archive, _) = c.json(&[
+        "export",
+        "--folder",
+        &folder,
+        "-o",
+        zip.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(archive["archive"], json!(true));
+    let names: Vec<&str> = archive["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["src/recipe.txt", "src/copies/lease.txt"]);
+
+    // Errors: nothing on stdout.
+    let out = c.run(&["export", "--folder", "laptop:/no/such", "--json"]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+}

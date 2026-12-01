@@ -1,10 +1,12 @@
 #[macro_use]
 mod progress;
 mod annotate;
+mod archive;
 mod config;
 mod db;
 mod export;
 mod extract;
+mod folder_export;
 mod folders;
 #[cfg(test)]
 mod format_tests;
@@ -117,13 +119,30 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Copy blobs out of the store under their original names (hash prefixes are enough)
+    /// Copy blobs out of the store under their original names (hash prefixes
+    /// are enough), or a whole folder with --folder
     Export {
-        #[arg(required = true)]
+        // Not `conflicts_with = "folder"`: clap would then let the filters,
+        // which require --folder, go without it. See `run`.
+        #[arg(required_unless_present = "folder")]
         hashes: Vec<String>,
-        /// Destination directory
+        /// Destination directory; with --folder also an archive to create:
+        /// a name ending in .zip, .tar.gz or .tgz
         #[arg(long, short = 'o', default_value = ".")]
         to: PathBuf,
+        /// Export a folder as it was ingested, with its subfolders: each
+        /// path's current content (DEVICE: may be left out if the store has one
+        /// device). Search filters (--kind, --tag, --text, ...) narrow it
+        #[arg(long, value_name = "DEVICE:PATH")]
+        folder: Option<std::ffi::OsString>,
+        /// With --folder: older contents of each path too, as NAME-v1.EXT, ...
+        #[arg(long, requires = "folder")]
+        all_versions: bool,
+        /// Print what was exported as JSON (see docs/commands.md)
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        filters: folder_export::FolderFilters,
     },
     /// Open blobs with the default application [env: CASTLE_OPENER]; waits for the opener to exit
     Open {
@@ -910,7 +929,39 @@ fn run(
             limit, json: true, ..
         } => query::print_json(&query::dups_of(conn, limit)?),
         Cmd::Dups { limit, .. } => query::dups(conn, limit),
-        Cmd::Export { hashes, to } => export::export(store, conn, &hashes, &to),
+        Cmd::Export {
+            folder: Some(_),
+            hashes,
+            ..
+        } if !hashes.is_empty() => {
+            anyhow::bail!("--folder exports a folder: give no hashes with it")
+        }
+        Cmd::Export {
+            folder: Some(folder),
+            to,
+            all_versions,
+            json,
+            filters,
+            ..
+        } => folder_export::run(
+            store,
+            conn,
+            folder_export::Args {
+                folder,
+                to,
+                all_versions,
+                json,
+                filter: filters.0,
+            },
+        ),
+        Cmd::Export {
+            hashes, to, json, ..
+        } => {
+            if archive::Format::of(&to).is_some() {
+                anyhow::bail!("archives are for --folder; give a directory to export blobs into");
+            }
+            export::export(store, conn, &hashes, &to, json)
+        }
         Cmd::Open { .. } => unreachable!("handled before running other commands"),
         Cmd::Remove { hashes, yes } => maintenance::remove(store, conn, &hashes, hostname, yes),
         Cmd::Tag { tag, hashes } => annotate::tag_cmd(store, conn, hostname, &tag, &hashes, true),

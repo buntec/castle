@@ -1377,14 +1377,14 @@ pub mod tests {
         // Found by kind, date and position.
         let found = crate::query::search(
             &conn,
-            &crate::query::FindArgs {
+            &crate::query::FindArgs::from(crate::query::FilterArgs {
                 kind: Some("video".into()),
                 after: Some("2021-03".into()),
                 before: Some("2021-04".into()),
                 near: Some(crate::query::parse_near("-33.87,151.21").unwrap()),
                 radius: 5.0,
                 ..Default::default()
-            },
+            }),
         )
         .unwrap()
         .0;

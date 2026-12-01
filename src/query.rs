@@ -159,8 +159,9 @@ impl SortKey {
     }
 }
 
+/// What a search matches: the filters `find` and `export --folder` share.
 #[derive(clap::Args, Default)]
-pub struct FindArgs {
+pub struct FilterArgs {
     /// Full-text query over text content (SQLite FTS5 syntax: `invoice AND 2021`, `"exact phrase"`)
     pub text: Option<String>,
     /// Substring of a path the content was ingested from (literal, case-insensitive)
@@ -190,6 +191,18 @@ pub struct FindArgs {
     /// Radius for --near, in km
     #[arg(long, default_value_t = 5.0, value_parser = parse_radius)]
     pub radius: f64,
+    /// Captured within this box (the web UI's map).
+    #[arg(skip)]
+    pub within: Option<Area>,
+    /// Only content with a location (the web UI's map).
+    #[arg(skip)]
+    pub located: bool,
+}
+
+#[derive(clap::Args, Default)]
+pub struct FindArgs {
+    #[command(flatten)]
+    pub filter: FilterArgs,
     /// Order results by
     #[arg(long, value_enum, default_value_t)]
     pub sort: SortKey,
@@ -213,12 +226,28 @@ pub struct FindArgs {
     /// Print the results as JSON (see docs/commands.md)
     #[arg(long, conflicts_with_all = ["export", "paths", "hashes"])]
     pub json: bool,
-    /// Captured within this box (the web UI's map).
-    #[arg(skip)]
-    pub within: Option<Area>,
-    /// Only content with a location (the web UI's map).
-    #[arg(skip)]
-    pub located: bool,
+}
+
+impl From<FilterArgs> for FindArgs {
+    fn from(filter: FilterArgs) -> Self {
+        FindArgs {
+            filter,
+            ..Default::default()
+        }
+    }
+}
+
+impl std::ops::Deref for FindArgs {
+    type Target = FilterArgs;
+    fn deref(&self) -> &FilterArgs {
+        &self.filter
+    }
+}
+
+impl std::ops::DerefMut for FindArgs {
+    fn deref_mut(&mut self) -> &mut FilterArgs {
+        &mut self.filter
+    }
 }
 
 #[derive(Serialize)]
@@ -289,7 +318,7 @@ fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
 /// `FROM … WHERE …` of the blobs a search's filters match, and its
 /// parameters. `near` is only a bounding box here: the exact distance is
 /// up to the caller.
-fn filter_sql(a: &FindArgs) -> (String, Vec<Value>) {
+fn filter_sql(a: &FilterArgs) -> (String, Vec<Value>) {
     let mut sql = format!("FROM blobs b {MEDIA_JOIN} WHERE 1");
     if a.no_text {
         sql.push_str(" AND NOT EXISTS (SELECT 1 FROM text_fts t WHERE t.rowid = b.id)");
@@ -448,7 +477,7 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
     Ok((hits, false))
 }
 
-impl FindArgs {
+impl FilterArgs {
     /// Whether any filter other than `path` narrows the blobs.
     pub fn filters_content(&self) -> bool {
         self.text.is_some()
@@ -466,7 +495,7 @@ impl FindArgs {
 
 /// The hashes of every blob the filters match, `near` by exact distance.
 /// Ignores `sort` and `limit`.
-pub fn matching_hashes(conn: &Connection, a: &FindArgs) -> Result<HashSet<String>> {
+pub fn matching_hashes(conn: &Connection, a: &FilterArgs) -> Result<HashSet<String>> {
     let (from, args) = filter_sql(a);
     let mut stmt = conn.prepare(&format!("SELECT b.hash, {LAT}, {LON} {from}"))?;
     let mut rows = stmt.query(params_from_iter(args))?;
@@ -539,7 +568,7 @@ pub struct Timeline {
 /// capture time it shows. A time is local, as the camera had it, so its
 /// period is the one its digits say, whatever its offset: that is what
 /// `--after` and `--before` compare too.
-pub fn timeline(conn: &Connection, a: &FindArgs, unit: Unit) -> Result<Timeline> {
+pub fn timeline(conn: &Connection, a: &FilterArgs, unit: Unit) -> Result<Timeline> {
     let (from, mut args) = filter_sql(a);
     // `search` drops what the bounding box of `near` lets in but is farther.
     let near = match a.near {
@@ -1532,10 +1561,10 @@ mod tests {
         let by_path = |p: &str| {
             found(
                 &conn,
-                FindArgs {
+                FindArgs::from(FilterArgs {
                     path: Some(p.into()),
                     ..Default::default()
-                },
+                }),
             )
         };
         assert_eq!(by_path("_x"), ["/x/contains_x.txt"]);
@@ -1544,10 +1573,10 @@ mod tests {
         let by_mime = |m: &str| {
             found(
                 &conn,
-                FindArgs {
+                FindArgs::from(FilterArgs {
                     mime: Some(m.into()),
                     ..Default::default()
-                },
+                }),
             )
         };
         assert_eq!(by_mime("text/").len(), 4);
@@ -1592,12 +1621,15 @@ mod tests {
             ("/3-centre.jpg", "image/jpeg", Some((0.0, 0.0))),
         ]);
         let a = FindArgs {
-            near: Some(LatLon {
-                lat: 0.0,
-                lon: 0.0,
-                place: None,
-            }),
-            radius: 100.0,
+            filter: FilterArgs {
+                near: Some(LatLon {
+                    lat: 0.0,
+                    lon: 0.0,
+                    place: None,
+                }),
+                radius: 100.0,
+                ..Default::default()
+            },
             limit: Some(1),
             sort: SortKey::Name,
             ..Default::default()
@@ -1617,7 +1649,7 @@ mod tests {
         let near = |lat, lon, radius| {
             found(
                 &conn,
-                FindArgs {
+                FindArgs::from(FilterArgs {
                     near: Some(LatLon {
                         lat,
                         lon,
@@ -1625,7 +1657,7 @@ mod tests {
                     }),
                     radius,
                     ..Default::default()
-                },
+                }),
             )
         };
         // ~2.2 km apart, on opposite sides of ±180°.
@@ -1652,10 +1684,10 @@ mod tests {
         let within = |s: &str| {
             found(
                 &conn,
-                FindArgs {
+                FindArgs::from(FilterArgs {
                     within: Some(parse_area(s).unwrap()),
                     ..Default::default()
-                },
+                }),
             )
         };
         assert_eq!(within("30,-20,50,0"), ["/lisbon.jpg"]);
@@ -1664,10 +1696,10 @@ mod tests {
         assert!(within("0,0,10,10").is_empty());
         let located = found(
             &conn,
-            FindArgs {
+            FindArgs::from(FilterArgs {
                 located: true,
                 ..Default::default()
-            },
+            }),
         );
         assert_eq!(located.len(), 3, "{located:?}");
         for bad in [
@@ -1686,7 +1718,7 @@ mod tests {
     fn photos_without_a_longitude_never_match_near() {
         let conn = index_with(&[("/half.jpg", "image/jpeg", Some((89.99, 0.0)))]);
         conn.execute("UPDATE media SET lon = NULL", []).unwrap();
-        let a = FindArgs {
+        let a = FindArgs::from(FilterArgs {
             near: Some(LatLon {
                 lat: 89.99,
                 lon: 0.0,
@@ -1694,21 +1726,21 @@ mod tests {
             }),
             radius: 50.0,
             ..Default::default()
-        };
+        });
         assert!(found(&conn, a).is_empty());
         for a in [
-            FindArgs {
+            FindArgs::from(FilterArgs {
                 within: Some(parse_area("89,-180,90,180").unwrap()),
                 ..Default::default()
-            },
-            FindArgs {
+            }),
+            FindArgs::from(FilterArgs {
                 within: Some(parse_area("89,170,90,-170").unwrap()),
                 ..Default::default()
-            },
-            FindArgs {
+            }),
+            FindArgs::from(FilterArgs {
                 located: true,
                 ..Default::default()
-            },
+            }),
         ] {
             assert!(found(&conn, a).is_empty());
         }
@@ -1832,23 +1864,23 @@ mod tests {
     #[test]
     fn date_and_place_searches_use_indexes() {
         let conn = index_with(&[]);
-        let by_date = FindArgs {
+        let by_date = FindArgs::from(FilterArgs {
             after: Some("2019".into()),
             before: Some("2020".into()),
             ..Default::default()
-        };
-        let near = FindArgs {
+        });
+        let near = FindArgs::from(FilterArgs {
             near: Some(parse_near("38.72,-9.14").unwrap()),
             ..Default::default()
-        };
-        let within = FindArgs {
+        });
+        let within = FindArgs::from(FilterArgs {
             within: Some(parse_area("30,-20,50,0").unwrap()),
             ..Default::default()
-        };
-        let across_180 = FindArgs {
+        });
+        let across_180 = FindArgs::from(FilterArgs {
             within: Some(parse_area("-20,170,-10,-170").unwrap()),
             ..Default::default()
-        };
+        });
         for (a, indexes) in [
             (&by_date, ["media_taken", "corrections_taken"]),
             (&near, ["media_geo", "corrections_geo"]),
@@ -1938,20 +1970,20 @@ mod tests {
         assert_eq!((months.undated, months.imprecise), (1, 1));
 
         // A period's bars add up to what --after and --before find.
-        let in_2020 = FindArgs {
+        let in_2020 = FindArgs::from(FilterArgs {
             after: Some("2020".into()),
             before: Some("2021".into()),
             ..Default::default()
-        };
+        });
         let days = timeline(&conn, &in_2020, Unit::Day).unwrap();
         assert_eq!(buckets(&days), [("2020-01-01", 2), ("2020-02-29", 1)]);
         assert_eq!((days.undated, days.imprecise), (0, 0));
         assert_eq!(found(&conn, in_2020).len(), 3);
-        let december = FindArgs {
+        let december = FindArgs::from(FilterArgs {
             after: Some("2019-12".into()),
             before: Some("2020-01".into()),
             ..Default::default()
-        };
+        });
         let days = timeline(&conn, &december, Unit::Day).unwrap();
         assert_eq!(buckets(&days), [("2019-12-31", 2)]);
         // Corrected to 2019: it overlaps December 2019, so a search finds it.
@@ -1968,10 +2000,12 @@ mod tests {
             ("/a/far.jpg", "image/jpeg", Some((48.85, 2.35))),
             ("/a/notes.txt", "text/plain", None),
         ]);
-        let near = || FindArgs {
-            near: Some(parse_near("38.72,-9.14").unwrap()),
-            radius: 5.0,
-            ..Default::default()
+        let near = || {
+            FindArgs::from(FilterArgs {
+                near: Some(parse_near("38.72,-9.14").unwrap()),
+                radius: 5.0,
+                ..Default::default()
+            })
         };
         assert_eq!(found(&conn, near()), ["/a/near.jpg"]);
         let t = timeline(&conn, &near(), Unit::Year).unwrap();
@@ -1984,10 +2018,10 @@ mod tests {
         let t = timeline(&conn, &all, Unit::Year).unwrap();
         assert_eq!(buckets(&t), [("2020", 3)]);
         assert_eq!(t.undated, 1);
-        let images = FindArgs {
+        let images = FindArgs::from(FilterArgs {
             kind: Some("image".into()),
             ..Default::default()
-        };
+        });
         assert_eq!(timeline(&conn, &images, Unit::Year).unwrap().undated, 0);
     }
 
@@ -2021,42 +2055,44 @@ mod tests {
         };
 
         // The map counts only files with a location.
-        let located = FindArgs {
+        let located = FindArgs::from(FilterArgs {
             located: true,
             ..Default::default()
-        };
+        });
         assert_eq!(
             count(located, Unit::Year),
             (periods(&[("2019", 1), ("2020", 2)]), 0, 0)
         );
         // A box around Lisbon: the corrected place counts, the file's does not.
-        let within = FindArgs {
+        let within = FindArgs::from(FilterArgs {
             within: Some(parse_area("38,-10,39,-9").unwrap()),
             ..Default::default()
-        };
+        });
         assert_eq!(
             count(within, Unit::Year),
             (periods(&[("2019", 1), ("2020", 1)]), 0, 0)
         );
-        let near = FindArgs {
+        let near = FindArgs::from(FilterArgs {
             near: Some(parse_near("38.72,-9.14").unwrap()),
             ..Default::default()
-        };
+        });
         assert_eq!(count(near, Unit::Year).0.len(), 2);
-        let near_paris = FindArgs {
+        let near_paris = FindArgs::from(FilterArgs {
             near: Some(parse_near("48.85,2.35").unwrap()),
             ..Default::default()
-        };
+        });
         assert_eq!(
             count(near_paris, Unit::Year),
             (periods(&[("2020", 1)]), 0, 0)
         );
 
         // Corrected to a month: one of the months, but no day of it.
-        let june = || FindArgs {
-            after: Some("2019-06".into()),
-            before: Some("2019-07".into()),
-            ..Default::default()
+        let june = || {
+            FindArgs::from(FilterArgs {
+                after: Some("2019-06".into()),
+                before: Some("2019-07".into()),
+                ..Default::default()
+            })
         };
         assert_eq!(
             count(june(), Unit::Month),

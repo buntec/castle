@@ -158,7 +158,8 @@ castle ocr --lang deu+eng 6d941b40
 
 ## JSON output
 
-`find`, `show`, `stats`, `tags` and `dups` take `--json`, for scripts and agents.
+`find`, `show`, `stats`, `tags`, `dups` and `export` take `--json`, for
+scripts and agents.
 
 ```sh
 castle find --kind image --after 2019 --json | jq -r '.hits[].hash'
@@ -181,6 +182,7 @@ castle show 6d941b40 --json | jq .stored_at
 | `tags`            | `[{"tag", "count"}]`                                      |
 | `dups`            | `[{"hash", "size", "copies", "sources": [source]}]`       |
 | `dups --similar`  | groups: `[[photo]]`, largest file first in each           |
+| `export`          | `{"to", "to_hex", "archive", "files": [file], "bytes"}`   |
 
 - `find --json` gives all matches unless you pass `--limit`.
 - `truncated`: more matched than `--limit`. `near_place`: the place a
@@ -202,11 +204,19 @@ castle show 6d941b40 --json | jq .stored_at
   - `ocr`: `{"source": "pdf"|"image", "kept"}` or `null`.
   - `stored_at` and `stored_at_hex`: the blob's file in the store (not in
     the API).
+- `export`:
+  - `to`: the directory exported into; with `--folder`, the folder made (or
+    added to) there, or the archive. `archive`: whether it is one.
+  - A file: `hash`, `path` and `path_hex` (where it was written, or its name
+    in the archive), `version` (the number of an older version, else
+    `null`), `reused` (an identical file was already there).
+  - `bytes`: the files' size together.
 - Absent values are `null`, not left out, except the `_hex` fields.
 
 ### Paths that are not UTF-8
 
-One rule for every path or name `X` (`path`, `paths`, `name`, `stored_at`):
+One rule for every path or name `X` (`path`, `paths`, `name`, `stored_at`,
+`to`):
 
 - `X` is text: valid UTF-8 as it is, each other byte as `\xNN`. That is
   ambiguous: a name may contain the four characters `\xE9` itself.
@@ -290,6 +300,67 @@ the background, started at login: launchd on macOS, systemd on Linux. See
   so a caller that captures stderr (`2>&1`) waits until the app quits.
 - `castle serve` and `castle service open` run the opener the same way on the
   web UI's link; `serve` does not wait for it.
+- `--json` prints what was exported (see [JSON output](#json-output)).
+
+### --folder
+
+`castle export --folder DEVICE:PATH [-o DIR|ARCHIVE]` recreates a folder as it
+was ingested, with its subfolders, as the web UI's Folders view shows it.
+
+```sh
+castle export --folder laptop:/home/sam/Pictures/2019 -o ~/Desktop   # ~/Desktop/2019/...
+castle export --folder /home/sam/taxes -o taxes.zip                   # one device: no DEVICE:
+castle export --folder laptop:/home/sam/notes --all-versions -o notes.tar.gz
+castle export --folder laptop:/home/sam/Pictures --kind image --after 2019 -o out
+```
+
+- `PATH` is a folder, absolute, as ingested; a trailing `/` is optional.
+  `DEVICE:` can be left out when the store has files from one device only.
+- The export is rooted at the folder's own name: `--folder laptop:/a/b/baz -o
+  DIR` writes `DIR/baz/...`. The device's root (`laptop:/`) is named after the
+  device.
+- Each path gets its current content (its latest ingest) under its own name,
+  exactly: no extension is added.
+- `--all-versions` also writes older contents, as `notes-v1.txt`,
+  `notes-v2.txt`, ...: numbered oldest first by their first ingest at that
+  path. The current content keeps the plain name and its number is not used,
+  so numbers never change as new versions arrive.
+- Each file gets its path's recorded mtime (of that version).
+- Names that clash get a number: a path named like a version
+  (`notes-v1 (1).txt`), or a file where a folder goes (the folder becomes
+  `b (1)`).
+- Paths with a `.` or `..` part are skipped, with a note.
+- `find`'s filters narrow it: `--text QUERY` (the full-text query), `--path`,
+  `--mime`, `--no-text`, `--kind`, `--after`, `--before`, `--tag`, `--near`,
+  `--radius`. As in the Folders view, they test each path's current content,
+  and `--path` matches the path itself. With `--all-versions`, a matching
+  path brings all its versions along.
+- Nothing matching is not an error: nothing is written.
+
+Into a directory:
+
+- As `export` writes files: exact bytes for names that are not UTF-8 (as text
+  where the filesystem refuses them), never overwriting, permissions of new
+  files.
+- An existing folder is added to, and an identical file is reused, so running
+  it again resumes an interrupted export.
+- Prints each file's path on stdout, and a summary on stderr.
+
+Into an archive, when `-o` ends in `.zip`, `.tar.gz` or `.tgz`:
+
+- The archive holds the same tree (`baz/...`). It is never replaced: an
+  existing file is an error. A failed export deletes its archive; one cut off
+  (Ctrl-C) leaves it behind, to delete.
+- Files get mode 0644, folders 0755. Prints the archive's path on stdout.
+- zip: images, videos, audio and archives are stored as they are; everything
+  else is deflated. Zip64 where sizes need it, so any size works. Names are
+  UTF-8: bytes that are not UTF-8 become `�`, and `\` and `:` (not allowed
+  in zip names) become `_`; names that then clash get a number. Times are in
+  UTC (the DOS time field, read by Windows, has no time zone; unzip and macOS
+  read the extended Unix timestamp).
+- tar.gz: names exactly as ingested, bytes that are not UTF-8 too (use it to
+  keep such names). gzip at its fastest level, since photos and videos hardly
+  compress. Times in whole seconds.
 
 ## Locking and read-only stores
 

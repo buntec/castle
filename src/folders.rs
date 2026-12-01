@@ -31,14 +31,32 @@ pub struct Filter {
 }
 
 impl Filter {
+    /// The filters of a search: `path` on the path itself, the others on
+    /// its content (see [`Filter`]). Errors are nearly always the query's,
+    /// such as FTS5 syntax.
+    pub fn of(conn: &Connection, mut args: crate::query::FilterArgs) -> Result<Filter> {
+        Ok(Filter {
+            // Not the search's `path`, which matches any path of the content.
+            path: args.path.take().map(|p| p.to_lowercase()),
+            blobs: if args.filters_content() {
+                Some(crate::query::matching_hashes(conn, &args)?)
+            } else {
+                None
+            },
+        })
+    }
+
     fn matches(&self, current: &PathRow) -> bool {
-        self.blobs
-            .as_ref()
-            .is_none_or(|b| b.contains(&current.hash))
+        self.accepts(&current.hash, &current.path)
+    }
+
+    /// Whether a path (as text) whose current content is `hash` matches.
+    pub fn accepts(&self, hash: &str, path: &str) -> bool {
+        self.blobs.as_ref().is_none_or(|b| b.contains(hash))
             && self
                 .path
                 .as_ref()
-                .is_none_or(|p| current.path.to_lowercase().contains(p.as_str()))
+                .is_none_or(|p| path.to_lowercase().contains(p.as_str()))
     }
 }
 

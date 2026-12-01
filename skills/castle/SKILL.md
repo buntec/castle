@@ -77,6 +77,8 @@ castle correct HASH --taken '2019-06-14 12:30' --location Lisbon   # one file pe
 castle correct HASH --reset taken
 castle find --tag 'lisbon 2019' --export ~/Desktop/lisbon            # all matches
 castle export HASH... -o DIR
+castle export --folder laptop:/full/folder -o DIR                     # DIR/folder/..., the tree as ingested
+castle export --folder laptop:/full/folder --kind image -o out.zip    # or .tar.gz
 castle open HASH... 2>/dev/null                                      # see below
 castle find --mime application/pdf --no-text --hashes | castle ocr -
 ```
@@ -88,7 +90,12 @@ castle find --mime application/pdf --no-text --hashes | castle ocr -
   matches nothing, the piped command fails with `no hashes given`.
 - Tags ignore case, take no commas, at most 100 characters.
 - Exports never overwrite: clashing names get a number. They keep the
-  original name and mtime.
+  original name and mtime. Add `--json` to see what was written where.
+- `export --folder DEVICE:PATH` writes a folder's whole tree (current
+  contents; `--all-versions` adds older ones as `NAME-v1.EXT`). `find`'s
+  filters narrow it, with `--text` for the text query. `DEVICE` is the
+  `device` in `show --json`'s sources. With `-o` ending in `.zip`, `.tar.gz` or
+  `.tgz` it writes that archive instead (never replacing an existing file).
 - `open` prints the opened paths on stdout. The app it starts may keep
   castle's stderr open, so a run that captures stderr waits until the user
   quits the app: send stderr to `/dev/null` and check the exit status.
