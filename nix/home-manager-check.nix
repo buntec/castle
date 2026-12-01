@@ -90,7 +90,8 @@ pkgs.runCommand "castle-home-manager-check"
     grep -q '^ffprobe = "/nix/store/' ${overridden} || fail "a tool lost by a settings.tools override"
     if grep -q djvutxt ${overridden}; then fail "a null tool is in [tools]"; fi
     grep -q 'serve.prot: unknown key' $typo/testBuildFailure.log || fail "a typo builds"
-    grep -q 'tools.pdf[a-z]*: .* is not an executable file' $wrongTool/testBuildFailure.log \
+    grep -q 'programs.castle.tools.poppler: no pdf[a-z]*: .* is not an executable file' \
+      $wrongTool/testBuildFailure.log \
       || fail "a missing tool executable builds"
     touch $out
   ''

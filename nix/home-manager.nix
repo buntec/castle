@@ -48,12 +48,24 @@ let
   # that executable), the user's may be outside the store. Skipped when this
   # machine cannot run castle (cross-compiling).
   canRun = pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform;
+  # The `programs.castle.tools` option each `[tools]` key comes from, so an
+  # error names the option the user set.
+  toolOptions = {
+    pdftotext = "poppler";
+    pdfinfo = "poppler";
+    pdftoppm = "poppler";
+    djvutxt = "djvulibre";
+    ffprobe = "ffmpeg";
+    ffmpeg = "ffmpeg";
+    tesseract = "tesseract";
+  };
   checkTool =
     name: path:
     let
       p = lib.escapeShellArg path;
+      msg = "programs.castle.tools.${toolOptions.${name}}: no ${name}:";
     in
-    ''[ -x ${p} ] || { echo "programs.castle.tools: tools.${name}: "${p}" is not an executable file" >&2; exit 1; }'';
+    ''[ -x ${p} ] || { echo "${msg} "${p}" is not an executable file" >&2; exit 1; }'';
   configFile = pkgs.runCommand "castle-config.toml" { } ''
     ${lib.concatStringsSep "\n" (lib.mapAttrsToList checkTool ownTools)}
     ${lib.optionalString (cfg.package != null && canRun) ''
