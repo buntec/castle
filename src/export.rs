@@ -69,9 +69,11 @@ pub fn launch(paths: &[PathBuf], opener: &str) -> Result<()> {
     for path in paths {
         // Not `output()`: an app the opener starts (as xdg-open may) inherits
         // captured pipes, and reading them to the end would wait until the app
-        // quits. The opener writes to our stderr, so stdout lists only paths.
+        // quits. The opener writes to our stderr, so stdout lists only paths,
+        // and gets no stdin: it must not eat input meant for a caller's loop.
         let status = Command::new(opener)
             .arg(path)
+            .stdin(std::process::Stdio::null())
             .stdout(std::io::stderr())
             .status()
             .with_context(|| format!("running {opener}"))?;
@@ -573,14 +575,11 @@ mod tests {
         let (dir, store, mut conn) = setup("open-app");
         ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
         let fox = hash_of(&conn, "note.txt");
-        let pid_file = dir.join("app.pid");
+        // The script finds its own folder, so no path is quoted into it.
         let opener = dir.join("opener");
         fs::write(
             &opener,
-            format!(
-                "#!/bin/sh\nsleep 60 &\necho $! > '{}'\n",
-                pid_file.display()
-            ),
+            "#!/bin/sh\nsleep 60 &\necho $! > \"$(dirname \"$0\")/app.pid\"\n",
         )
         .unwrap();
         fs::set_permissions(&opener, fs::Permissions::from_mode(0o755)).unwrap();
@@ -592,8 +591,12 @@ mod tests {
             opener.to_str().unwrap(),
         );
         let elapsed = start.elapsed();
-        let pid = fs::read_to_string(&pid_file).unwrap();
-        let _ = Command::new("kill").arg(pid.trim()).status();
+        // Only while the app may still run: after that its pid may be reused.
+        if elapsed.as_secs() < 50
+            && let Ok(pid) = fs::read_to_string(dir.join("app.pid"))
+        {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
         let opened = opened.unwrap();
         assert!(elapsed.as_secs() < 30, "waited {elapsed:?}");
         fs::remove_dir_all(opened[0].parent().unwrap()).unwrap();
