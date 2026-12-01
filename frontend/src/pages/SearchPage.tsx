@@ -59,7 +59,12 @@ import {useOcr} from '../ocr';
 import {tagItem, tagSource} from '../tagSource';
 
 const PAGE = 100;
-const NO_FOLDER_STATUS: FolderStatus = {files: null, isLoading: false, nearPlace: null};
+const NO_FOLDER_STATUS: FolderStatus = {
+  files: null,
+  isLoading: false,
+  nearPlace: null,
+  filters: null,
+};
 /** The most points the map shows: the server's limit. */
 const MAP_LIMIT = 10_000;
 /** Typing pauses this long before a search runs. */
@@ -135,7 +140,13 @@ export function SearchPage({
     filters: Filters;
   } | null>(null);
   const reply = shown != null && shown.isMap === isMap && !isFolders ? shown.reply : null;
-  const [folderStatus, setFolderStatus] = useState<FolderStatus>(NO_FOLDER_STATUS);
+  const [reportedFolderStatus, setFolderStatus] = useState<FolderStatus>(NO_FOLDER_STATUS);
+  // A status for other filters is an earlier search's: the Folders view has
+  // not yet seen these (its effect runs after this render). Searching, then.
+  const folderStatus: FolderStatus =
+    reportedFolderStatus.filters === filters
+      ? reportedFolderStatus
+      : {files: null, isLoading: true, nearPlace: null, filters};
   // Left behind by the Folders view, it would show for a moment on return.
   useEffect(() => {
     if (!isFolders) setFolderStatus(NO_FOLDER_STATUS);
@@ -296,7 +307,7 @@ export function SearchPage({
   const hasFilters = hasAnyFilter(filters);
   // Whether the search shown had filters: after "Clear all", until its search
   // replies, no match is still no match, not an empty store. (The Folders
-  // view clears its status while it loads.)
+  // view's status is not shown while it loads.)
   const hadFilters =
     shown != null && reply != null ? hasAnyFilter(shown.filters) : hasFilters;
   const hits = useMemo(() => reply?.hits ?? [], [reply]);
@@ -725,8 +736,10 @@ export function SearchPage({
                         : 'Try fewer words or clear a filter.'
                     : 'Add files with `castle ingest <folder>`, then reload this page.'
               }
+              // Only while there are filters to clear: the search shown may
+              // have had some that are cleared already.
               actions={
-                hadFilters ? (
+                hadFilters && hasFilters ? (
                   <Button label="Clear all" onClick={() => onFiltersChange(NO_FILTERS)} />
                 ) : undefined
               }

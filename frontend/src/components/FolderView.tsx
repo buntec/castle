@@ -47,7 +47,7 @@ type Props = {
   /** Search only this folder: its path as text, ending in `/`. */
   onFilterFolder: (path: string) => void;
   /** How many files match (paths, on all devices), once known; loading or
-   *  not; the place Near named, as /api/find says. */
+   *  not; the place Near named, as /api/find says; for which filters. */
   onStatus: (status: FolderStatus) => void;
   onSignedOut: () => void;
 };
@@ -56,6 +56,9 @@ export type FolderStatus = {
   files: number | null;
   isLoading: boolean;
   nearPlace: string | null;
+  /** The filters this status is for: until the view has seen others, a
+   *  status kept from before speaks of an earlier search. */
+  filters: Filters | null;
 };
 
 function asApiError(e: unknown): ApiError {
@@ -91,7 +94,7 @@ export function FolderView({
 
   useEffect(() => {
     const controller = new AbortController();
-    onStatus({files: null, isLoading: true, nearPlace: null});
+    onStatus({files: null, isLoading: true, nearPlace: null, filters});
     const timer = window.setTimeout(() => {
       folderDevices(filters, controller.signal)
         .then(({devices: found, near_place}) => {
@@ -113,6 +116,7 @@ export function FolderView({
             files: found.reduce((n, d) => n + d.files, 0),
             isLoading: false,
             nearPlace: near_place,
+            filters,
           });
         })
         .catch((e: unknown) => {
@@ -120,7 +124,7 @@ export function FolderView({
           if (e instanceof SignedOut) onSignedOut();
           else {
             setError(asApiError(e));
-            onStatus({files: null, isLoading: false, nearPlace: null});
+            onStatus({files: null, isLoading: false, nearPlace: null, filters});
           }
         });
     }, DEBOUNCE_MS);
