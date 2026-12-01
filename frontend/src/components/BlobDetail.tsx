@@ -304,7 +304,7 @@ export function BlobDetail({
                 </VStack>
               </MetadataListItem>
             )}
-            <MetadataListItem label="Ingested">{unixDate(blob.first_seen)}</MetadataListItem>
+            <MetadataListItem label="Added">{unixDate(blob.first_seen)}</MetadataListItem>
             <MetadataListItem label="Hash">
               <Code>{blob.hash}</Code>
             </MetadataListItem>
@@ -319,8 +319,8 @@ export function BlobDetail({
         <VStack gap={2}>
           <Heading level={3}>
             {blob.sources.length === 1
-              ? 'Ingested from'
-              : `Ingested from ${blob.sources.length} paths`}
+              ? 'Added from'
+              : `Added from ${blob.sources.length} paths`}
           </Heading>
           <List density="compact" edge="flush">
             {blob.sources.map(s => {

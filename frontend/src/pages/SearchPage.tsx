@@ -49,7 +49,7 @@ import type {Area} from '../components/MapView';
 import {PhotoGrid} from '../components/PhotoGrid';
 import {Timeline} from '../components/Timeline';
 import {Preview} from '../components/Preview';
-import {bytes, count, splitPath, takenAt} from '../format';
+import {bytes, count, splitPath, takenAt, unixDate} from '../format';
 import {boxParam, nearParam, parseBox, parseCircle, radiusParam} from '../map/geo';
 import {useOcr} from '../ocr';
 import {tagItem, tagSource} from '../tagSource';
@@ -344,6 +344,13 @@ export function SearchPage({
         sortable: true,
         width: pixel(180),
         renderCell: hit => <Text hasTabularNumbers>{takenAt(hit.taken_at)}</Text>,
+      },
+      {
+        key: 'added',
+        header: 'Added',
+        sortable: true,
+        width: pixel(180),
+        renderCell: hit => <Text hasTabularNumbers>{unixDate(hit.first_seen)}</Text>,
       },
       {
         key: 'type',

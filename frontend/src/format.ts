@@ -24,8 +24,20 @@ export function takenAt(iso: string | null): string {
   return iso == null ? '–' : iso.replace('T', ' ');
 }
 
+const pad = (n: number) => String(n).padStart(2, '0');
+
+/**
+ * Unix seconds as local time, shaped like `takenAt`: 2019-06-14 12:30:00.
+ * Years before 0 get a minus sign (-0002); seconds beyond what a Date can
+ * hold are shown as they are.
+ */
 export function unixDate(seconds: number): string {
-  return new Date(seconds * 1000).toLocaleString();
+  const d = new Date(seconds * 1000);
+  if (Number.isNaN(d.getTime())) return `${seconds} (unix)`;
+  const y = d.getFullYear();
+  const year = `${y < 0 ? '-' : ''}${String(Math.abs(y)).padStart(4, '0')}`;
+  const date = `${year}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return `${date} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 /** `/a/b/c.jpg` → [`c.jpg`, `/a/b`] */

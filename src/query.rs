@@ -222,6 +222,9 @@ pub struct Hit {
     pub size: i64,
     pub kind: String,
     pub mime: Option<String>,
+    /// Unix seconds of the first ingest since the last `remove`: what
+    /// `--sort added` sorts by.
+    pub first_seen: i64,
     pub taken_at: Option<String>,
     /// Source paths, sorted.
     pub paths: Vec<String>,
@@ -249,7 +252,7 @@ impl FindArgs {
 fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
     let (from, mut args) = filter_sql(a);
     let mut sql = format!(
-        "SELECT b.hash, b.size, b.kind, b.mime, {TAKEN}, {LAT}, {LON},
+        "SELECT b.hash, b.size, b.kind, b.mime, {TAKEN}, {LAT}, {LON}, b.first_seen,
                 {sort} AS sort_key
          {from}",
         sort = a.sort.sql(),
@@ -400,6 +403,7 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
             tags: Vec::new(),
             lat: r.get(5)?,
             lon: r.get(6)?,
+            first_seen: r.get(7)?,
         })
     })?;
 
@@ -1308,6 +1312,18 @@ mod tests {
         assert_eq!(ordered(&conn, SortKey::Name, true), [c, b, a]);
         assert_eq!(ordered(&conn, SortKey::Size, true), [b, a, c]);
         assert_eq!(ordered(&conn, SortKey::Added, false), [c, a, b]);
+        // Hits carry what `added` sorts by, for the web UI's Added column.
+        let added = FindArgs {
+            sort: SortKey::Added,
+            ..Default::default()
+        };
+        let first_seen: Vec<i64> = search(&conn, &added)
+            .unwrap()
+            .0
+            .iter()
+            .map(|h| h.first_seen)
+            .collect();
+        assert_eq!(first_seen, [1, 2, 3]);
         assert_eq!(ordered(&conn, SortKey::Taken, false), [c, b, a]);
         assert_eq!(ordered(&conn, SortKey::Taken, true), [b, c, a]);
         assert_eq!(ordered(&conn, SortKey::Type, false), [c, b, a]);
