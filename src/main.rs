@@ -22,6 +22,7 @@ mod replicate;
 mod service;
 mod source_path;
 mod store;
+mod tailscale;
 mod thumb;
 mod tools;
 mod video;
@@ -215,6 +216,19 @@ enum Cmd {
         /// the sign-in link written for `castle service open`
         #[arg(long, hide = true)]
         service: bool,
+        /// Serve the UI on the tailnet too, over HTTPS through `tailscale
+        /// serve`; devices sign in with a one-time code [default:
+        /// `serve.tailscale` in the config file, else off]
+        #[arg(long, overrides_with = "no_tailscale")]
+        tailscale: bool,
+        /// Serve on 127.0.0.1 only, although `serve.tailscale` in the config
+        /// file says to serve the tailnet too
+        #[arg(long, overrides_with = "tailscale")]
+        no_tailscale: bool,
+        /// Sign every device out of the tailnet UI, then exit: make a new
+        /// login token. A running `serve --tailscale` takes it within a second
+        #[arg(long)]
+        tailscale_reset: bool,
     },
     /// Run `serve` in the background, started at login: a launchd agent on
     /// macOS, a systemd user unit on Linux
@@ -331,6 +345,19 @@ fn ingest_ocr(
     options
 }
 
+/// A flag pair like `--open` / `--no-open` over a boolean setting.
+fn on_off(
+    setting: &config::Setting<bool>,
+    (on, on_flag): (bool, &'static str),
+    (off, off_flag): (bool, &'static str),
+) -> config::Setting<bool> {
+    if off {
+        setting.clone().flag(off_flag, Some(false))
+    } else {
+        setting.clone().flag(on_flag, on.then_some(true))
+    }
+}
+
 /// `serve`'s port and whether it opens a browser: flags over the config.
 fn serve_settings(
     config: &Config,
@@ -339,17 +366,11 @@ fn serve_settings(
     open: bool,
 ) -> (config::Setting<Option<u16>>, config::Setting<bool>) {
     let port = config.serve_port.clone().flag("--port", port.map(Some));
-    let open = if no_open {
-        config
-            .serve_open_browser
-            .clone()
-            .flag("--no-open", Some(false))
-    } else {
-        config
-            .serve_open_browser
-            .clone()
-            .flag("--open", open.then_some(true))
-    };
+    let open = on_off(
+        &config.serve_open_browser,
+        (open, "--open"),
+        (no_open, "--no-open"),
+    );
     (port, open)
 }
 
@@ -536,9 +557,23 @@ fn main() -> Result<()> {
         no_open,
         open,
         service,
+        tailscale,
+        no_tailscale,
+        tailscale_reset,
     } = cli.cmd
     {
         let (port, open) = serve_settings(&config, port, no_open, open);
+        let tailscale = on_off(
+            &config.serve_tailscale,
+            (tailscale, "--tailscale"),
+            (no_tailscale, "--no-tailscale"),
+        );
+        let data_dir = env.data_dir();
+        if tailscale_reset {
+            tailscale::load_token(&data_dir, true)?;
+            say!("signed every device out of the tailnet UI, also of a running `castle serve`");
+            return Ok(());
+        }
         return web::serve(
             root,
             web::Options {
@@ -549,6 +584,7 @@ fn main() -> Result<()> {
                 ocr_langs: config.ocr_languages.value.join("+"),
                 ocr_jobs: config.ocr_jobs.value,
                 theme: config.serve_theme.value,
+                tailscale: tailscale.value.then_some(data_dir),
             },
         );
     }

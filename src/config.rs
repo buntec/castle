@@ -128,6 +128,8 @@ pub struct Config {
     pub serve_open_browser: Setting<bool>,
     /// The web UI's theme where the browser has not chosen one.
     pub serve_theme: Setting<Theme>,
+    /// Serve the web UI on the tailnet too, through `tailscale serve`.
+    pub serve_tailscale: Setting<bool>,
     pub find_limit: Setting<usize>,
     /// Explicit paths for external tools, in the order of `TOOLS`; None
     /// means looked up on PATH.
@@ -182,11 +184,17 @@ impl Env {
     }
 
     fn default_store(&self) -> PathBuf {
+        self.data_dir().join("store")
+    }
+
+    /// castle's data directory: the default store's parent, and where
+    /// `serve --tailscale` keeps its login, whatever the store.
+    pub fn data_dir(&self) -> PathBuf {
         self.xdg_data_home
             .clone()
             .or_else(|| self.home.as_ref().map(|h| h.join(".local/share")))
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("castle/store")
+            .join("castle")
     }
 }
 
@@ -226,6 +234,7 @@ impl Config {
             serve_port: Setting::default(None),
             serve_open_browser: Setting::default(true),
             serve_theme: Setting::default(Theme::System),
+            serve_tailscale: Setting::default(false),
             find_limit: Setting::default(DEFAULT_FIND_LIMIT),
             tools: TOOLS.iter().map(|_| Setting::default(None)).collect(),
         }
@@ -397,6 +406,12 @@ impl Config {
                                     source: at,
                                 };
                             }
+                            ("serve", "tailscale") => {
+                                self.serve_tailscale = Setting {
+                                    value: boolean(v, full, &err)?,
+                                    source: at,
+                                };
+                            }
                             ("find", "limit") => {
                                 let n = integer(v, full, &err)?;
                                 let limit = usize::try_from(n)
@@ -419,7 +434,7 @@ impl Config {
                             _ => {
                                 let known: &[&str] = match name {
                                     "ocr" => &["languages", "on_ingest", "jobs"],
-                                    "serve" => &["port", "open_browser", "theme"],
+                                    "serve" => &["port", "open_browser", "theme", "tailscale"],
                                     "find" => &["limit"],
                                     _ => &TOOLS.map(|t| t.name),
                                 };
@@ -549,6 +564,11 @@ impl Config {
             &self.serve_theme.source,
         );
         row(
+            "serve.tailscale",
+            self.serve_tailscale.value.to_string(),
+            &self.serve_tailscale.source,
+        );
+        row(
             "find.limit",
             self.find_limit.value.to_string(),
             &self.find_limit.source,
@@ -626,6 +646,9 @@ pub const EXAMPLE: &str = r#"# castle config file. Every setting is optional; th
 # The web UI's theme: "system", "light" or "dark". A choice made in the
 # UI's header wins in that browser.
 # theme = "system"
+# Serve the web UI on the tailnet too, through `tailscale serve`
+# (`--tailscale`, `--no-tailscale`).
+# tailscale = false
 
 [find]
 # Results `castle find` shows without `--limit`.
@@ -771,6 +794,7 @@ mod tests {
         assert_eq!(c.serve_port.value, None);
         assert!(c.serve_open_browser.value);
         assert_eq!(c.serve_theme.value, Theme::System);
+        assert!(!c.serve_tailscale.value);
         assert_eq!(c.find_limit.value, 50);
         assert!(c.tools.iter().all(|t| t.value.is_none()));
         // An empty file, or the example (all commented out), changes nothing.
@@ -783,7 +807,7 @@ mod tests {
         let c = parse(
             "store = \"~/archive\"\n\
              [ocr]\nlanguages = [\"deu\", \"eng\"]\non_ingest = true\njobs = 2\n\
-             [serve]\nport = 9000\nopen_browser = false\ntheme = \"dark\"\n\
+             [serve]\nport = 9000\nopen_browser = false\ntheme = \"dark\"\ntailscale = true\n\
              [find]\nlimit = 10\n\
              [tools]\nffmpeg = \"/opt/bin/ffmpeg\"\ntesseract = \"~/bin/tesseract\"\n",
         )
@@ -798,6 +822,8 @@ mod tests {
         assert!(!c.serve_open_browser.value);
         assert_eq!(c.serve_theme.value, Theme::Dark);
         assert_eq!(c.serve_theme.source, Source::File(9));
+        assert!(c.serve_tailscale.value);
+        assert_eq!(c.serve_tailscale.source, Source::File(10));
         assert_eq!(c.find_limit.value, 10);
         let tool = |name: &str| {
             let i = TOOLS.iter().position(|t| t.name == name).unwrap();
