@@ -196,23 +196,24 @@ castle show 6d941b40 --json | jq .stored_at
   - `found`: what the file says, when corrected.
   - `sources`.
   - `text`: up to 20,000 characters, with `text_truncated`.
-  - `name`: the name `export` gives it.
+  - `name` and `name_hex`: the name `export` gives it.
   - `similar`: up to 12 photos.
   - `ocr`: `{"source": "pdf"|"image", "kept"}` or `null`.
-  - `stored_at`: the blob's file in the store (not in the API).
-- Absent values are `null`, not left out, except `path_hex` and `paths_hex`.
+  - `stored_at` and `stored_at_hex`: the blob's file in the store (not in
+    the API).
+- Absent values are `null`, not left out, except the `_hex` fields.
 
 ### Paths that are not UTF-8
 
-`path` and `paths` are text: valid UTF-8 as it is, each other byte as `\xNN`.
-That text is ambiguous: a name may contain the four characters `\xE9` itself.
-For the exact bytes (see [store](store.md#source-paths)):
+One rule for every path or name `X` (`path`, `paths`, `name`, `stored_at`):
 
-- `path_hex`: the path's bytes in lowercase hex. Only present when `path` does
-  not say them exactly.
-- `paths_hex`: the same for `paths`, position by position, with `null` for
-  paths that are exact. Only present when some path in the hit needs it.
-- Without them, the path is its text's UTF-8 bytes.
+- `X` is text: valid UTF-8 as it is, each other byte as `\xNN`. That is
+  ambiguous: a name may contain the four characters `\xE9` itself.
+- `X_hex` is its exact bytes in lowercase hex, present only when `X` does not
+  say them exactly. Without it, `X` is its text's UTF-8 bytes.
+- `paths_hex` goes with the list `paths`, position by position, with `null`
+  for paths that are exact. Present when some path in the hit needs it.
+- How the store keeps them: [store](store.md#source-paths).
 
 ## remove
 

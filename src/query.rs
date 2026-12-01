@@ -626,8 +626,12 @@ pub const TEXT_CHARS: usize = 20_000;
 pub struct BlobReply {
     #[serde(flatten)]
     pub info: BlobInfo,
-    /// The name `castle export` would give it.
+    /// The name `castle export` would give it, as text (`\xNN` for bytes
+    /// that are not UTF-8).
     pub name: String,
+    /// The name's exact bytes in hex, only when `name` does not say them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_hex: Option<String>,
     /// Photos that look like it, closest first (`castle dups --similar`).
     pub similar: Vec<SimilarPhoto>,
     /// Whether OCR could read it; None for files it never reads (types it
@@ -671,12 +675,13 @@ const SIMILAR_SHOWN: usize = 12;
 pub fn blob_reply(store: &Store, conn: &Connection, hash: &str) -> Result<BlobReply> {
     let info = blob_info(conn, hash, TEXT_CHARS)?;
     let (name, _) = crate::export::export_name(store, conn, hash)?;
-    let name = name.to_string_lossy().into_owned();
+    let (name, name_hex) = crate::source_path::text_and_hex(std::path::Path::new(&name));
     let similar = similar_to(conn, hash, crate::phash::DEFAULT_THRESHOLD, SIMILAR_SHOWN)?;
     let ocr = ocr_state(store, conn, hash, info.mime.as_deref())?;
     Ok(BlobReply {
         info,
         name,
+        name_hex,
         similar,
         ocr,
     })
@@ -857,14 +862,19 @@ pub fn print_json(value: &impl Serialize) -> Result<()> {
 struct ShowReply {
     #[serde(flatten)]
     blob: BlobReply,
+    /// The blob's file, as text, and in hex only when the text is not exact.
     stored_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stored_at_hex: Option<String>,
 }
 
 pub fn show_json(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
     let hash = db::resolve(conn, prefix)?;
+    let (stored_at, stored_at_hex) = crate::source_path::text_and_hex(&store.blob_path(&hash));
     print_json(&ShowReply {
         blob: blob_reply(store, conn, &hash)?,
-        stored_at: store.blob_path(&hash).to_string_lossy().into_owned(),
+        stored_at,
+        stored_at_hex,
     })
 }
 
@@ -2175,5 +2185,40 @@ mod tests {
                 .get("paths_hex")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn names_not_in_utf8_carry_their_bytes() {
+        let (dir, store, mut conn) = crate::ingest::tests::setup("query-name-hex");
+        let opts = crate::ingest::tests::opts();
+        crate::ingest::run(&store, &mut conn, &[dir.join("src/b/other.txt")], &opts).unwrap();
+        let hash = search(&conn, &FindArgs::default()).unwrap().0[0]
+            .hash
+            .clone();
+        let reply = serde_json::to_value(blob_reply(&store, &conn, &hash).unwrap()).unwrap();
+        assert_eq!(reply["name"], "other.txt");
+        assert!(reply.get("name_hex").is_none());
+
+        // The latest source names the export: one that is not UTF-8.
+        let raw = b"/a/caf\xe9.txt";
+        let text = crate::source_path::text(raw);
+        db::add_provenance(
+            &conn,
+            &db::Source {
+                device: "d",
+                path: &text,
+                raw,
+                hash: &hash,
+                size: 1,
+                mtime: None,
+                mtime_ns: None,
+                at: i64::MAX,
+                seq: u64::MAX >> 1,
+            },
+        )
+        .unwrap();
+        let reply = serde_json::to_value(blob_reply(&store, &conn, &hash).unwrap()).unwrap();
+        assert_eq!(reply["name"], "caf\\xE9.txt");
+        assert_eq!(reply["name_hex"], "636166e92e747874");
     }
 }

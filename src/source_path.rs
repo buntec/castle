@@ -65,6 +65,15 @@ pub fn logged(text: &str, hex: Option<&str>) -> Vec<u8> {
         .unwrap_or_else(|| text.as_bytes().to_vec())
 }
 
+/// A path for JSON: its text, and its bytes in hex only when the text does
+/// not say them exactly (`path` / `path_hex`).
+pub fn text_and_hex(path: &Path) -> (String, Option<String>) {
+    let raw = raw(path);
+    let text = text(&raw);
+    let hex = hex_if_needed(&text, &raw);
+    (text, hex)
+}
+
 pub fn to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -123,6 +132,21 @@ mod tests {
         assert_eq!(hex.as_deref(), Some("2f636166e9"));
         assert_eq!(logged(&t, hex.as_deref()), raw);
         assert_eq!(logged("/a.txt", None), b"/a.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn text_and_hex_only_hexes_what_text_does_not_say() {
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(
+            text_and_hex(Path::new("/a/b.txt")),
+            ("/a/b.txt".into(), None)
+        );
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
+        assert_eq!(
+            text_and_hex(odd),
+            ("caf\\xE9.txt".into(), Some("636166e92e747874".into()))
+        );
     }
 
     #[cfg(unix)]

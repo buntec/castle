@@ -73,7 +73,10 @@ export type Blob = {
   sources: SourceRef[];
   text: string | null;
   text_truncated: boolean;
+  /** The name export gives it, as text: bytes that are not UTF-8 as `\xNN`. */
   name: string;
+  /** The name's exact bytes in hex, only when `name` does not say them. */
+  name_hex?: string;
   /** Photos that look like this one, closest first. */
   similar: SimilarPhoto[];
   /** Whether OCR reads it; null for files it never reads (PDFs with a text layer too). */

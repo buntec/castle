@@ -94,6 +94,7 @@ fn read_commands_print_json() {
     assert_eq!(blob["name"], json!("lease.txt"));
     assert_eq!(blob["similar"], json!([]));
     assert_eq!(blob["sources"].as_array().unwrap().len(), 2);
+    assert!(blob.get("name_hex").is_none() && blob.get("stored_at_hex").is_none());
     let stored = blob["stored_at"].as_str().unwrap();
     assert_eq!(
         fs::read_to_string(stored).unwrap(),
