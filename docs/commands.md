@@ -62,11 +62,11 @@ Filters combine (all must match):
 | `--near P` / `--radius KM`| within `KM` (default 5) of a place or `LAT,LON`           |
 
 Output: a table, or `--paths` (stored files), `--hashes` (full hashes, for
-`castle tag NAME -`) or `--export DIR`.
+`castle tag NAME -`), `--json` (see [JSON output](#json-output)) or `--export DIR`.
 
 - Shows 50 results (`find.limit` in the [config file](config.md)) unless you
-  pass `--limit`. `--export`, `--paths` and
-  `--hashes` give all matches unless you pass one.
+  pass `--limit`. `--export`, `--paths`, `--hashes` and `--json` give all
+  matches unless you pass one.
 - `--after` / `--before`: a capture time known only to the year or month stands
   for that whole period, and matches if it overlaps the range.
 - `--tag` can be repeated; files must have all of them.
@@ -155,6 +155,66 @@ castle ocr --lang deu+eng 6d941b40
   - Grouping is transitive: in a chain of photos each like the next, the ends
     may be further apart.
   - Which photos have a hash: [metadata](metadata.md#similar-photos).
+
+## JSON output
+
+`find`, `show`, `stats`, `tags` and `dups` take `--json`, for scripts and agents.
+
+```sh
+castle find --kind image --after 2019 --json | jq -r '.hits[].hash'
+castle show 6d941b40 --json | jq .stored_at
+```
+
+- One JSON value on one line of stdout, and nothing else there. Notes such
+  as `no matches` stay on stderr.
+- Errors: a message on stderr, nothing on stdout, a non-zero exit.
+- Same shapes as the web UI's API, so the two agree.
+- `find --json` does not combine with `--paths`, `--hashes` or `--export`.
+- Stability: fields may be added, but are not removed, renamed or retyped.
+  Ignore fields you do not know.
+
+| command           | prints                                                    |
+|-------------------|-----------------------------------------------------------|
+| `find`            | `{"hits": [hit], "truncated", "near_place"}`              |
+| `show`            | one object: the blob's details (below)                    |
+| `stats`           | one object: the numbers `stats` prints                    |
+| `tags`            | `[{"tag", "count"}]`                                      |
+| `dups`            | `[{"hash", "size", "copies", "sources": [source]}]`       |
+| `dups --similar`  | groups: `[[photo]]`, largest file first in each           |
+
+- `find --json` gives all matches unless you pass `--limit`.
+- `truncated`: more matched than `--limit`. `near_place`: the place a
+  `--near` name resolved to, else `null`.
+- A hit: `hash`, `size`, `kind`, `mime`, `first_seen` (Unix seconds of the
+  first ingest), `taken_at`, `paths` (sorted), `paths_hex`, `tags`, `lat`, `lon`.
+- A source: `device`, `path`, `path_hex`.
+- A photo: `hash`, `size`, `mime`, `distance` (bits from the group's first),
+  `sources`.
+- `show`:
+  - `hash`, `size`, `kind`, `mime`, `first_seen`, `camera` and `tags`.
+  - `taken_at` and `taken_source`: `exif`, `metadata`, `filename` or `corrected`.
+  - `lat`, `lon` and `location_corrected`.
+  - `found`: what the file says, when corrected.
+  - `sources`.
+  - `text`: up to 20,000 characters, with `text_truncated`.
+  - `name` and `name_hex`: the name `export` gives it.
+  - `similar`: up to 12 photos.
+  - `ocr`: `{"source": "pdf"|"image", "kept"}` or `null`.
+  - `stored_at` and `stored_at_hex`: the blob's file in the store (not in
+    the API).
+- Absent values are `null`, not left out, except the `_hex` fields.
+
+### Paths that are not UTF-8
+
+One rule for every path or name `X` (`path`, `paths`, `name`, `stored_at`):
+
+- `X` is text: valid UTF-8 as it is, each other byte as `\xNN`. That is
+  ambiguous: a name may contain the four characters `\xE9` itself.
+- `X_hex` is its exact bytes in lowercase hex, present only when `X` does not
+  say them exactly. Without it, `X` is its text's UTF-8 bytes.
+- `paths_hex` goes with the list `paths`, position by position, with `null`
+  for paths that are exact. Present when some path in the hit needs it.
+- How the store keeps them: [store](store.md#source-paths).
 
 ## remove
 

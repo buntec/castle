@@ -27,7 +27,7 @@ use serde::Serialize;
 use crate::ocr::{self, Source};
 use crate::progress::Progress;
 use crate::store::{Busy, Store, StoreLock};
-use crate::{db, export, extract};
+use crate::{db, export, extract, source_path};
 
 /// A file that may be OCRed.
 #[derive(Clone, Debug)]
@@ -79,7 +79,7 @@ pub fn check(
         _ => {}
     }
     let name = export::export_name(store, conn, &hash)
-        .map(|(n, _)| n.to_string_lossy().into_owned())
+        .map(|(n, _)| source_path::text(&source_path::raw(std::path::Path::new(&n))))
         .unwrap_or_else(|_| hash.clone());
     Ok(Target {
         hash,

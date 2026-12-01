@@ -27,7 +27,10 @@ export type Hit = {
   /** Unix seconds of the first ingest since the last removal: what `added` sorts by. */
   first_seen: number;
   taken_at: string | null;
+  /** As text: bytes that are not UTF-8 as `\xNN`. */
   paths: string[];
+  /** The exact bytes of `paths` in hex, where the text does not say them; only when one does not. */
+  paths_hex?: (string | null)[];
   /** Sorted, ignoring case. */
   tags: string[];
   /** Where it was taken: as corrected, else as the file says. */
@@ -42,7 +45,12 @@ export type FindReply = {
   near_place: string | null;
 };
 
-export type SourceRef = {device: string; path: string};
+export type SourceRef = {
+  device: string;
+  path: string;
+  /** The path's exact bytes in hex, only when `path` does not say them. */
+  path_hex?: string;
+};
 
 export type Blob = {
   hash: string;
@@ -65,7 +73,10 @@ export type Blob = {
   sources: SourceRef[];
   text: string | null;
   text_truncated: boolean;
+  /** The name export gives it, as text: bytes that are not UTF-8 as `\xNN`. */
   name: string;
+  /** The name's exact bytes in hex, only when `name` does not say them. */
+  name_hex?: string;
   /** Photos that look like this one, closest first. */
   similar: SimilarPhoto[];
   /** Whether OCR reads it; null for files it never reads (PDFs with a text layer too). */

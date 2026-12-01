@@ -195,7 +195,7 @@ pub struct FindArgs {
     #[arg(long)]
     pub desc: bool,
     /// Maximum number of results [default: `find.limit` in the config file,
-    /// else 50; all with --export, --paths or --hashes]
+    /// else 50; all with --export, --paths, --hashes or --json]
     #[arg(long)]
     pub limit: Option<usize>,
     /// Print the stored file of each result and nothing else (for piping)
@@ -208,6 +208,9 @@ pub struct FindArgs {
     /// Export the results into this directory under their original names
     #[arg(long, value_name = "DIR")]
     pub export: Option<std::path::PathBuf>,
+    /// Print the results as JSON (see docs/commands.md)
+    #[arg(long, conflicts_with_all = ["export", "paths", "hashes"])]
+    pub json: bool,
     /// Captured within this box (the web UI's map).
     #[arg(skip)]
     pub within: Option<Area>,
@@ -226,8 +229,13 @@ pub struct Hit {
     /// `--sort added` sorts by.
     pub first_seen: i64,
     pub taken_at: Option<String>,
-    /// Source paths, sorted.
+    /// Source paths as text, sorted (equal texts by their bytes).
     pub paths: Vec<String>,
+    /// The exact bytes of `paths`, in lowercase hex, at the same positions:
+    /// `None` for a path that its text says exactly. Left out when every
+    /// path is (see `SourceRef::path_hex`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths_hex: Option<Vec<Option<String>>>,
     /// Sorted, ignoring case.
     pub tags: Vec<String>,
     /// Where it was captured: as corrected, else as the file says.
@@ -237,14 +245,15 @@ pub struct Hit {
 
 impl FindArgs {
     /// Results to return: `--limit`, else all when exporting or printing
-    /// for a pipe (`--paths`, `--hashes`), else 50.
+    /// for a pipe (`--paths`, `--hashes`, `--json`), else 50.
     pub fn limit(&self) -> usize {
-        self.limit
-            .unwrap_or(if self.export.is_some() || self.paths || self.hashes {
+        self.limit.unwrap_or(
+            if self.export.is_some() || self.paths || self.hashes || self.json {
                 usize::MAX
             } else {
                 crate::config::DEFAULT_FIND_LIMIT
-            })
+            },
+        )
     }
 }
 
@@ -400,6 +409,7 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
             mime: r.get(3)?,
             taken_at: r.get(4)?,
             paths: Vec::new(),
+            paths_hex: None,
             tags: Vec::new(),
             lat: r.get(5)?,
             lon: r.get(6)?,
@@ -408,7 +418,7 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
     })?;
 
     let mut paths_stmt =
-        conn.prepare("SELECT path FROM provenance WHERE hash = ?1 ORDER BY path")?;
+        conn.prepare("SELECT path, raw FROM provenance WHERE hash = ?1 ORDER BY path, raw")?;
     let mut hits = Vec::new();
     for row in rows {
         let mut hit = row?;
@@ -420,9 +430,16 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
         if hits.len() >= a.limit() {
             return Ok((hits, true));
         }
-        hit.paths = paths_stmt
-            .query_map([&hit.hash], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let paths = paths_stmt
+            .query_map([&hit.hash], |r| {
+                let path: String = r.get(0)?;
+                let raw: Vec<u8> = r.get(1)?;
+                Ok((crate::source_path::hex_if_needed(&path, &raw), path))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let (hex, paths): (Vec<_>, Vec<_>) = paths.into_iter().unzip();
+        hit.paths = paths;
+        hit.paths_hex = hex.iter().any(Option::is_some).then_some(hex);
         hit.tags = db::tags_of(conn, &hit.hash)?;
         hits.push(hit);
     }
@@ -529,6 +546,26 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
         say!("near {at}, within {} km", a.radius);
     }
     let (hits, truncated) = search(conn, a)?;
+    if a.json {
+        if hits.is_empty() {
+            say!("no matches");
+        }
+        print_json(&FindReply {
+            near_place: a
+                .near
+                .filter(|at| at.place.is_some())
+                .map(|at| at.to_string()),
+            hits,
+            truncated,
+        })?;
+        if truncated {
+            say!(
+                "note: showing the first {} matches; use --limit for more",
+                a.limit()
+            );
+        }
+        return Ok(());
+    }
     if let Some(dir) = &a.export
         && !hits.is_empty()
     {
@@ -575,10 +612,108 @@ pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
 }
 
 #[derive(Serialize)]
+pub struct FindReply {
+    pub hits: Vec<Hit>,
+    /// More blobs matched than `limit`.
+    pub truncated: bool,
+    /// The place `near` named and its coordinates, when it was a name.
+    pub near_place: Option<String>,
+}
+
+/// Characters of extracted text in a blob's details (`show --json`, the API).
+pub const TEXT_CHARS: usize = 20_000;
+
+#[derive(Serialize)]
+pub struct BlobReply {
+    #[serde(flatten)]
+    pub info: BlobInfo,
+    /// The name `castle export` would give it, as text (`\xNN` for bytes
+    /// that are not UTF-8).
+    pub name: String,
+    /// The name's exact bytes in hex, only when `name` does not say them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_hex: Option<String>,
+    /// Photos that look like it, closest first (`castle dups --similar`).
+    pub similar: Vec<SimilarPhoto>,
+    /// Whether OCR could read it; None for files it never reads (types it
+    /// does not know, PDFs with a text layer).
+    pub ocr: Option<OcrState>,
+}
+
+#[derive(Serialize)]
+pub struct OcrState {
+    /// `pdf` or `image`.
+    pub source: &'static str,
+    /// OCRed before: its text is kept, and it is not OCRed again.
+    pub kept: bool,
+}
+
+fn ocr_state(
+    store: &Store,
+    conn: &Connection,
+    hash: &str,
+    mime: Option<&str>,
+) -> Result<Option<OcrState>> {
+    let Some(source) = mime.and_then(crate::ocr::source_of) else {
+        return Ok(None);
+    };
+    let kept = store.ocr_path(hash).exists();
+    if source == crate::ocr::Source::Pdf && !kept && db::has_text(conn, hash)? {
+        return Ok(None);
+    }
+    Ok(Some(OcrState {
+        source: match source {
+            crate::ocr::Source::Pdf => "pdf",
+            crate::ocr::Source::Image => "image",
+        },
+        kept,
+    }))
+}
+
+/// Similar photos shown with a blob's details.
+const SIMILAR_SHOWN: usize = 12;
+
+pub fn blob_reply(store: &Store, conn: &Connection, hash: &str) -> Result<BlobReply> {
+    let info = blob_info(conn, hash, TEXT_CHARS)?;
+    let (name, _) = crate::export::export_name(store, conn, hash)?;
+    let (name, name_hex) = crate::source_path::text_and_hex(std::path::Path::new(&name));
+    let similar = similar_to(conn, hash, crate::phash::DEFAULT_THRESHOLD, SIMILAR_SHOWN)?;
+    let ocr = ocr_state(store, conn, hash, info.mime.as_deref())?;
+    Ok(BlobReply {
+        info,
+        name,
+        name_hex,
+        similar,
+        ocr,
+    })
+}
+
+#[derive(Serialize)]
 pub struct SourceRef {
     pub device: String,
+    /// As text: valid UTF-8 as it is, every other byte as `\xNN`.
     pub path: String,
+    /// The path's exact bytes in lowercase hex, only when `path` does not
+    /// say them exactly (`source_path::hex_if_needed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_hex: Option<String>,
 }
+
+impl SourceRef {
+    /// From a row of `SOURCE_COLUMNS`.
+    fn from_row(r: &rusqlite::Row) -> rusqlite::Result<SourceRef> {
+        let path: String = r.get(1)?;
+        let raw: Vec<u8> = r.get(2)?;
+        Ok(SourceRef {
+            device: r.get(0)?,
+            path_hex: crate::source_path::hex_if_needed(&path, &raw),
+            path,
+        })
+    }
+}
+
+/// The columns of `provenance` that `SourceRef::from_row` reads.
+const SOURCE_COLUMNS: &str = "device, path, raw";
 
 /// Everything the index knows about one blob.
 #[derive(Serialize)]
@@ -603,7 +738,7 @@ pub struct BlobInfo {
     pub camera: Option<String>,
     /// Sorted, ignoring case.
     pub tags: Vec<String>,
-    /// Sorted by device, then path.
+    /// Sorted by device, then path, then the path's bytes.
     pub sources: Vec<SourceRef>,
     /// The start of the extracted text, at most the requested length.
     pub text: Option<String>,
@@ -670,15 +805,11 @@ pub fn blob_info(conn: &Connection, prefix: &str, text_chars: usize) -> Result<B
         .collect::<Vec<_>>()
         .join(" ");
 
-    let mut stmt =
-        conn.prepare("SELECT device, path FROM provenance WHERE hash = ?1 ORDER BY device, path")?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SOURCE_COLUMNS} FROM provenance WHERE hash = ?1 ORDER BY device, path, raw"
+    ))?;
     let sources = stmt
-        .query_map([&hash], |r| {
-            Ok(SourceRef {
-                device: r.get(0)?,
-                path: r.get(1)?,
-            })
-        })?
+        .query_map([&hash], SourceRef::from_row)?
         .collect::<rusqlite::Result<_>>()?;
 
     let body: Option<String> = conn
@@ -714,6 +845,37 @@ pub fn blob_info(conn: &Connection, prefix: &str, text_chars: usize) -> Result<B
         sources,
         text,
         text_truncated,
+    })
+}
+
+/// One value as compact JSON on a line of its own, on stdout.
+pub fn print_json(value: &impl Serialize) -> Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, value)?;
+    writeln!(out)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// `show --json`: the API's details of a blob, and where it is stored.
+#[derive(Serialize)]
+struct ShowReply {
+    #[serde(flatten)]
+    blob: BlobReply,
+    /// The blob's file, as text, and in hex only when the text is not exact.
+    stored_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stored_at_hex: Option<String>,
+}
+
+pub fn show_json(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
+    let hash = db::resolve(conn, prefix)?;
+    let (stored_at, stored_at_hex) = crate::source_path::text_and_hex(&store.blob_path(&hash));
+    print_json(&ShowReply {
+        blob: blob_reply(store, conn, &hash)?,
+        stored_at,
+        stored_at_hex,
     })
 }
 
@@ -928,7 +1090,7 @@ pub struct Dup {
     pub hash: String,
     pub size: i64,
     pub copies: i64,
-    /// Sorted by path.
+    /// Sorted by path, then device, then the path's bytes.
     pub sources: Vec<SourceRef>,
 }
 
@@ -938,8 +1100,9 @@ pub fn dups_of(conn: &Connection, limit: usize) -> Result<Vec<Dup>> {
         "SELECT b.hash, b.size, count(*) AS n FROM provenance p JOIN blobs b USING (hash)
          GROUP BY b.hash HAVING n > 1 ORDER BY (n - 1) * b.size DESC LIMIT ?1",
     )?;
-    let mut paths_stmt =
-        conn.prepare("SELECT device, path FROM provenance WHERE hash = ?1 ORDER BY path")?;
+    let mut paths_stmt = conn.prepare(&format!(
+        "SELECT {SOURCE_COLUMNS} FROM provenance WHERE hash = ?1 ORDER BY path, device, raw"
+    ))?;
     let rows = stmt
         .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
             Ok((
@@ -952,12 +1115,7 @@ pub fn dups_of(conn: &Connection, limit: usize) -> Result<Vec<Dup>> {
     rows.into_iter()
         .map(|(hash, size, copies)| {
             let sources = paths_stmt
-                .query_map([&hash], |r| {
-                    Ok(SourceRef {
-                        device: r.get(0)?,
-                        path: r.get(1)?,
-                    })
-                })?
+                .query_map([&hash], SourceRef::from_row)?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(Dup {
                 hash,
@@ -998,7 +1156,7 @@ pub struct SimilarPhoto {
     /// Bits in which its perceptual hash differs from the first photo's of
     /// its group (or from the photo it is like).
     pub distance: u32,
-    /// Sorted by device, then path.
+    /// Sorted by device, then path, then the path's bytes.
     pub sources: Vec<SourceRef>,
 }
 
@@ -1015,16 +1173,11 @@ fn phashes(conn: &Connection) -> Result<Vec<(String, u64, i64)>> {
 }
 
 fn sources_of(conn: &Connection, hash: &str) -> Result<Vec<SourceRef>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT device, path FROM provenance WHERE hash = ?1 ORDER BY device, path",
-    )?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {SOURCE_COLUMNS} FROM provenance WHERE hash = ?1 ORDER BY device, path, raw"
+    ))?;
     let rows = stmt
-        .query_map([hash], |r| {
-            Ok(SourceRef {
-                device: r.get(0)?,
-                path: r.get(1)?,
-            })
-        })?
+        .query_map([hash], SourceRef::from_row)?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
@@ -1959,5 +2112,114 @@ mod tests {
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(1536), "1.5 KiB");
         assert_eq!(human_bytes(-2048), "-2.0 KiB");
+    }
+
+    #[test]
+    fn paths_not_in_utf8_carry_their_bytes() {
+        // A byte that is not UTF-8, and a name that spells its escape: the
+        // same text, told apart only by the hex.
+        let conn = index_with(&[("/a/plain.txt", "text/plain", None)]);
+        let hash = format!("{:064x}", 1);
+        let odd = b"/a/caf\xe9.txt";
+        let text = crate::source_path::text(odd);
+        assert_eq!(text, "/a/caf\\xE9.txt");
+        // The look-alike first, so that the order of rows alone would put
+        // it first too.
+        for (i, (device, raw)) in [("e", text.as_bytes()), ("d", &odd[..])]
+            .into_iter()
+            .enumerate()
+        {
+            db::add_provenance(
+                &conn,
+                &db::Source {
+                    device,
+                    path: &text,
+                    raw,
+                    hash: &hash,
+                    size: 1,
+                    mtime: None,
+                    mtime_ns: None,
+                    at: 1,
+                    seq: 10 + i as u64,
+                },
+            )
+            .unwrap();
+        }
+
+        let (hits, _) = search(&conn, &FindArgs::default()).unwrap();
+        let hit = serde_json::to_value(&hits[0]).unwrap();
+        assert_eq!(
+            hit["paths"],
+            serde_json::json!(["/a/caf\\xE9.txt", "/a/caf\\xE9.txt", "/a/plain.txt"])
+        );
+        let hex = hit["paths_hex"].as_array().unwrap();
+        assert_eq!(hex.len(), 3);
+        // Equal texts in the order of their bytes: `\\` (0x5c) before 0xe9.
+        assert_eq!(
+            hex,
+            &[
+                serde_json::Value::Null,
+                serde_json::json!("2f612f636166e92e747874"),
+                serde_json::Value::Null,
+            ]
+        );
+
+        let sources = serde_json::to_value(blob_info(&conn, &hash, 0).unwrap().sources).unwrap();
+        assert_eq!(
+            sources,
+            serde_json::json!([
+                {"device": "d", "path": "/a/caf\\xE9.txt", "path_hex": "2f612f636166e92e747874"},
+                {"device": "d", "path": "/a/plain.txt"},
+                {"device": "e", "path": "/a/caf\\xE9.txt"},
+            ])
+        );
+        let dups = serde_json::to_value(dups_of(&conn, 10).unwrap()).unwrap();
+        assert_eq!(dups[0]["sources"][0]["path_hex"], "2f612f636166e92e747874");
+        assert!(dups[0]["sources"][1].get("path_hex").is_none());
+
+        // Paths that are all UTF-8 have no `paths_hex`.
+        let plain = index_with(&[("/a/plain.txt", "text/plain", None)]);
+        let (hits, _) = search(&plain, &FindArgs::default()).unwrap();
+        assert!(
+            serde_json::to_value(&hits[0])
+                .unwrap()
+                .get("paths_hex")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn names_not_in_utf8_carry_their_bytes() {
+        let (dir, store, mut conn) = crate::ingest::tests::setup("query-name-hex");
+        let opts = crate::ingest::tests::opts();
+        crate::ingest::run(&store, &mut conn, &[dir.join("src/b/other.txt")], &opts).unwrap();
+        let hash = search(&conn, &FindArgs::default()).unwrap().0[0]
+            .hash
+            .clone();
+        let reply = serde_json::to_value(blob_reply(&store, &conn, &hash).unwrap()).unwrap();
+        assert_eq!(reply["name"], "other.txt");
+        assert!(reply.get("name_hex").is_none());
+
+        // The latest source names the export: one that is not UTF-8.
+        let raw = b"/a/caf\xe9.txt";
+        let text = crate::source_path::text(raw);
+        db::add_provenance(
+            &conn,
+            &db::Source {
+                device: "d",
+                path: &text,
+                raw,
+                hash: &hash,
+                size: 1,
+                mtime: None,
+                mtime_ns: None,
+                at: i64::MAX,
+                seq: u64::MAX >> 1,
+            },
+        )
+        .unwrap();
+        let reply = serde_json::to_value(blob_reply(&store, &conn, &hash).unwrap()).unwrap();
+        assert_eq!(reply["name"], "caf\\xE9.txt");
+        assert_eq!(reply["name_hex"], "636166e92e747874");
     }
 }

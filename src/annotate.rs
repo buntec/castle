@@ -475,10 +475,13 @@ pub fn tag_cmd(
 }
 
 /// `castle tags`: every tag with the number of blobs that have it.
-pub fn tags_cmd(conn: &Connection) -> Result<()> {
+pub fn tags_cmd(conn: &Connection, json: bool) -> Result<()> {
     let tags = db::tag_counts(conn)?;
     if tags.is_empty() {
         say!("no tags yet (`castle tag NAME HASH...` adds one)");
+    }
+    if json {
+        return crate::query::print_json(&tags);
     }
     for t in tags {
         println!("{:>8}  {}", t.count, t.tag);
