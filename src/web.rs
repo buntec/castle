@@ -231,7 +231,7 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
             async move {
                 stop_signal().await;
                 // Removing the route can take a while (the tailscale CLI): a
-                // second Ctrl-C stops at once. The route it leaves is
+                // second signal stops at once. The route it leaves is
                 // recorded, and the next start on this port replaces it.
                 tokio::spawn(async {
                     stop_signal().await;
