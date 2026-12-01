@@ -50,6 +50,7 @@ let
               xdg.configFile = lib.mkOption {
                 type = with lib.types; attrsOf (attrsOf anything);
               };
+              xdg.enable = stub lib.types.bool false;
               xdg.configHome = str "/home/a/.config";
               xdg.dataHome = str "/home/a/.local/share";
               xdg.stateHome = str "/home/a/.local/state";
@@ -134,6 +135,26 @@ let
     service.tailscale = true;
     service.environment.PATH = "/opt/bin";
   };
+  # With `xdg.enable`, Home Manager's directories, as the session has them.
+  xdgOn =
+    platform:
+    evalOn (onPlatform platform) [
+      module
+      {
+        programs.castle = {
+          enable = true;
+          service.enable = true;
+        };
+        xdg.enable = true;
+        xdg.stateHome = "/home/a/state";
+      }
+    ];
+  xdgDarwin = (xdgOn "darwin").launchd.agents.castle-serve.config.EnvironmentVariables;
+  xdgLinux = (xdgOn "linux").systemd.user.services.castle-serve.Service;
+  # One exported in .zshrc, repeated in `service.environment`.
+  ownXdg =
+    (serviceOn "linux" { service.environment.XDG_DATA_HOME = "/home/a/data"; })
+    .systemd.user.services.castle-serve.Service;
   noPackage = serviceOn "linux" { package = null; };
   noPackageDarwin = serviceOn "darwin" { package = null; };
   configPath = "${darwin.xdg.configFile."castle/config.toml".source}";
@@ -176,8 +197,33 @@ let
       agent.config.EnvironmentVariables.CASTLE_SERVICE_MANAGER == "home-manager"
     ) "no marker for `castle service`"
     ++ expect (
-      agent.config.EnvironmentVariables.XDG_STATE_HOME == "/home/a/.local/state"
-    ) "XDG_STATE_HOME"
+      !lib.any (v: agent.config.EnvironmentVariables ? ${v}) [
+        "XDG_CONFIG_HOME"
+        "XDG_DATA_HOME"
+        "XDG_STATE_HOME"
+      ]
+    ) "XDG_* without xdg.enable"
+    ++ expect (
+      unit.Service.UnsetEnvironment == [
+        "XDG_CONFIG_HOME"
+        "XDG_DATA_HOME"
+        "XDG_STATE_HOME"
+      ]
+    ) "XDG_* not unset in the systemd unit"
+    ++ expect (
+      xdgDarwin.XDG_STATE_HOME == "/home/a/state" && xdgDarwin.XDG_CONFIG_HOME == "/home/a/.config"
+    ) "no XDG_* with xdg.enable"
+    ++ expect (
+      lib.elem ''"XDG_STATE_HOME=/home/a/state"'' xdgLinux.Environment && xdgLinux.UnsetEnvironment == [ ]
+    ) "no XDG_* in the systemd unit with xdg.enable"
+    ++ expect (
+      lib.elem ''"XDG_DATA_HOME=/home/a/data"'' ownXdg.Environment
+      &&
+        ownXdg.UnsetEnvironment == [
+          "XDG_CONFIG_HOME"
+          "XDG_STATE_HOME"
+        ]
+    ) "XDG_* from service.environment"
     ++ expect (darwin.home.activation ? castleServeLogs) "log directory not created"
     ++ expect (!(linux.home.activation ? castleServeLogs)) "log directory created on Linux"
     ++ expect (
@@ -225,8 +271,8 @@ pkgs.runCommand "castle-home-manager-check"
       ${unitFile} || fail "systemd ExecStart"
     grep -qxF 'Environment="CASTLE_SERVICE_MANAGER=home-manager"' ${unitFile} \
       || fail "no marker in the systemd unit"
-    grep -qxF 'Environment="XDG_CONFIG_HOME=/home/a/.config"' ${unitFile} \
-      || fail "no XDG_CONFIG_HOME in the systemd unit"
+    grep -qxF 'UnsetEnvironment=XDG_STATE_HOME' ${unitFile} \
+      || fail "XDG_STATE_HOME not unset in the systemd unit"
     grep -q '<key>CASTLE_SERVICE_MANAGER</key>' ${plistFile} || fail "no marker in the plist"
     grep -q 'programs.castle.tools.poppler: no pdf[a-z]*: .* is not an executable file' \
       $wrongTool/testBuildFailure.log \

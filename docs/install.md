@@ -171,8 +171,13 @@ programs.castle.service = {
   config change. Each restart makes a new sign-in link: sign in again with
   `castle service open`.
 - Its `PATH` is your Home Manager profile's `bin`, then the system's, so
-  `tailscale` and tools left to the `PATH` are found. `XDG_CONFIG_HOME`,
-  `XDG_DATA_HOME` and `XDG_STATE_HOME` are Home Manager's `xdg` directories.
+  `tailscale` and tools left to the `PATH` are found.
+- With `xdg.enable = true` it gets `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and
+  `XDG_STATE_HOME` from Home Manager's `xdg`, as your session does. Without,
+  none of them (castle's defaults). If you export any yourself (say in
+  `.zshrc`), set them in `service.environment` too: otherwise the service
+  keeps its sign-in link, login token and default store elsewhere than
+  `castle service open` and the other commands look.
 - Needs `package` (not `null`). macOS and Linux only.
 - Before turning it on, remove a service from `castle service install` with
   `castle service uninstall`: its unit file is in Home Manager's way.

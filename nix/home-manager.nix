@@ -92,6 +92,20 @@ let
   ]
   ++ lib.optional svc.tailscale "--tailscale";
 
+  # The XDG directories castle looks in, as your session has them: Home
+  # Manager exports them only with `xdg.enable`. Otherwise castle's defaults,
+  # which are also Home Manager's.
+  xdgVars = [
+    "XDG_CONFIG_HOME"
+    "XDG_DATA_HOME"
+    "XDG_STATE_HOME"
+  ];
+  xdgEnvironment = lib.optionalAttrs config.xdg.enable {
+    XDG_CONFIG_HOME = config.xdg.configHome;
+    XDG_DATA_HOME = config.xdg.dataHome;
+    XDG_STATE_HOME = config.xdg.stateHome;
+  };
+
   # `castle service install` keeps `PATH` and the XDG directories castle looks
   # in. `CASTLE_SERVICE_MANAGER` tells it to leave this service alone.
   serviceEnvironment = {
@@ -111,10 +125,8 @@ let
         "/sbin"
       ]
     );
-    XDG_CONFIG_HOME = config.xdg.configHome;
-    XDG_DATA_HOME = config.xdg.dataHome;
-    XDG_STATE_HOME = config.xdg.stateHome;
   }
+  // xdgEnvironment
   // svc.environment
   // {
     CASTLE_SERVICE_MANAGER = "home-manager";
@@ -224,9 +236,12 @@ in
         };
         description = ''
           Environment variables for the service. `PATH` (Home Manager's
-          profile, then the system's) and `XDG_CONFIG_HOME`, `XDG_DATA_HOME`
-          and `XDG_STATE_HOME` (from Home Manager's `xdg`) are set, and can be
-          overridden here.
+          profile, then the system's) is set and can be overridden here. So
+          are `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME`, from
+          Home Manager's `xdg`, but only with `xdg.enable`, which exports them
+          to your session too. Repeat here any of them you export yourself
+          (say in {file}`.zshrc`): the service must use the same ones as
+          `castle service open`.
         '';
       };
     };
@@ -289,6 +304,9 @@ in
               [ (systemdQuote false (lib.head serviceArgs)) ] ++ map (systemdQuote true) (lib.tail serviceArgs)
             );
             Environment = lib.mapAttrsToList (k: v: systemdQuote false "${k}=${v}") serviceEnvironment;
+            # Not from the user manager's environment (environment.d) either,
+            # as `castle service install` does.
+            UnsetEnvironment = lib.filter (v: !(serviceEnvironment ? ${v})) xdgVars;
             Restart = "on-failure";
             RestartSec = 10;
             TimeoutStopSec = exitTimeout;
