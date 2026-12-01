@@ -1,9 +1,10 @@
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import type {KeyboardEvent, PointerEvent as ReactPointerEvent} from 'react';
 import {AspectRatio} from '@astryxdesign/core/AspectRatio';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {Icon} from '@astryxdesign/core/Icon';
+import {Overlay} from '@astryxdesign/core/Overlay';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Text} from '@astryxdesign/core/Text';
@@ -20,6 +21,43 @@ const MIN_ZOOM = 0;
 const MAX_ZOOM = 17;
 /** A press that moves less than this is a click, not a drag. */
 const CLICK_SLOP = 4;
+/** How long the zoom hint shows after the last plain scroll over the map. */
+const HINT_MS = 1500;
+/**
+ * How long after a Safari pinch's last change Ctrl + wheel events count as
+ * part of it. Not until its end: a pinch whose end never comes would leave
+ * Ctrl + wheel dead.
+ */
+const PINCH_MS = 300;
+
+/**
+ * A mouse or trackpad: scrolling and a trackpad pinch zoom. Without one (a
+ * touch screen) only the buttons and keys do.
+ */
+const FINE_POINTER = '(hover: hover) and (pointer: fine)';
+const useFinePointer = () =>
+  useSyncExternalStore(
+    onChange => {
+      const query = matchMedia(FINE_POINTER);
+      query.addEventListener('change', onChange);
+      return () => query.removeEventListener('change', onChange);
+    },
+    () => matchMedia(FINE_POINTER).matches,
+  );
+
+/**
+ * Safari's pinch: a trackpad pinch on a Mac comes as these (WebKit only),
+ * not as wheel events. `scale` is the pinch's size against its start.
+ */
+type GestureEvent = UIEvent & {scale: number; clientX?: number; clientY?: number};
+
+/** The key that, held while scrolling, zooms the map: ⌘ on Apple devices. */
+const ZOOM_KEY = (() => {
+  const nav = navigator as Navigator & {userAgentData?: {platform: string}};
+  // A browser that withholds the platform hint gives "": not an answer.
+  const platform = nav.userAgentData?.platform || nav.platform;
+  return /mac|iphone|ipad/i.test(platform) ? '⌘' : 'Ctrl';
+})();
 
 export type Area = {box: Box} | {circle: Circle};
 
@@ -70,6 +108,13 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
   const [draft, setDraft] = useState<Area | null>(null);
   const [hover, setHover] = useState<Cluster | null>(null);
   const press = useRef<Press | null>(null);
+  const [hint, setHint] = useState(false);
+  /** Hides the hint. Not the wheel effect's: that one reruns on resize. */
+  const hideHint = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(hideHint.current), []);
+  /** The Safari pinch under way: its scale as last applied, and when. */
+  const pinch = useRef<{scale: number; at: number} | null>(null);
+  const finePointer = useFinePointer();
   const {token} = useTheme();
 
   useEffect(() => {
@@ -358,8 +403,12 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
     }
   }, [world, view, size, copies, clusters, areas, draft, selected, hover, token, toScreen]);
 
-  // Zoom with the wheel, keeping the place under the pointer where it is.
-  // Not a React handler: those are passive and cannot keep the page still.
+  // Zoom with a pinch or Ctrl/⌘ + wheel, keeping the place under the
+  // pointer where it is. Browsers send a trackpad pinch as a wheel event
+  // with ctrlKey set; Safari sends gesture events instead. A plain wheel or
+  // two-finger swipe scrolls the page, as anywhere else, and only shows how
+  // to zoom. Not a React handler: those are passive and cannot keep the
+  // page still.
   const zoomAt = useCallback(
     (sx: number, sy: number, to: (zoom: number) => number) => {
       // From the view as it is when React applies it: wheel events can
@@ -383,6 +432,21 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
     const canvas = canvasRef.current;
     if (canvas == null) return;
     const onWheel = (e: WheelEvent) => {
+      // A Safari pinch zooms through its gesture events alone. A plain
+      // scroll still scrolls the page, should a gesture never end.
+      const p = pinch.current;
+      if (p != null && e.ctrlKey && performance.now() - p.at < PINCH_MS) {
+        e.preventDefault();
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey) {
+        setHint(true);
+        clearTimeout(hideHint.current);
+        hideHint.current = setTimeout(() => setHint(false), HINT_MS);
+        return;
+      }
+      clearTimeout(hideHint.current);
+      setHint(false);
       e.preventDefault();
       const rect = canvas.getBoundingClientRect();
       // In pixels, lines or pages.
@@ -390,8 +454,43 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
         e.deltaMode === 2 ? e.deltaY : e.deltaMode === 1 ? e.deltaY * 0.05 : e.deltaY * 0.002;
       zoomAt(e.clientX - rect.left, e.clientY - rect.top, z => z - step);
     };
+    // Safari sends a touch pinch on an iPhone or iPad as gesture events
+    // too. Touch stays as it is: only with a mouse or trackpad.
+    const onGestureStart = (e: Event) => {
+      if (!matchMedia(FINE_POINTER).matches) return;
+      e.preventDefault();
+      clearTimeout(hideHint.current);
+      setHint(false);
+      pinch.current = {scale: (e as GestureEvent).scale, at: performance.now()};
+    };
+    const onGestureChange = (e: Event) => {
+      if (pinch.current == null) return;
+      const last = pinch.current.scale;
+      // Else Safari zooms the page.
+      e.preventDefault();
+      const g = e as GestureEvent;
+      if (!(g.scale > 0) || !(last > 0)) return;
+      pinch.current = {scale: g.scale, at: performance.now()};
+      const rect = canvas.getBoundingClientRect();
+      const sx = g.clientX != null ? g.clientX - rect.left : rect.width / 2;
+      const sy = g.clientY != null ? g.clientY - rect.top : rect.height / 2;
+      zoomAt(sx, sy, z => z + Math.log2(g.scale / last));
+    };
+    const onGestureEnd = (e: Event) => {
+      if (pinch.current == null) return;
+      e.preventDefault();
+      pinch.current = null;
+    };
     canvas.addEventListener('wheel', onWheel, {passive: false});
-    return () => canvas.removeEventListener('wheel', onWheel);
+    canvas.addEventListener('gesturestart', onGestureStart);
+    canvas.addEventListener('gesturechange', onGestureChange);
+    canvas.addEventListener('gestureend', onGestureEnd);
+    return () => {
+      canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('gesturestart', onGestureStart);
+      canvas.removeEventListener('gesturechange', onGestureChange);
+      canvas.removeEventListener('gestureend', onGestureEnd);
+    };
   }, [zoomAt]);
 
   const clusterAt = (sx: number, sy: number): Cluster | null => {
@@ -554,7 +653,9 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
           <Text type="supporting" color="secondary" maxLines={1}>
             {hoverText ??
               (tool === 'move'
-                ? 'Drag to move, scroll to zoom. Click a point to open the file.'
+                ? finePointer
+                  ? `Drag to move, ${ZOOM_KEY} + scroll or pinch to zoom. Click a point to open it.`
+                  : 'Drag to move, + and − to zoom. Click a point to open it.'
                 : tool === 'box'
                   ? 'Drag a box to search in it.'
                   : 'Drag from the middle of a circle to search in it.')}
@@ -589,28 +690,43 @@ export function MapView({hits, areas, onAreaChange, selected, onSelect, onPick}:
           onClick={() => fit(points)}
         />
       </HStack>
-      {/* Stretched to the box (fit): its pixels follow its size, never the reverse. */}
-      <AspectRatio ratio={2} fit="cover">
-        <canvas
-          ref={canvasRef}
-          tabIndex={0}
-          role="application"
-          aria-label="Map of the results. Arrow keys move it, plus and minus zoom."
-          // A drag on a touch screen moves the map, not the page. No prop
-          // or token says this.
-          style={{touchAction: 'none'}}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          onPointerCancel={e => {
-            if (press.current?.pointerId !== e.pointerId) return;
-            press.current = null;
-            setDraft(null);
-          }}
-          onPointerLeave={() => press.current == null && setHover(null)}
-          onKeyDown={onKeyDown}
-        />
-      </AspectRatio>
+      {/* The hint after a plain scroll over the map. The theme lets the
+          pointer through it to the map (src/themes/castle). */}
+      <Overlay
+        isOpen={hint}
+        align="center"
+        content={
+          <Text type="large" weight="semibold">
+            Pinch or hold {ZOOM_KEY} to zoom
+          </Text>
+        }>
+        {/* Stretched to the box (fit): its pixels follow its size, never the reverse. */}
+        <AspectRatio ratio={2} fit="cover">
+          <canvas
+            ref={canvasRef}
+            tabIndex={0}
+            role="application"
+            aria-label={
+              finePointer
+                ? `Map of the results. Arrow keys move it, plus and minus zoom; so do ${ZOOM_KEY} + scroll and a pinch on a trackpad.`
+                : 'Map of the results. Arrow keys move it, plus and minus zoom.'
+            }
+            // A drag on a touch screen moves the map, not the page. No prop
+            // or token says this.
+            style={{touchAction: 'none'}}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={e => {
+              if (press.current?.pointerId !== e.pointerId) return;
+              press.current = null;
+              setDraft(null);
+            }}
+            onPointerLeave={() => press.current == null && setHover(null)}
+            onKeyDown={onKeyDown}
+          />
+        </AspectRatio>
+      </Overlay>
     </VStack>
   );
 }

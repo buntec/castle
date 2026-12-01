@@ -80,7 +80,11 @@ and on the map only those with a location.
   as points, grouped into numbered clusters where they crowd.
 - Click a point to open the file, a cluster to zoom in on it. A cluster that
   zooming cannot split (files taken at one spot) lists its files below the map.
-- Drag to move, scroll or use + and − to zoom; arrow keys and + / − work too.
+- Drag to move. Ctrl + scroll (⌘ + scroll on a Mac), a pinch on a trackpad or
+  the + and − buttons zoom; arrow keys and + / − keys work too. On a touch
+  screen, only the buttons and keys zoom.
+- A plain scroll or two-finger swipe over the map scrolls the page, and a hint
+  shows how to zoom.
 - **Search a box**: drag a box to show only files taken in it. It fills
   *Within* (`south,west,north,east` in degrees; west > east crosses 180°).
 - **Search a circle**: drag from the middle out. It fills *Near* and *Radius*.

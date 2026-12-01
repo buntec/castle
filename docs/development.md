@@ -27,6 +27,10 @@ Packaging and releases: [Installing](install.md).
   [Astryx](https://github.com/meta/astryx) design system.
 - Conventions are in [`frontend/AGENTS.md`](../frontend/AGENTS.md).
 - `build.rs` builds it into `frontend/dist` with Bun; the binary embeds it.
+- The theme, `frontend/src/themes/castle`, is Astryx's neutral theme with a few
+  changes, built ahead of time. After changing it or upgrading Astryx, run
+  `bunx astryx theme build src/themes/castle/castleTheme.ts` in `frontend/` and
+  commit what it writes; `astryx doctor` (in `just ci`) checks it is current.
 - `CASTLE_WEB_TOKEN` fixes the sign-in token. For development only.
 
 ## Docs website
