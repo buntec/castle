@@ -1,6 +1,6 @@
 import {expect, test} from 'bun:test';
 import {ApiError, NO_FILTERS} from './api';
-import type {FileVersion, FolderListing} from './api';
+import type {FileVersion, Filters, FolderListing} from './api';
 import {
   appendPage,
   buildRows,
@@ -185,13 +185,13 @@ test('pages of files add up; a folder alone in its folder opens', () => {
 });
 
 test('files changed: the status keeps its numbers while the same search loads again', () => {
-  const filters = {...NO_FILTERS, words: 'invoice', near: 'Springfield'};
+  const filters: Filters = {...NO_FILTERS, text: 'invoice', near: 'Springfield'};
   const found: FolderStatus = {files: 0, isLoading: false, nearPlace: 'Springfield, US', filters};
   // The same filters: "No files match" and the place stay, loading.
   expect(loadingStatus(found, filters)).toEqual({...found, isLoading: true});
   expect(loadingStatus({...found, files: 12}, filters).files).toBe(12);
   // Another search knows nothing yet, nor does the first load.
-  const other = {...filters, words: 'receipt'};
+  const other: Filters = {...filters, text: 'receipt'};
   expect(loadingStatus(found, other)).toEqual({
     files: null,
     isLoading: true,
