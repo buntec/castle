@@ -161,15 +161,22 @@ export function versionsLabel(n: number): string {
   return `${n.toLocaleString()} versions`;
 }
 
-/** The listings to load for these expanded rows: those not loaded or loading. */
+/**
+ * The listings to load: of the rows shown (none under a closed row), the
+ * devices and folders that are open but neither loaded nor loading.
+ */
 export function toLoad(
+  shown: readonly Row[],
   expanded: ReadonlySet<string>,
   listings: ReadonlyMap<string, Loaded>,
 ): string[] {
-  return [...expanded]
-    .filter(id => id.startsWith('dir:'))
-    .map(id => id.slice('dir:'.length))
-    .filter(key => !listings.has(key));
+  return shown.flatMap(row =>
+    (row.type === 'device' || row.type === 'folder') &&
+    expanded.has(row.id) &&
+    !listings.has(row.key)
+      ? [row.key]
+      : [],
+  );
 }
 
 /** A listing that holds just one folder: opened at once, as a chain would be. */

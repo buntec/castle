@@ -46,6 +46,7 @@ import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
 import {BulkActions} from '../components/BulkActions';
 import {DetailFrame} from '../components/DetailFrame';
 import {FolderView} from '../components/FolderView';
+import type {FolderStatus} from '../components/FolderView';
 import {OcrJobList} from '../components/Ocr';
 import {MapView} from '../components/MapView';
 import type {Area} from '../components/MapView';
@@ -58,6 +59,7 @@ import {useOcr} from '../ocr';
 import {tagItem, tagSource} from '../tagSource';
 
 const PAGE = 100;
+const NO_FOLDER_STATUS: FolderStatus = {files: null, isLoading: false, nearPlace: null};
 /** The most points the map shows: the server's limit. */
 const MAP_LIMIT = 10_000;
 /** Typing pauses this long before a search runs. */
@@ -126,10 +128,11 @@ export function SearchPage({
   const isFolders = view === 'folders';
   const [shown, setShown] = useState<{reply: FindReply; sort: Sort; isMap: boolean} | null>(null);
   const reply = shown != null && shown.isMap === isMap && !isFolders ? shown.reply : null;
-  const [folderStatus, setFolderStatus] = useState<{files: number | null; isLoading: boolean}>({
-    files: null,
-    isLoading: false,
-  });
+  const [folderStatus, setFolderStatus] = useState<FolderStatus>(NO_FOLDER_STATUS);
+  // Left behind by the Folders view, it would show for a moment on return.
+  useEffect(() => {
+    if (!isFolders) setFolderStatus(NO_FOLDER_STATUS);
+  }, [isFolders]);
   // Files at one spot of the map, listed by clicking them.
   const [spot, setSpot] = useState<Hit[] | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
@@ -202,7 +205,9 @@ export function SearchPage({
 
   useEffect(() => {
     if (isFolders) {
+      // The Folders view loads, and reports failures, by itself.
       setIsLoading(false);
+      setError(null);
       return;
     }
     const abort = new AbortController();
@@ -241,7 +246,11 @@ export function SearchPage({
 
   // The place Near named, unless that search failed: then the one shown
   // is an earlier search's.
-  const nearPlace = error == null ? (reply?.near_place ?? null) : null;
+  const nearPlace = isFolders
+    ? folderStatus.nearPlace
+    : error == null
+      ? (reply?.near_place ?? null)
+      : null;
 
   // Both apply when both are filled in by hand.
   const areas = useMemo<Area[]>(() => {

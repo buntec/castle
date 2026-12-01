@@ -373,11 +373,11 @@ export type FolderListing = {
   more_files: number;
 };
 
-/** The devices with files that match the filters. */
+/** The devices with files that match the filters, and the place Near named. */
 export function folderDevices(
   filters: Filters,
   signal?: AbortSignal,
-): Promise<{devices: FolderDevice[]}> {
+): Promise<{devices: FolderDevice[]; near_place: string | null}> {
   return get(`/api/folders?${filterParams(filters, false).toString()}`, signal);
 }
 

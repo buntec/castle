@@ -104,25 +104,30 @@ struct PathRow {
     hash: String,
     size: i64,
     last_seq: i64,
+    last_at: i64,
 }
 
 /// Call `f` with each path's current row, path by path in the order of
 /// `raw` (device by device without one), under `prefix` on `device`.
+///
+/// The current row is the latest ingest by `last_seq`, then `last_at` (log
+/// records from before sequence numbers all have 0), then hash: the order of
+/// `versions` and of `db::last_ingest`.
 fn for_each_path(
     conn: &Connection,
     device: Option<&str>,
     prefix: &[u8],
     mut f: impl FnMut(PathRow) -> Result<()>,
 ) -> Result<()> {
-    let cols = "SELECT device, raw, path, hash, size, last_seq FROM provenance";
+    let cols = "SELECT device, raw, path, hash, size, last_seq, last_at FROM provenance";
     let mut stmt;
     let mut rows = match (device, prefix.split_last()) {
         (None, _) => {
-            stmt = conn.prepare(&format!("{cols} ORDER BY device, raw"))?;
+            stmt = conn.prepare(&format!("{cols} ORDER BY device, raw, hash"))?;
             stmt.query([])?
         }
         (Some(d), None) => {
-            stmt = conn.prepare(&format!("{cols} WHERE device = ?1 ORDER BY raw"))?;
+            stmt = conn.prepare(&format!("{cols} WHERE device = ?1 ORDER BY raw, hash"))?;
             stmt.query([d])?
         }
         (Some(d), Some((last, head))) => {
@@ -131,7 +136,7 @@ fn for_each_path(
             let mut end = head.to_vec();
             end.push(last + 1);
             stmt = conn.prepare(&format!(
-                "{cols} WHERE device = ?1 AND raw >= ?2 AND raw < ?3 ORDER BY raw"
+                "{cols} WHERE device = ?1 AND raw >= ?2 AND raw < ?3 ORDER BY raw, hash"
             ))?;
             stmt.query(params![d, prefix, end])?
         }
@@ -139,13 +144,14 @@ fn for_each_path(
     let mut current: Option<PathRow> = None;
     while let Some(r) = rows.next()? {
         let (device, raw) = (r.get_ref(0)?.as_str()?, r.get_ref(1)?.as_bytes()?);
-        let last_seq: i64 = r.get(5)?;
+        let (last_seq, last_at): (i64, i64) = (r.get(5)?, r.get(6)?);
         match &mut current {
             Some(c) if c.raw == raw && c.device == device => {
-                if last_seq > c.last_seq {
+                // Rows come by hash: on a tie, the later hash wins.
+                if (last_seq, last_at) >= (c.last_seq, c.last_at) {
                     c.hash = r.get(3)?;
                     c.size = r.get(4)?;
-                    c.last_seq = last_seq;
+                    (c.last_seq, c.last_at) = (last_seq, last_at);
                 }
                 continue;
             }
@@ -158,6 +164,7 @@ fn for_each_path(
             hash: r.get(3)?,
             size: r.get(4)?,
             last_seq,
+            last_at,
         };
         if let Some(done) = current.replace(next) {
             f(done)?;
@@ -303,7 +310,7 @@ pub fn list(
 fn versions(conn: &Connection, device: &str, raw: &[u8]) -> Result<Vec<Version>> {
     let mut stmt = conn.prepare_cached(
         "SELECT hash, size, mtime, first_at, last_at FROM provenance
-         WHERE device = ?1 AND raw = ?2 ORDER BY last_seq DESC, last_at DESC",
+         WHERE device = ?1 AND raw = ?2 ORDER BY last_seq DESC, last_at DESC, hash DESC",
     )?;
     let mut kind = conn.prepare_cached("SELECT kind, mime FROM blobs WHERE hash = ?1")?;
     let rows = stmt.query_map(params![device, raw], |r| {
@@ -543,6 +550,65 @@ mod tests {
         let top = dir(&conn, "laptop", "", &in_2023);
         assert_eq!(names(&top), (vec![("/home/sam/pics/2023", 2)], vec![]));
         assert_eq!(top.folders[0].bytes, 10);
+    }
+
+    #[test]
+    fn records_without_seq_are_current_by_time_then_hash() {
+        // Log records from before sequence numbers: all seq 0. The old
+        // content's hash sorts first, so the hash order alone keeps it.
+        let conn = db::memory().unwrap();
+        let src = |content: &str, at: i64| {
+            let hash = format!("{:0<64}", if content == "old" { "1" } else { "f" });
+            if !db::has_blob(&conn, &hash).unwrap() {
+                let a = Analysis {
+                    mime: Some("text/plain".into()),
+                    kind: crate::extract::kind_of(Some("text/plain")),
+                    media: None,
+                    text: None,
+                    phash: None,
+                };
+                db::put_blob(&conn, &hash, content.len() as u64, &a, at).unwrap();
+            }
+            db::add_provenance(
+                &conn,
+                &db::Source {
+                    device: "d",
+                    path: "/notes.txt",
+                    raw: b"/notes.txt",
+                    hash: &hash,
+                    size: content.len() as u64,
+                    mtime: None,
+                    mtime_ns: None,
+                    at,
+                    seq: 0,
+                },
+            )
+            .unwrap();
+            hash
+        };
+        let _old = src("old", 100);
+        let newer = src("newer", 200);
+        let top = list(&conn, "d", b"/", &Filter::default(), 0).unwrap();
+        assert_eq!(top.files[0].versions[0].hash, newer);
+        let only_newer = Filter {
+            blobs: Some(HashSet::from([newer.clone()])),
+            path: None,
+        };
+        assert_eq!(devices(&conn, &only_newer).unwrap()[0].bytes, 5);
+        assert_eq!(devices(&conn, &Filter::default()).unwrap()[0].bytes, 5);
+
+        // A full tie (same seq and time): the later hash, in both.
+        let conn = db::memory().unwrap();
+        for content in ["a", "b"] {
+            add(&conn, "d", b"/t.txt", content, "text/plain", 7);
+        }
+        let top = list(&conn, "d", b"/", &Filter::default(), 0).unwrap();
+        let current = &top.files[0].versions[0];
+        let counted = Filter {
+            blobs: Some(HashSet::from([current.hash.clone()])),
+            path: None,
+        };
+        assert_eq!(devices(&conn, &counted).unwrap().len(), 1);
     }
 
     #[test]

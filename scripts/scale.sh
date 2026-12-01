@@ -39,8 +39,9 @@ elif [ -e "$DIR" ] && [ ! -e "$DIR/.castle-scale" ] && [ -n "$(ls -A "$DIR")" ];
 fi
 mkdir -p "$DIR"
 touch "$DIR/.castle-scale"
-# Absolute paths: the script runs from the repository.
-DIR=$(cd "$DIR" && pwd)
+# Absolute paths: the script runs from the repository. Physical ones (`-P`),
+# as castle stores them: on macOS, /tmp is /private/tmp.
+DIR=$(cd "$DIR" && pwd -P)
 case ${CASTLE_BIN:-/} in /*) ;; *) CASTLE_BIN=$PWD/$CASTLE_BIN ;; esac
 # Built-in defaults, whatever the user's config file says (OCR on ingest,
 # say): an empty one of the run's own.
@@ -248,13 +249,19 @@ api "GET /api/timeline (by month)" "$URL/timeline?unit=month"
 api "GET /api/find tags=trip" "$URL/find?tags=trip&sort=taken&order=asc&limit=200"
 api "GET /api/blobs/HASH (details)" "$URL/blobs/$(head -1 "$DIR/photos.txt")"
 # The Folders view: the devices, a device's top, the corpus's folders (each
-# reads every path under it), one folder of files, and a filtered listing.
+# reads every path under it), one folder of files (the first, which every N
+# has), and a filtered listing. Each must list something: a path that does
+# not match the store's would time an empty reply.
 hex() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
-api "GET /api/folders (devices)" "$URL/folders"
-api "GET /api/folders (a device's top)" "$URL/folders?device=bench"
-api "GET /api/folders (corpus folder, all paths)" "$URL/folders?device=bench&dir=$(hex "$SRC/")"
-api "GET /api/folders (one folder of files)" "$URL/folders?device=bench&dir=$(hex "$SRC/photos/0042/")"
-api "GET /api/folders text=invoice" "$URL/folders?device=bench&dir=$(hex "$SRC/")&text=invoice"
+folders() {
+    api "$@"
+    grep -q '"\(devices\|folders\|files\)":\[{' "$DIR/reply.json" || fail "$1: lists nothing"
+}
+folders "GET /api/folders (devices)" "$URL/folders"
+folders "GET /api/folders (a device's top)" "$URL/folders?device=bench"
+folders "GET /api/folders (corpus folder, all paths)" "$URL/folders?device=bench&dir=$(hex "$SRC/")"
+folders "GET /api/folders (one folder of files)" "$URL/folders?device=bench&dir=$(hex "$SRC/photos/0000/")"
+folders "GET /api/folders text=invoice" "$URL/folders?device=bench&dir=$(hex "$SRC/")&text=invoice"
 api "GET /api/stats" "$URL/stats"
 api "GET /api/tags" "$URL/tags"
 hashes=$(head -10000 "$DIR/photos.txt" | awk 'BEGIN {ORS=""} {printf "%s\"%s\"", (NR > 1 ? "," : ""), $0}')

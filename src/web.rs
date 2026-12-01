@@ -1009,6 +1009,10 @@ async fn folders(
     let mut args = tokio::task::spawn_blocking(move || q.into_args())
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))??;
+    let near_place = args
+        .near
+        .filter(|at| at.place.is_some())
+        .map(|at| at.to_string());
     let reply = with_index(&app, move |_, conn| {
         let filter = folders::Filter {
             path: args.path.take().map(|p| p.to_lowercase()),
@@ -1025,6 +1029,7 @@ async fn folders(
         Ok(match device {
             None => serde_json::to_value(FoldersReply {
                 devices: folders::devices(conn, &filter)?,
+                near_place,
             }),
             Some(d) => serde_json::to_value(folders::list(conn, &d, &dir, &filter, offset)?),
         }
@@ -1038,6 +1043,9 @@ async fn folders(
 #[derive(Serialize)]
 struct FoldersReply {
     devices: Vec<folders::Device>,
+    /// The place `near` named and its coordinates, when it was a name, as
+    /// `/find` says.
+    near_place: Option<String>,
 }
 
 async fn blob(
@@ -2063,6 +2071,10 @@ mod tests {
         assert!(old["files"].as_array().unwrap().is_empty(), "{old}");
         let in_a = ok("/api/folders?path=/SRC/A/").await;
         assert_eq!(in_a["devices"][0]["files"], 1, "{in_a}");
+        assert!(in_a["near_place"].is_null(), "{in_a}");
+        let paris = ok("/api/folders?near=Paris,%20Texas").await;
+        let place = paris["near_place"].as_str().unwrap();
+        assert!(place.starts_with("Paris, Texas"), "{place}");
 
         for bad in [
             "/api/folders?device=test&dir=2F",

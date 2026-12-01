@@ -45,9 +45,16 @@ type Props = {
   onSelect: (hash: string) => void;
   /** Search only this folder: its path as text, ending in `/`. */
   onFilterFolder: (path: string) => void;
-  /** How many files match (paths, on all devices), once known; loading or not. */
-  onStatus: (status: {files: number | null; isLoading: boolean}) => void;
+  /** How many files match (paths, on all devices), once known; loading or
+   *  not; the place Near named, as /api/find says. */
+  onStatus: (status: FolderStatus) => void;
   onSignedOut: () => void;
+};
+
+export type FolderStatus = {
+  files: number | null;
+  isLoading: boolean;
+  nearPlace: string | null;
 };
 
 function asApiError(e: unknown): ApiError {
@@ -66,29 +73,32 @@ export function FolderView({
   onStatus,
   onSignedOut,
 }: Props) {
-  const [devices, setDevices] = useState<FolderDevice[] | null>(null);
+  // The tree shown: its devices, and the search they and every folder
+  // listed under them are for. Until another search's devices arrive, it
+  // stays, and so do the filters its folders load with.
+  const [shown, setShown] = useState<{devices: FolderDevice[]; filters: Filters} | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [listings, setListings] = useState<ReadonlyMap<string, Loaded>>(() => new Map());
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [attempt, setAttempt] = useState(0);
   // The requests of the tree shown: aborted when it loads again.
   const abort = useRef(new AbortController());
-  // The filters the tree shown was loaded with.
+  // The filters of the latest devices loaded: whether a reply is a new search.
   const loadedFilters = useRef<Filters | null>(null);
   // Folders opened because they were all there was in theirs: once each.
   const autoOpened = useRef(new Set<string>());
 
   useEffect(() => {
     const controller = new AbortController();
-    onStatus({files: null, isLoading: true});
+    onStatus({files: null, isLoading: true, nearPlace: null});
     const timer = window.setTimeout(() => {
       folderDevices(filters, controller.signal)
-        .then(({devices: found}) => {
+        .then(({devices: found, near_place}) => {
           abort.current.abort();
           abort.current = controller;
           const isNewSearch = loadedFilters.current !== filters;
           loadedFilters.current = filters;
-          setDevices(found);
+          setShown({devices: found, filters});
           setError(null);
           // Everything loads again; a new search starts with its devices open.
           setListings(new Map());
@@ -96,14 +106,18 @@ export function FolderView({
             autoOpened.current = new Set();
             setExpanded(new Set(found.map(d => listingRowId(listingKey(d.name, '')))));
           }
-          onStatus({files: found.reduce((n, d) => n + d.files, 0), isLoading: false});
+          onStatus({
+            files: found.reduce((n, d) => n + d.files, 0),
+            isLoading: false,
+            nearPlace: near_place,
+          });
         })
         .catch((e: unknown) => {
           if (controller.signal.aborted) return;
           if (e instanceof SignedOut) onSignedOut();
           else {
             setError(asApiError(e));
-            onStatus({files: null, isLoading: false});
+            onStatus({files: null, isLoading: false, nearPlace: null});
           }
         });
     }, DEBOUNCE_MS);
@@ -116,13 +130,64 @@ export function FolderView({
   // Stop everything when the view goes away.
   useEffect(() => () => abort.current.abort(), []);
 
-  // Load the folders that are open but not loaded.
+  const retryListing = useCallback((key: string) => {
+    setListings(m => {
+      const next = new Map(m);
+      next.delete(key);
+      return next;
+    });
+  }, []);
+
+  const shownFilters = shown?.filters ?? filters;
+  const loadMore = useCallback(
+    (key: string) => {
+      const loaded = listings.get(key);
+      if (loaded?.status !== 'done' || loaded.isLoadingMore) return;
+      const signal = abort.current.signal;
+      const update = (f: (l: Extract<Loaded, {status: 'done'}>) => Loaded) =>
+        setListings(m => {
+          const now = m.get(key);
+          return now?.status === 'done' ? new Map(m).set(key, f(now)) : m;
+        });
+      update(l => ({...l, isLoadingMore: true, moreError: null}));
+      const {device, dir} = parseKey(key);
+      // The filters of the folder shown, not of a search still loading.
+      folderListing(shownFilters, device, dir, loaded.listing.files.length, signal)
+        .then((page: FolderListing) => {
+          if (signal.aborted) return;
+          update(l => ({
+            ...l,
+            listing: appendPage(l.listing, page),
+            isLoadingMore: false,
+          }));
+        })
+        .catch((e: unknown) => {
+          if (signal.aborted) return;
+          if (e instanceof SignedOut) onSignedOut();
+          else update(l => ({...l, isLoadingMore: false, moreError: asApiError(e)}));
+        });
+    },
+    [listings, shownFilters, onSignedOut],
+  );
+
+  const devices = shown?.devices ?? null;
+  const data = useMemo(() => buildRows(devices ?? [], listings), [devices, listings]);
+  const {visibleData, treeConfig} = useTableTreeState<Row>({
+    data,
+    idKey: 'id',
+    expandedIds: expanded,
+    onExpandedIdsChange: setExpanded,
+    isItemExpandable: isExpandable,
+    indent: 'md',
+  });
+
+  // Load the folders that are open, shown (not under a closed one) and not
+  // loaded, with the filters of the tree shown.
   useEffect(() => {
-    if (devices == null) return;
-    const keys = toLoad(expanded, listings);
+    if (shown == null) return;
+    const keys = toLoad(visibleData, expanded, listings);
     if (keys.length === 0) return;
     const signal = abort.current.signal;
-    const shownFilters = filters;
     setListings(m => {
       const next = new Map(m);
       for (const k of keys) next.set(k, {status: 'loading'});
@@ -130,7 +195,7 @@ export function FolderView({
     });
     for (const key of keys) {
       const {device, dir} = parseKey(key);
-      folderListing(shownFilters, device, dir, 0, signal)
+      folderListing(shown.filters, device, dir, 0, signal)
         .then(listing => {
           if (signal.aborted) return;
           setListings(m =>
@@ -152,55 +217,7 @@ export function FolderView({
           else setListings(m => new Map(m).set(key, {status: 'error', error: asApiError(e)}));
         });
     }
-  }, [devices, expanded, listings, filters, onSignedOut]);
-
-  const retryListing = useCallback((key: string) => {
-    setListings(m => {
-      const next = new Map(m);
-      next.delete(key);
-      return next;
-    });
-  }, []);
-
-  const loadMore = useCallback(
-    (key: string) => {
-      const loaded = listings.get(key);
-      if (loaded?.status !== 'done' || loaded.isLoadingMore) return;
-      const signal = abort.current.signal;
-      const update = (f: (l: Extract<Loaded, {status: 'done'}>) => Loaded) =>
-        setListings(m => {
-          const now = m.get(key);
-          return now?.status === 'done' ? new Map(m).set(key, f(now)) : m;
-        });
-      update(l => ({...l, isLoadingMore: true, moreError: null}));
-      const {device, dir} = parseKey(key);
-      folderListing(filters, device, dir, loaded.listing.files.length, signal)
-        .then((page: FolderListing) => {
-          if (signal.aborted) return;
-          update(l => ({
-            ...l,
-            listing: appendPage(l.listing, page),
-            isLoadingMore: false,
-          }));
-        })
-        .catch((e: unknown) => {
-          if (signal.aborted) return;
-          if (e instanceof SignedOut) onSignedOut();
-          else update(l => ({...l, isLoadingMore: false, moreError: asApiError(e)}));
-        });
-    },
-    [listings, filters, onSignedOut],
-  );
-
-  const data = useMemo(() => buildRows(devices ?? [], listings), [devices, listings]);
-  const {visibleData, treeConfig} = useTableTreeState<Row>({
-    data,
-    idKey: 'id',
-    expandedIds: expanded,
-    onExpandedIdsChange: setExpanded,
-    isItemExpandable: isExpandable,
-    indent: 'md',
-  });
+  }, [shown, visibleData, expanded, listings, onSignedOut]);
   const tree = useTableTreeData<Row>({
     ...treeConfig,
     getRowLabel: row => {

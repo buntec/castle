@@ -110,12 +110,30 @@ test('rows show what is loaded, loading and failed', () => {
   walk(rows);
 });
 
-test('only open folders that are not loaded or loading are loaded', () => {
+test('only open, shown folders that are not loaded or loading are loaded', () => {
   const laptop = listingKey('laptop', '');
   const phone = listingKey('phone', '');
-  const open = new Set([listingRowId(laptop), listingRowId(phone), 'file:x:0']);
-  expect(toLoad(open, new Map())).toEqual([laptop, phone]);
-  expect(toLoad(open, new Map([[laptop, {status: 'loading'} as Loaded]]))).toEqual([phone]);
+  const devices = [
+    {name: 'laptop', files: 3, bytes: 3},
+    {name: 'phone', files: 1, bytes: 1},
+  ];
+  const sub = listingKey('laptop', top.folders[0].dir);
+  const open = new Set([listingRowId(laptop), listingRowId(phone), listingRowId(sub)]);
+  const rows = (listings: Map<string, Loaded>) =>
+    buildRows(devices, listings).flatMap(function flat(r): Row[] {
+      return [r, ...('children' in r && open.has(r.id) ? r.children.flatMap(flat) : [])];
+    });
+  // The subfolder's row is not there before its parent is loaded.
+  expect(toLoad(rows(new Map()), open, new Map())).toEqual([laptop, phone]);
+  const loading = new Map<string, Loaded>([[laptop, {status: 'loading'}]]);
+  expect(toLoad(rows(loading), open, loading)).toEqual([phone]);
+  const loaded = new Map<string, Loaded>([[laptop, done(top)], [phone, {status: 'loading'}]]);
+  expect(toLoad(rows(loaded), open, loaded)).toEqual([sub]);
+  // Open under a closed device, or with no devices at all: nothing loads.
+  const closed = new Set([listingRowId(sub)]);
+  const onlyTop = buildRows(devices, loaded);
+  expect(toLoad(onlyTop, closed, new Map([[laptop, done(top)]]))).toEqual([]);
+  expect(toLoad(buildRows([], new Map()), open, new Map())).toEqual([]);
 });
 
 test('pages of files add up; a folder alone in its folder opens', () => {
