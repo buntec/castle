@@ -67,19 +67,9 @@ pub fn prepare_open(store: &Store, conn: &Connection, prefixes: &[String]) -> Re
 /// store lock: a viewer that stays open must not block ingests.
 pub fn launch(paths: &[PathBuf], opener: &str) -> Result<()> {
     for path in paths {
-        let out = Command::new(opener)
-            .arg(path)
-            .output()
-            .with_context(|| format!("running {opener}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            bail!(
-                "{opener} could not open {} ({}){}{}",
-                path.display(),
-                out.status,
-                if stderr.trim().is_empty() { "" } else { ": " },
-                stderr.trim()
-            );
+        let status = run_opener(opener, path)?;
+        if !status.success() {
+            bail!("{opener} could not open {} ({status})", path.display());
         }
         println!("{}", path.display());
     }
@@ -96,6 +86,28 @@ fn open(
     let paths = prepare_open(store, conn, prefixes)?;
     launch(&paths, opener)?;
     Ok(paths)
+}
+
+/// `opener` on `arg`, with no stdin (it must not eat input meant for a
+/// caller's loop) and its stdout on our stderr (our stdout may be read by a
+/// script). For `serve`, which does not wait for it.
+pub fn opener_command(opener: &str, arg: &Path) -> Command {
+    let mut command = Command::new(opener);
+    command
+        .arg(arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::io::stderr());
+    command
+}
+
+/// Runs `opener` on `arg` (see [`opener_command`]) and returns its exit
+/// status. Not `output()`: an app the opener starts (as xdg-open may start a
+/// browser) inherits captured pipes, and reading them to the end would wait
+/// until the app quits. The app may keep writing to our stderr.
+pub fn run_opener(opener: &str, arg: &Path) -> Result<std::process::ExitStatus> {
+    opener_command(opener, arg)
+        .status()
+        .with_context(|| format!("running {opener}"))
 }
 
 pub fn default_opener() -> String {
@@ -564,6 +576,40 @@ mod tests {
         for p in [&opened[0], &second[0]] {
             fs::remove_dir_all(p.parent().unwrap()).unwrap();
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An opener that leaves an app running with its stdout and stderr (as
+    /// xdg-open may start a browser) must not make `open` wait for the app.
+    #[cfg(unix)]
+    #[test]
+    fn open_waits_for_the_opener_not_the_app_it_starts() {
+        let (dir, store, mut conn) = setup("open-app");
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let fox = hash_of(&conn, "note.txt");
+        // The script finds its own folder, so no path is quoted into it.
+        let opener = dir.join("opener");
+        crate::test_script::write_script(
+            &opener,
+            "#!/bin/sh\nsleep 60 &\necho $! > \"$(dirname \"$0\")/app.pid\"\n",
+        );
+        let start = std::time::Instant::now();
+        let opened = open(
+            &store,
+            &conn,
+            &[fox[..8].to_string()],
+            opener.to_str().unwrap(),
+        );
+        let elapsed = start.elapsed();
+        // Only while the app may still run: after that its pid may be reused.
+        if elapsed.as_secs() < 50
+            && let Ok(pid) = fs::read_to_string(dir.join("app.pid"))
+        {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+        let opened = opened.unwrap();
+        assert!(elapsed.as_secs() < 30, "waited {elapsed:?}");
+        fs::remove_dir_all(opened[0].parent().unwrap()).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 

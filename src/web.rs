@@ -693,20 +693,22 @@ pub fn open_browser(url: &str, theme: Theme, wait: bool) -> Result<()> {
     let html = redirect_page(url, theme);
     crate::store::write_private(&page, html.as_bytes())?;
     let opener = export::default_opener();
-    let mut command = std::process::Command::new(&opener);
-    command.arg(&page);
     if !wait {
-        command
+        let mut child = export::opener_command(&opener, &page)
             .spawn()
             .with_context(|| format!("running {opener}"))?;
+        // Reaped off the server's way, so it leaves no zombie, and its
+        // failure is still reported.
+        std::thread::spawn(move || match child.wait() {
+            Ok(status) if !status.success() => {
+                say!("warning: {opener} could not open the browser ({status})");
+            }
+            Err(e) => say!("warning: waiting for {opener}: {e}"),
+            Ok(_) => {}
+        });
         return Ok(());
     }
-    // Not `output()`: a browser the opener starts (as xdg-open may) inherits
-    // captured pipes, and reading them to the end would wait until the
-    // browser quits. The opener's errors go straight to the terminal.
-    let status = command
-        .status()
-        .with_context(|| format!("running {opener}"))?;
+    let status = export::run_opener(&opener, &page)?;
     if !status.success() {
         bail!("{opener} could not open the browser ({status})");
     }

@@ -509,15 +509,13 @@ pub mod tests {
     /// OCR options with `tesseract` replaced by a shell script; `$REAL` in it
     /// is the real tesseract.
     fn with_script(dir: &Path, script: &str) -> Options {
-        use std::os::unix::fs::PermissionsExt;
         let real = TESSERACT.path().unwrap();
         let fake = dir.join("fake-tesseract");
         let body = format!(
             "#!/bin/sh\nREAL='{}'\ncase \"$1\" in --list-langs) exec \"$REAL\" \"$@\";; esac\n{script}\n",
             real.display()
         );
-        std::fs::write(&fake, body).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&fake, &body);
         Options::with_tools(
             "eng",
             "--ocr-lang",

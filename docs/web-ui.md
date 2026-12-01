@@ -198,7 +198,8 @@ castle service uninstall
 - It never opens a browser, and prints no sign-in link. It writes the link to
   `$XDG_STATE_HOME/castle/serve-url` (else `~/.local/state/castle/serve-url`),
   readable by you only, and removes it when it stops. `castle service open`
-  opens it once the server has accepted its token, as the browser will.
+  opens it once the server has accepted its token, as the browser will. It
+  runs the opener as [`castle open`](commands.md#export-open) does.
 - The link changes at each start, as for any `serve`: after a restart or a
   reboot, sign in again with `castle service open`.
 - `install` and `restart` wait up to 30 seconds for the service to be up and

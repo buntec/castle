@@ -879,7 +879,6 @@ mod tests {
     #[cfg(unix)]
     impl Fake {
         fn new(routes: &[&str]) -> Fake {
-            use std::os::unix::fs::PermissionsExt;
             let dir = scratch();
             let d = dir.as_path().display();
             let script = format!(
@@ -910,8 +909,7 @@ esac
 "#
             );
             let program = dir.as_path().join("tailscale");
-            std::fs::write(&program, script).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_script::write_script(&program, &script);
             let routes: String = routes.iter().map(|r| format!("{r}\n")).collect();
             std::fs::write(dir.as_path().join("routes"), routes).unwrap();
             std::fs::write(dir.as_path().join("calls"), "").unwrap();
