@@ -307,7 +307,8 @@ export async function pair(code: string): Promise<void> {
   }
 }
 
-/** The query string of a search's filters, as /api/find and /api/timeline take them. */
+/** The query string of a search's filters, as /api/find, /api/timeline and
+ *  /api/folders take them. */
 function filterParams(filters: Filters, located: boolean): URLSearchParams {
   const {noText, tags, ...rest} = filters;
   const params = new URLSearchParams();
@@ -327,6 +328,81 @@ function filterParams(filters: Filters, located: boolean): URLSearchParams {
     params.set('located', 'true');
   }
   return params;
+}
+
+/** A device in the Folders view: its paths whose current content matches. */
+export type FolderDevice = {name: string; files: number; bytes: number};
+
+export type Folder = {
+  /** Relative to the folder listed, several levels where they hold nothing
+   *  else (`sam/Pictures`); under a device, the absolute path. */
+  name: string;
+  /** The name's exact bytes in hex, only when `name` does not say them. */
+  name_hex?: string;
+  /** Its exact bytes, ending in `/`, in hex, always: how to list it. */
+  dir: string;
+  /** As text (`\xNN` for bytes that are not UTF-8), ending in `/`. */
+  path: string;
+  /** The path's exact bytes in hex, only when `path` does not say them. */
+  path_hex?: string;
+  files: number;
+  bytes: number;
+};
+
+/** One content a path has had. */
+export type FileVersion = {
+  hash: string;
+  size: number;
+  /** Unix seconds, of the source file. */
+  mtime: number | null;
+  /** First and latest ingest of this content at this path. */
+  first_at: number;
+  last_at: number;
+  kind: Kind;
+  mime: string | null;
+};
+
+export type FolderFile = {
+  /** As text: bytes that are not UTF-8 as `\xNN`. */
+  name: string;
+  /** The name's exact bytes in hex, only when `name` does not say them. */
+  name_hex?: string;
+  path: string;
+  /** The path's exact bytes in hex, only when `path` does not say them. */
+  path_hex?: string;
+  /** Latest ingest first: the first is the current content. */
+  versions: FileVersion[];
+};
+
+export type FolderListing = {
+  folders: Folder[];
+  /** A page of the folder's files, by name. */
+  files: FolderFile[];
+  /** Files after this page. */
+  more_files: number;
+};
+
+/** The devices with files that match the filters, and the place Near named. */
+export function folderDevices(
+  filters: Filters,
+  signal?: AbortSignal,
+): Promise<{devices: FolderDevice[]; near_place: string | null}> {
+  return get(`/api/folders?${filterParams(filters, false).toString()}`, signal);
+}
+
+/** What is in a folder (`dir` in hex; empty: the device's top), of what matches. */
+export function folderListing(
+  filters: Filters,
+  device: string,
+  dir: string,
+  offset: number,
+  signal?: AbortSignal,
+): Promise<FolderListing> {
+  const params = filterParams(filters, false);
+  params.set('device', device);
+  if (dir !== '') params.set('dir', dir);
+  if (offset > 0) params.set('offset', String(offset));
+  return get(`/api/folders?${params.toString()}`, signal);
 }
 
 export function find(

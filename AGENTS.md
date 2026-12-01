@@ -36,6 +36,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/source_path.rs`| source paths as text and exact bytes (non-UTF-8)        |
 | `src/format_tests.rs`| store format 1 against the `testdata/store-v1` fixture |
 | `src/query.rs`      | `find`, `show`, `stats`, `dups`                         |
+| `src/folders.rs`    | the web UI's Folders view: paths as a tree, by folder   |
 | `src/replicate.rs`  | `replicate`: copy what a second store lacks             |
 | `src/remote.rs`     | `replicate HOST:PATH`: over SSH, stdio protocol         |
 | `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |

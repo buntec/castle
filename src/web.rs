@@ -49,7 +49,7 @@ use crate::log::{Correction, Record};
 use crate::query::{self, BlobReply, FindArgs, FindReply, SortKey};
 use crate::store::{Busy, Store};
 use crate::tailscale::{self, Tailnet};
-use crate::{annotate, db, export, maintenance, ocr, ocr_jobs, thumb};
+use crate::{annotate, db, export, folders, maintenance, ocr, ocr_jobs, source_path, thumb};
 
 #[derive(Embed)]
 #[folder = "frontend/dist"]
@@ -396,6 +396,7 @@ fn router_for(app: Shared, side: Side) -> Router {
         .route("/blobs/{hash}/content", get(content))
         .route("/blobs/{hash}/thumbnail", get(thumbnail))
         .route("/timeline", get(timeline))
+        .route("/folders", get(folders))
         .route("/stats", get(stats))
         .route("/dups", get(dups))
         .route("/ocr", get(ocr_list).post(ocr_start))
@@ -863,6 +864,13 @@ struct FindQuery {
     limit: Option<usize>,
     /// `/timeline` only: year (the default), month or day.
     unit: Option<String>,
+    /// `/folders` only: the device to list; without one, the devices.
+    device: Option<String>,
+    /// `/folders` only: the folder to list, its exact bytes (ending in `/`)
+    /// in hex; empty or none for the device's top.
+    dir: Option<String>,
+    /// `/folders` only: the first of the folder's files to list.
+    offset: Option<usize>,
 }
 
 impl FindQuery {
@@ -975,6 +983,69 @@ async fn timeline(
     .await?;
     // Counts of the user's files by date: never kept by the browser either.
     Ok(([(header::CACHE_CONTROL, NO_STORE)], axum::Json(reply)).into_response())
+}
+
+/// The Folders view: the devices (no `device`), or what is in one folder of a
+/// device: subfolders with counts, a page of files with their versions. Takes
+/// the filters of `/find`, applied to each path's current content; `path`
+/// tests the path itself.
+async fn folders(
+    State(app): State<Shared>,
+    Query(mut q): Query<FindQuery>,
+) -> Result<Response, ApiError> {
+    let device = q.device.take();
+    let dir = match q.dir.take().as_deref().map(str::trim) {
+        None | Some("") => Vec::new(),
+        Some(h) => match source_path::from_hex(h) {
+            Some(b) if b.ends_with(b"/") => b,
+            _ => return Err(bad_request("dir must be lowercase hex bytes ending in /")),
+        },
+    };
+    if device.is_none() && !dir.is_empty() {
+        return Err(bad_request("dir needs a device"));
+    }
+    let offset = q.offset.take().unwrap_or(0);
+    (q.sort, q.order, q.limit, q.unit) = (None, None, None, None);
+    let mut args = tokio::task::spawn_blocking(move || q.into_args())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))??;
+    let near_place = args
+        .near
+        .filter(|at| at.place.is_some())
+        .map(|at| at.to_string());
+    let reply = with_index(&app, move |_, conn| {
+        let filter = folders::Filter {
+            path: args.path.take().map(|p| p.to_lowercase()),
+            blobs: if args.filters_content() {
+                // Errors here are nearly always the query's, such as FTS5 syntax.
+                Some(
+                    query::matching_hashes(conn, &args)
+                        .map_err(|e| bad_request(format!("{e:#}")))?,
+                )
+            } else {
+                None
+            },
+        };
+        Ok(match device {
+            None => serde_json::to_value(FoldersReply {
+                devices: folders::devices(conn, &filter)?,
+                near_place,
+            }),
+            Some(d) => serde_json::to_value(folders::list(conn, &d, &dir, &filter, offset)?),
+        }
+        .map_err(anyhow::Error::from)?)
+    })
+    .await?;
+    // Paths and dates of the user's files: never kept by the browser.
+    Ok(([(header::CACHE_CONTROL, NO_STORE)], axum::Json(reply)).into_response())
+}
+
+#[derive(Serialize)]
+struct FoldersReply {
+    devices: Vec<folders::Device>,
+    /// The place `near` named and its coordinates, when it was a name, as
+    /// `/find` says.
+    near_place: Option<String>,
 }
 
 async fn blob(
@@ -1928,6 +1999,95 @@ mod tests {
             b = b.header(header::COOKIE, c);
         }
         b.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn folders_list_devices_folders_and_versions() {
+        let (dir, store, mut conn) = crate::ingest::tests::setup("web-folders");
+        let ingest = |conn: &mut Connection| {
+            crate::ingest::ingest(
+                &store,
+                conn,
+                &[dir.join("src")],
+                &crate::ingest::tests::opts(),
+            )
+            .unwrap();
+        };
+        ingest(&mut conn);
+        // other.txt gets a second version.
+        std::fs::write(dir.join("src/b/other.txt"), "changed").unwrap();
+        ingest(&mut conn);
+        drop(conn);
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "test".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
+        let c = Some("castle_session_1=secret");
+        let json = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap();
+        let ok = async |uri: &str| {
+            let (status, headers, body) = call(&app, get(uri, c)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(headers[header::CACHE_CONTROL], NO_STORE);
+            json(&body)
+        };
+
+        assert_eq!(
+            call(&app, get("/api/folders", None)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let devices = ok("/api/folders").await;
+        assert_eq!(devices["devices"][0]["name"], "test", "{devices}");
+        assert_eq!(devices["devices"][0]["files"], 3, "{devices}");
+
+        // The top collapses down to the folder ingested.
+        let top = ok("/api/folders?device=test").await;
+        let src = &top["folders"][0];
+        assert!(src["path"].as_str().unwrap().ends_with("/src/"), "{top}");
+        let src_dir = src["dir"].as_str().unwrap().to_string();
+        let inside = ok(&format!("/api/folders?device=test&dir={src_dir}")).await;
+        let names: Vec<_> = inside["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["a", "b"], "{inside}");
+        let b_dir = inside["folders"][1]["dir"].as_str().unwrap().to_string();
+        let b = ok(&format!("/api/folders?device=test&dir={b_dir}")).await;
+        assert_eq!(b["files"][1]["name"], "other.txt", "{b}");
+        let versions = b["files"][1]["versions"].as_array().unwrap();
+        assert_eq!(versions.len(), 2, "{b}");
+        assert_eq!(versions[0]["size"], "changed".len(), "latest first: {b}");
+        assert_eq!(versions[0]["mime"], "text/plain");
+        assert_eq!(b["more_files"], 0);
+
+        // Filters: by the current content, and the path itself.
+        let fox = ok(&format!("/api/folders?device=test&dir={b_dir}&text=fox")).await;
+        assert_eq!(fox["files"].as_array().unwrap().len(), 1, "{fox}");
+        assert_eq!(fox["files"][0]["name"], "copy.txt");
+        let old = ok(&format!("/api/folders?device=test&dir={b_dir}&text=else")).await;
+        assert!(old["files"].as_array().unwrap().is_empty(), "{old}");
+        let in_a = ok("/api/folders?path=/SRC/A/").await;
+        assert_eq!(in_a["devices"][0]["files"], 1, "{in_a}");
+        assert!(in_a["near_place"].is_null(), "{in_a}");
+        let paris = ok("/api/folders?near=Paris,%20Texas").await;
+        let place = paris["near_place"].as_str().unwrap();
+        assert!(place.starts_with("Paris, Texas"), "{place}");
+
+        for bad in [
+            "/api/folders?device=test&dir=2F",
+            "/api/folders?device=test&dir=2f61",
+            "/api/folders?dir=2f",
+            "/api/folders?device=test&text=AND",
+        ] {
+            assert_eq!(
+                call(&app, get(bad, c)).await.0,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
     }
 
     #[tokio::test]

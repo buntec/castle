@@ -83,7 +83,7 @@ export function App({
   const [selected, setSelected] = useState<string | null>(null);
   const [view, setView] = useState<ResultView>(() => {
     const stored = readStored(VIEW_KEY);
-    return stored === 'grid' || stored === 'map' ? stored : 'list';
+    return stored === 'grid' || stored === 'map' || stored === 'folders' ? stored : 'list';
   });
   const changeView = useCallback((v: ResultView) => {
     setView(v);

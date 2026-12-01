@@ -1,4 +1,6 @@
 use anyhow::Result;
+use std::collections::HashSet;
+
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
@@ -444,6 +446,42 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
         hits.push(hit);
     }
     Ok((hits, false))
+}
+
+impl FindArgs {
+    /// Whether any filter other than `path` narrows the blobs.
+    pub fn filters_content(&self) -> bool {
+        self.text.is_some()
+            || self.no_text
+            || self.mime.is_some()
+            || self.kind.is_some()
+            || self.after.is_some()
+            || self.before.is_some()
+            || !self.tags.is_empty()
+            || self.near.is_some()
+            || self.within.is_some()
+            || self.located
+    }
+}
+
+/// The hashes of every blob the filters match, `near` by exact distance.
+/// Ignores `sort` and `limit`.
+pub fn matching_hashes(conn: &Connection, a: &FindArgs) -> Result<HashSet<String>> {
+    let (from, args) = filter_sql(a);
+    let mut stmt = conn.prepare(&format!("SELECT b.hash, {LAT}, {LON} {from}"))?;
+    let mut rows = stmt.query(params_from_iter(args))?;
+    let mut out = HashSet::new();
+    while let Some(r) = rows.next()? {
+        if let Some(c) = a.near {
+            let (lat, lon): (Option<f64>, Option<f64>) = (r.get(1)?, r.get(2)?);
+            match (lat, lon) {
+                (Some(lat), Some(lon)) if haversine_km(c.lat, c.lon, lat, lon) <= a.radius => {}
+                _ => continue,
+            }
+        }
+        out.insert(r.get(0)?);
+    }
+    Ok(out)
 }
 
 /// A period of a timeline: years, months or days.

@@ -365,8 +365,12 @@ fn prepare(conn: &Connection) -> Result<()> {
 /// What a source path sorts by as a name: the part after its last `/` (as the
 /// web UI names files), lowercase and without accents, so `Ärger` is with `a`.
 fn name_key(path: &str) -> String {
+    sort_key(path.rsplit('/').next().unwrap_or_default())
+}
+
+/// Text as names sort: lowercase and without accents, so `Ärger` is with `a`.
+pub fn sort_key(name: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
-    let name = path.rsplit('/').next().unwrap_or_default();
     // Most names: nothing to decompose (the same result, much faster).
     if name.is_ascii() {
         return name.to_ascii_lowercase();
