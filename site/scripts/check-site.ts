@@ -83,8 +83,9 @@ export function checkSite(dist: string, base = BASE, linkingIn: Record<string, s
 
 	// Links to the site from outside it, such as from the agent skill.
 	for (const [name, markdown] of Object.entries(linkingIn)) {
-		for (const m of markdown.matchAll(/https?:\/\/[^\s)>`'"]+/g)) {
-			const url = m[0].replace(/[.,;:]+$/, '');
+		// Brackets and emphasis end a URL: `[url](url)`, `**url**`.
+		for (const m of markdown.matchAll(/https?:\/\/[^\s()<>[\]*`'"]+/g)) {
+			const url = m[0].replace(/[.,;:!?]+$/, '');
 			// The site is `site` + `base`, then a path, a query, an anchor or nothing.
 			const at = /^https?:\/\/[^/?#]*/.exec(url)![0].length;
 			const host = url.slice(0, at).replace(/^http:/, 'https:');
@@ -93,6 +94,11 @@ export function checkSite(dist: string, base = BASE, linkingIn: Record<string, s
 			if (!onSite) continue;
 			if (url.startsWith('http:')) {
 				problems.push(`${name}: not https: ${url}`);
+				continue;
+			}
+			// `site` + `base` alone is a directory without its trailing slash.
+			if (!path.startsWith(`${base}/`)) {
+				problems.push(`${name}: no / after ${base}: ${url}`);
 				continue;
 			}
 			const problem = linkProblem(path, join(dist, 'index.html'));

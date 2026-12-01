@@ -1,6 +1,8 @@
 //! The agent skill (`skills/castle/SKILL.md`) names only commands and flags
 //! that exist: each `castle CMD ... --flag` in it is checked against
-//! `castle CMD --help`, and any other `--flag` in code against all commands.
+//! `castle CMD --help`, as is each `CMD ... --flag` (`ingest --dry-run`), and
+//! any other `--flag` in code against all commands. Short flags (`-o`) are
+//! checked in castle commands only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
@@ -18,10 +20,13 @@ fn help(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8(out.stdout).unwrap())
 }
 
-/// The long flags in `text`: `--name`.
-fn flags(text: &str) -> Vec<String> {
+/// The flags in `text`: `--name`, and `-x` if `short` (outside a castle
+/// command, `-x` may be another program's: `mktemp -d`).
+fn flags(text: &str, short: bool) -> Vec<String> {
+    let is_short =
+        |w: &str| w.len() == 2 && w.starts_with('-') && w.as_bytes()[1].is_ascii_alphabetic();
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-        .filter(|w| w.starts_with("--") && w.len() > 2)
+        .filter(|w| w.starts_with("--") && w.len() > 2 || short && is_short(w))
         .map(str::to_string)
         .collect()
 }
@@ -66,14 +71,30 @@ fn code() -> Vec<String> {
 #[test]
 fn skill_names_real_commands_and_flags() {
     let top = help(&[]).unwrap();
+    let commands: Vec<&str> = top
+        .split("Commands:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|&sub| sub != "help")
+        .collect();
     // `castle CMD ...` up to a pipe: the flags each command is given.
     let mut given: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut elsewhere = BTreeSet::new();
     for snippet in code() {
-        let snippet = without_substitutions(&snippet);
+        let mut snippet = without_substitutions(&snippet);
+        // `CMD --flag` without `castle`, as in `ingest --dry-run`.
+        let first = snippet.split_whitespace().next().unwrap_or("");
+        if !snippet.contains("castle ") && commands.contains(&first) {
+            snippet = format!("castle {snippet}");
+        }
         let mut rest = snippet.as_str();
         while let Some(i) = rest.find("castle ") {
-            elsewhere.extend(flags(&rest[..i]));
+            elsewhere.extend(flags(&rest[..i], false));
             let cmd = &rest[i + "castle ".len()..];
             let end = cmd.find('|').unwrap_or(cmd.len());
             let mut words = cmd[..end].split_whitespace().peekable();
@@ -89,7 +110,7 @@ fn skill_names_real_commands_and_flags() {
                 assert!(lists(&top, &g), "castle has no option {g}");
             }
             let sub = words.next();
-            let fs = flags(&words.collect::<Vec<_>>().join(" "));
+            let fs = flags(&words.collect::<Vec<_>>().join(" "), true);
             match sub {
                 // `castle <command> --help` names no command: its flags are
                 // checked against all of them.
@@ -100,7 +121,7 @@ fn skill_names_real_commands_and_flags() {
             }
             rest = &cmd[end..];
         }
-        elsewhere.extend(flags(rest));
+        elsewhere.extend(flags(rest, false));
     }
     assert!(given.contains_key("find"), "no commands found in the skill");
 
@@ -111,19 +132,10 @@ fn skill_names_real_commands_and_flags() {
         }
     }
     // Flags named on their own, like `--yes`: some command must have them.
-    let mut helps = Vec::new();
-    let commands = top
-        .split("Commands:\n")
-        .nth(1)
-        .unwrap()
-        .split("\n\n")
-        .next()
-        .unwrap();
-    for sub in commands.lines().filter_map(|l| l.split_whitespace().next()) {
-        if sub != "help" {
-            helps.push(help(&[sub]).unwrap_or_else(|| panic!("no help for {sub}")));
-        }
-    }
+    let helps: Vec<String> = commands
+        .iter()
+        .map(|sub| help(&[sub]).unwrap_or_else(|| panic!("no help for {sub}")))
+        .collect();
     for f in elsewhere {
         assert!(
             lists(&top, &f) || helps.iter().any(|h| lists(h, &f)),

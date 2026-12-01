@@ -16,9 +16,10 @@ of the installed version.
   to https://buntec.github.io/castle/install/ and stop.
 - `castle config` shows which store is in use. Use that store; do not pass
   `--store` unless the user asks.
-- To try something out, use a throwaway store with made-up files:
-  `castle --store "$(mktemp -d)/store" ingest DIR`. Never experiment on the
-  user's store.
+- To try something out, use a throwaway store with made-up files: make a
+  directory once with `mktemp -d`, then pass the same `--store TMP/store` to
+  every command (`castle --store TMP/store ingest DIR`). Never experiment on
+  the user's store.
 
 ## Safety
 
@@ -35,14 +36,16 @@ of the installed version.
   asked. Never touch files inside the store directory: export copies instead.
 - Never send file contents, names or paths to outside services (web search,
   APIs, issue trackers). `--near` resolves places offline.
-- A command that changes the store waits while another holds its lock (an
-  ingest, a backup under `castle locked`). That is not a hang: say what it is
-  waiting for. `castle serve` may run meanwhile; it does not block commands.
+- Every command, `find` too, waits while another changes the store (an
+  ingest, a removal); one that changes the store also waits for a backup
+  under `castle locked`. That is not a hang: say what it is waiting for.
+  `castle serve` may run meanwhile; it does not block commands.
 
 ## Questions and commands
 
 Add `--json` and parse stdout. `find --json` gives every match unless you
-pass `--limit`.
+pass `--limit`. `dups` (and `dups --similar`) gives only the 20 largest
+groups, with no sign of more: pass `--limit` with a large number for all.
 
 | question | command |
 |---|---|
@@ -74,7 +77,7 @@ castle correct HASH --taken '2019-06-14 12:30' --location Lisbon   # one file pe
 castle correct HASH --reset taken
 castle find --tag 'lisbon 2019' --export ~/Desktop/lisbon            # all matches
 castle export HASH... -o DIR
-castle open HASH...
+castle open HASH... 2>/dev/null                                      # see below
 castle find --mime application/pdf --no-text --hashes | castle ocr -
 ```
 
@@ -86,6 +89,9 @@ castle find --mime application/pdf --no-text --hashes | castle ocr -
 - Tags ignore case, take no commas, at most 100 characters.
 - Exports never overwrite: clashing names get a number. They keep the
   original name and mtime.
+- `open` prints the opened paths on stdout. The app it starts may keep
+  castle's stderr open, so a run that captures stderr waits until the user
+  quits the app: send stderr to `/dev/null` and check the exit status.
 - `ocr` refuses files OCRed before and PDFs with text; photos read from stdin
   need `--images`.
 
