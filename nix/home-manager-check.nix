@@ -135,6 +135,7 @@ let
     service.environment.PATH = "/opt/bin";
   };
   noPackage = serviceOn "linux" { package = null; };
+  noPackageDarwin = serviceOn "darwin" { package = null; };
   configPath = "${darwin.xdg.configFile."castle/config.toml".source}";
 
   # What the module's systemd unit and plist look like on disk, roughly as
@@ -187,6 +188,13 @@ let
     ) "service.environment does not win"
     ++ expect (lib.all (a: a.assertion) linux.assertions) "an assertion fails with a package"
     ++ expect (!lib.all (a: a.assertion) noPackage.assertions) "no assertion for package = null"
+    # Its units evaluate, to nothing, rather than fail before the assertion.
+    ++ expect (
+      noPackage.systemd.user.services == { }
+      && noPackageDarwin.launchd.agents == { }
+      && noPackageDarwin.home.activation == { }
+    ) "a service without a package"
+    ++ expect (lib.hasInfix "/opt/homebrew/bin:/usr/local/bin" agent.config.EnvironmentVariables.PATH) "PATH: /usr/local/bin before /opt/homebrew/bin"
     ++ expect (
       unit.Service.Restart == "on-failure" && unit.Service.RestartSec == 10
     ) "systemd restart policy"

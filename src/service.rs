@@ -409,28 +409,50 @@ fn unit_file(os: Os) -> Result<PathBuf> {
     }
 }
 
-/// Whether a unit's content says something else manages it (`MANAGER_VAR`).
-fn managed_elsewhere(content: &str) -> bool {
-    content.contains(MANAGER_VAR)
+/// What manages a unit, by its `MANAGER_VAR`: an `Environment=` line of a
+/// systemd unit, or a key of a plist's `EnvironmentVariables`. Not the name
+/// anywhere else, say in a path.
+fn manager(content: &str) -> Option<String> {
+    let systemd = content.lines().find_map(|l| {
+        let value = l.trim().strip_prefix("Environment=")?;
+        let value = value.strip_prefix('"').unwrap_or(value);
+        let rest = value.strip_prefix(MANAGER_VAR)?.strip_prefix('=')?;
+        Some(
+            rest.split(['"', ' '])
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+        )
+    });
+    let plist = || {
+        let (_, rest) = content.split_once(&format!("<key>{MANAGER_VAR}</key>"))?;
+        let rest = rest.trim_start().strip_prefix("<string>")?;
+        Some(rest.split_once("</string>")?.0.to_string())
+    };
+    systemd.or_else(plist)
 }
 
 /// Refuse to replace or remove a unit that something else (Home Manager)
-/// manages: it would be put back, or fail to be written (read-only).
+/// manages, by its `MANAGER_VAR`: it would be put back, or fail to be
+/// written (read-only).
 fn refuse_managed(path: &Path) -> Result<()> {
     let content = match std::fs::read(path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    if managed_elsewhere(&String::from_utf8_lossy(&content)) {
-        bail!(
-            "{} is managed by Home Manager (`programs.castle.service`): \
-             change it there; `castle service open`, `status` and `restart` \
-             work as usual",
-            path.display()
-        );
-    }
-    Ok(())
+    let Some(manager) = manager(&String::from_utf8_lossy(&content)) else {
+        return Ok(());
+    };
+    let by = match manager.as_str() {
+        "home-manager" => "Home Manager (`programs.castle.service`)".to_string(),
+        other => other.to_string(),
+    };
+    bail!(
+        "{} is managed by {by}: change it there; `castle service open`, \
+         `status` and `restart` work as usual",
+        path.display()
+    )
 }
 
 /// For `install`, before anything else: refuse to replace a unit that Home
@@ -656,7 +678,8 @@ pub fn open(theme: crate::config::Theme) -> Result<()> {
     let not_running = || {
         anyhow::anyhow!(
             "the service is not running, or still starting (`castle service status` \
-             says which and why; `castle service install` starts it)"
+             says which and why; `castle service restart` starts it again, \
+             `castle service install` installs it)"
         )
     };
     let Some(url) = read_link()? else {
@@ -723,15 +746,28 @@ mod tests {
 
     #[test]
     fn managed_units() {
-        assert!(!managed_elsewhere(&unit(&example())));
-        assert!(!managed_elsewhere(&plist(&example(), Path::new("/a.log"))));
+        let hm = Some("home-manager".to_string());
+        assert_eq!(manager(&unit(&example())), None);
+        assert_eq!(manager(&plist(&example(), Path::new("/a.log"))), None);
+        // The name elsewhere, say in a path, is not the marker.
+        let mut named = example();
+        named.args[1] = "/mnt/CASTLE_SERVICE_MANAGER=x/store".to_string();
+        named.env[0].1 = "/opt/CASTLE_SERVICE_MANAGER/bin".to_string();
+        assert_eq!(manager(&unit(&named)), None);
+        assert_eq!(manager(&plist(&named, Path::new("/a.log"))), None);
         // As Home Manager writes them.
-        assert!(managed_elsewhere(
-            "Environment=\"CASTLE_SERVICE_MANAGER=home-manager\"\n"
-        ));
-        assert!(managed_elsewhere(
-            "<key>CASTLE_SERVICE_MANAGER</key>\n<string>home-manager</string>"
-        ));
+        assert_eq!(
+            manager("[Service]\nEnvironment=\"CASTLE_SERVICE_MANAGER=home-manager\"\n"),
+            hm
+        );
+        assert_eq!(
+            manager("\t\t<key>CASTLE_SERVICE_MANAGER</key>\n\t\t<string>home-manager</string>"),
+            hm
+        );
+        assert_eq!(
+            manager("Environment=CASTLE_SERVICE_MANAGER=other\n"),
+            Some("other".to_string())
+        );
         let dir = std::env::temp_dir().join(format!("castle-managed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(UNIT);
@@ -745,6 +781,9 @@ mod tests {
         .unwrap();
         let err = refuse_managed(&path).unwrap_err().to_string();
         assert!(err.contains("programs.castle.service"), "{err}");
+        std::fs::write(&path, "Environment=\"CASTLE_SERVICE_MANAGER=other\"\n").unwrap();
+        let err = refuse_managed(&path).unwrap_err().to_string();
+        assert!(err.contains("managed by other:"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

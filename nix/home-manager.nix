@@ -75,6 +75,9 @@ let
   '';
 
   svc = cfg.service;
+  # Without a package, only the assertion below: not an error from
+  # `lib.getExe null` wherever the unit is evaluated first.
+  runService = svc.enable && cfg.package != null;
   inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
 
   # As `castle service` (src/service.rs) runs it, but from the Nix store, with
@@ -99,8 +102,9 @@ let
         "/etc/profiles/per-user/${config.home.username}/bin"
         "/run/current-system/sw/bin"
         "/nix/var/nix/profiles/default/bin"
-        "/usr/local/bin"
+        # As `brew shellenv` orders them on Apple silicon.
         "/opt/homebrew/bin"
+        "/usr/local/bin"
         "/usr/bin"
         "/bin"
         "/usr/sbin"
@@ -250,7 +254,7 @@ in
 
         # Like `castle service install` (src/service.rs): started at load,
         # again after a failure at most once a minute, not after a clean exit.
-        launchd.agents.castle-serve = lib.mkIf isDarwin {
+        launchd.agents.castle-serve = lib.mkIf (runService && isDarwin) {
           enable = true;
           config = {
             # Also the plist's name, so `castle service` finds it.
@@ -267,14 +271,14 @@ in
         };
 
         # launchd does not create the log's directory.
-        home.activation.castleServeLogs = lib.mkIf isDarwin (
+        home.activation.castleServeLogs = lib.mkIf (runService && isDarwin) (
           lib.hm.dag.entryBetween [ "setupLaunchAgents" ] [ "writeBoundary" ] ''
             run mkdir -p ${lib.escapeShellArg logDir}
           ''
         );
 
         # Started again after a failure, giving up after 5 within 5 minutes.
-        systemd.user.services.castle-serve = lib.mkIf isLinux {
+        systemd.user.services.castle-serve = lib.mkIf (runService && isLinux) {
           Unit = {
             Description = "castle web UI (castle serve)";
             StartLimitIntervalSec = 300;
