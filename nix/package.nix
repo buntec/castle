@@ -22,9 +22,12 @@ let
     ];
   };
 
+  # What build.rs builds the web UI from: keep in step with its list, which
+  # it checks is all there.
   frontend = fs.unions [
     ../frontend/src
     ../frontend/index.html
+    ../frontend/public
     ../frontend/package.json
     ../frontend/bun.lock
     ../frontend/vite.config.ts
