@@ -34,6 +34,7 @@ On Unix a path is bytes and need not be valid UTF-8. Each one is kept exactly:
 | log `path`             | text: valid UTF-8 as is, each other byte as `\xNN`   |
 | log `path_hex`         | the exact bytes in hex; only if `path` is not exact  |
 | index `provenance`     | `path` (text) and `raw` (exact bytes, the key)       |
+| `--json`, the web API  | `path` and, only if it is not exact, `path_hex` ([details](commands.md#paths-that-are-not-utf-8)) |
 
 - Skipping unchanged files, `verify` and `export` go by the exact bytes.
 - Records from older versions have only a lossy `path` (`�` for each invalid

@@ -1,0 +1,144 @@
+//! `--json` on the read commands: one JSON value on stdout and nothing else,
+//! notes on stderr, errors with a non-zero exit. Runs the real binary on a
+//! store it ingests into.
+
+use std::fs;
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+
+struct Castle {
+    dir: std::path::PathBuf,
+}
+
+impl Castle {
+    fn new(name: &str) -> Castle {
+        let dir = std::env::temp_dir().join(format!("castle-cli-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/copies")).unwrap();
+        Castle { dir }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_castle"))
+            .arg("--store")
+            .arg(self.dir.join("store"))
+            .args(args)
+            .env_remove("CASTLE_STORE")
+            .env("CASTLE_CONFIG", "/dev/null")
+            .output()
+            .unwrap()
+    }
+
+    /// Runs a command that must succeed and print one line of JSON.
+    fn json(&self, args: &[&str]) -> (Value, String) {
+        let out = self.run(args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 1, "{args:?}: {stdout:?}");
+        assert!(stdout.ends_with('\n'), "{args:?}: {stdout:?}");
+        (serde_json::from_str(&stdout).unwrap(), stderr)
+    }
+}
+
+impl Drop for Castle {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn read_commands_print_json() {
+    let c = Castle::new("json");
+    let src = c.dir.join("src");
+    fs::write(src.join("lease.txt"), "the lease for the flat\n").unwrap();
+    fs::write(src.join("copies/lease.txt"), "the lease for the flat\n").unwrap();
+    fs::write(src.join("recipe.txt"), "pancakes with syrup\n").unwrap();
+    let out = c.run(&["ingest", src.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // find: the API's reply.
+    let (found, _) = c.json(&["find", "lease", "--json"]);
+    assert_eq!(found["truncated"], json!(false));
+    assert_eq!(found["near_place"], Value::Null);
+    let hits = found["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    let hit = &hits[0];
+    let hash = hit["hash"].as_str().unwrap().to_string();
+    assert_eq!(hash.len(), 64);
+    assert_eq!(hit["mime"], json!("text/plain"));
+    assert_eq!(hit["paths"].as_array().unwrap().len(), 2);
+    assert!(
+        hit.get("paths_hex").is_none(),
+        "only for paths not in UTF-8"
+    );
+
+    // A cut-off list says so in the data, and in a note on stderr.
+    let (found, stderr) = c.json(&["find", "--json", "--limit", "1"]);
+    assert_eq!(found["truncated"], json!(true));
+    assert!(stderr.contains("--limit"), "{stderr}");
+    let (found, stderr) = c.json(&["find", "--json", "zebra"]);
+    assert_eq!(found["hits"], json!([]));
+    assert!(stderr.contains("no matches"), "{stderr}");
+
+    // show: the API's details, with where the blob is stored.
+    let (blob, _) = c.json(&["show", &hash[..8], "--json"]);
+    assert_eq!(blob["hash"], json!(hash));
+    assert_eq!(blob["text"], json!("the lease for the flat\n"));
+    assert_eq!(blob["text_truncated"], json!(false));
+    assert_eq!(blob["name"], json!("lease.txt"));
+    assert_eq!(blob["similar"], json!([]));
+    assert_eq!(blob["sources"].as_array().unwrap().len(), 2);
+    let stored = blob["stored_at"].as_str().unwrap();
+    assert_eq!(
+        fs::read_to_string(stored).unwrap(),
+        "the lease for the flat\n"
+    );
+
+    // stats
+    let (stats, _) = c.json(&["stats", "--json"]);
+    assert_eq!(stats["sources"], json!(3));
+    assert_eq!(stats["blobs"], json!(2));
+    assert_eq!(stats["texts"], json!(2));
+
+    // dups, and similar photos (none here)
+    let (dups, _) = c.json(&["dups", "--json"]);
+    assert_eq!(dups.as_array().unwrap().len(), 1);
+    assert_eq!(dups[0]["hash"], json!(hash));
+    assert_eq!(dups[0]["copies"], json!(2));
+    let (similar, _) = c.json(&["dups", "--similar", "--json"]);
+    assert_eq!(similar, json!([]));
+
+    // tags
+    let (tags, stderr) = c.json(&["tags", "--json"]);
+    assert_eq!(tags, json!([]));
+    assert!(stderr.contains("no tags yet"), "{stderr}");
+    let out = c.run(&["tag", "Flat", &hash[..8]]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (tags, _) = c.json(&["tags", "--json"]);
+    assert_eq!(tags, json!([{"tag": "Flat", "count": 1}]));
+    let (found, _) = c.json(&["find", "--tag", "flat", "--json"]);
+    assert_eq!(found["hits"][0]["tags"], json!(["Flat"]));
+
+    // Errors: a message on stderr, nothing on stdout, a non-zero exit.
+    let out = c.run(&["show", "ffffffff", "--json"]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    assert!(!out.stderr.is_empty());
+
+    // --json is a format of its own, like --paths and --hashes.
+    for other in ["--paths", "--hashes", "--export=out"] {
+        let out = c.run(&["find", "--json", other]);
+        assert!(!out.status.success(), "{other}");
+        assert!(out.stdout.is_empty(), "{other}");
+    }
+}

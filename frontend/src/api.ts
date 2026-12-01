@@ -27,7 +27,10 @@ export type Hit = {
   /** Unix seconds of the first ingest since the last removal: what `added` sorts by. */
   first_seen: number;
   taken_at: string | null;
+  /** As text: bytes that are not UTF-8 as `\xNN`. */
   paths: string[];
+  /** The exact bytes of `paths` in hex, where the text does not say them; only when one does not. */
+  paths_hex?: (string | null)[];
   /** Sorted, ignoring case. */
   tags: string[];
   /** Where it was taken: as corrected, else as the file says. */
@@ -42,7 +45,12 @@ export type FindReply = {
   near_place: string | null;
 };
 
-export type SourceRef = {device: string; path: string};
+export type SourceRef = {
+  device: string;
+  path: string;
+  /** The path's exact bytes in hex, only when `path` does not say them. */
+  path_hex?: string;
+};
 
 export type Blob = {
   hash: string;

@@ -46,7 +46,7 @@ use tower::ServiceExt;
 
 use crate::config::Theme;
 use crate::log::{Correction, Record};
-use crate::query::{self, FindArgs, SortKey};
+use crate::query::{self, BlobReply, FindArgs, FindReply, SortKey};
 use crate::store::{Busy, Store};
 use crate::tailscale::{self, Tailnet};
 use crate::{annotate, db, export, maintenance, ocr, ocr_jobs, thumb};
@@ -59,8 +59,6 @@ struct Assets;
 pub const DEFAULT_PORT: u16 = 8071;
 /// How long stopping `serve` waits for running OCR jobs to end.
 pub const OCR_SHUTDOWN_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
-/// Characters of extracted text sent with a blob's details.
-const TEXT_CHARS: usize = 20_000;
 const MAX_LIMIT: usize = 10_000;
 /// Tags added and removed in one change to many files: each is a pass over
 /// all of them, under the exclusive lock.
@@ -931,15 +929,6 @@ impl FindQuery {
     }
 }
 
-#[derive(Serialize)]
-struct FindReply {
-    hits: Vec<query::Hit>,
-    /// More blobs matched than `limit`.
-    truncated: bool,
-    /// The place `near` named and its coordinates, when it was a name.
-    near_place: Option<String>,
-}
-
 async fn find(State(app): State<Shared>, Query(q): Query<FindQuery>) -> Result<Response, ApiError> {
     // Off the async threads: the first place name loads the gazetteer.
     let args = tokio::task::spawn_blocking(move || q.into_args())
@@ -988,73 +977,13 @@ async fn timeline(
     Ok(([(header::CACHE_CONTROL, NO_STORE)], axum::Json(reply)).into_response())
 }
 
-#[derive(Serialize)]
-struct BlobReply {
-    #[serde(flatten)]
-    info: query::BlobInfo,
-    /// The name `castle export` would give it.
-    name: String,
-    /// Photos that look like it, closest first (`castle dups --similar`).
-    similar: Vec<query::SimilarPhoto>,
-    /// Whether OCR could read it; None for files it never reads (types it
-    /// does not know, PDFs with a text layer).
-    ocr: Option<OcrState>,
-}
-
-#[derive(Serialize)]
-struct OcrState {
-    /// `pdf` or `image`.
-    source: &'static str,
-    /// OCRed before: its text is kept, and it is not OCRed again.
-    kept: bool,
-}
-
-fn ocr_state(
-    store: &Store,
-    conn: &Connection,
-    hash: &str,
-    mime: Option<&str>,
-) -> Result<Option<OcrState>> {
-    let Some(source) = mime.and_then(ocr::source_of) else {
-        return Ok(None);
-    };
-    let kept = store.ocr_path(hash).exists();
-    if source == ocr::Source::Pdf && !kept && db::has_text(conn, hash)? {
-        return Ok(None);
-    }
-    Ok(Some(OcrState {
-        source: match source {
-            ocr::Source::Pdf => "pdf",
-            ocr::Source::Image => "image",
-        },
-        kept,
-    }))
-}
-
-/// Similar photos shown with a blob's details.
-const SIMILAR_SHOWN: usize = 12;
-
-fn blob_reply(store: &Store, conn: &Connection, hash: &str) -> Result<BlobReply, ApiError> {
-    let info = query::blob_info(conn, hash, TEXT_CHARS)?;
-    let (name, _) = export::export_name(store, conn, hash)?;
-    let name = name.to_string_lossy().into_owned();
-    let similar = query::similar_to(conn, hash, crate::phash::DEFAULT_THRESHOLD, SIMILAR_SHOWN)?;
-    let ocr = ocr_state(store, conn, hash, info.mime.as_deref())?;
-    Ok(BlobReply {
-        info,
-        name,
-        similar,
-        ocr,
-    })
-}
-
 async fn blob(
     State(app): State<Shared>,
     UrlPath(hash): UrlPath<String>,
 ) -> Result<Response, ApiError> {
     let reply = with_index(&app, move |store, conn| {
         let hash = db::resolve(conn, &hash).map_err(not_found)?;
-        blob_reply(store, conn, &hash)
+        Ok(query::blob_reply(store, conn, &hash)?)
     })
     .await?;
     Ok(axum::Json(reply).into_response())
@@ -1077,7 +1006,7 @@ async fn set_tags(
         let hash = db::resolve(conn, &hash).map_err(not_found)?;
         let records = annotate::set_tags_records(conn, &hash, &req.tags).map_err(bad_request)?;
         annotate::record(store, conn, device, &records)?;
-        blob_reply(store, conn, &hash)
+        Ok(query::blob_reply(store, conn, &hash)?)
     })
     .await?;
     Ok(axum::Json(reply).into_response())
@@ -1153,7 +1082,7 @@ async fn correct(
         let hash = db::resolve(conn, &hash).map_err(not_found)?;
         let records = annotate::correct_records(conn, &hash, &changes)?;
         annotate::record(store, conn, device, &records)?;
-        blob_reply(store, conn, &hash)
+        Ok(query::blob_reply(store, conn, &hash)?)
     })
     .await?;
     Ok(axum::Json(CorrectionReply { blob, place }).into_response())

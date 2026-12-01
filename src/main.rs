@@ -88,9 +88,18 @@ enum Cmd {
     /// Search by text, source path, kind, type, capture time and location
     Find(query::FindArgs),
     /// Show everything known about one blob (hash prefix is enough)
-    Show { hash: String },
+    Show {
+        hash: String,
+        /// Print the details as JSON (see docs/commands.md)
+        #[arg(long)]
+        json: bool,
+    },
     /// Summary: sources, stored blobs, duplication, metadata coverage
-    Stats,
+    Stats {
+        /// Print the summary as JSON (see docs/commands.md)
+        #[arg(long)]
+        json: bool,
+    },
     /// List content ingested from more than one path, largest first
     Dups {
         #[arg(long, default_value_t = 20)]
@@ -103,6 +112,9 @@ enum Cmd {
         #[arg(long, requires = "similar",
               value_parser = clap::value_parser!(u32).range(0..=phash::MAX_THRESHOLD as i64))]
         threshold: Option<u32>,
+        /// Print the groups as JSON (see docs/commands.md)
+        #[arg(long)]
+        json: bool,
     },
     /// Copy blobs out of the store under their original names (hash prefixes are enough)
     Export {
@@ -138,7 +150,11 @@ enum Cmd {
         hashes: Vec<String>,
     },
     /// List every tag with the number of blobs that have it
-    Tags,
+    Tags {
+        /// Print the tags as JSON (see docs/commands.md)
+        #[arg(long)]
+        json: bool,
+    },
     /// Set a blob's capture time or location by hand, or undo that
     Correct {
         hash: String,
@@ -867,13 +883,26 @@ fn run(
             }
             query::find(store, conn, &args)
         }
-        Cmd::Show { hash } => query::show(store, conn, &hash),
-        Cmd::Stats => query::stats(conn),
+        Cmd::Show { hash, json: false } => query::show(store, conn, &hash),
+        Cmd::Show { hash, json: true } => query::show_json(store, conn, &hash),
+        Cmd::Stats { json: false } => query::stats(conn),
+        Cmd::Stats { json: true } => query::print_json(&query::stats_of(conn)?),
         Cmd::Dups {
             limit,
             similar: true,
             threshold,
-        } => query::similar(conn, threshold.unwrap_or(phash::DEFAULT_THRESHOLD), limit),
+            json,
+        } => {
+            let threshold = threshold.unwrap_or(phash::DEFAULT_THRESHOLD);
+            if json {
+                query::print_json(&query::similar_of(conn, threshold, limit)?)
+            } else {
+                query::similar(conn, threshold, limit)
+            }
+        }
+        Cmd::Dups {
+            limit, json: true, ..
+        } => query::print_json(&query::dups_of(conn, limit)?),
         Cmd::Dups { limit, .. } => query::dups(conn, limit),
         Cmd::Export { hashes, to } => export::export(store, conn, &hashes, &to),
         Cmd::Open { .. } => unreachable!("handled before running other commands"),
@@ -882,7 +911,7 @@ fn run(
         Cmd::Untag { tag, hashes } => {
             annotate::tag_cmd(store, conn, hostname, &tag, &hashes, false)
         }
-        Cmd::Tags => annotate::tags_cmd(conn),
+        Cmd::Tags { json } => annotate::tags_cmd(conn, json),
         Cmd::Correct {
             hash,
             taken,
