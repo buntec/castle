@@ -24,8 +24,13 @@ export function takenAt(iso: string | null): string {
   return iso == null ? '–' : iso.replace('T', ' ');
 }
 
+const pad = (n: number) => String(n).padStart(2, '0');
+
+/** Unix seconds as local time, shaped like `takenAt`: 2019-06-14 12:30:00. */
 export function unixDate(seconds: number): string {
-  return new Date(seconds * 1000).toLocaleString();
+  const d = new Date(seconds * 1000);
+  const date = `${String(d.getFullYear()).padStart(4, '0')}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return `${date} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 /** `/a/b/c.jpg` → [`c.jpg`, `/a/b`] */

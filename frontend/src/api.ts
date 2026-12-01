@@ -24,6 +24,8 @@ export type Hit = {
   size: number;
   kind: Kind;
   mime: string | null;
+  /** Unix seconds of the first ingest since the last removal: what `added` sorts by. */
+  first_seen: number;
   taken_at: string | null;
   paths: string[];
   /** Sorted, ignoring case. */

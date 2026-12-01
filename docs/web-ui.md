@@ -17,6 +17,11 @@ it running, started at login, see [in the background](#in-the-background).
 
 - Searches with the same filters as `find`, plus a box drawn on the map, as a
   list, a grid of photo and video previews, or a [map](#map).
+- The list shows each file's name, *Taken* (capture time), *Added*, type and
+  size. Click a column header to sort by it, as the sort control does.
+- *Added* is when the content was first ingested (since its last `remove`),
+  in the browser's local time: what `find --sort added` sorts by. The grid
+  and map don't show it; a file's details do.
 - A [timeline](#timeline) shows when the files found were taken; a period
   picked on it narrows the search.
 - Shows photos, videos, audio and PDFs; downloads files under their original names.

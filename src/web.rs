@@ -2057,6 +2057,7 @@ mod tests {
         let hits = reply["hits"].as_array().unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0]["paths"].as_array().unwrap().len(), 2);
+        assert!(hits[0]["first_seen"].as_i64().unwrap() > 0, "{body}");
         let hash = hits[0]["hash"].as_str().unwrap().to_string();
 
         let (status, _, body) = call(&app, get("/api/find?text=AND", c)).await;

@@ -71,6 +71,7 @@ Output: a table, or `--paths` (stored files), `--hashes` (full hashes, for
   for that whole period, and matches if it overlaps the range.
 - `--tag` can be repeated; files must have all of them.
 - `--sort taken|name|size|type|added` (default `taken`); `--desc` reverses it.
+  `added` is when the content was first ingested (since its last `remove`).
 
 ### --near
 

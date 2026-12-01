@@ -304,7 +304,7 @@ export function BlobDetail({
                 </VStack>
               </MetadataListItem>
             )}
-            <MetadataListItem label="Ingested">{unixDate(blob.first_seen)}</MetadataListItem>
+            <MetadataListItem label="Added">{unixDate(blob.first_seen)}</MetadataListItem>
             <MetadataListItem label="Hash">
               <Code>{blob.hash}</Code>
             </MetadataListItem>
