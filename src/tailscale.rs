@@ -586,7 +586,9 @@ impl Tailnet {
             return;
         };
         let removed = match self.serve_config().await {
-            Ok(c) if route(&c, &host, self.port) == Route::Proxy(self.proxy.clone()) => {
+            // The root handler alone: Funnel or another path on the port
+            // since must not keep castle's route pointing at a port it lets go.
+            Ok(c) if root_proxy(&c, &host, self.port).as_deref() == Some(self.proxy.as_str()) => {
                 self.off().await
             }
             // Gone or replaced since: not castle's to remove.
@@ -638,7 +640,10 @@ pub fn load_token(data_dir: &Path, reset: bool) -> Result<String> {
     std::fs::create_dir_all(data_dir)
         .with_context(|| format!("creating {}", data_dir.display()))?;
     let token = crate::web::random_token()?;
-    crate::store::write_private(&path, token.as_bytes())?;
+    // Whole or not at all: a running server reads it again any time.
+    let new = data_dir.join(format!("{TOKEN_FILE}.new"));
+    crate::store::write_private(&new, token.as_bytes())?;
+    std::fs::rename(&new, &path).with_context(|| format!("writing {}", path.display()))?;
     Ok(token)
 }
 
@@ -987,6 +992,19 @@ esac
         let e = t.attempt().await.unwrap_err();
         assert!(e.contains("Funnel"), "{e}");
         assert_eq!(fake.routes(), "", "never on the public internet");
+        assert_eq!(t.recorded(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removes_its_route_on_stop_although_funnel_was_turned_on() {
+        let fake = Fake::new(&[]);
+        let t = fake.tailnet();
+        t.attempt().await.unwrap();
+        // Turned on just before castle stops, before a check noticed.
+        std::fs::write(fake.dir.join("funnel"), "box.tail1.ts.net:8071").unwrap();
+        t.stop().await;
+        assert_eq!(fake.routes(), "");
         assert_eq!(t.recorded(), None);
     }
 

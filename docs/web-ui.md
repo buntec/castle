@@ -284,8 +284,10 @@ What `--tailscale` does with `tailscale serve`:
   the machine's tailnet name (other `tailscale serve` ports) receive the
   tailnet cookie too. Only the machine's owner can add those; if one may be
   untrustworthy, `--tailscale-reset` after removing it.
-- On exit, castle removes its route before it stops listening, so the route
-  never points at a port castle has let go.
+- On exit (Ctrl-C), castle removes its route before it stops listening, so
+  the route never points at a port castle has let go. A second Ctrl-C stops
+  at once and leaves the route, recorded for the next start on that port to
+  replace.
 - Changes, one file's or many at once, must also come from the UI's own page.
   That covers all three kinds: tags, corrections and starting or cancelling OCR.
 - OCR runs `pdftoppm` and `tesseract` as other commands do: directly, never

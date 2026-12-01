@@ -230,6 +230,13 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
             let tailnet = tailnet.clone();
             async move {
                 stop_signal().await;
+                // Removing the route can take a while (the tailscale CLI): a
+                // second Ctrl-C stops at once. The route it leaves is
+                // recorded, and the next start on this port replaces it.
+                tokio::spawn(async {
+                    stop_signal().await;
+                    std::process::exit(130);
+                });
                 // Remove the route first, while castle still answers on the
                 // port it forwards to: once castle is gone, another program
                 // could listen there.
@@ -268,10 +275,14 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         if let Some(file) = &opts.link_file {
             crate::service::remove_link(file, &url);
         }
-        if let Some(s) = on_tailnet
-            && let Ok(Err(e)) = s.await
-        {
-            say!("warning: serving the tailnet: {e}");
+        if let Some(s) = on_tailnet {
+            // Stopped otherwise, no signal ends the tailnet's listener.
+            if served.is_err() {
+                s.abort();
+            }
+            if let Ok(Err(e)) = s.await {
+                say!("warning: serving the tailnet: {e}");
+            }
         }
         // OCR jobs stop with the server: their tools are killed, and a job
         // keeping its result gets a moment to finish writing it.
