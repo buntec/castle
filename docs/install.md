@@ -233,6 +233,8 @@ sudo apt install poppler-utils djvulibre-bin ffmpeg tesseract-ocr     # Debian, 
 - A tag with a `-` (`v0.2.0-rc.1`, with that version in `Cargo.toml`) makes
   a pre-release and leaves the tap alone.
 - If only the tap update fails, re-run its job: the release stays.
+- If the tag's macOS checks fail, nothing is published: fix on `main`, then
+  `git push --delete origin v0.2.0`, re-tag and push.
 
 Pull requests that change the release workflow or the packaging run the same
 builds without publishing. `scripts/release-build.sh <target>` builds one

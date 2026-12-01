@@ -29,16 +29,17 @@ env:
 
 jobs:
   # The macOS tests pull requests skip (scarce runners). They run alongside
-  # the builds, and `publish` waits for them. Only for tags: pull requests
-  # and manual runs publish nothing. The called workflows get this
-  # workflow's permissions (contents: read), all they need.
+  # the builds, and `publish` waits for them. Only for pushed tags, as
+  # `publish`: pull requests and manual runs (even on a tag) publish nothing.
+  # The called workflows get this workflow's permissions (contents: read),
+  # all they need.
   ci:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     uses: ./.github/workflows/ci.yml
     with:
       include-macos: true
   nix:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     uses: ./.github/workflows/nix.yml
     with:
       include-macos: true

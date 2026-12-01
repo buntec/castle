@@ -12,7 +12,7 @@ Guidance for AI coding agents working on castle. Human docs are in
   after pushing.
 - CI on pull requests and `main` is Linux only. macOS runs for release tags,
   weekly and on request ([development](docs/development.md#ci)); otherwise
-  `just ci` on a Mac covers it.
+  `just ci` on a Mac covers the tests (not the Nix build).
 - Never run castle against the real store (`~/.local/share/castle/store`).
   Use `just run`, `just try` or `--store` with a temp directory.
 

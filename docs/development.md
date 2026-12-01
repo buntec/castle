@@ -38,7 +38,8 @@ cancelled. So CI ([`ci.yml`](../.github/workflows/ci.yml)) and the Nix build
   with `--ref <branch>` for a branch.
 - A release is published only once both pass on macOS
   ([making a release](install.md#making-a-release)).
-- Otherwise `just ci` on a Mac covers macOS.
+- Otherwise `just ci` on a Mac covers the tests on macOS, and `nix build`
+  there the Nix build.
 
 ## Frontend
 
