@@ -2,7 +2,10 @@ name: Nix
 
 # Builds the flake (and runs its install check against nixpkgs' SQLite) when
 # something it depends on changes. Catches a stale node_modules hash in
-# nix/package.nix after frontend/bun.lock changes.
+# nix/package.nix after frontend/bun.lock changes. Linux only on pull
+# requests and pushes; macOS too for releases (release.yml calls this with
+# include-macos), weekly on main and on request
+# (`gh workflow run nix.yml -f include-macos=true`).
 on:
   push:
     branches: [main]
@@ -29,13 +32,27 @@ on:
       - data/**
       - frontend/**
       - .github/workflows/nix.yml
+  schedule:
+    - cron: '0 5 * * 1' # Mondays, with macOS
   workflow_dispatch:
+    inputs:
+      include-macos:
+        description: Build on macOS too
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      include-macos:
+        description: Build on macOS too
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# As in ci.yml: the prefix and the event keep called runs apart.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: nix-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -43,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON((inputs.include-macos || github.event_name == 'schedule') && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

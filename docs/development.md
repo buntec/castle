@@ -21,6 +21,25 @@ Common tasks are in the [`justfile`](../justfile); `just` lists them.
 `nix develop` gives a shell with Rust, Bun, `just` and the optional tools.
 Packaging and releases: [Installing](install.md).
 
+## CI
+
+GitHub's macOS runners are scarce: jobs often wait long enough to be
+cancelled. So CI ([`ci.yml`](../.github/workflows/ci.yml)) and the Nix build
+([`nix.yml`](../.github/workflows/nix.yml)) run on macOS only when it matters:
+
+| when                             | Linux | macOS                  |
+|----------------------------------|-------|------------------------|
+| pull requests, pushes to `main`  | yes   | no                     |
+| release tags (before publishing) | yes   | yes                    |
+| weekly on `main` (Mondays)       | yes   | yes                    |
+| on request                       | yes   | if asked (the default) |
+
+- On request: `gh workflow run ci.yml -f include-macos=true` (or `nix.yml`),
+  with `--ref <branch>` for a branch.
+- A release is published only once both pass on macOS
+  ([making a release](install.md#making-a-release)).
+- Otherwise `just ci` on a Mac covers macOS.
+
 ## Frontend
 
 - Lives in [`frontend/`](../frontend): React, TypeScript, Vite and the

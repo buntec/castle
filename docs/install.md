@@ -222,6 +222,9 @@ sudo apt install poppler-utils djvulibre-bin ffmpeg tesseract-ocr     # Debian, 
    binary with [`scripts/release-smoke.sh`](../scripts/release-smoke.sh)
    (static or system-only linkage; a run against a temporary store), and
    publishes them with `SHA256SUMS` and `castle.rb` as a GitHub release.
+   It publishes only once CI and the Nix build pass on Linux and macOS
+   (run for the tag; pull requests test Linux only, see
+   [CI](development.md#ci)), so it may wait for a macOS runner.
    It then updates the tap's formula.
    With the signing secrets set, a separate job signs and notarizes the
    macOS binaries and rewrites their archives before the checksums and the

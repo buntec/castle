@@ -10,6 +10,9 @@ Guidance for AI coding agents working on castle. Human docs are in
   docs website build (`just docs-build`), tests.
 - CI's clippy (latest stable) can be stricter than a local toolchain. Check CI
   after pushing.
+- CI on pull requests and `main` is Linux only. macOS runs for release tags,
+  weekly and on request ([development](docs/development.md#ci)); otherwise
+  `just ci` on a Mac covers it.
 - Never run castle against the real store (`~/.local/share/castle/store`).
   Use `just run`, `just try` or `--store` with a temp directory.
 
