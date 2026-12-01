@@ -4,8 +4,10 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
+
+#[path = "../src/test_script.rs"]
+mod test_script;
 
 #[test]
 fn the_opener_writes_to_stderr_and_reads_no_stdin() {
@@ -36,12 +38,10 @@ fn the_opener_writes_to_stderr_and_reads_no_stdin() {
     assert_eq!(hash.len(), 64, "{hash:?}");
 
     let opener = dir.join("opener");
-    fs::write(
+    test_script::write_script(
         &opener,
         "#!/bin/sh\necho opener chatter\nread line && echo \"opener read $line\"\nexit 0\n",
-    )
-    .unwrap();
-    fs::set_permissions(&opener, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut child = castle(&["open", &hash[..8]])
         .env("CASTLE_OPENER", &opener)
         .stdin(Stdio::piped())

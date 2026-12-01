@@ -6,6 +6,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(unix)]
+#[path = "../src/test_script.rs"]
+mod test_script;
+
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("castle-config-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -153,15 +157,13 @@ fn config_init_and_show() {
 #[cfg(unix)]
 #[test]
 fn configured_tools_and_ocr_on_ingest() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = temp("tools");
     // No tools on the PATH at all.
     let empty = dir.join("empty-path");
     fs::create_dir_all(&empty).unwrap();
     let fake = dir.join("bin/pdftotext");
     fs::create_dir_all(fake.parent().unwrap()).unwrap();
-    fs::write(&fake, "#!/bin/sh\necho zebracorn\n").unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    test_script::write_script(&fake, "#!/bin/sh\necho zebracorn\n");
     fs::create_dir_all(dir.join("in")).unwrap();
     fs::write(dir.join("in/scan.pdf"), "%PDF-1.4\n%%EOF\n").unwrap();
     let config = dir.join("config.toml");

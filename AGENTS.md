@@ -52,6 +52,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/tailscale.rs`  | `serve --tailscale`: route, one-time codes, login token |
 | `src/thumb.rs`      | in-memory photo previews                                |
 | `src/progress.rs`   | progress bars on stderr, `say!`                         |
+| `src/test_script.rs`| tests: write scripts they run (no ETXTBSY)             |
 | `frontend/`         | web UI; follow [`frontend/AGENTS.md`](frontend/AGENTS.md) |
 | `site/`             | docs website (Astro Starlight), rendered from `docs/`  |
 

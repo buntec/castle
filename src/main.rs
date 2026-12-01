@@ -23,6 +23,8 @@ mod service;
 mod source_path;
 mod store;
 mod tailscale;
+#[cfg(all(test, unix))]
+mod test_script;
 mod thumb;
 mod tools;
 mod video;

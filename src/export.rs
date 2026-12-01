@@ -584,18 +584,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn open_waits_for_the_opener_not_the_app_it_starts() {
-        use std::os::unix::fs::PermissionsExt;
         let (dir, store, mut conn) = setup("open-app");
         ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
         let fox = hash_of(&conn, "note.txt");
         // The script finds its own folder, so no path is quoted into it.
         let opener = dir.join("opener");
-        fs::write(
+        crate::test_script::write_script(
             &opener,
             "#!/bin/sh\nsleep 60 &\necho $! > \"$(dirname \"$0\")/app.pid\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&opener, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let start = std::time::Instant::now();
         let opened = open(
             &store,

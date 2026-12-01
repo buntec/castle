@@ -4,10 +4,12 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[path = "../src/test_script.rs"]
+mod test_script;
 
 const CASTLE: &str = env!("CARGO_BIN_EXE_castle");
 
@@ -57,8 +59,7 @@ exec sh -c "$*""#,
     /// An executable shell script in `bin/`.
     fn script(&self, name: &str, body: &str) -> PathBuf {
         let path = self.0.join("bin").join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        test_script::write_script(&path, &format!("#!/bin/sh\n{body}\n"));
         path
     }
 
