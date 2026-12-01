@@ -52,12 +52,15 @@
 
       checks = forAll (pkgs: {
         castle = self.packages.${pkgs.stdenv.hostPlatform.system}.castle;
+        home-manager-module = pkgs.callPackage ./nix/home-manager-check.nix {
+          module = self.homeManagerModules.default;
+        };
       });
 
       formatter = forAll (pkgs: pkgs.nixfmt);
 
       homeManagerModules = rec {
-        castle = ./nix/home-manager.nix;
+        castle = import ./nix/home-manager.nix { inherit (self) packages; };
         default = castle;
       };
     };

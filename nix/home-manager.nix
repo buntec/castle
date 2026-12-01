@@ -1,3 +1,8 @@
+# The flake passes its own packages: `package` defaults to the one built with
+# the flake's nixpkgs, whatever nixpkgs the user's configuration has.
+{
+  packages ? { },
+}:
 {
   config,
   lib,
@@ -71,18 +76,27 @@ let
     };
 in
 {
+  # For error messages, and so that importing both `homeManagerModules.castle`
+  # and `.default` declares the options once.
+  _file = ./home-manager.nix;
+  key = "castle/nix/home-manager.nix";
+
   options.programs.castle = {
     enable = lib.mkEnableOption "castle, a content-addressed archive for immutable personal files";
 
     package = lib.mkOption {
       type = with lib.types; nullOr package;
-      default = pkgs.castle or (pkgs.callPackage ./package.nix { });
-      defaultText = lib.literalExpression "pkgs.castle or ./nix/package.nix";
-      example = lib.literalExpression "inputs.castle.packages.\${pkgs.stdenv.hostPlatform.system}.default";
+      default =
+        packages.${pkgs.stdenv.hostPlatform.system}.default or (pkgs.callPackage ./package.nix { });
+      defaultText = lib.literalExpression "inputs.castle.packages.\${pkgs.stdenv.hostPlatform.system}.default";
+      example = lib.literalExpression "pkgs.callPackage (inputs.castle + /nix/package.nix) { }";
       description = ''
-        The castle package to install. Set to `null` to install castle outside
-        Home Manager and only manage its config file, which is then not
-        checked at build time.
+        The castle package to install: the flake's, built with the nixpkgs in
+        its lock file (`inputs.castle.inputs.nixpkgs.follows` builds it with
+        yours instead). On a system the flake has no package for, it is
+        built from {file}`nix/package.nix` with your nixpkgs. Set to `null`
+        to install castle outside Home Manager and only manage its config
+        file, which is then not checked at build time.
       '';
     };
 

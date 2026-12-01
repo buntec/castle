@@ -85,6 +85,10 @@ nix develop                                # dev shell, in a checkout
 - The package links nixpkgs' SQLite (nixpkgs policy); the other builds use
   the SQLite bundled with rusqlite.
 - `nix build` runs the installed binary against a temporary store.
+- `nix flake check` also checks the [Home Manager module](#home-manager),
+  without Home Manager: [`nix/home-manager-check.nix`](../nix/home-manager-check.nix)
+  evaluates it with stand-ins for the options it sets and builds its config
+  files.
 - The web UI's npm packages are a fixed-output derivation. After
   `frontend/bun.lock` changes, update `outputHash` in
   [`nix/package.nix`](../nix/package.nix): build, and copy the hash that
@@ -121,7 +125,9 @@ the optional tools in the Nix store, so they are not added to your `PATH`.
 | `tools.tesseract` | `pkgs.tesseract` (all languages) | `tesseract`                        |
 
 - `null` drops a tool from `[tools]`; a path in `settings.tools` wins.
-- `package` is castle itself; `null` manages only the config file.
+- `package` is castle itself: the flake's, built with the nixpkgs in its lock
+  file. `inputs.castle.inputs.nixpkgs.follows = "nixpkgs"` builds it with
+  yours instead. `null` manages only the config file.
 - The config file is checked with `castle config` when it is built: an
   unknown key or a wrong type fails `home-manager switch`, naming the key.
   Not when cross-compiling, where castle cannot run during the build.
