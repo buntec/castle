@@ -5,6 +5,9 @@ use std::path::Path;
 use std::process::Command;
 
 fn main() {
+    // Every input must be there: a source filtered by a list of its own (the
+    // Nix package's fileset) that leaves one out builds a UI that is missing
+    // files, such as `public/theme-init.js`, without any error.
     for path in [
         "frontend/src",
         "frontend/index.html",
@@ -14,6 +17,10 @@ fn main() {
         "frontend/vite.config.ts",
         "frontend/tsconfig.json",
     ] {
+        assert!(
+            Path::new(path).exists(),
+            "{path} is missing; does the source include it (nix/package.nix)?"
+        );
         println!("cargo:rerun-if-changed={path}");
     }
 
