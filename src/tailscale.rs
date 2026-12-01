@@ -8,7 +8,8 @@
 //! A device signs in with a one-time code from a device already signed in
 //! (a QR code or typed), which it trades for a cookie holding the tailnet
 //! token. The token is kept in castle's data directory, so devices stay signed
-//! in across restarts; `--tailscale-reset` replaces it.
+//! in across restarts. `castle serve --tailscale-reset` replaces it; running
+//! servers read it again within a second, which signs every device out.
 //!
 //! The Serve config is machine-wide. castle never replaces another route on
 //! its port, and removes only the route it created. Each route it creates is
@@ -54,6 +55,8 @@ const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LEN: usize = 10;
 
 const TOKEN_FILE: &str = "tailnet-token";
+/// How often a running server reads the token file again, to notice a reset.
+const TOKEN_RELOAD: Duration = Duration::from_secs(1);
 const ROUTES_DIR: &str = "tailscale-routes";
 
 /// Whether the UI is on the tailnet yet, as the UI shows it.
@@ -243,7 +246,10 @@ pub struct Tailnet {
     port: u16,
     /// Where `tailscale serve` forwards to: the tailnet listener.
     proxy: String,
-    token: String,
+    /// `tailnet-token` in the data directory.
+    token_file: PathBuf,
+    /// The token, and when it was last read.
+    token: Mutex<(String, Instant)>,
     cookie: String,
     programs: Vec<PathBuf>,
     /// `tailscale-routes/<port>`, the record of the route castle created.
@@ -280,7 +286,8 @@ impl Tailnet {
         Tailnet {
             port,
             proxy: format!("http://127.0.0.1:{target}"),
-            token,
+            token_file: data_dir.join(TOKEN_FILE),
+            token: Mutex::new((token, Instant::now())),
             // `__Host-`: the browser takes it only from HTTPS, for the whole
             // host and path `/`, so no other path or plain-HTTP service on
             // the host can set one that shadows it.
@@ -306,8 +313,25 @@ impl Tailnet {
         t
     }
 
-    pub fn token(&self) -> &str {
-        &self.token
+    /// The token a signed-in browser's cookie holds: the one in the file,
+    /// read again at most every `TOKEN_RELOAD`, so a reset signs every device
+    /// out of a running server too.
+    pub fn token(&self) -> String {
+        self.token_within(TOKEN_RELOAD)
+    }
+
+    fn token_within(&self, max_age: Duration) -> String {
+        let mut token = self.token.lock().unwrap();
+        if token.1.elapsed() >= max_age {
+            // Unreadable (or emptied) meanwhile: keep the one there was.
+            if let Ok(s) = std::fs::read_to_string(&self.token_file)
+                && !s.trim().is_empty()
+            {
+                token.0 = s.trim().to_string();
+            }
+            token.1 = Instant::now();
+        }
+        token.0.clone()
     }
 
     /// The session cookie's name: per port, as cookies are shared between
@@ -798,6 +822,20 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn running_servers_notice_a_reset() {
+        let dir = scratch();
+        let first = load_token(dir.as_path(), false).unwrap();
+        let t = Tailnet::with_programs(dir.as_path(), 8071, 9000, first.clone(), Vec::new());
+        assert_eq!(t.token(), first);
+        let reset = load_token(dir.as_path(), true).unwrap();
+        assert_eq!(t.token(), first, "read again only every second");
+        assert_eq!(t.token_within(Duration::ZERO), reset);
+        // A file gone meanwhile keeps the token there was.
+        std::fs::remove_file(dir.join(TOKEN_FILE)).unwrap();
+        assert_eq!(t.token_within(Duration::ZERO), reset);
     }
 
     #[test]

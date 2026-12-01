@@ -239,9 +239,13 @@ same port as on 127.0.0.1.
 | opening the QR code's link | doesn't use it up: only **Sign in** does, so a link preview can't |
 | signed in                 | for 400 days (a cookie), across restarts of `serve` |
 
-- `castle serve --tailscale-reset` signs every device out: it makes a new
-  login token, kept in `~/.local/share/castle/tailnet-token`
-  (`$XDG_DATA_HOME/castle/`), outside the store, for any store.
+- `castle serve --tailscale-reset` signs every device out, then exits: it
+  makes a new login token, kept in `~/.local/share/castle/tailnet-token`
+  (`$XDG_DATA_HOME/castle/`), outside the store. A running
+  `castle serve --tailscale` takes the new token within a second: its
+  devices are signed out without a restart.
+- One token serves every store: a device signed in while one store is served
+  on a port stays signed in when another store is served there.
 - A device signed in on the tailnet can do what this machine's browser can,
   including making codes for other devices.
 - With no `--port`, a taken 8071 means another port, and so another tailnet
@@ -276,6 +280,10 @@ What `--tailscale` does with `tailscale serve`:
   16 wait at once. The cookie (`__Host-castle_tailnet_<port>`) is
   `HttpOnly`, `Secure` and `SameSite=Strict`; its `__Host-` prefix keeps
   other paths and plain-HTTP services on the host from shadowing it.
+- Browsers send a host's cookies to all its ports, so other HTTPS services on
+  the machine's tailnet name (other `tailscale serve` ports) receive the
+  tailnet cookie too. Only the machine's owner can add those; if one may be
+  untrustworthy, `--tailscale-reset` after removing it.
 - On exit, castle removes its route before it stops listening, so the route
   never points at a port castle has let go.
 - Changes, one file's or many at once, must also come from the UI's own page.

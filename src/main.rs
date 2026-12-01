@@ -225,7 +225,8 @@ enum Cmd {
         /// file says to serve the tailnet too
         #[arg(long, overrides_with = "tailscale")]
         no_tailscale: bool,
-        /// Sign every device out of the tailnet UI: make a new login token
+        /// Sign every device out of the tailnet UI, then exit: make a new
+        /// login token. A running `serve --tailscale` takes it within a second
         #[arg(long)]
         tailscale_reset: bool,
     },
@@ -570,7 +571,8 @@ fn main() -> Result<()> {
         let data_dir = env.data_dir();
         if tailscale_reset {
             tailscale::load_token(&data_dir, true)?;
-            say!("signed every device out of the tailnet UI");
+            say!("signed every device out of the tailnet UI, also of a running `castle serve`");
+            return Ok(());
         }
         return web::serve(
             root,

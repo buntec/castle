@@ -516,7 +516,7 @@ async fn require_session(
     let (name, token, hint) = match (side, &app.tailnet) {
         (Side::Local, _) => (
             app.cookie.as_str(),
-            app.token.as_str(),
+            app.token.clone(),
             "open the link that `castle serve` printed to sign in",
         ),
         (Side::Tailnet, Some(t)) => (
