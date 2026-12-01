@@ -23,6 +23,11 @@ pub const LABEL: &str = "com.castle.serve";
 /// The systemd user unit.
 pub const UNIT: &str = "castle-serve.service";
 
+/// Set in the environment of a service that something else manages: Home
+/// Manager's `programs.castle.service` sets it to `home-manager`. `install`
+/// and `uninstall` leave such a service alone.
+pub const MANAGER_VAR: &str = "CASTLE_SERVICE_MANAGER";
+
 /// Environment variables copied into the unit when set at install.
 const ENV_VARS: [&str; 4] = ["PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"];
 
@@ -396,6 +401,44 @@ fn write_file(path: &Path, content: &str) -> Result<()> {
     std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))
 }
 
+/// The unit file, for this OS.
+fn unit_file(os: Os) -> Result<PathBuf> {
+    match os {
+        Os::Macos => plist_path(),
+        Os::Linux => unit_path(),
+    }
+}
+
+/// Whether a unit's content says something else manages it (`MANAGER_VAR`).
+fn managed_elsewhere(content: &str) -> bool {
+    content.contains(MANAGER_VAR)
+}
+
+/// Refuse to replace or remove a unit that something else (Home Manager)
+/// manages: it would be put back, or fail to be written (read-only).
+fn refuse_managed(path: &Path) -> Result<()> {
+    let content = match std::fs::read(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    if managed_elsewhere(&String::from_utf8_lossy(&content)) {
+        bail!(
+            "{} is managed by Home Manager (`programs.castle.service`): \
+             change it there; `castle service open`, `status` and `restart` \
+             work as usual",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// For `install`, before anything else: refuse to replace a unit that Home
+/// Manager manages.
+pub fn check_unmanaged() -> Result<()> {
+    refuse_managed(&unit_file(os()?)?)
+}
+
 /// `castle service install`: write the unit and (re)start the service, or
 /// with `print` only print the unit. `store` and `config` are passed on to
 /// `serve` (given by flag or environment, not by the config file).
@@ -465,10 +508,8 @@ fn systemd_restart() -> Result<()> {
 /// the unit if the service could not be stopped, so that it can be tried again.
 pub fn uninstall() -> Result<()> {
     let os = os()?;
-    let path = match os {
-        Os::Macos => plist_path()?,
-        Os::Linux => unit_path()?,
-    };
+    let path = unit_file(os)?;
+    refuse_managed(&path)?;
     if os == Os::Macos {
         launchd_unload()?;
     }
@@ -678,6 +719,33 @@ mod tests {
         assert_eq!(systemd_quote(r#"a"b\c"#, false), r#""a\"b\\c""#);
         assert_eq!(systemd_quote("a$b%c", true), r#""a$$b%%c""#);
         assert_eq!(systemd_quote("a$b%c", false), r#""a$b%%c""#);
+    }
+
+    #[test]
+    fn managed_units() {
+        assert!(!managed_elsewhere(&unit(&example())));
+        assert!(!managed_elsewhere(&plist(&example(), Path::new("/a.log"))));
+        // As Home Manager writes them.
+        assert!(managed_elsewhere(
+            "Environment=\"CASTLE_SERVICE_MANAGER=home-manager\"\n"
+        ));
+        assert!(managed_elsewhere(
+            "<key>CASTLE_SERVICE_MANAGER</key>\n<string>home-manager</string>"
+        ));
+        let dir = std::env::temp_dir().join(format!("castle-managed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(UNIT);
+        refuse_managed(&path).unwrap();
+        std::fs::write(&path, unit(&example())).unwrap();
+        refuse_managed(&path).unwrap();
+        std::fs::write(
+            &path,
+            "Environment=\"CASTLE_SERVICE_MANAGER=home-manager\"\n",
+        )
+        .unwrap();
+        let err = refuse_managed(&path).unwrap_err().to_string();
+        assert!(err.contains("programs.castle.service"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

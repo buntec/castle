@@ -213,6 +213,9 @@ castle service uninstall
   as with Ctrl-C. It gets 45 seconds before it is killed.
 - `uninstall` keeps the unit if the service could not be stopped, so it can
   be run again.
+- With Home Manager, `programs.castle.service` installs it instead
+  ([Home Manager](install.md#the-web-ui-in-the-background)): `install` and
+  `uninstall` then refuse, `open`, `status` and `restart` work.
 - With `serve.tailscale = true` in the config file, it serves the
   [tailnet](#over-tailscale) too, and removes its route when stopped. It shows
   no QR code: sign devices in with **Connect a device** in the UI.

@@ -1,6 +1,7 @@
 # Checks the Home Manager module without Home Manager: evaluates it with
-# stand-ins for the two Home Manager options it sets, and builds the config
-# files it writes (which runs `castle config` and checks the tools' paths).
+# stand-ins for the Home Manager options it reads and sets, and builds the
+# config files it writes (which runs `castle config` and checks the tools'
+# paths). The service is evaluated for macOS and Linux on any system.
 {
   lib,
   pkgs,
@@ -8,20 +9,59 @@
 }:
 
 let
-  eval =
-    modules:
-    (lib.evalModules {
+  # Home Manager's `lib.hm.dag`, as far as the module uses it.
+  hmLib = lib.extend (
+    _: _: {
+      hm.dag.entryBetween = before: after: data: { inherit before after data; };
+    }
+  );
+
+  # `pkgs` as on another platform: only what the module asks it.
+  onPlatform =
+    platform:
+    pkgs
+    // {
+      stdenv = pkgs.stdenv // {
+        hostPlatform = pkgs.stdenv.hostPlatform // {
+          isDarwin = platform == "darwin";
+          isLinux = platform == "linux";
+        };
+      };
+    };
+
+  evalOn =
+    pkgs: modules:
+    (hmLib.evalModules {
       specialArgs = { inherit pkgs; };
       modules = [
         {
-          options.home.packages = lib.mkOption { type = with lib.types; listOf package; };
-          options.xdg.configFile = lib.mkOption {
-            type = with lib.types; attrsOf (attrsOf anything);
-          };
+          options =
+            let
+              stub = type: default: lib.mkOption { inherit type default; };
+              str = default: stub lib.types.str default;
+              attrs = stub (with lib.types; attrsOf anything) { };
+            in
+            {
+              home.packages = lib.mkOption { type = with lib.types; listOf package; };
+              home.homeDirectory = str "/home/a";
+              home.profileDirectory = str "/home/a/.nix-profile";
+              home.username = str "a";
+              home.activation = attrs;
+              xdg.configFile = lib.mkOption {
+                type = with lib.types; attrsOf (attrsOf anything);
+              };
+              xdg.configHome = str "/home/a/.config";
+              xdg.dataHome = str "/home/a/.local/share";
+              xdg.stateHome = str "/home/a/.local/state";
+              assertions = stub (with lib.types; listOf (attrsOf anything)) [ ];
+              launchd.agents = attrs;
+              systemd.user.services = attrs;
+            };
         }
       ]
       ++ modules;
     }).config;
+  eval = evalOn pkgs;
 
   configFile = modules: (eval modules).xdg.configFile."castle/config.toml".source;
 
@@ -73,7 +113,90 @@ let
       module
       { programs.castle.enable = true; }
     ]).home.packages;
+
+  # The service, on each platform.
+  serviceOn =
+    platform: extra:
+    evalOn (onPlatform platform) [
+      module
+      {
+        programs.castle = lib.recursiveUpdate {
+          enable = true;
+          service.enable = true;
+        } extra;
+      }
+    ];
+  darwin = serviceOn "darwin" { };
+  linux = serviceOn "linux" { };
+  agent = darwin.launchd.agents.castle-serve;
+  unit = linux.systemd.user.services.castle-serve;
+  tailnet = serviceOn "darwin" {
+    service.tailscale = true;
+    service.environment.PATH = "/opt/bin";
+  };
+  noPackage = serviceOn "linux" { package = null; };
+  configPath = "${darwin.xdg.configFile."castle/config.toml".source}";
+
+  # What the module's systemd unit and plist look like on disk, roughly as
+  # Home Manager writes them.
+  unitFile = pkgs.writeText "castle-serve.service" (
+    lib.generators.toINI { listsAsDuplicateKeys = true; } unit
+  );
+  plistFile = pkgs.writeText "com.castle.serve.plist" (
+    lib.generators.toPlist { escape = true; } agent.config
+  );
+
+  # Failures of what can be checked during evaluation.
+  expect = cond: msg: lib.optional (!cond) msg;
+  failures =
+    expect (
+      (eval [
+        { programs.castle.enable = true; }
+        module
+      ]).launchd.agents == { }
+    ) "service on by default"
+    ++ expect (darwin.systemd.user.services == { }) "a systemd unit on macOS"
+    ++ expect (linux.launchd.agents == { }) "a launchd agent on Linux"
+    ++ expect (agent.config.Label == "com.castle.serve") "launchd label"
+    ++ expect (
+      agent.config.ProgramArguments == [
+        (lib.getExe darwin.programs.castle.package)
+        "--config"
+        configPath
+        "serve"
+        "--service"
+      ]
+    ) "launchd arguments"
+    ++ expect (agent.config.KeepAlive == { SuccessfulExit = false; }) "launchd restart policy"
+    ++ expect (agent.config.ThrottleInterval == 60) "launchd throttle"
+    ++ expect (agent.config.ExitTimeOut == 45) "launchd stop timeout"
+    ++ expect (agent.config.StandardErrorPath == "/home/a/Library/Logs/castle/serve.log") "launchd log"
+    ++ expect (
+      agent.config.EnvironmentVariables.CASTLE_SERVICE_MANAGER == "home-manager"
+    ) "no marker for `castle service`"
+    ++ expect (
+      agent.config.EnvironmentVariables.XDG_STATE_HOME == "/home/a/.local/state"
+    ) "XDG_STATE_HOME"
+    ++ expect (darwin.home.activation ? castleServeLogs) "log directory not created"
+    ++ expect (!(linux.home.activation ? castleServeLogs)) "log directory created on Linux"
+    ++ expect (
+      lib.last tailnet.launchd.agents.castle-serve.config.ProgramArguments == "--tailscale"
+    ) "service.tailscale"
+    ++ expect (
+      tailnet.launchd.agents.castle-serve.config.EnvironmentVariables.PATH == "/opt/bin"
+    ) "service.environment does not win"
+    ++ expect (lib.all (a: a.assertion) linux.assertions) "an assertion fails with a package"
+    ++ expect (!lib.all (a: a.assertion) noPackage.assertions) "no assertion for package = null"
+    ++ expect (
+      unit.Service.Restart == "on-failure" && unit.Service.RestartSec == 10
+    ) "systemd restart policy"
+    ++ expect (unit.Service.TimeoutStopSec == 45) "systemd stop timeout"
+    ++ expect (
+      unit.Unit.StartLimitBurst == 5 && unit.Unit.StartLimitIntervalSec == 300
+    ) "systemd start limit"
+    ++ expect (unit.Install.WantedBy == [ "default.target" ]) "systemd WantedBy";
 in
+assert lib.assertMsg (failures == [ ]) "home-manager-check: ${lib.concatStringsSep ", " failures}";
 pkgs.runCommand "castle-home-manager-check"
   {
     typo = pkgs.testers.testBuildFailure typo;
@@ -90,6 +213,13 @@ pkgs.runCommand "castle-home-manager-check"
     grep -q '^ffprobe = "/nix/store/' ${overridden} || fail "a tool lost by a settings.tools override"
     if grep -q djvutxt ${overridden}; then fail "a null tool is in [tools]"; fi
     grep -q 'serve.prot: unknown key' $typo/testBuildFailure.log || fail "a typo builds"
+    grep -qxF 'ExecStart="${lib.getExe linux.programs.castle.package}" "--config" "${configPath}" "serve" "--service"' \
+      ${unitFile} || fail "systemd ExecStart"
+    grep -qxF 'Environment="CASTLE_SERVICE_MANAGER=home-manager"' ${unitFile} \
+      || fail "no marker in the systemd unit"
+    grep -qxF 'Environment="XDG_CONFIG_HOME=/home/a/.config"' ${unitFile} \
+      || fail "no XDG_CONFIG_HOME in the systemd unit"
+    grep -q '<key>CASTLE_SERVICE_MANAGER</key>' ${plistFile} || fail "no marker in the plist"
     grep -q 'programs.castle.tools.poppler: no pdf[a-z]*: .* is not an executable file' \
       $wrongTool/testBuildFailure.log \
       || fail "a missing tool executable builds"
