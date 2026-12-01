@@ -27,19 +27,35 @@ let
       tesseract = lib.getExe' cfg.tools.tesseract "tesseract";
     };
 
-  rawConfigFile = settingsFormat.generate "castle-config.toml" cfg.settings;
+  # Merged here rather than assigned to `settings.tools`, which would take
+  # priority over a `settings` the user gives with `mkDefault`. A path in
+  # `settings.tools` wins; one that is not a table is left for castle to refuse.
+  userTools = cfg.settings.tools or { };
+  ownTools = if lib.isAttrs userTools then removeAttrs toolPaths (lib.attrNames userTools) else { };
+  settings = cfg.settings // lib.optionalAttrs (ownTools != { }) { tools = ownTools // userTools; };
+
+  rawConfigFile = settingsFormat.generate "castle-config.toml" settings;
 
   # castle's config is strict: an unknown key, a wrong type or an invalid value
   # fails the build here instead of every castle command after the switch.
-  # `castle config` checks everything but that `[tools]` paths are executable.
-  configFile =
-    if cfg.package == null then
-      rawConfigFile
-    else
-      pkgs.runCommand "castle-config.toml" { } ''
-        HOME=$TMPDIR CASTLE_CONFIG=${rawConfigFile} ${lib.getExe cfg.package} config > /dev/null
-        cp ${rawConfigFile} $out
-      '';
+  # `castle config` checks everything but that `[tools]` paths are executable:
+  # the ones from `programs.castle.tools` are checked here (a package without
+  # that executable), the user's may be outside the store. Skipped when this
+  # machine cannot run castle (cross-compiling).
+  canRun = pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform;
+  checkTool =
+    name: path:
+    let
+      p = lib.escapeShellArg path;
+    in
+    ''[ -x ${p} ] || { echo "programs.castle.tools: tools.${name}: "${p}" is not an executable file" >&2; exit 1; }'';
+  configFile = pkgs.runCommand "castle-config.toml" { } ''
+    ${lib.concatStringsSep "\n" (lib.mapAttrsToList checkTool ownTools)}
+    ${lib.optionalString (cfg.package != null && canRun) ''
+      HOME=$TMPDIR CASTLE_CONFIG=${rawConfigFile} ${lib.getExe cfg.package} config > /dev/null
+    ''}
+    cp ${rawConfigFile} $out
+  '';
 
   toolOption =
     name: default: provides:
@@ -83,9 +99,9 @@ in
       description = ''
         castle's `config.toml` (see docs/config.md), written to
         {file}`$XDG_CONFIG_HOME/castle/config.toml`. Checked with
-        `castle config` at build time: an unknown key or a wrong type fails
-        the build. `tools` gets the paths of the packages in
-        `programs.castle.tools`; a path set here wins.
+        `castle config` at build time (unless cross-compiling): an unknown key
+        or a wrong type fails the build. The file's `tools` also gets the paths
+        of the packages in `programs.castle.tools`; a path set here wins.
       '';
     };
 
@@ -99,10 +115,6 @@ in
 
   config = lib.mkIf cfg.enable {
     home.packages = lib.optional (cfg.package != null) cfg.package;
-
-    programs.castle.settings.tools = lib.mkIf (toolPaths != { }) (
-      lib.mapAttrs (_: lib.mkDefault) toolPaths
-    );
 
     xdg.configFile."castle/config.toml".source = configFile;
   };

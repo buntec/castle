@@ -124,6 +124,9 @@ the optional tools in the Nix store, so they are not added to your `PATH`.
 - `package` is castle itself; `null` manages only the config file.
 - The config file is checked with `castle config` when it is built: an
   unknown key or a wrong type fails `home-manager switch`, naming the key.
+  Not when cross-compiling, where castle cannot run during the build.
+- So is each tool path from `tools.*`: a package without that executable
+  (say `pkgs.poppler`, not `pkgs.poppler-utils`) fails the build.
 - Home Manager owns the file: it is read-only, and `castle config init`
   leaves it alone. Move an existing `config.toml` into `settings` first.
 - Run `castle reindex` after adding a tool (`--ocr` for OCR), as without Nix.
