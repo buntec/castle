@@ -16,6 +16,8 @@ Optional. Sets defaults for flags so you need not repeat them.
 - An empty `CASTLE_CONFIG` or `CASTLE_STORE` counts as unset.
 - `castle config init` writes a commented example there; it never replaces
   an existing file.
+- With Home Manager, `programs.castle.settings` writes it
+  ([Installing](install.md#home-manager)).
 - `castle config` (or `config show`) prints each setting in effect, where it
   comes from (`default`, `file, line N`, `env`, `flag`) and the file in use.
 
