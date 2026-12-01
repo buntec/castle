@@ -19,6 +19,8 @@ it running, started at login, see [in the background](#in-the-background).
   list, a grid of photo and video previews, or a [map](#map).
 - The list shows each file's name, *Taken* (capture time), *Added*, type and
   size. Click a column header to sort by it, as the sort control does.
+- The list's *Thumbnails* switch adds a preview of each file. Off (the
+  default), rows are compact and no previews are loaded.
 - *Added* is when the content was first ingested (since its last `remove`),
   in the browser's local time: what `find --sort added` sorts by. The grid
   and map don't show it; a file's details do.
@@ -45,8 +47,9 @@ system's setting, followed as it changes). Arrow keys move between them.
 
 - The choice is kept in the browser's `localStorage` (`castle-theme`), per
   browser and per address (`127.0.0.1:8071` and `localhost:8071` differ),
-  beside the list/grid/map view, the sort order and the width of the
-  details panel. It applies to the browser's other tabs at once.
+  beside the list/grid/map view, the sort order, the list's thumbnails
+  switch and the width of the details panel. The theme applies to the
+  browser's other tabs at once; the others when a tab is opened or reloaded.
 - These are UI preferences, not derived from stored files, so keeping them
   is no exception to `remove` leaving no copies behind.
 - It is applied before the page is first drawn: a dark choice never flashes

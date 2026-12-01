@@ -23,6 +23,8 @@ type Page = 'search' | 'stats' | 'dups';
 
 const VIEW_KEY = 'castle-view';
 const SORT_KEY = 'castle-sort';
+/** `on` or `off`; anything else is off: the list without thumbnails. */
+const THUMBNAILS_KEY = 'castle-thumbnails';
 
 /** Stored as `name` or `name-desc`; anything else is the default. */
 function readSort(): Sort {
@@ -86,6 +88,11 @@ export function App({
   const changeView = useCallback((v: ResultView) => {
     setView(v);
     writeStored(VIEW_KEY, v);
+  }, []);
+  const [hasThumbnails, setHasThumbnails] = useState(() => readStored(THUMBNAILS_KEY) === 'on');
+  const changeThumbnails = useCallback((on: boolean) => {
+    setHasThumbnails(on);
+    writeStored(THUMBNAILS_KEY, on ? 'on' : 'off');
   }, []);
   const [sort, setSort] = useState<Sort>(readSort);
   const changeSort = useCallback((s: Sort) => {
@@ -209,6 +216,8 @@ export function App({
         onSelect={setSelected}
         view={view}
         onViewChange={changeView}
+        hasThumbnails={hasThumbnails}
+        onThumbnailsChange={changeThumbnails}
         sort={sort}
         onSortChange={changeSort}
         onSignedOut={onSignedOut}
