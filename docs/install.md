@@ -29,7 +29,7 @@ way to get it there.
 - Each archive has a `.sha256` file; `SHA256SUMS` lists them all.
 
 ```sh
-v=0.1.1 t=aarch64-apple-darwin
+v=0.2.0 t=aarch64-apple-darwin
 curl -fLO https://github.com/buntec/castle/releases/download/v$v/castle-$v-$t.tar.gz
 curl -fLO https://github.com/buntec/castle/releases/download/v$v/castle-$v-$t.tar.gz.sha256
 shasum -a 256 -c castle-$v-$t.tar.gz.sha256     # Linux: sha256sum -c
