@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
@@ -13,6 +13,9 @@ import {ApiError, newPairingCode, SignedOut, tailnetStatus} from '../api';
 import type {PairingCode, TailnetStatus} from '../api';
 import {qrPath} from '../tailnet';
 
+/** How often the open dialog asks whether castle is on the tailnet. */
+const POLL_MS = 3000;
+
 /** The QR code's side, in CSS pixels: big enough for a phone across a desk. */
 const QR_SIZE = 224;
 
@@ -25,6 +28,8 @@ type Code = PairingCode & {expiresAt: number};
 export function ConnectDevice({onSignedOut}: {onSignedOut: () => void}) {
   const [status, setStatus] = useState<TailnetStatus | null>(null);
   const [isOpen, setIsOpen] = useState(false);
+  // Opening asks again: a code is made only once the answer is fresh.
+  const [isChecking, setIsChecking] = useState(false);
 
   const refresh = useCallback(
     (signal?: AbortSignal) =>
@@ -43,6 +48,13 @@ export function ConnectDevice({onSignedOut}: {onSignedOut: () => void}) {
     return () => abort.abort();
   }, [refresh]);
 
+  // While open, follow castle getting on (or off) the tailnet.
+  useEffect(() => {
+    if (!isOpen) return;
+    const timer = window.setInterval(() => void refresh(), POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [isOpen, refresh]);
+
   if (status == null || status.state === 'off') return null;
   return (
     <>
@@ -54,13 +66,15 @@ export function ConnectDevice({onSignedOut}: {onSignedOut: () => void}) {
         size="sm"
         onClick={() => {
           setIsOpen(true);
-          void refresh();
+          setIsChecking(true);
+          void refresh().finally(() => setIsChecking(false));
         }}
       />
       <Dialog isOpen={isOpen} onOpenChange={setIsOpen} width={420}>
         {isOpen && (
           <ConnectForm
             status={status}
+            isChecking={isChecking}
             onRetry={() => void refresh()}
             onClose={() => setIsOpen(false)}
             onSignedOut={onSignedOut}
@@ -73,11 +87,13 @@ export function ConnectDevice({onSignedOut}: {onSignedOut: () => void}) {
 
 function ConnectForm({
   status,
+  isChecking,
   onRetry,
   onClose,
   onSignedOut,
 }: {
   status: TailnetStatus;
+  isChecking: boolean;
   onRetry: () => void;
   onClose: () => void;
   onSignedOut: () => void;
@@ -88,8 +104,12 @@ function ConnectForm({
   const [now, setNow] = useState(() => Date.now());
   const {copy, isCopied} = useClipboard({announce: 'Link copied'});
   const isServing = status.state === 'serving';
+  // One request at a time, also when StrictMode runs effects twice.
+  const inFlight = useRef(false);
 
   const makeCode = useCallback(() => {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setIsLoading(true);
     setError(null);
     newPairingCode()
@@ -101,13 +121,21 @@ function ConnectForm({
         if (e instanceof SignedOut) onSignedOut();
         else setError(e instanceof ApiError || e instanceof Error ? e.message : String(e));
       })
-      .finally(() => setIsLoading(false));
+      .finally(() => {
+        inFlight.current = false;
+        setIsLoading(false);
+      });
   }, [onSignedOut]);
+
+  // An error from before castle got (back) on the tailnet is stale.
+  useEffect(() => {
+    if (isServing) setError(null);
+  }, [isServing]);
 
   // A code as soon as castle is on the tailnet.
   useEffect(() => {
-    if (isServing && code == null && error == null && !isLoading) makeCode();
-  }, [isServing, code, error, isLoading, makeCode]);
+    if (isServing && !isChecking && code == null && error == null && !isLoading) makeCode();
+  }, [isServing, isChecking, code, error, isLoading, makeCode]);
 
   useEffect(() => {
     if (code == null) return;

@@ -62,11 +62,19 @@ export function App({
   onThemeChange: (choice: ThemeChoice) => void;
 }) {
   // A pairing link (a scanned QR code) carries a code to confirm.
-  const [pairCode] = useState(() =>
+  const [pairCode, setPairCode] = useState(() =>
     ACCESS === 'tailnet' ? codeFromUrl(window.location.pathname, window.location.hash) : null,
   );
+  // The startup token signs in on 127.0.0.1 only: on the tailnet, a link
+  // with one is a page to sign in to with a code.
   const [session, setSession] = useState<Session>(() =>
-    pairCode != null ? 'signed-out' : tokenFromUrl() != null ? 'signing-in' : 'ready',
+    pairCode != null
+      ? 'signed-out'
+      : tokenFromUrl() == null
+        ? 'ready'
+        : ACCESS === 'tailnet'
+          ? 'signed-out'
+          : 'signing-in',
   );
   const [page, setPage] = useState<Page>(() => pageOf(window.location.hash));
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
@@ -88,9 +96,15 @@ export function App({
   useEffect(() => {
     // The code is in the sign-in form now: drop it from the address bar.
     if (pairCode != null) window.history.replaceState(null, '', '/pair');
-  }, [pairCode]);
+    else if (ACCESS === 'tailnet' && tokenFromUrl() != null)
+      window.history.replaceState(null, '', '/#/');
+    // Once, as the page loads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const onPaired = useCallback(() => {
+    // Used up: a later sign-out must not offer it again.
+    setPairCode(null);
     window.history.replaceState(null, '', '/#/');
     setPage('search');
     setSession('ready');

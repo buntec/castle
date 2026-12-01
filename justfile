@@ -6,6 +6,8 @@ set positional-arguments
 # Dev runs use a repo-local store so they never touch ~/.local/share/castle.
 # Ingesting copies files; on APFS/Btrfs/XFS the copies are clones and take no space.
 dev_store := justfile_directory() / ".dev/store"
+# castle's data directory too: `serve --tailscale` keeps its login there.
+dev_data := justfile_directory() / ".dev/data"
 
 # List recipes
 default:
@@ -35,7 +37,7 @@ ci: lint check-frontend docs-build
 
 # Run castle against the dev store, e.g. `just run find --mime image/`
 run *args:
-    CASTLE_STORE='{{dev_store}}' cargo run --quiet -- "$@"
+    CASTLE_STORE='{{dev_store}}' XDG_DATA_HOME='{{dev_data}}' cargo run --quiet -- "$@"
 
 # Ingest paths into the dev store and print stats, e.g. `just try ~/Sync/Photos` (`--dry-run` to preview)
 try +paths:
@@ -44,13 +46,13 @@ try +paths:
 
 # Serve the web UI for the dev store (release build)
 serve *args:
-    CASTLE_STORE='{{dev_store}}' cargo run --release --quiet -- serve "$@"
+    CASTLE_STORE='{{dev_store}}' XDG_DATA_HOME='{{dev_data}}' cargo run --release --quiet -- serve "$@"
 
 # Develop the web UI with hot reload: the backend on :8072 for the dev store,
 # Vite on http://localhost:5173 (signed in by the link it opens)
 dev:
     #!/usr/bin/env sh
-    CASTLE_STORE='{{dev_store}}' CASTLE_WEB_TOKEN=dev cargo run --quiet -- serve --no-open --port 8072 &
+    CASTLE_STORE='{{dev_store}}' XDG_DATA_HOME='{{dev_data}}' CASTLE_WEB_TOKEN=dev cargo run --quiet -- serve --no-open --port 8072 &
     trap 'kill $! 2>/dev/null' EXIT INT TERM
     cd frontend && bunx vite --open '/#token=dev'
 

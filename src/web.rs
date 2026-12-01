@@ -224,15 +224,24 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         {
             say!("warning: could not open a browser: {e:#}");
         }
+        let tailnet = app.tailnet.clone();
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        tokio::spawn(async move {
-            stop_signal().await;
-            let _ = stop.send(true);
+        tokio::spawn({
+            let tailnet = tailnet.clone();
+            async move {
+                stop_signal().await;
+                // Remove the route first, while castle still answers on the
+                // port it forwards to: once castle is gone, another program
+                // could listen there.
+                if let Some(t) = tailnet {
+                    t.stop().await;
+                }
+                let _ = stop.send(true);
+            }
         });
         let until_stopped = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
             let _ = stopped.wait_for(|s| *s).await;
         };
-        let tailnet = app.tailnet.clone();
         let on_tailnet = match (&tailnet, tailnet_listener) {
             (Some(t), Some(l)) => {
                 tokio::spawn({
@@ -252,8 +261,8 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
             .await
             .context("serving");
         if let Some(t) = tailnet {
-            // Remove the route before anything else, while Tailscale still
-            // has somewhere to forward to.
+            // Stopped otherwise (serving failed): remove it now. A no-op if
+            // the signal did.
             t.stop().await;
         }
         if let Some(file) = &opts.link_file {
@@ -393,10 +402,14 @@ fn router_for(app: Shared, side: Side) -> Router {
     // The one API route a browser without the cookie may use.
     let api = match side {
         Side::Local => api.route("/session", post(session)),
-        Side::Tailnet => api.route("/pair", post(pair)),
+        // Anyone on the tailnet may try a code: read no more than one needs.
+        Side::Tailnet => api.route(
+            "/pair",
+            post(pair).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        ),
     }
     .layer(middleware::from_fn_with_state(
-        side,
+        (app.clone(), side),
         require_same_origin_for_changes,
     ));
     Router::new()
@@ -452,24 +465,29 @@ async fn require_own_host(
 /// from another page (another port of localhost, say) is refused, although
 /// the session cookie and the JSON body already keep such pages out.
 async fn require_same_origin_for_changes(
-    State(side): State<Side>,
+    State((app, side)): State<(Shared, Side)>,
     req: Request,
     next: Next,
 ) -> Response {
-    let scheme = match side {
-        Side::Local => "http",
-        // Tailscale terminates TLS.
-        Side::Tailnet => "https",
-    };
     let reads = [axum::http::Method::GET, axum::http::Method::HEAD].contains(req.method());
     let same = reads || {
-        let header_str = |name| req.headers().get(name).and_then(|h| h.to_str().ok());
-        match (header_str(header::ORIGIN), header_str(header::HOST)) {
-            (None, _) => true,
-            (Some(origin), Some(host)) => {
-                origin.eq_ignore_ascii_case(&format!("{scheme}://{host}"))
-            }
-            (Some(_), None) => false,
+        let origins: Vec<_> = req.headers().get_all(header::ORIGIN).iter().collect();
+        match origins[..] {
+            [] => true,
+            // One, and readable: anything else is refused, not skipped.
+            [origin] => match (origin.to_str(), side, &app.tailnet) {
+                (Ok(origin), Side::Local, _) => {
+                    let host = req
+                        .headers()
+                        .get(header::HOST)
+                        .and_then(|h| h.to_str().ok());
+                    host.is_some_and(|host| origin.eq_ignore_ascii_case(&format!("http://{host}")))
+                }
+                // Tailscale terminates TLS.
+                (Ok(origin), Side::Tailnet, Some(t)) => t.is_own_origin(origin),
+                _ => false,
+            },
+            _ => false,
         }
     };
     if same {
@@ -508,8 +526,9 @@ async fn require_session(
         ),
         (Side::Tailnet, None) => return error(StatusCode::NOT_FOUND, "not on the tailnet"),
     };
-    let presented = cookie(req.headers(), name);
-    if presented.is_some_and(|t| same(t.as_bytes(), token.as_bytes())) {
+    // Any of them: another cookie of that name (another path's) must not
+    // hide the right one.
+    if cookies(req.headers(), name).any(|t| same(t.as_bytes(), token.as_bytes())) {
         next.run(req).await
     } else {
         error(StatusCode::UNAUTHORIZED, hint)
@@ -616,14 +635,15 @@ async fn tailnet_code(State(app): State<Shared>) -> Result<Response, ApiError> {
     }))
 }
 
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+/// The values of the cookies named `name`.
+fn cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(k, _)| *k == name)
+        .filter(move |(k, _)| *k == name)
         .map(|(_, v)| v)
 }
 
@@ -1868,7 +1888,7 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let set = headers[header::SET_COOKIE].to_str().unwrap();
         assert!(
-            set.starts_with("castle_tailnet_8071=tailnet-secret;"),
+            set.starts_with("__Host-castle_tailnet_8071=tailnet-secret;"),
             "{set}"
         );
         for part in ["HttpOnly", "Secure", "SameSite=Strict", "Max-Age=34560000"] {
@@ -1878,7 +1898,7 @@ mod tests {
         let (status, _, _) = call(&tailnet, pair(&code)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-        let cookie = "castle_tailnet_8071=tailnet-secret";
+        let cookie = "__Host-castle_tailnet_8071=tailnet-secret";
         let (status, _, body) = call(
             &tailnet,
             tailnet_req("GET", "/api/tailnet", Some(cookie), ""),
@@ -1906,6 +1926,38 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+
+        // A cookie of the same name set for a narrower path, which browsers
+        // send first, does not hide the right one.
+        let shadowed = format!("__Host-castle_tailnet_8071=wrong; {cookie}");
+        let (status, _, _) = call(
+            &tailnet,
+            tailnet_req("GET", "/api/tailnet", Some(&shadowed), ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // An Origin that can't be read, or two, is refused, not skipped.
+        for origins in [
+            vec![HeaderValue::from_bytes(b"https://\xff").unwrap()],
+            vec![
+                HeaderValue::from_static("https://box.tail1.ts.net:8071"),
+                HeaderValue::from_static("https://evil.example"),
+            ],
+        ] {
+            let mut req = tailnet_req("POST", "/api/tailnet/codes", Some(cookie), "");
+            req.headers_mut().remove(header::ORIGIN);
+            for o in origins {
+                req.headers_mut().append(header::ORIGIN, o);
+            }
+            let (status, _, _) = call(&tailnet, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        // Far more than a code is refused before it is read.
+        let big = format!(r#"{{"code":"{}"}}"#, "A".repeat(4096));
+        let (status, _, _) = call(&tailnet, tailnet_req("POST", "/api/pair", None, &big)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]
@@ -2753,8 +2805,13 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_static("a=1; castle_session_1=tok"),
         );
-        assert_eq!(cookie(&h, "castle_session_1"), Some("tok"));
-        assert_eq!(cookie(&h, "castle_session_2"), None);
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_static("castle_session_1=x"),
+        );
+        let all = |name| cookies(&h, name).collect::<Vec<_>>();
+        assert_eq!(all("castle_session_1"), ["tok", "x"]);
+        assert!(all("castle_session_2").is_empty());
         assert!(same(b"tok", b"tok"));
         assert!(!same(b"tok", b"tak"));
         assert!(!same(b"tok", b"toke"));

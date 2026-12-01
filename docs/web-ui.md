@@ -251,8 +251,11 @@ What `--tailscale` does with `tailscale serve`:
 
 - It forwards HTTPS for the tailnet name and port to a second listener of
   castle's, on 127.0.0.1. Tailscale terminates TLS.
-- It never replaces another route on that port: castle keeps serving
-  locally and says why. Remove that route or choose another `--port`.
+- It never replaces another route on that port, or shares the port: another
+  path served there would share the UI's origin and see its cookie. Nor
+  does it serve a port Funnel opens to the public internet; if Funnel is
+  turned on for castle's port later, castle removes its route. castle keeps
+  serving locally and says why: remove that route or choose another `--port`.
 - If Tailscale isn't running, or the route disappears (Tailscale restarted),
   castle says so, keeps serving locally and tries again every 10 seconds.
 - Stopping `serve` removes only the route castle created. A route left by a
@@ -270,7 +273,11 @@ What `--tailscale` does with `tailscale serve`:
   on 127.0.0.1, and the startup link doesn't sign in there. The listeners are
   told apart by the connection, so no forwarded header is trusted.
 - Codes are 10 random characters (50 bits), work once and briefly, and at most
-  16 wait at once. The cookie is `HttpOnly`, `Secure` and `SameSite=Strict`.
+  16 wait at once. The cookie (`__Host-castle_tailnet_<port>`) is
+  `HttpOnly`, `Secure` and `SameSite=Strict`; its `__Host-` prefix keeps
+  other paths and plain-HTTP services on the host from shadowing it.
+- On exit, castle removes its route before it stops listening, so the route
+  never points at a port castle has let go.
 - Changes, one file's or many at once, must also come from the UI's own page.
   That covers all three kinds: tags, corrections and starting or cancelling OCR.
 - OCR runs `pdftoppm` and `tesseract` as other commands do: directly, never

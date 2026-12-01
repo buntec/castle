@@ -434,7 +434,7 @@ impl Config {
                             _ => {
                                 let known: &[&str] = match name {
                                     "ocr" => &["languages", "on_ingest", "jobs"],
-                                    "serve" => &["port", "open_browser", "theme"],
+                                    "serve" => &["port", "open_browser", "theme", "tailscale"],
                                     "find" => &["limit"],
                                     _ => &TOOLS.map(|t| t.name),
                                 };

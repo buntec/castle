@@ -97,6 +97,9 @@ struct ServeConfig {
     /// Routes of `tailscale serve` commands running in the foreground.
     #[serde(default)]
     foreground: HashMap<String, ServeConfig>,
+    /// The `host:port`s Funnel serves to the public internet.
+    #[serde(default)]
+    allow_funnel: HashMap<String, bool>,
 }
 
 #[derive(Deserialize)]
@@ -132,7 +135,34 @@ enum Route {
     Taken(String),
 }
 
+/// Whether Funnel serves `host:port` to the public internet: castle must
+/// never be there, whatever serves the port now.
+fn funneled(config: &ServeConfig, host: &str, port: u16) -> bool {
+    let at = format!("{host}:{port}");
+    std::iter::once(config)
+        .chain(config.foreground.values())
+        .flat_map(|c| &c.allow_funnel)
+        .any(|(key, on)| *on && key.eq_ignore_ascii_case(&at))
+}
+
+/// The background proxy at the root of `host:port`, if any.
+fn root_proxy(config: &ServeConfig, host: &str, port: u16) -> Option<String> {
+    let at = format!("{host}:{port}");
+    config
+        .web
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(&at))
+        .and_then(|(_, web)| web.handlers.get("/"))
+        .and_then(|h| h.proxy.clone())
+}
+
+/// What `host:port` serves. castle shares it with nothing: another handler
+/// on the port, even below the root, would share castle's origin (and see
+/// its cookie), or shadow its paths.
 fn route(config: &ServeConfig, host: &str, port: u16) -> Route {
+    if funneled(config, host, port) {
+        return Route::Taken("Funnel, to the public internet".into());
+    }
     let background = std::iter::once((config, false));
     let foreground = config.foreground.values().map(|c| (c, true));
     for (config, foreground) in background.chain(foreground) {
@@ -148,7 +178,20 @@ fn route(config: &ServeConfig, host: &str, port: u16) -> Route {
             .web
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(&format!("{host}:{port}")));
-        let Some(root) = web.and_then(|(_, web)| web.handlers.get("/")) else {
+        let Some((_, web)) = web else {
+            continue;
+        };
+        let mut others: Vec<&str> = web
+            .handlers
+            .keys()
+            .map(String::as_str)
+            .filter(|p| *p != "/")
+            .collect();
+        if !others.is_empty() {
+            others.sort_unstable();
+            return Route::Taken(format!("other paths ({})", others.join(", ")));
+        }
+        let Some(root) = web.handlers.get("/") else {
             continue;
         };
         return match (&root.proxy, &root.path) {
@@ -238,7 +281,10 @@ impl Tailnet {
             port,
             proxy: format!("http://127.0.0.1:{target}"),
             token,
-            cookie: format!("castle_tailnet_{port}"),
+            // `__Host-`: the browser takes it only from HTTPS, for the whole
+            // host and path `/`, so no other path or plain-HTTP service on
+            // the host can set one that shadows it.
+            cookie: format!("__Host-castle_tailnet_{port}"),
             programs,
             record: data_dir.join(ROUTES_DIR).join(port.to_string()),
             status: watch::Sender::new(Status::Starting),
@@ -287,6 +333,17 @@ impl Tailnet {
         host == format!("{name}:{}", self.port) || (self.port == 443 && host == name)
     }
 
+    /// Whether `origin` (an Origin header) is the UI's on the tailnet.
+    /// Browsers leave out the default port, 443.
+    pub fn is_own_origin(&self, origin: &str) -> bool {
+        let Some(name) = self.host.lock().unwrap().clone() else {
+            return false;
+        };
+        let origin = origin.to_ascii_lowercase();
+        origin == format!("https://{name}:{}", self.port)
+            || (self.port == 443 && origin == format!("https://{name}"))
+    }
+
     /// A new one-time code, as typed (no dashes).
     pub fn create_code(&self) -> Result<String, String> {
         let mut codes = self.codes.lock().unwrap();
@@ -308,6 +365,10 @@ impl Tailnet {
     /// Use up `code`; whether it was valid. Case, spaces and dashes do not
     /// matter, and misread letters count as the digits they look like.
     pub fn redeem_code(&self, code: &str) -> bool {
+        // Far longer than any code: not worth normalizing.
+        if code.len() > 4 * CODE_LEN {
+            return false;
+        }
         let code = normalize_code(code);
         let mut codes = self.codes.lock().unwrap();
         codes
@@ -424,6 +485,15 @@ impl Tailnet {
         let (host, url) = tailnet_url(&self.cli(&["status", "--json"]).await?, self.port)?;
         *self.host.lock().unwrap() = Some(host.clone());
         let config = self.serve_config().await?;
+        let ours = |t: String| t == self.proxy || self.recorded() == Some(t);
+        if funneled(&config, &host, self.port)
+            && root_proxy(&config, &host, self.port).is_some_and(ours)
+        {
+            // Funnel was turned on for castle's port: never be public.
+            self.off().await?;
+            state.owned = false;
+            self.set_record(None);
+        }
         match route(&config, &host, self.port) {
             Route::Proxy(target) if target == self.proxy => return Ok(Some(url)),
             // Left by a castle that was killed: this port is ours now.
@@ -500,7 +570,10 @@ impl Tailnet {
             Err(e) => Err(e),
         };
         match removed {
-            Ok(()) => self.set_record(None),
+            Ok(()) => {
+                state.owned = false;
+                self.set_record(None);
+            }
             // The record stays: the next start replaces the route.
             Err(e) => say!("warning: could not remove the tailscale serve route: {e}"),
         }
@@ -625,17 +698,34 @@ mod tests {
             check(r#"{"TCP":{"8071":{"HTTP":true}}}"#),
             Route::Taken("plain HTTP".into())
         );
-        // Other ports, and paths below the root, leave the root free.
+        // Other ports leave it free.
         assert_eq!(
             check(
                 r#"{"Web":{"box.tail1.ts.net:5173":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:5173"}}}}}"#
             ),
             Route::Free
         );
+        // Paths below the root take the port: they would share castle's
+        // origin, or shadow its paths.
         assert_eq!(
             check(
-                r#"{"Web":{"box.tail1.ts.net:8071":{"Handlers":{"/api":{"Proxy":"http://127.0.0.1:9"}}}}}"#
+                r#"{"Web":{"box.tail1.ts.net:8071":{"Handlers":{"/api":{"Proxy":"http://127.0.0.1:9"},"/b":{"Path":"/srv"}}}}}"#
             ),
+            Route::Taken("other paths (/api, /b)".into())
+        );
+        assert_eq!(
+            check(
+                r#"{"Web":{"box.tail1.ts.net:8071":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9000"},"/x":{"Proxy":"http://127.0.0.1:9"}}}}}"#
+            ),
+            Route::Taken("other paths (/x)".into())
+        );
+        // Funnel on the port, even for a path castle does not need.
+        assert_eq!(
+            check(r#"{"AllowFunnel":{"Box.tail1.ts.net:8071":true}}"#),
+            Route::Taken("Funnel, to the public internet".into())
+        );
+        assert_eq!(
+            check(r#"{"AllowFunnel":{"box.tail1.ts.net:8443":true}}"#),
             Route::Free
         );
         let foreground = format!(
@@ -680,6 +770,13 @@ mod tests {
     }
 
     #[test]
+    fn overlong_codes_are_refused_unread() {
+        let dir = scratch();
+        let t = tailnet(dir.as_path(), Vec::new());
+        assert!(!t.redeem_code(&"A".repeat(1 << 20)));
+    }
+
+    #[test]
     fn misread_letters_count_as_digits() {
         assert_eq!(normalize_code(" ab1-oIl "), "AB1011");
     }
@@ -714,6 +811,13 @@ mod tests {
         assert!(!t.is_own_host("box.tail1.ts.net"));
         assert!(!t.is_own_host("box.tail1.ts.net:8072"));
         assert!(!t.is_own_host("localhost:8071"));
+
+        assert!(t.is_own_origin("https://box.tail1.ts.net:8071"));
+        assert!(!t.is_own_origin("http://box.tail1.ts.net:8071"));
+        assert!(!t.is_own_origin("https://box.tail1.ts.net"));
+        let on_443 = Tailnet::serving_for_tests("box.tail1.ts.net", 443, "t");
+        assert!(on_443.is_own_origin("https://box.tail1.ts.net"));
+        assert!(on_443.is_own_origin("https://box.tail1.ts.net:443"));
     }
 
     #[test]
@@ -748,7 +852,9 @@ case "$*" in
       printf '%s"%s":{{"Handlers":{{"/":{{"Proxy":"%s"}}}}}}' "$sep" "$at" "$proxy"
       sep=,
     done < '{d}/routes'
-    printf '}}}}\n' ;;
+    printf '}}'
+    if [ -f '{d}/funnel' ]; then printf ',"AllowFunnel":{{"%s":true}}' "$(cat '{d}/funnel')"; fi
+    printf '}}\n' ;;
   "serve --bg --yes --https="*)
     port=${{4#--https=}}
     echo "box.tail1.ts.net:$port $5" >> '{d}/routes' ;;
@@ -831,6 +937,19 @@ esac
             "box.tail1.ts.net:8071 http://127.0.0.1:9000\n"
         );
         assert_eq!(t.recorded().as_deref(), Some("http://127.0.0.1:9000"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leaves_its_port_when_funnel_is_turned_on() {
+        let fake = Fake::new(&[]);
+        let t = fake.tailnet();
+        t.attempt().await.unwrap();
+        std::fs::write(fake.dir.join("funnel"), "box.tail1.ts.net:8071").unwrap();
+        let e = t.attempt().await.unwrap_err();
+        assert!(e.contains("Funnel"), "{e}");
+        assert_eq!(fake.routes(), "", "never on the public internet");
+        assert_eq!(t.recorded(), None);
     }
 
     #[cfg(unix)]
