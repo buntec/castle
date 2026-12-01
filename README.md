@@ -46,6 +46,7 @@ castle open 6d941b40                        # open with the default app
 castle find --tag 'lisbon 2019' --export ~/Desktop/lisbon
 
 castle serve                                # web UI: search, previews, map, timeline, bulk tagging
+castle service install                      # keep it running, from login on (launchd, systemd)
 
 castle replicate /Volumes/Backup/castle     # copy what a second store lacks
 castle replicate user@nas:castle            # the same over SSH

@@ -34,7 +34,7 @@ on_ingest = true             # ingest OCRs as with --ocr; --no-ocr turns it off 
 jobs = 2                     # OCR jobs the web UI runs at once, 1 to 4 [default: 1]
 
 [serve]
-port = 8080                  # --port [default: 8071, or any free port if taken]
+port = 8080                  # --port [default: 8071, or a free port if taken, but not for `castle service`]
 open_browser = false         # --no-open (and --open) [default: true]
 theme = "dark"               # the web UI's theme: "system", "light" or "dark" [default: "system"]
 

@@ -8,7 +8,8 @@ castle serve --no-open     # only print the link
 
 `serve.port` and `serve.open_browser` in the [config file](config.md) set
 defaults for `--port` and `--no-open`; `--open` overrides the latter.
-`serve.theme` sets the default [theme](#theme).
+`serve.theme` sets the default [theme](#theme). To keep it running, started
+at login, see [in the background](#in-the-background).
 
 ## What it does
 
@@ -163,11 +164,58 @@ Like `castle find ... --hashes | castle tag X -`, for the files picked in the re
   whole transitive group `dups --similar` would show.
 - The browser is told not to cache previews or files, so no copy outlives a `castle remove`.
 
+## In the background
+
+```sh
+castle service install     # start now and at every login
+castle service open        # open the UI in the browser, signed in
+castle service status
+castle service restart     # after an upgrade or a config change
+castle service uninstall
+```
+
+| | macOS | Linux |
+|-|-|-|
+| runs as | launchd agent `com.castle.serve` | systemd user unit `castle-serve.service` |
+| unit file | `~/Library/LaunchAgents/com.castle.serve.plist` | `~/.config/systemd/user/castle-serve.service`, under systemd's `XDG_CONFIG_HOME` if it has one |
+| log | `~/Library/Logs/castle/serve.log` | `journalctl --user -u castle-serve.service` |
+
+- It runs `castle serve` as your user. It reads the [config file](config.md)
+  at each start: `castle service restart` applies a change.
+- `--store` and `--config` given to `install` (or `CASTLE_STORE` and
+  `CASTLE_CONFIG` set then) are kept in the unit, as are `PATH`, so tools
+  like `tesseract` are found, and the XDG directories castle looks in (those
+  not set then are not taken from systemd's environment either).
+  Run `install` again to change them; `install --print` shows the unit.
+- `install` refuses a store that is not there, and `[tools]` that are not.
+  It keeps the path castle was run by, symlinks included
+  (`~/.nix-profile/bin/castle` stays): run it from a castle that stays where
+  it is, not a build directory.
+- It listens on `serve.port` (8071 by default) and never on another port: if
+  that is taken, it fails and says so in the log.
+- It never opens a browser, and prints no sign-in link. It writes the link to
+  `$XDG_STATE_HOME/castle/serve-url` (else `~/.local/state/castle/serve-url`),
+  readable by you only, and removes it when it stops. `castle service open`
+  opens it once the server has accepted its token, as the browser will.
+- The link changes at each start, as for any `serve`: after a restart or a
+  reboot, sign in again with `castle service open`.
+- `install` and `restart` wait up to 30 seconds for the service to be up and
+  say `ready`. Otherwise (rebuilding the index, waiting for an ingest,
+  failing) they say it is still starting; `status` and the log say why.
+- After a failure it starts again: on macOS at most once a minute, on Linux
+  after 10 seconds, giving up after 5 failures in 5 minutes. A store on a
+  drive that is not mounted yet is a failure. `restart` and `install` try
+  again at once.
+- When stopped (`uninstall`, `install` again, logout, shutdown), OCR jobs stop
+  as with Ctrl-C. It gets 45 seconds before it is killed.
+- `uninstall` keeps the unit if the service could not be stopped, so it can
+  be run again.
+
 ## Security
 
 - Answers only requests for `localhost`, `127.0.0.1` or `[::1]`.
-- The printed link carries a random token that signs a browser in until the
-  server stops. Only signed-in browsers get the API.
+- The printed link (for the [service](#in-the-background), the link file)
+  carries a random token that signs a browser in until the server stops. Only signed-in browsers get the API.
 - Changes, one file's or many at once, must also come from the UI's own page.
   That covers all three kinds: tags, corrections and starting or cancelling OCR.
 - OCR runs `pdftoppm` and `tesseract` as other commands do: directly, never
