@@ -23,7 +23,7 @@
 //! the store, the API answers 503 and the UI says so. A tag or correction
 //! takes the exclusive lock the same way, waiting a moment for readers to
 //! finish. Previews read only the blob, which needs no lock, as does OCR
-//! until it keeps its result. Requests that change something must come from
+//! until it keeps its result, and a folder's zip once its contents are known. Requests that change something must come from
 //! the UI's own origin.
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -49,7 +49,10 @@ use crate::log::{Correction, Record};
 use crate::query::{self, BlobReply, FilterArgs, FindArgs, FindReply, SortKey};
 use crate::store::{Busy, Store};
 use crate::tailscale::{self, Tailnet};
-use crate::{annotate, db, export, folders, maintenance, ocr, ocr_jobs, source_path, thumb};
+use crate::{
+    annotate, archive, db, export, folder_export, folders, maintenance, ocr, ocr_jobs, source_path,
+    thumb,
+};
 
 #[derive(Embed)]
 #[folder = "frontend/dist"]
@@ -397,6 +400,7 @@ fn router_for(app: Shared, side: Side) -> Router {
         .route("/blobs/{hash}/thumbnail", get(thumbnail))
         .route("/timeline", get(timeline))
         .route("/folders", get(folders))
+        .route("/folders/zip", get(folder_zip))
         .route("/stats", get(stats))
         .route("/dups", get(dups))
         .route("/ocr", get(ocr_list).post(ocr_start))
@@ -871,6 +875,12 @@ struct FindQuery {
     dir: Option<String>,
     /// `/folders` only: the first of the folder's files to list.
     offset: Option<usize>,
+    /// `/folders/zip` only: older versions too.
+    #[serde(default)]
+    versions: bool,
+    /// `/folders/zip` only: what the zip would hold, as JSON, not the zip.
+    #[serde(default)]
+    summary: bool,
 }
 
 impl FindQuery {
@@ -1008,6 +1018,7 @@ async fn folders(
     }
     let offset = q.offset.take().unwrap_or(0);
     (q.sort, q.order, q.limit, q.unit) = (None, None, None, None);
+    (q.versions, q.summary) = (false, false);
     let args = tokio::task::spawn_blocking(move || q.into_args())
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))??;
@@ -1030,6 +1041,180 @@ async fn folders(
     .await?;
     // Paths and dates of the user's files: never kept by the browser.
     Ok(([(header::CACHE_CONTROL, NO_STORE)], axum::Json(reply)).into_response())
+}
+
+/// What a folder's zip would hold: `/folders/zip?summary=true`.
+#[derive(Serialize)]
+struct ZipSummary {
+    /// The archive's file name.
+    name: String,
+    files: u64,
+    bytes: u64,
+    /// Paths left out: a part of them is `.` or `..`.
+    skipped: u64,
+}
+
+/// A folder of the Folders view (`device`, and `dir` as `/folders` takes
+/// it; none for the device's top) as a zip, as `export --folder` writes it:
+/// each path's current content, with `versions` older ones too, of the paths
+/// whose current content matches the filters of `/find`. With `summary`,
+/// only what it would hold.
+///
+/// The plan is made under the shared lock, like any read; the zip is then
+/// streamed without it, as `content` serves a file: blobs never change, so a
+/// long download holds off no ingest. One removed meanwhile ends the download
+/// with an error. The zip is written in a blocking thread into a small
+/// channel feeding the response, so nothing is kept on disk and a browser
+/// that goes away stops the thread at its next write.
+async fn folder_zip(
+    State(app): State<Shared>,
+    Query(mut q): Query<FindQuery>,
+) -> Result<Response, ApiError> {
+    let device = q
+        .device
+        .take()
+        .filter(|d| !d.is_empty())
+        .ok_or_else(|| bad_request("a device is needed"))?;
+    let dir = match q.dir.take().as_deref().map(str::trim) {
+        None | Some("") => b"/".to_vec(),
+        Some(h) => match source_path::from_hex(h) {
+            Some(b)
+                if b.starts_with(b"/")
+                    && b.ends_with(b"/")
+                    && !b.split(|&c| c == b'/').any(|p| p == b"." || p == b"..") =>
+            {
+                b
+            }
+            _ => {
+                return Err(bad_request(
+                    "dir must be lowercase hex bytes of an absolute folder, ending in /",
+                ));
+            }
+        },
+    };
+    let (versions, summary) = (q.versions, q.summary);
+    (q.sort, q.order, q.limit, q.unit, q.offset) = (None, None, None, None, None);
+    (q.versions, q.summary) = (false, false);
+    let args = tokio::task::spawn_blocking(move || q.into_args())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))??;
+    let (plan, root) = with_index(&app, move |_, conn| {
+        let filter =
+            folders::Filter::of(conn, args.filter).map_err(|e| bad_request(format!("{e:#}")))?;
+        let root = folder_export::root_name(&device, &dir, true)?;
+        let plan = folder_export::plan(conn, &device, &dir, &root, &filter, versions, true)?;
+        Ok((plan, root))
+    })
+    .await?;
+    let name = format!("{}.zip", String::from_utf8_lossy(&root));
+    if summary {
+        return Ok(no_store(ZipSummary {
+            name,
+            files: plan.files,
+            bytes: plan.bytes,
+            skipped: plan.skipped,
+        }));
+    }
+    if plan.files == 0 {
+        return Err(not_found("nothing in this folder matches"));
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(ZIP_CHUNKS);
+    let store = Store::at(&app.root);
+    tokio::task::spawn_blocking(move || {
+        let out = ChannelWriter {
+            tx: tx.clone(),
+            buf: Vec::with_capacity(ZIP_CHUNK),
+        };
+        let write = || {
+            let out =
+                folder_export::write_archive(&store, &plan, archive::Format::Zip, out, |_| {})?;
+            Ok(std::io::Write::flush(&mut { out })?)
+        };
+        // A panic must cut the download off too, not end it as if complete.
+        let result: Result<()> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("writing the zip panicked")));
+        if let Err(e) = result {
+            // A browser that went away is no error; anything else ends the
+            // download as failed: the response has begun, so it can only
+            // be cut off.
+            if !e.chain().any(|c| {
+                c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+            }) {
+                say!("a zip download failed: {e:#}");
+                let _ = tx.blocking_send(Err(std::io::Error::other(format!("{e:#}"))));
+            }
+        }
+    });
+    let h = [
+        (
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/zip"),
+        ),
+        (
+            header::CONTENT_DISPOSITION,
+            header_value(&content_disposition(false, &name)),
+        ),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+        (header::CACHE_CONTROL, NO_STORE),
+    ];
+    Ok((h, Body::from_stream(ChunkStream(rx))).into_response())
+}
+
+/// A zip download's chunks in flight: at most this many, of this size.
+const ZIP_CHUNKS: usize = 4;
+const ZIP_CHUNK: usize = 64 * 1024;
+
+type Chunk = std::io::Result<Vec<u8>>;
+
+/// Writes into a channel, in chunks; fails with `BrokenPipe` once the
+/// receiving end (the response) is gone.
+struct ChannelWriter {
+    tx: tokio::sync::mpsc::Sender<Chunk>,
+    buf: Vec<u8>,
+}
+
+impl ChannelWriter {
+    fn send(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(ZIP_CHUNK));
+        self.tx.blocking_send(Ok(chunk)).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the browser went away")
+        })
+    }
+}
+
+impl std::io::Write for ChannelWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() >= ZIP_CHUNK {
+            self.send()?;
+        }
+        let n = data.len().min(ZIP_CHUNK - self.buf.len());
+        self.buf.extend_from_slice(&data[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.send()
+    }
+}
+
+/// The receiving end of a [`ChannelWriter`], as a response body.
+struct ChunkStream(tokio::sync::mpsc::Receiver<Chunk>);
+
+impl futures_core::Stream for ChunkStream {
+    type Item = Chunk;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Chunk>> {
+        self.0.poll_recv(cx)
+    }
 }
 
 #[derive(Serialize)]
@@ -2080,6 +2265,201 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn folders_download_as_zip() {
+        let (dir, store, mut conn) = crate::ingest::tests::setup("web-folder-zip");
+        let ingest = |conn: &mut Connection| {
+            crate::ingest::ingest(
+                &store,
+                conn,
+                &[dir.join("src")],
+                &crate::ingest::tests::opts(),
+            )
+            .unwrap();
+        };
+        ingest(&mut conn);
+        // other.txt gets a second version.
+        std::fs::write(dir.join("src/b/other.txt"), "changed").unwrap();
+        ingest(&mut conn);
+        drop(conn);
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "test".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
+        let c = Some("castle_session_1=secret");
+        let src = source_path::raw(&std::fs::canonicalize(dir.join("src")).unwrap());
+        let hex = |p: &[u8]| source_path::to_hex(&[p, b"/"].concat());
+        let b_dir = hex(&[&src[..], b"/b"].concat());
+        let zip = async |uri: &str| {
+            let res = app.clone().oneshot(get(uri, c)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{uri}");
+            let h = res.headers().clone();
+            assert_eq!(h[header::CONTENT_TYPE], "application/zip");
+            assert_eq!(h[header::CACHE_CONTROL], NO_STORE);
+            assert!(h.get(header::CONTENT_LENGTH).is_none());
+            assert!(h.get(header::ACCEPT_RANGES).is_none());
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let entries = crate::archive::tests::read_zip(&body);
+            let entries: Vec<(String, String)> = entries
+                .into_iter()
+                .map(|(n, _, data, _, _)| (n, String::from_utf8(data).unwrap()))
+                .collect();
+            (h, entries)
+        };
+        let summary = async |uri: &str| {
+            let (status, headers, body) = call(&app, get(uri, c)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(headers[header::CACHE_CONTROL], NO_STORE);
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+
+        assert_eq!(
+            call(
+                &app,
+                get(&format!("/api/folders/zip?device=test&dir={b_dir}"), None)
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Current contents, rooted at the folder's own name.
+        let (h, entries) = zip(&format!("/api/folders/zip?device=test&dir={b_dir}")).await;
+        assert_eq!(
+            h[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"b.zip\"; filename*=UTF-8''b.zip"
+        );
+        let want = |e: &[(&str, &str)]| -> Vec<(String, String)> {
+            e.iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            entries,
+            want(&[
+                ("b/", ""),
+                ("b/copy.txt", "the quick brown fox"),
+                ("b/other.txt", "changed"),
+            ])
+        );
+        let s = summary(&format!(
+            "/api/folders/zip?device=test&dir={b_dir}&summary=true"
+        ))
+        .await;
+        assert_eq!(s["name"], "b.zip", "{s}");
+        assert_eq!(s["files"], 2, "{s}");
+        assert_eq!(s["bytes"], 19 + 7, "{s}");
+
+        // All versions: older ones as -vN.
+        let (_, entries) = zip(&format!(
+            "/api/folders/zip?device=test&dir={b_dir}&versions=true"
+        ))
+        .await;
+        assert_eq!(
+            entries,
+            want(&[
+                ("b/", ""),
+                ("b/copy.txt", "the quick brown fox"),
+                ("b/other.txt", "changed"),
+                ("b/other-v1.txt", "something else"),
+            ])
+        );
+        let s = summary(&format!(
+            "/api/folders/zip?device=test&dir={b_dir}&versions=true&summary=true"
+        ))
+        .await;
+        assert_eq!(s["files"], 3, "{s}");
+
+        // The search's filters, by each path's current content.
+        let (_, entries) = zip(&format!(
+            "/api/folders/zip?device=test&dir={b_dir}&text=fox"
+        ))
+        .await;
+        assert_eq!(
+            entries,
+            want(&[("b/", ""), ("b/copy.txt", "the quick brown fox")])
+        );
+        let s = summary(&format!(
+            "/api/folders/zip?device=test&dir={b_dir}&text=else&summary=true"
+        ))
+        .await;
+        assert_eq!(s["files"], 0, "{s}");
+        assert_eq!(
+            call(
+                &app,
+                get(
+                    &format!("/api/folders/zip?device=test&dir={b_dir}&text=else"),
+                    c
+                )
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+
+        // The device's top: named after the device, the whole tree.
+        let (h, entries) = zip("/api/folders/zip?device=test").await;
+        assert!(
+            h[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .contains("filename=\"test.zip\""),
+            "{h:?}"
+        );
+        assert_eq!(entries.iter().filter(|e| !e.0.ends_with('/')).count(), 3);
+        assert!(
+            entries.iter().all(|e| e.0.starts_with("test/")),
+            "{entries:?}"
+        );
+
+        for bad in [
+            format!("/api/folders/zip?dir={b_dir}"),
+            "/api/folders/zip?device=test&dir=2F".into(),
+            "/api/folders/zip?device=test&dir=612f".into(),
+            "/api/folders/zip?device=test&dir=2f2e2e2f".into(),
+            "/api/folders/zip?device=test&text=AND".into(),
+        ] {
+            assert_eq!(
+                call(&app, get(&bad, c)).await.0,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
+
+        // A blob gone once the download has begun (`castle remove`) cuts it
+        // off: never a zip that looks complete.
+        let other = crate::store::hash_file(&dir.join("src/b/other.txt")).unwrap();
+        std::fs::remove_file(store.blob_path(&other)).unwrap();
+        let res = app
+            .clone()
+            .oneshot(get(&format!("/api/folders/zip?device=test&dir={b_dir}"), c))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_zip_stops_when_the_browser_goes_away() {
+        let (tx, rx) = tokio::sync::mpsc::channel(ZIP_CHUNKS);
+        let mut w = ChannelWriter {
+            tx,
+            buf: Vec::new(),
+        };
+        std::io::Write::write_all(&mut w, &[0; ZIP_CHUNK * 2]).unwrap();
+        drop(rx);
+        let e = std::io::Write::write_all(&mut w, &[0; ZIP_CHUNK]).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
     }
 
     #[tokio::test]

@@ -34,6 +34,7 @@ rust-embed = { version = "8", features = ["mime-guess"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 tar = { version = "0.4.46", default-features = false }
+futures-core = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "sync", "process", "time", "io-util"] }
 toml = { version = "0.9.12", default-features = false, features = ["parse", "std"] }
 tower = { version = "0.5", features = ["util"] }

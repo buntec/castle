@@ -7,7 +7,8 @@
 //! that would clash get a number. The plan is then written to a directory
 //! (as `export` writes files: exact names, never overwriting, reusing an
 //! identical file) or streamed into an archive by [`write_archive`], which
-//! takes any `Write`.
+//! takes any `Write`: a file here, an HTTP response for the web UI's
+//! "Download as zip".
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -527,8 +528,33 @@ fn devices(conn: &Connection) -> Result<Vec<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The device, folder (ending in `/`) and root name `--folder` names.
-fn resolve_folder(conn: &Connection, arg: &OsStr) -> Result<(String, Vec<u8>, Vec<u8>)> {
+/// The name of the folder an export of `folder` (on `device`) is rooted at:
+/// the folder's own name, or for the device's root (`/`) the device's. With
+/// `text_names`, as text (for zip). Always one safe part of a path.
+pub fn root_name(device: &str, folder: &[u8], text_names: bool) -> Result<Vec<u8>> {
+    let mut path = folder;
+    while let Some(rest) = path.strip_suffix(b"/") {
+        path = rest;
+    }
+    let root = match path.iter().rposition(|&c| c == b'/') {
+        Some(i) if i + 1 < path.len() => path[i + 1..].to_vec(),
+        _ => device_root(device),
+    };
+    let mut root = numbered_dir(&root, 0);
+    if text_names {
+        root = numbered_dir(&text_name(&root), 0);
+    }
+    if !safe_part(&root) {
+        bail!(
+            "internal error: unsafe folder name {:?}",
+            root.escape_ascii().to_string()
+        );
+    }
+    Ok(root)
+}
+
+/// The device and folder (ending in `/`) `--folder` names.
+fn resolve_folder(conn: &Connection, arg: &OsStr) -> Result<(String, Vec<u8>)> {
     let (device, mut path) = parse_folder(arg)?;
     let all = devices(conn)?;
     let device = match device {
@@ -545,17 +571,6 @@ fn resolve_folder(conn: &Connection, arg: &OsStr) -> Result<(String, Vec<u8>, Ve
     };
     while path.len() > 1 && path.ends_with(b"/") {
         path.pop();
-    }
-    let root = match path.iter().rposition(|&c| c == b'/') {
-        Some(i) if i + 1 < path.len() => path[i + 1..].to_vec(),
-        _ => device_root(&device),
-    };
-    let root = numbered_dir(&root, 0);
-    if !safe_part(&root) {
-        bail!(
-            "internal error: unsafe folder name {:?}",
-            root.escape_ascii().to_string()
-        );
     }
     let file: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM provenance WHERE device = ?1 AND raw = ?2)",
@@ -581,7 +596,7 @@ fn resolve_folder(conn: &Connection, arg: &OsStr) -> Result<(String, Vec<u8>, Ve
         }
         bail!("nothing was ingested under {device}:{shown} (`castle find --path` searches paths)");
     }
-    Ok((device, path, root))
+    Ok((device, path))
 }
 
 /// `castle export --folder`.
@@ -597,14 +612,10 @@ pub fn run(store: &Store, conn: &Connection, args: Args) -> Result<()> {
     if let Some(at) = args.filter.near.filter(|at| at.place.is_some()) {
         say!("near {at}, within {} km", args.filter.radius);
     }
-    let (device, prefix, root) = resolve_folder(conn, &args.folder)?;
+    let (device, prefix) = resolve_folder(conn, &args.folder)?;
     let format = Format::of(&args.to);
     let text_names = format.is_some_and(Format::text_names);
-    let root = if text_names {
-        numbered_dir(&text_name(&root), 0)
-    } else {
-        root
-    };
+    let root = root_name(&device, &prefix, text_names)?;
     let filter = Filter::of(conn, args.filter)?;
     let plan = plan(
         conn,
@@ -1066,7 +1077,8 @@ mod tests {
         fs::write(out.join("b/copy.txt"), "mine").unwrap();
         let (root, first) = {
             let filter = Filter::default();
-            let (device, prefix, name) = resolve_folder(&conn, &folder(&conn, "/b")).unwrap();
+            let (device, prefix) = resolve_folder(&conn, &folder(&conn, "/b")).unwrap();
+            let name = root_name(&device, &prefix, false).unwrap();
             let p = make_plan(&conn, &device, &prefix, &name, &filter, false, false).unwrap();
             write_dir(&store, &p, &out, &Progress::bytes(0, "")).unwrap()
         };
@@ -1078,7 +1090,8 @@ mod tests {
         );
         assert!(first.iter().all(|w| !w.reused));
         // Again: everything is there already, nothing new is written.
-        let (device, prefix, name) = resolve_folder(&conn, &folder(&conn, "/b")).unwrap();
+        let (device, prefix) = resolve_folder(&conn, &folder(&conn, "/b")).unwrap();
+        let name = root_name(&device, &prefix, false).unwrap();
         let p = make_plan(
             &conn,
             &device,

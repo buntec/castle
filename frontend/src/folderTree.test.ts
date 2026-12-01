@@ -14,6 +14,8 @@ import {
   parseKey,
   toLoad,
   versionsLabel,
+  zipSummaryLabel,
+  zipTarget,
 } from './folderTree';
 import type {FolderStatus, Loaded, Row} from './folderTree';
 
@@ -204,4 +206,36 @@ test('files changed: the status keeps its numbers while the same search loads ag
   // Loading again after a failure: still nothing known.
   const failed: FolderStatus = {files: null, isLoading: false, nearPlace: null, filters};
   expect(loadingStatus(failed, filters).files).toBeNull();
+});
+
+test('device and folder rows download as zip, other rows do not', () => {
+  const rows = buildRows(
+    [{name: 'laptop', files: 2, bytes: 3}],
+    new Map([
+      [
+        listingKey('laptop', ''),
+        done({
+          folders: [
+            {name: '/home/sam', dir: '2f686f6d652f73616d2f', path: '/home/sam/', files: 2, bytes: 3},
+          ],
+          files: [],
+          more_files: 0,
+        }),
+      ],
+    ]),
+  );
+  const device = rows[0];
+  expect(zipTarget(device)).toEqual({device: 'laptop', dir: '', title: 'laptop'});
+  const folder = device.type === 'device' ? device.children[0] : null;
+  expect(folder != null && zipTarget(folder)).toEqual({
+    device: 'laptop',
+    dir: '2f686f6d652f73616d2f',
+    title: '/home/sam/',
+  });
+  expect(zipTarget({type: 'loading', id: 'x'})).toBeNull();
+});
+
+test('zip summaries', () => {
+  expect(zipSummaryLabel(1, 512)).toBe('1 file, 512 B');
+  expect(zipSummaryLabel(1234, 1536)).toBe('1,234 files, 1.5 KiB');
 });

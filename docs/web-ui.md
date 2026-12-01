@@ -28,7 +28,8 @@ it running, started at login, see [in the background](#in-the-background).
   *Added* is per path.)
 - A [timeline](#timeline) shows when the files found were taken; a period
   picked on it narrows the search.
-- Shows photos, videos, audio and PDFs; downloads files under their original names.
+- Shows photos, videos, audio and PDFs; downloads files under their original
+  names, and [folders as zips](#download-as-zip).
 - It changes the store in three ways only, in a file's details or for many
   files at once: tags, corrections, and [OCR](#ocr) of files never OCRed.
   It never changes or deletes files.
@@ -129,11 +130,36 @@ by device: the folders as they were on each machine.
   tests each path itself, not the other paths of its content.
 - The filter button of a folder (*Show only this folder*) sets *Path
   contains* to its path, ending in `/`.
+- The download button of a folder or device (*Download as zip*) downloads it
+  as a zip, as [`export --folder`](commands.md#--folder) writes one: rooted
+  at the folder's name (a device's at the device's), each path's current
+  content under its own name. [Below](#download-as-zip).
 - The [timeline](#timeline) counts contents, so its numbers can differ from
   the tree's paths: content at two paths is one file there, two here.
 - Paths that are not UTF-8 show their other bytes as `\xNN`; castle still
   tells them apart from a path with those characters.
 - No picking files for a change to many at once in this view yet.
+
+### Download as zip
+
+- A dialog shows the zip's name, how many files it holds and their size
+  before anything downloads. *Include earlier versions* adds each path's
+  older contents, as `notes-v1.txt`, `notes-v2.txt`, ... (numbered oldest
+  first; the current content keeps its name), and counts them.
+- The search's filters apply as in the tree: paths whose current content
+  matches, with all their versions when included.
+- Names, times and what is stored or deflated are as `export --folder`'s zip
+  (see [there](commands.md#--folder)); paths with a `.` or `..` part are left
+  out, and the dialog says how many.
+- The server makes the zip as it sends it: nothing is written to disk but the
+  download itself. So the browser knows no total size, and can't resume a
+  download that was cut off: it starts over.
+- Closing the tab or cancelling the download stops the server's work.
+- The store is locked only to work out what goes in the zip, as for any
+  page. Stored files never change, so an ingest can run while it downloads.
+  A file [removed](commands.md#remove) meanwhile fails the download (the
+  browser shows it as failed), rather than leaving it out silently.
+- Over [Tailscale](#over-tailscale) it works the same, for signed-in devices.
 
 ## OCR
 

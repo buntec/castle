@@ -213,6 +213,7 @@ dependencies = [
  "clap",
  "encoding_rs",
  "flate2",
+ "futures-core",
  "gethostname",
  "getrandom",
  "image",
