@@ -10,6 +10,7 @@ import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Section} from '@astryxdesign/core/Section';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Selector} from '@astryxdesign/core/Selector';
+import {Switch} from '@astryxdesign/core/Switch';
 import {
   Table,
   pixel,
@@ -67,6 +68,9 @@ type Props = {
   onSelect: (hash: string | null) => void;
   view: ResultView;
   onViewChange: (view: ResultView) => void;
+  /** Whether the list shows a preview of each file. */
+  hasThumbnails: boolean;
+  onThumbnailsChange: (on: boolean) => void;
   sort: Sort;
   onSortChange: (sort: Sort) => void;
   onSignedOut: () => void;
@@ -105,6 +109,8 @@ export function SearchPage({
   onSelect,
   view,
   onViewChange,
+  hasThumbnails,
+  onThumbnailsChange,
   sort,
   onSortChange,
   onSignedOut,
@@ -298,13 +304,20 @@ export function SearchPage({
 
   const columns = useMemo<TableColumn<Hit>[]>(
     () => [
-      {
-        key: 'preview',
-        header: '',
-        // A 64px preview; the cell adds its padding.
-        width: pixel(92),
-        renderCell: hit => <Preview hash={hit.hash} kind={hit.kind} mime={hit.mime} alt="" />,
-      },
+      // Without thumbnails, no Preview renders: none is requested.
+      ...(hasThumbnails
+        ? [
+            {
+              key: 'preview',
+              header: '',
+              // A 64px preview; the cell adds its padding.
+              width: pixel(92),
+              renderCell: (hit: Hit) => (
+                <Preview hash={hit.hash} kind={hit.kind} mime={hit.mime} alt="" />
+              ),
+            },
+          ]
+        : []),
       {
         key: 'name',
         header: 'Name',
@@ -372,7 +385,7 @@ export function SearchPage({
         renderCell: hit => <Text hasTabularNumbers>{bytes(hit.size)}</Text>,
       },
     ],
-    [onSelect, filterByTag],
+    [onSelect, filterByTag, hasThumbnails],
   );
 
   const header = (
@@ -582,6 +595,14 @@ export function SearchPage({
                 />
               </HStack>
             )}
+            {view === 'list' && (
+              <Switch
+                label="Thumbnails"
+                size="sm"
+                value={hasThumbnails}
+                onChange={onThumbnailsChange}
+              />
+            )}
             {view === 'grid' && (
               <CheckboxInput
                 label="Select all"
@@ -697,7 +718,7 @@ export function SearchPage({
               columns={columns}
               idKey="hash"
               plugins={{sort: sortPlugin, selection: selectionPlugin}}
-              density="balanced"
+              density={hasThumbnails ? 'balanced' : 'compact'}
               dividers="rows"
               hasHover
               verticalAlign="top"

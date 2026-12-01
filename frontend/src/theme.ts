@@ -9,7 +9,7 @@
 
 export type ThemeChoice = 'system' | 'light' | 'dark';
 
-/** localStorage key, beside `castle-view` and `castle-sort`. */
+/** localStorage key, beside `castle-view`, `castle-sort` and `castle-thumbnails`. */
 export const THEME_KEY = 'castle-theme';
 
 const CHOICES: readonly ThemeChoice[] = ['system', 'light', 'dark'];
