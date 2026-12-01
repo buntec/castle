@@ -90,6 +90,44 @@ nix develop                                # dev shell, in a checkout
   [`nix/package.nix`](../nix/package.nix): build, and copy the hash that
   `nix build` reports. The Nix CI workflow fails until then.
 
+### Home Manager
+
+The flake has a Home Manager module, `homeManagerModules.default`. It
+installs castle, writes its [config file](config.md) and points `[tools]` at
+the optional tools in the Nix store, so they are not added to your `PATH`.
+
+```nix
+{
+  inputs.castle.url = "github:buntec/castle";
+  # in your Home Manager modules:
+  imports = [ inputs.castle.homeManagerModules.default ];
+  programs.castle = {
+    enable = true;
+    settings = {                     # config.toml, as Nix
+      store = "~/archive/castle";
+      ocr.languages = [ "deu" "eng" ];
+      serve.open_browser = false;
+    };
+    tools.djvulibre = null;          # leave djvutxt to the PATH
+  };
+}
+```
+
+| option            | default                          | sets in `[tools]`                  |
+|-------------------|----------------------------------|------------------------------------|
+| `tools.poppler`   | `pkgs.poppler-utils`             | `pdftotext`, `pdfinfo`, `pdftoppm` |
+| `tools.djvulibre` | `pkgs.djvulibre`                 | `djvutxt`                          |
+| `tools.ffmpeg`    | `pkgs.ffmpeg`                    | `ffprobe`, `ffmpeg`                |
+| `tools.tesseract` | `pkgs.tesseract` (all languages) | `tesseract`                        |
+
+- `null` drops a tool from `[tools]`; a path in `settings.tools` wins.
+- `package` is castle itself; `null` manages only the config file.
+- The config file is checked with `castle config` when it is built: an
+  unknown key or a wrong type fails `home-manager switch`, naming the key.
+- Home Manager owns the file: it is read-only, and `castle config init`
+  leaves it alone. Move an existing `config.toml` into `settings` first.
+- Run `castle reindex` after adding a tool (`--ocr` for OCR), as without Nix.
+
 ## From source
 
 Needs Rust (stable) and Bun: `build.rs` builds the web UI with it.

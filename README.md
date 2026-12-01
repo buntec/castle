@@ -14,7 +14,7 @@ castles read it.
 
 - Binaries for macOS and Linux (static): [releases](https://github.com/buntec/castle/releases)
 - Homebrew: `brew install buntec/tap/castle`
-- Nix: `nix profile add github:buntec/castle`, or try `nix run github:buntec/castle -- --help`
+- Nix: `nix profile add github:buntec/castle`, or try `nix run github:buntec/castle -- --help`; also a [Home Manager module](docs/install.md#home-manager)
 - From a checkout, with Rust and [Bun](https://bun.sh): `cargo install --path . --locked`
 
 Optional tools add text of PDFs and DjVu, video metadata, video and HEIC

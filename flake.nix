@@ -55,5 +55,10 @@
       });
 
       formatter = forAll (pkgs: pkgs.nixfmt);
+
+      homeManagerModules = rec {
+        castle = ./nix/home-manager.nix;
+        default = castle;
+      };
     };
 }
