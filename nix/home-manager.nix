@@ -240,8 +240,8 @@ in
           are `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME`, from
           Home Manager's `xdg`, but only with `xdg.enable`, which exports them
           to your session too. Repeat here any of them you export yourself
-          (say in {file}`.zshrc`): the service must use the same ones as
-          `castle service open`.
+          (say in {file}`.zshrc`), and `CASTLE_STORE`: the service must use
+          the same ones as `castle service open` and the other commands.
         '';
       };
     };

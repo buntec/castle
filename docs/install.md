@@ -168,16 +168,19 @@ programs.castle.service = {
   `CASTLE_SERVICE_MANAGER=home-manager` in its environment.
 - It runs castle from the Nix store with `--config` naming the config file
   in the store: `home-manager switch` restarts it after a new castle or a
-  config change. Each restart makes a new sign-in link: sign in again with
+  config change (on Linux, with `systemd.user.startServices` on, the
+  default). Each restart makes a new sign-in link: sign in again with
   `castle service open`.
-- Its `PATH` is your Home Manager profile's `bin`, then the system's, so
-  `tailscale` and tools left to the `PATH` are found.
+- Its `PATH` is your Home Manager profile's `bin`, then the system's (on
+  Linux, NixOS's `/run/wrappers/bin` first), so `tailscale` and tools left
+  to the `PATH` are found.
 - With `xdg.enable = true` it gets `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and
   `XDG_STATE_HOME` from Home Manager's `xdg`, as your session does. Without,
   none of them (castle's defaults). If you export any yourself (say in
   `.zshrc`), set them in `service.environment` too: otherwise the service
   keeps its sign-in link, login token and default store elsewhere than
-  `castle service open` and the other commands look.
+  `castle service open` and the other commands look. The same goes for
+  `CASTLE_STORE`, which `castle service install` passes on as `--store`.
 - Needs `package` (not `null`). macOS and Linux only.
 - Before turning it on, remove a service from `castle service install` with
   `castle service uninstall`: its unit file is in Home Manager's way.
