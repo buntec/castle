@@ -229,7 +229,7 @@ pub struct Hit {
     /// `--sort added` sorts by.
     pub first_seen: i64,
     pub taken_at: Option<String>,
-    /// Source paths as text, sorted.
+    /// Source paths as text, sorted (equal texts by their bytes).
     pub paths: Vec<String>,
     /// The exact bytes of `paths`, in lowercase hex, at the same positions:
     /// `None` for a path that its text says exactly. Left out when every
@@ -417,7 +417,7 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
     })?;
 
     let mut paths_stmt =
-        conn.prepare("SELECT path, raw FROM provenance WHERE hash = ?1 ORDER BY path")?;
+        conn.prepare("SELECT path, raw FROM provenance WHERE hash = ?1 ORDER BY path, raw")?;
     let mut hits = Vec::new();
     for row in rows {
         let mut hit = row?;
@@ -732,7 +732,7 @@ pub struct BlobInfo {
     pub camera: Option<String>,
     /// Sorted, ignoring case.
     pub tags: Vec<String>,
-    /// Sorted by device, then path.
+    /// Sorted by device, then path, then the path's bytes.
     pub sources: Vec<SourceRef>,
     /// The start of the extracted text, at most the requested length.
     pub text: Option<String>,
@@ -800,7 +800,7 @@ pub fn blob_info(conn: &Connection, prefix: &str, text_chars: usize) -> Result<B
         .join(" ");
 
     let mut stmt = conn.prepare(&format!(
-        "SELECT {SOURCE_COLUMNS} FROM provenance WHERE hash = ?1 ORDER BY device, path"
+        "SELECT {SOURCE_COLUMNS} FROM provenance WHERE hash = ?1 ORDER BY device, path, raw"
     ))?;
     let sources = stmt
         .query_map([&hash], SourceRef::from_row)?
@@ -1079,7 +1079,7 @@ pub struct Dup {
     pub hash: String,
     pub size: i64,
     pub copies: i64,
-    /// Sorted by path.
+    /// Sorted by path, then device, then the path's bytes.
     pub sources: Vec<SourceRef>,
 }
 
@@ -1090,7 +1090,7 @@ pub fn dups_of(conn: &Connection, limit: usize) -> Result<Vec<Dup>> {
          GROUP BY b.hash HAVING n > 1 ORDER BY (n - 1) * b.size DESC LIMIT ?1",
     )?;
     let mut paths_stmt = conn.prepare(&format!(
-        "SELECT {SOURCE_COLUMNS} FROM provenance WHERE hash = ?1 ORDER BY path"
+        "SELECT {SOURCE_COLUMNS} FROM provenance WHERE hash = ?1 ORDER BY path, device, raw"
     ))?;
     let rows = stmt
         .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
@@ -1145,7 +1145,7 @@ pub struct SimilarPhoto {
     /// Bits in which its perceptual hash differs from the first photo's of
     /// its group (or from the photo it is like).
     pub distance: u32,
-    /// Sorted by device, then path.
+    /// Sorted by device, then path, then the path's bytes.
     pub sources: Vec<SourceRef>,
 }
 
@@ -1163,7 +1163,7 @@ fn phashes(conn: &Connection) -> Result<Vec<(String, u64, i64)>> {
 
 fn sources_of(conn: &Connection, hash: &str) -> Result<Vec<SourceRef>> {
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {SOURCE_COLUMNS} FROM provenance WHERE hash = ?1 ORDER BY device, path"
+        "SELECT {SOURCE_COLUMNS} FROM provenance WHERE hash = ?1 ORDER BY device, path, raw"
     ))?;
     let rows = stmt
         .query_map([hash], SourceRef::from_row)?
@@ -2112,11 +2112,16 @@ mod tests {
         let odd = b"/a/caf\xe9.txt";
         let text = crate::source_path::text(odd);
         assert_eq!(text, "/a/caf\\xE9.txt");
-        for (i, raw) in [&odd[..], text.as_bytes()].into_iter().enumerate() {
+        // The look-alike first, so that the order of rows alone would put
+        // it first too.
+        for (i, (device, raw)) in [("e", text.as_bytes()), ("d", &odd[..])]
+            .into_iter()
+            .enumerate()
+        {
             db::add_provenance(
                 &conn,
                 &db::Source {
-                    device: if i == 0 { "d" } else { "e" },
+                    device,
                     path: &text,
                     raw,
                     hash: &hash,
@@ -2138,10 +2143,15 @@ mod tests {
         );
         let hex = hit["paths_hex"].as_array().unwrap();
         assert_eq!(hex.len(), 3);
-        // The order of equal texts is not fixed: one of them has the hex.
-        let given: Vec<_> = hex.iter().filter(|h| !h.is_null()).collect();
-        assert_eq!(given, [&serde_json::json!("2f612f636166e92e747874")]);
-        assert_eq!(hex[2], serde_json::Value::Null);
+        // Equal texts in the order of their bytes: `\\` (0x5c) before 0xe9.
+        assert_eq!(
+            hex,
+            &[
+                serde_json::Value::Null,
+                serde_json::json!("2f612f636166e92e747874"),
+                serde_json::Value::Null,
+            ]
+        );
 
         let sources = serde_json::to_value(blob_info(&conn, &hash, 0).unwrap().sources).unwrap();
         assert_eq!(
