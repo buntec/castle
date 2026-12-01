@@ -310,6 +310,9 @@ export function SearchPage({
   // view's status is not shown while it loads.)
   const hadFilters =
     shown != null && reply != null ? hasAnyFilter(shown.filters) : hasFilters;
+  // Once the search for these filters failed, no other reply is coming: an
+  // earlier search's "No files match" would stay, beside the error.
+  const isEmptyStale = error != null && shown != null && shown.filters !== filters;
   const hits = useMemo(() => reply?.hits ?? [], [reply]);
 
   // A Shift-click range runs through the files of the list clicked in: all
@@ -715,7 +718,8 @@ export function SearchPage({
               Near {nearPlace}
             </Text>
           )}
-          {((reply != null && hits.length === 0) || (isFolders && folderStatus.files === 0)) && (
+          {((reply != null && hits.length === 0 && !isEmptyStale) ||
+            (isFolders && folderStatus.files === 0)) && (
             <EmptyState
               icon={<Icon icon={isMap ? MapIcon : SearchIcon} size="lg" />}
               title={
