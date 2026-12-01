@@ -54,11 +54,19 @@ pub struct Device {
 pub struct Folder {
     /// Relative to the folder listed; several levels at once where they
     /// hold nothing else (`sam/Pictures`). Under a device: the absolute path.
+    /// As text: bytes that are not UTF-8 as `\xNN`.
     pub name: String,
-    /// The folder's exact bytes, ending in `/`, in hex: how to list it.
+    /// The exact bytes of `name` in lowercase hex, only when `name` does not
+    /// say them (the `X` / `X_hex` rule of castle's JSON).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_hex: Option<String>,
+    /// The folder's exact bytes, ending in `/`, in hex, always: how to list it.
     pub dir: String,
-    /// As text (`\xNN` for bytes that are not UTF-8), ending in `/`.
+    /// As text, ending in `/`.
     pub path: String,
+    /// The exact bytes of `path` in hex, only when `path` does not say them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_hex: Option<String>,
     pub files: u64,
     pub bytes: u64,
 }
@@ -78,9 +86,16 @@ pub struct Version {
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct File {
+    /// As text: bytes that are not UTF-8 as `\xNN`.
     pub name: String,
+    /// The exact bytes of `name` in hex, only when `name` does not say them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_hex: Option<String>,
     /// The whole path, as text.
     pub path: String,
+    /// The exact bytes of `path` in hex, only when `path` does not say them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_hex: Option<String>,
     /// Every content the path has had, latest ingest first: the first is
     /// its current content.
     pub versions: Vec<Version>,
@@ -237,14 +252,18 @@ pub fn list(
         let mut bytes = dir.to_vec();
         bytes.extend_from_slice(&p.common);
         // The device's root folder, when its paths share nothing more.
-        let name = match source_path::text(&p.common[..p.common.len() - 1]) {
-            n if n.is_empty() => "/".to_string(),
+        let name_raw = match &p.common[..p.common.len() - 1] {
+            b"" => &b"/"[..],
             n => n,
         };
+        let name = source_path::text(name_raw);
+        let path = source_path::text(&bytes);
         folders.push(Folder {
+            name_hex: source_path::hex_if_needed(&name, name_raw),
+            path_hex: source_path::hex_if_needed(&path, &bytes),
             name,
             dir: source_path::to_hex(&bytes),
-            path: source_path::text(&bytes),
+            path,
             files: p.files,
             bytes: p.bytes,
         });
@@ -285,17 +304,22 @@ pub fn list(
     if let Some(done) = pending {
         flush(done, &mut folders);
     }
-    folders.sort_by_cached_key(|f| (db::sort_key(&f.name), f.name.clone()));
-    files.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    // Equal texts (a byte that is not UTF-8, and its escape spelled out) by
+    // their bytes: `dir` is them in hex, which sorts as they do.
+    folders.sort_by_cached_key(|f| (db::sort_key(&f.name), f.name.clone(), f.dir.clone()));
+    files.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
 
     let end = files.len().min(offset.saturating_add(PAGE));
     let start = offset.min(end);
     let page = files[start..end]
         .iter()
         .map(|(_, name, raw)| {
+            let path = source_path::text(raw);
             Ok(File {
+                name_hex: source_path::hex_if_needed(name, &raw[dir.len()..]),
+                path_hex: source_path::hex_if_needed(&path, raw),
                 name: name.clone(),
-                path: source_path::text(raw),
+                path,
                 versions: versions(conn, device, raw)?,
             })
         })
@@ -655,5 +679,54 @@ mod tests {
         // Its text is another folder's bytes: that one is empty.
         let text = list(&conn, "d", b"/caf\\xE9/", &Filter::default(), 0).unwrap();
         assert!(text.files.is_empty() && text.folders.is_empty());
+
+        // `X_hex` only where the text `X` does not say the bytes.
+        assert_eq!(odd.name_hex.as_deref(), Some("636166e9"));
+        assert_eq!(odd.path_hex.as_deref(), Some("2f636166e92f"));
+        assert_eq!(
+            (
+                root.folders[1].name_hex.as_ref(),
+                root.folders[1].path_hex.as_ref()
+            ),
+            (None, None)
+        );
+        assert_eq!(inside.files[1].name_hex.as_deref(), Some("62ff2e747874"));
+        assert_eq!(
+            inside.files[1].path_hex.as_deref(),
+            Some("2f636166e92f62ff2e747874")
+        );
+        // A plain name in a folder whose bytes are not UTF-8: only the path needs them.
+        assert_eq!(inside.files[0].name_hex, None);
+        assert_eq!(
+            inside.files[0].path_hex.as_deref(),
+            Some("2f636166e92f612e747874")
+        );
+        let json = serde_json::to_value(&root.folders[1]).unwrap();
+        assert!(
+            json.get("name_hex").is_none() && json.get("path_hex").is_none(),
+            "left out where the text says the bytes: {json}"
+        );
+
+        // A byte that is not UTF-8, and its escape spelled out: equal texts,
+        // ordered by their bytes, whatever order they were ingested in.
+        let conn = db::memory().unwrap();
+        add(&conn, "d", b"/x/\\xE9/a.txt", "1", "text/plain", 1);
+        add(&conn, "d", b"/x/\xe9/b.txt", "2", "text/plain", 2);
+        add(&conn, "d", b"/x/\\xE9.txt", "3", "text/plain", 3);
+        add(&conn, "d", b"/x/\xe9.txt", "4", "text/plain", 4);
+        let x = list(&conn, "d", b"/x/", &Filter::default(), 0).unwrap();
+        let dirs: Vec<_> = x
+            .folders
+            .iter()
+            .map(|f| (f.name.as_str(), f.path_hex.is_some()))
+            .collect();
+        // `\` (0x5c) sorts before 0xe9.
+        assert_eq!(dirs, [("\\xE9", false), ("\\xE9", true)]);
+        let files: Vec<_> = x
+            .files
+            .iter()
+            .map(|f| (f.name.as_str(), f.name_hex.is_some()))
+            .collect();
+        assert_eq!(files, [("\\xE9.txt", false), ("\\xE9.txt", true)]);
     }
 }

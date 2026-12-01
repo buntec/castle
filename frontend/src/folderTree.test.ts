@@ -161,9 +161,14 @@ test('a file keeps its row when its folder loads again with other files', () => 
   const before = new Map(fileIds(sam).map(([name, id]) => [name, id]));
   const after = new Map(fileIds({...sam, files: sam.files.slice(1)}).map(([name, id]) => [name, id]));
   expect(after.get('todo.txt')).toBe(before.get('todo.txt'));
-  // Two paths with the same text still get rows of their own.
-  const twice = fileIds({...sam, files: [sam.files[0], sam.files[0]]});
-  expect(new Set(twice.map(([, id]) => id)).size).toBe(2);
+  // Two paths with the same text, one of them not UTF-8 (with `path_hex`),
+  // get rows of their own, each kept when the other goes.
+  const escaped = {...sam.files[1], name: 'caf\\xE9.txt', path: '/home/sam/caf\\xE9.txt'};
+  const odd = {...escaped, name_hex: '636166e92e747874', path_hex: '2f686f6d652f73616d2f636166e92e747874'};
+  const both = new Map(fileIds({...sam, files: [escaped, odd]}).map(([, id]) => [id, id]));
+  expect(both.size).toBe(2);
+  const oddAlone = fileIds({...sam, files: [odd]})[0][1];
+  expect(both.has(oddAlone)).toBe(true);
 });
 
 test('pages of files add up; a folder alone in its folder opens', () => {

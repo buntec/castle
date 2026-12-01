@@ -80,14 +80,13 @@ function contents(key: string, device: string, dir: string, loaded: Loaded | und
       children: contents(k, device, folder.dir, listings.get(k), listings),
     };
   });
-  // By path (no path holds NUL), so a file keeps its row, and whether it is
-  // open, when its folder loads again. Paths shown alike get their place too.
-  const seen = new Set<string>();
-  listing.files.forEach((file, i) => {
-    const id = seen.has(file.path)
-      ? `file:${key}\u0000${file.path}\u0000${i}`
-      : `file:${key}\u0000${file.path}`;
-    seen.add(file.path);
+  // By the path's exact bytes (its text says them unless there is
+  // `path_hex`; no path holds NUL), so a file keeps its row, and whether it
+  // is open, when its folder loads again. Two paths with the same text (a
+  // byte that is not UTF-8, and its escape spelled out) get rows of their own.
+  listing.files.forEach(file => {
+    const exact = file.path_hex != null ? `hex:${file.path_hex}` : `text:${file.path}`;
+    const id = `file:${key}\u0000${exact}`;
     rows.push({
       type: 'file',
       id,

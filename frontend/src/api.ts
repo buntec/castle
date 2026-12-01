@@ -337,10 +337,14 @@ export type Folder = {
   /** Relative to the folder listed, several levels where they hold nothing
    *  else (`sam/Pictures`); under a device, the absolute path. */
   name: string;
-  /** Its exact bytes, ending in `/`, in hex: how to list it. */
+  /** The name's exact bytes in hex, only when `name` does not say them. */
+  name_hex?: string;
+  /** Its exact bytes, ending in `/`, in hex, always: how to list it. */
   dir: string;
   /** As text (`\xNN` for bytes that are not UTF-8), ending in `/`. */
   path: string;
+  /** The path's exact bytes in hex, only when `path` does not say them. */
+  path_hex?: string;
   files: number;
   bytes: number;
 };
@@ -359,8 +363,13 @@ export type FileVersion = {
 };
 
 export type FolderFile = {
+  /** As text: bytes that are not UTF-8 as `\xNN`. */
   name: string;
+  /** The name's exact bytes in hex, only when `name` does not say them. */
+  name_hex?: string;
   path: string;
+  /** The path's exact bytes in hex, only when `path` does not say them. */
+  path_hex?: string;
   /** Latest ingest first: the first is the current content. */
   versions: FileVersion[];
 };
