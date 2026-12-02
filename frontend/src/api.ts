@@ -231,10 +231,16 @@ async function get<T>(url: string, signal?: AbortSignal): Promise<T> {
   return (await res.json()) as T;
 }
 
-/** A request that changes something, with a JSON body; replies with JSON. */
-async function send<T>(method: 'POST' | 'PUT', url: string, body: unknown): Promise<T> {
+/** A request with a JSON body (most change something); replies with JSON. */
+async function send<T>(
+  method: 'POST' | 'PUT',
+  url: string,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const res = await fetch(url, {
     method,
+    signal,
     credentials: 'same-origin',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body),
@@ -441,6 +447,41 @@ export function folderZipSummary(
   const params = zipParams(filters, device, dir, versions);
   params.set('summary', 'true');
   return get(`/api/folders/zip?${params.toString()}`, signal);
+}
+
+/** A path content was also ingested from, outside a selection. */
+export type OtherPath = {device: string; path: string; path_hex?: string};
+
+/** What a selection in the Folders view holds (`POST /api/folders/selection`). */
+export type FolderSelection = {
+  /** Different contents: what an action changes. */
+  files: number;
+  /** Different paths selected. */
+  paths: number;
+  bytes: number;
+  /** The files, unless only counted or more than an action takes. */
+  hits?: Hit[];
+  /** The files also ingested from paths outside the selection, unless only counted. */
+  elsewhere?: {
+    files: number;
+    /** Their hashes, with `hits`. */
+    hashes?: string[];
+    /** The devices of those other paths, the first of them, and how many there are. */
+    devices: string[];
+    other_paths: OtherPath[];
+    other_path_count: number;
+  };
+};
+
+/** The files a Folders selection holds; with `summary`, only how many. */
+export function folderSelection(
+  filters: Filters,
+  selection: {marks: unknown[]; versions: unknown[]},
+  summary: boolean,
+  signal?: AbortSignal,
+): Promise<FolderSelection> {
+  const params = filterParams(filters, false);
+  return send('POST', `/api/folders/selection?${params.toString()}`, {...selection, summary}, signal);
 }
 
 /** Where to download a folder's zip: streamed, so it cannot be resumed. */

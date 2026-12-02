@@ -36,6 +36,7 @@ import {
   ApiError,
   DEFAULT_SORT,
   find,
+  folderSelection,
   hasAnyFilter,
   KINDS,
   NO_FILTERS,
@@ -43,11 +44,14 @@ import {
   SORT_KEYS,
 } from '../api';
 import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
-import {BulkActions} from '../components/BulkActions';
+import {BulkActions, MAX_FILES} from '../components/BulkActions';
+import type {ResolvedSelection} from '../components/BulkActions';
 import {DetailFrame} from '../components/DetailFrame';
 import {FolderView} from '../components/FolderView';
 import {InfoCheckbox} from '../components/InfoCheckbox';
 import type {FolderStatus} from '../folderTree';
+import {isEmpty, NO_PICKS, selectionContext, selectionRequest} from '../folderSelection';
+import type {FolderPicks} from '../folderSelection';
 import {OcrJobList} from '../components/Ocr';
 import {MapView} from '../components/MapView';
 import type {Area} from '../components/MapView';
@@ -170,11 +174,75 @@ export function SearchPage({
   // Bumped when files changed, so that open details are loaded again.
   const [revision, setRevision] = useState(0);
 
+  // Rows ticked in the Folders view, and how many files they hold, as
+  // counted for those rows (`picks`).
+  const [folderPicks, setFolderPicks] = useState<FolderPicks>(NO_PICKS);
+  const [folderCount, setFolderCount] = useState<{
+    picks: FolderPicks;
+    files: number | null;
+    paths: number | null;
+    error: string | null;
+  } | null>(null);
+
   // Another search: the picked files may not be in it.
   useEffect(() => {
     setPicked(new Set());
     setAnchor(null);
+    setFolderPicks(NO_PICKS);
   }, [filters]);
+  // The Folders view's selection is its own: it goes with the view.
+  useEffect(() => {
+    if (!isFolders) setFolderPicks(NO_PICKS);
+  }, [isFolders]);
+  // Count what the rows ticked hold, once ticking pauses; again when files
+  // changed (retry): tags or a removal may change what matches.
+  useEffect(() => {
+    if (!isFolders || isEmpty(folderPicks)) return;
+    const abort = new AbortController();
+    const timer = window.setTimeout(() => {
+      folderSelection(filters, selectionRequest(folderPicks), true, abort.signal)
+        .then(r => setFolderCount({picks: folderPicks, files: r.files, paths: r.paths, error: null}))
+        .catch((e: unknown) => {
+          if (abort.signal.aborted) return;
+          if (e instanceof SignedOut) onSignedOut();
+          else
+            setFolderCount({
+              picks: folderPicks,
+              files: null,
+              paths: null,
+              error:
+                e instanceof ApiError && e.status === 503
+                  ? 'The store is busy: the selected files could not be counted'
+                  : `Could not count the selected files: ${e instanceof Error ? e.message : String(e)}`,
+            });
+        });
+    }, DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      abort.abort();
+    };
+  }, [isFolders, folderPicks, filters, retry, onSignedOut]);
+  // Its files, when an action is picked: the ones the dialog then changes.
+  const resolveFolders = useCallback(async () => {
+    const r = await folderSelection(filters, selectionRequest(folderPicks), false);
+    if (r.hits == null) {
+      throw new Error(
+        `${count(r.files)} files selected: at most ${count(MAX_FILES)} at once. Select fewer folders.`,
+      );
+    }
+    return {hits: r.hits, context: selectionContext(r, folderPicks)};
+  }, [filters, folderPicks]);
+  const folderSelected = useMemo<ResolvedSelection>(() => {
+    // Counted for other rows: counting again.
+    const counted =
+      isEmpty(folderPicks)
+        ? {files: 0, paths: 0, error: null}
+        : folderCount?.picks === folderPicks
+          ? folderCount
+          : {files: null, paths: null, error: null};
+    return {files: counted.files, paths: counted.paths, error: counted.error, resolve: resolveFolders};
+  }, [folderPicks, folderCount, resolveFolders]);
+  const clearFolderPicks = useCallback(() => setFolderPicks(NO_PICKS), []);
 
   const set = <K extends keyof Filters>(key: K, value: Filters[K]) => {
     setLimit(PAGE);
@@ -606,14 +674,19 @@ export function SearchPage({
       <VStack gap={4}>
         <BulkActions
           selected={pickedHits}
-          hasResults={hits.length > 0}
-          onClearSelection={clearPicked}
+          resolved={isFolders ? folderSelected : null}
+          hasResults={isFolders ? (folderStatus.files ?? 0) > 0 : hits.length > 0}
+          onClearSelection={isFolders ? clearFolderPicks : clearPicked}
           onChanged={changed => {
             setRetry(r => r + 1);
             // Open details load again only if their file changed.
             if (selected != null && changed.includes(selected)) setRevision(r => r + 1);
           }}
-          onRemoved={removed}
+          onRemoved={hashes => {
+            removed(hashes);
+            // Deleted: nothing of it is left to select.
+            if (isFolders && hashes.length > 0) setFolderPicks(NO_PICKS);
+          }}
           onSignedOut={onSignedOut}
         />
         <OcrJobList onSelect={onSelect} onSignedOut={onSignedOut} />
@@ -781,6 +854,8 @@ export function SearchPage({
               onSelect={onSelect}
               onFilterFolder={filterFolder}
               onStatus={setFolderStatus}
+              picks={folderPicks}
+              onPicksChange={setFolderPicks}
               onSignedOut={onSignedOut}
             />
           ) : isMap ? (

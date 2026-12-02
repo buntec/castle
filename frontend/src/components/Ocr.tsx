@@ -181,6 +181,7 @@ export type OcrOutcome = {reply: OcrReply; files: number};
 /** OCR the selected files: scans, and photos if asked for. */
 export function OcrForm({
   selected,
+  elsewhere = 0,
   isSaving,
   onSavingChange,
   onClose,
@@ -188,6 +189,8 @@ export function OcrForm({
   onSignedOut,
 }: {
   selected: Hit[];
+  /** How many of them were also ingested from paths outside the selection. */
+  elsewhere?: number;
   isSaving: boolean;
   onSavingChange: (isSaving: boolean) => void;
   onClose: () => void;
@@ -227,7 +230,7 @@ export function OcrForm({
       header={
         <DialogHeader
           title="OCR"
-          subtitle={files(n)}
+          subtitle={elsewhere > 0 ? `${files(n)} · ${count(elsewhere)} also elsewhere` : files(n)}
           endContent={
             <InfoTip
               label="About OCR"

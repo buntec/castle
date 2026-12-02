@@ -93,6 +93,17 @@ its own entries:
 | GET /api/find (first page), same run | 0.08 |
 | GET /api/stats, same run | 0.11 |
 
+Selections (ticked rows) were measured later still, with a listing of the same
+device's top for comparison. Counting reads the same paths as a listing; the
+files themselves, and which are also elsewhere (a lookup per file), are only
+fetched when an action is clicked, for at most 10,000 files:
+
+| Request | Wall (s) |
+|---------|---------:|
+| GET /api/folders (device root), same run | 0.17 |
+| POST /api/folders/selection (whole device, counted) | 0.29 |
+| POST /api/folders/selection (one leaf folder, its files) | 0.04 |
+
 ### 500k files
 
 "Before" times `v0.1.0` queries on a 500k store built by the new build (`v0.1.0`

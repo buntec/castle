@@ -448,8 +448,6 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
         })
     })?;
 
-    let mut paths_stmt =
-        conn.prepare("SELECT path, raw FROM provenance WHERE hash = ?1 ORDER BY path, raw")?;
     let mut hits = Vec::new();
     for row in rows {
         let mut hit = row?;
@@ -461,20 +459,62 @@ pub fn search(conn: &Connection, a: &FindArgs) -> Result<(Vec<Hit>, bool)> {
         if hits.len() >= a.limit() {
             return Ok((hits, true));
         }
-        let paths = paths_stmt
-            .query_map([&hit.hash], |r| {
-                let path: String = r.get(0)?;
-                let raw: Vec<u8> = r.get(1)?;
-                Ok((crate::source_path::hex_if_needed(&path, &raw), path))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let (hex, paths): (Vec<_>, Vec<_>) = paths.into_iter().unzip();
-        hit.paths = paths;
-        hit.paths_hex = hex.iter().any(Option::is_some).then_some(hex);
-        hit.tags = db::tags_of(conn, &hit.hash)?;
+        fill_hit(conn, &mut hit)?;
         hits.push(hit);
     }
     Ok((hits, false))
+}
+
+/// A hit's paths and tags.
+fn fill_hit(conn: &Connection, hit: &mut Hit) -> Result<()> {
+    let mut paths_stmt =
+        conn.prepare_cached("SELECT path, raw FROM provenance WHERE hash = ?1 ORDER BY path, raw")?;
+    let paths = paths_stmt
+        .query_map([&hit.hash], |r| {
+            let path: String = r.get(0)?;
+            let raw: Vec<u8> = r.get(1)?;
+            Ok((crate::source_path::hex_if_needed(&path, &raw), path))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let (hex, paths): (Vec<_>, Vec<_>) = paths.into_iter().unzip();
+    hit.paths = paths;
+    hit.paths_hex = hex.iter().any(Option::is_some).then_some(hex);
+    hit.tags = db::tags_of(conn, &hit.hash)?;
+    Ok(())
+}
+
+/// The files with these whole hashes, as a search lists them, in the order
+/// given. Hashes not in the index are left out.
+pub fn hits_of(conn: &Connection, hashes: &[String]) -> Result<Vec<Hit>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT b.hash, b.size, b.kind, b.mime, {TAKEN}, {LAT}, {LON}, b.first_seen
+         FROM blobs b {MEDIA_JOIN} WHERE b.hash = ?1"
+    ))?;
+    let mut hits = Vec::with_capacity(hashes.len());
+    for h in hashes {
+        let found = stmt
+            .query_row([h], |r| {
+                Ok(Hit {
+                    hash: r.get(0)?,
+                    size: r.get(1)?,
+                    kind: r.get(2)?,
+                    mime: r.get(3)?,
+                    taken_at: r.get(4)?,
+                    paths: Vec::new(),
+                    paths_hex: None,
+                    tags: Vec::new(),
+                    lat: r.get(5)?,
+                    lon: r.get(6)?,
+                    first_seen: r.get(7)?,
+                })
+            })
+            .optional()?;
+        if let Some(mut hit) = found {
+            fill_hit(conn, &mut hit)?;
+            hits.push(hit);
+        }
+    }
+    Ok(hits)
 }
 
 impl FilterArgs {

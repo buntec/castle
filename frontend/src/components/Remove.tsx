@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useMemo, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {Code} from '@astryxdesign/core/Code';
@@ -11,8 +11,10 @@ import {TextInput} from '@astryxdesign/core/TextInput';
 import {ApiError, blob as fetchBlob, removeFiles, SignedOut} from '../api';
 import type {Blob, RemoveReply} from '../api';
 import {bytes, count, splitPath} from '../format';
+import type {SelectionContext} from '../folderSelection';
 import {useOcr} from '../ocr';
 import {confirmation, isConfirmed, isWholeName, NAME_CHARS} from '../remove';
+import {InfoCheckbox} from './InfoCheckbox';
 
 /** A file to remove, as a search lists it. */
 export type RemoveTarget = {hash: string; size: number; paths: string[]};
@@ -20,11 +22,16 @@ export type RemoveTarget = {hash: string; size: number; paths: string[]};
 /** Names listed for several files; the rest are counted. */
 const NAMES_SHOWN = 10;
 
+/** Folders and files ticked in the Folders view, listed at most. */
+const SCOPE_SHOWN = 10;
+
 type Props = {
   /** Different files, in the order shown. */
   files: RemoveTarget[];
   /** One file's details, if they are loaded: its name is what is typed. */
   blob?: Blob;
+  /** Selected in the Folders view: what was ticked, and the files also elsewhere. */
+  selection?: SelectionContext;
   isSaving: boolean;
   onSavingChange: (isSaving: boolean) => void;
   onClose: () => void;
@@ -60,8 +67,9 @@ function messageOf(e: unknown): string {
  * the number of files (several).
  */
 export function RemoveForm({
-  files: targets,
+  files: selected,
   blob: given,
+  selection,
   isSaving,
   onSavingChange,
   onClose,
@@ -70,6 +78,14 @@ export function RemoveForm({
   onSignedOut,
 }: Props) {
   const ocr = useOcr();
+  // Files also ingested from paths outside the selection, left out if asked.
+  const [isKeeping, setIsKeeping] = useState(false);
+  const elsewhere = selection?.elsewhere;
+  const targets = useMemo(
+    () => (isKeeping && elsewhere != null ? selected.filter(f => !elsewhere.has(f.hash)) : selected),
+    [isKeeping, elsewhere, selected],
+  );
+  const alsoElsewhere = isKeeping ? 0 : (elsewhere?.size ?? 0);
   const n = targets.length;
   const one = n === 1 ? targets[0] : null;
   // One file's name and paths, for typing and listing.
@@ -215,6 +231,49 @@ export function RemoveForm({
       </VStack>
     );
 
+  const scope = selection != null && selection.scope.length > 0 && (
+    <VStack gap={1}>
+      <Text type="supporting" color="secondary">
+        {selection.excluded > 0
+          ? `Selected, with ${count(selection.excluded)} ${selection.excluded === 1 ? 'folder or file' : 'folders or files'} under them left out:`
+          : 'Selected:'}
+      </Text>
+      <List density="compact" edge="flush">
+        {selection.scope.slice(0, SCOPE_SHOWN).map((label, i) => (
+          // Two earlier versions of one file have the same label.
+          <ListItem key={`${i}:${label}`} label={<Text wordBreak="break-all">{label}</Text>} />
+        ))}
+      </List>
+      {selection.scope.length > SCOPE_SHOWN && (
+        <Text type="supporting" color="secondary">
+          and {count(selection.scope.length - SCOPE_SHOWN)} more
+        </Text>
+      )}
+    </VStack>
+  );
+
+  const others = selection != null && alsoElsewhere > 0 && (
+    <Banner
+      status="warning"
+      title={`${files(alsoElsewhere)} also elsewhere`}
+      description={`${alsoElsewhere === 1 ? 'It was' : 'They were'} also added from paths outside the selection, on ${selection.elsewhereDevices.join(', ')}: deleted, ${alsoElsewhere === 1 ? 'it is' : 'they are'} gone there too.`}
+      collapsible={false}>
+      <List density="compact" edge="flush">
+        {selection.otherPaths.map(p => (
+          <ListItem
+            key={`${p.device}:${p.path}:${p.path_hex ?? ''}`}
+            label={<Text wordBreak="break-all">{`${p.device}:${p.path}`}</Text>}
+          />
+        ))}
+      </List>
+      {selection.otherPathCount > selection.otherPaths.length && (
+        <Text type="supporting" color="secondary">
+          and {count(selection.otherPathCount - selection.otherPaths.length)} more paths
+        </Text>
+      )}
+    </Banner>
+  );
+
   return (
     <Layout
       header={
@@ -227,7 +286,27 @@ export function RemoveForm({
       content={
         <LayoutContent>
           <VStack gap={3}>
-            {what}
+            {scope}
+            {n > 0 && what}
+            {others}
+            {selection != null && (elsewhere?.size ?? 0) > 0 && (
+              <InfoCheckbox
+                label="Keep files also elsewhere"
+                info="Leaves out the files also added from paths outside the selection: only files found nowhere else are deleted."
+                value={isKeeping}
+                onChange={on => {
+                  setIsKeeping(on);
+                  // What to type changes with the files.
+                  setTyped('');
+                }}
+                isDisabled={isSaving}
+              />
+            )}
+            {n === 0 && (
+              <Text color="secondary">
+                Every selected file is also elsewhere: nothing to delete.
+              </Text>
+            )}
             <Banner status="error" title="This cannot be undone" collapsible={false}>
               <List density="compact" edge="flush">
                 <ListItem
@@ -266,7 +345,7 @@ export function RemoveForm({
             {loadError != null && (
               <Banner status="error" title="Could not load this file" description={loadError} />
             )}
-            {isReady && (
+            {isReady && n > 0 && (
               <VStack gap={1}>
                 <Text>
                   {one != null
