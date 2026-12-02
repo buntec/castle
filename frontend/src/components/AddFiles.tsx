@@ -2,10 +2,10 @@ import {useEffect, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
+import {InfoTip} from '@astryxdesign/core/InfoTip';
 import {HStack, Layout, LayoutContent, LayoutFooter, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
@@ -20,6 +20,7 @@ import {isRunning, useIngest} from '../ingest';
 import type {Run} from '../ingest';
 import {deviceProblem, folderPrefix, isExcluded} from '../ingestFiles';
 import {readStored, writeStored} from '../storage';
+import {InfoCheckbox} from './InfoCheckbox';
 
 /** The device name last used, a UI preference like the theme. */
 const DEVICE_KEY = 'castle-ingest-device';
@@ -162,7 +163,18 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
 
   return (
     <Layout
-      header={<DialogHeader title="Add files" onOpenChange={onClose} />}
+      header={
+        <DialogHeader
+          title="Add files"
+          onOpenChange={onClose}
+          endContent={
+            <InfoTip
+              label="About adding files"
+              content="Copies go into the store, as castle ingest makes them; the originals stay as they are. Files unchanged since they were last added are not sent again."
+            />
+          }
+        />
+      }
       content={
         <LayoutContent>
           <VStack gap={3}>
@@ -171,7 +183,6 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
                 isCompact
                 icon={<Icon icon={Upload} size="lg" />}
                 title={ingest.isDragging ? 'Drop to add' : 'Drop files or folders here'}
-                description="Copies go into the store; the originals stay as they are."
                 actions={
                   <>
                     <Button
@@ -221,7 +232,7 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
             )}
             <TextInput
               label="Device"
-              description="Logged as where the files come from, as castle ingest --device. Shown at the top of the Folders view."
+              labelTooltip="Logged as where the files come from, as castle ingest --device. Shown at the top of the Folders view."
               value={device}
               onChange={setDevice}
               status={deviceError != null ? {type: 'error', message: deviceError} : undefined}
@@ -230,7 +241,7 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
               label="Folder"
               isOptional
               placeholder="/Users/sam"
-              description="Logged paths start with this folder; otherwise with the folder picked or dropped."
+              labelTooltip="Logged paths start with this folder, such as /Users/sam; otherwise with the folder picked or dropped."
               value={folder}
               onChange={setFolder}
               status={
@@ -239,15 +250,15 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
                   : undefined
               }
             />
-            <CheckboxInput
+            <InfoCheckbox
               label="OCR new scans"
-              description="Queues OCR of new PDFs without text, as castle ingest --ocr."
+              info="Queues OCR of new PDFs without text, as castle ingest --ocr."
               value={isOcr}
               onChange={setOcr}
             />
-            <CheckboxInput
+            <InfoCheckbox
               label="Ingest previously removed content"
-              description="As castle ingest --allow-removed. Otherwise files whose content was removed from the store are skipped."
+              info="As castle ingest --allow-removed. Otherwise files whose content was deleted from the store, here or by castle remove, are skipped."
               value={allowRemoved}
               onChange={setAllowRemoved}
             />

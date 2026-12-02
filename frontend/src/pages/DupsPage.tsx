@@ -8,6 +8,7 @@ import {
   StackItem,
   VStack,
 } from '@astryxdesign/core/Layout';
+import {InfoTip} from '@astryxdesign/core/InfoTip';
 import {Link} from '@astryxdesign/core/Link';
 import {Section} from '@astryxdesign/core/Section';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
@@ -91,13 +92,13 @@ export function DupsPage({selected, onSelect, onSignedOut}: Props) {
       <Section variant="transparent" padding={4}>
         <HStack gap={3} vAlign="center">
           <StackItem size="fill">
-            <VStack gap={1}>
+            <HStack gap={1} vAlign="center">
               <Heading level={1}>Duplicates</Heading>
-              <Text color="secondary">
-                Content ingested from more than one path, stored once. Most space saved
-                first.
-              </Text>
-            </VStack>
+              <InfoTip
+                label="About Duplicates"
+                content="Content ingested from more than one path, stored once. Most space saved first."
+              />
+            </HStack>
           </StackItem>
           <Button label="Refresh" size="sm" isLoading={isLoading} onClick={reload} />
         </HStack>
@@ -147,6 +148,7 @@ export function DupsPage({selected, onSelect, onSignedOut}: Props) {
       }
       selected={selected}
       onSelect={onSelect}
+      onRemoved={reload}
       onSignedOut={onSignedOut}
     />
   );

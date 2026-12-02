@@ -46,6 +46,7 @@ import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
 import {BulkActions} from '../components/BulkActions';
 import {DetailFrame} from '../components/DetailFrame';
 import {FolderView} from '../components/FolderView';
+import {InfoCheckbox} from '../components/InfoCheckbox';
 import type {FolderStatus} from '../folderTree';
 import {OcrJobList} from '../components/Ocr';
 import {AddFilesBanner} from '../components/AddFiles';
@@ -82,6 +83,9 @@ type Props = {
   /** Whether the list shows a preview of each file. */
   hasThumbnails: boolean;
   onThumbnailsChange: (on: boolean) => void;
+  /** Whether the timeline of capture dates shows above the results. */
+  hasTimeline: boolean;
+  onTimelineChange: (on: boolean) => void;
   sort: Sort;
   onSortChange: (sort: Sort) => void;
   onSignedOut: () => void;
@@ -122,6 +126,8 @@ export function SearchPage({
   onViewChange,
   hasThumbnails,
   onThumbnailsChange,
+  hasTimeline,
+  onTimelineChange,
   sort,
   onSortChange,
   onSignedOut,
@@ -354,6 +360,19 @@ export function SearchPage({
     setPicked(new Set());
     setAnchor(null);
   }, []);
+  // Files removed from the store: out of the details, the selection and the
+  // files at one spot, and the results searched again.
+  const removed = (hashes: string[]) => {
+    const gone = new Set(hashes);
+    if (selected != null && gone.has(selected)) onSelect(null);
+    setPicked(p => new Set([...p].filter(h => !gone.has(h))));
+    setSpot(s => {
+      const left = s?.filter(h => !gone.has(h.hash)) ?? [];
+      return left.length > 0 ? left : null;
+    });
+    setRetry(r => r + 1);
+  };
+
   const pickedHits = useMemo(() => hits.filter(h => picked.has(h.hash)), [hits, picked]);
   const isAllPicked = hits.length > 0 && pickedHits.length === hits.length;
   const selectionPlugin = useTableSelection<Hit>({
@@ -457,7 +476,7 @@ export function SearchPage({
         {(isFolders ? folderStatus.isLoading : isLoading) && <ProgressBar label="Searching" isLabelHidden isIndeterminate />}
         <Section variant="transparent" padding={4}>
           <VStack gap={3}>
-            <HStack gap={3} vAlign="end" wrap="wrap">
+            <HStack gap={3} vAlign="center" wrap="wrap">
               <StackItem size="fill">
                 <TextInput
                   label="Text"
@@ -472,9 +491,9 @@ export function SearchPage({
                   hasAutoFocus
                 />
               </StackItem>
-              <CheckboxInput
+              <InfoCheckbox
                 label="Without text"
-                description="Files with no searchable text, such as scans"
+                info="Files with no searchable text, such as scans"
                 value={filters.noText}
                 onChange={v => set('noText', v)}
                 isDisabled={filters.text.trim() !== ''}
@@ -600,6 +619,7 @@ export function SearchPage({
             // Open details load again only if their file changed.
             if (selected != null && changed.includes(selected)) setRevision(r => r + 1);
           }}
+          onRemoved={removed}
           onSignedOut={onSignedOut}
         />
         <AddFilesBanner />
@@ -664,6 +684,7 @@ export function SearchPage({
                 />
               </HStack>
             )}
+            <Switch label="Timeline" size="sm" value={hasTimeline} onChange={onTimelineChange} />
             {view === 'list' && (
               <Switch
                 label="Thumbnails"
@@ -708,17 +729,20 @@ export function SearchPage({
               />
             </SegmentedControl>
           </HStack>
-          {/* All files the search finds, over time; a period picked narrows it. */}
-          <Timeline
-            filters={filters}
-            located={isMap}
-            onRangeChange={(after, before) => {
-              setLimit(PAGE);
-              onFiltersChange({...filters, after, before});
-            }}
-            onSignedOut={onSignedOut}
-            revision={retry}
-          />
+          {/* All files the search finds, over time; a period picked narrows it.
+              Hidden, it is not mounted: nothing is asked of the server. */}
+          {hasTimeline && (
+            <Timeline
+              filters={filters}
+              located={isMap}
+              onRangeChange={(after, before) => {
+                setLimit(PAGE);
+                onFiltersChange({...filters, after, before});
+              }}
+              onSignedOut={onSignedOut}
+              revision={retry}
+            />
+          )}
           {/* A name can mean several places: say which one was searched,
               unless the search shown is not the one in the filters. */}
           {nearPlace != null && (
@@ -838,6 +862,7 @@ export function SearchPage({
         onFiltersChange({...filters, near: latlon, within: ''});
       }}
       onChanged={() => setRetry(r => r + 1)}
+      onRemoved={removed}
       onSignedOut={onSignedOut}
     />
   );

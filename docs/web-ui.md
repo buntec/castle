@@ -8,8 +8,9 @@ castle serve --tailscale   # also serve over HTTPS on your tailnet (see below)
 ```
 
 Defaults can be set in the [config file](config.md) via `serve.port`,
-`serve.open_browser` (overridden by `--open`/`--no-open`), `serve.theme`, and
-`serve.tailscale` (overridden by `--tailscale`/`--no-tailscale`). To keep it
+`serve.open_browser` (overridden by `--open`/`--no-open`), `serve.theme`,
+`serve.tailscale` (overridden by `--tailscale`/`--no-tailscale`), and
+`serve.allow_remove` ([Deleting files](#deleting-files)). To keep it
 running at login, see [In the background](#in-the-background).
 
 ## What it does
@@ -26,13 +27,15 @@ running at login, see [In the background](#in-the-background).
   or dragging narrows the date range.
 - Displays photos, videos, audio, and PDFs inline, downloads individual files
   under their original names, and exports [folders as zips](#download-as-zip).
-- [Adds files](#adding-files) dropped or picked in the browser, as `castle
-  ingest` does.
-- Otherwise mutates the store in three ways only (single file or bulk): tags,
-  corrections, and [OCR](#ocr) of un-OCRed files. Never modifies or deletes
-  stored files.
+- Changes the store in five ways only: [adds files](#adding-files) dropped or
+  picked in the browser (as `castle ingest`), and, for single files or in
+  bulk, tags, corrections, [OCR](#ocr) of un-OCRed files, and
+  [deleting files](#deleting-files) (unless turned off). Never modifies stored
+  files.
 - Logs tags and corrections under the hostname of the machine running `serve`,
   and added files under the device named in the dialog.
+- Explanations of fields and options (date formats, what a checkbox does) are
+  in info tips: hover, focus, or tap the ⓘ next to a label.
 - If another Castle command holds the write lock, the UI reports that the store
   is busy instead of waiting; previews continue serving.
 
@@ -84,6 +87,10 @@ How it runs:
 - A file that fails (unreadable, connection lost) is listed with its reason,
   and the others carry on. **Retry failed** sends the failed ones again.
   Errors every file would hit (a full disk) stop the run.
+- Content [deleted](#deleting-files) or removed by `castle remove` while it
+  is being sent counts as removed: it is skipped, unless *Ingest previously
+  removed content* is ticked. Deleting never touches uploads still being
+  received.
 - While another Castle command holds the store, uploads wait and retry by
   themselves: after 3 seconds, then twice as long each time, up to a minute.
   The server learns the store is busy only after receiving a request's
@@ -117,8 +124,8 @@ live). Arrow keys move between them.
 
 - Saved in browser `localStorage` (`castle-theme`) per browser and origin
   (`127.0.0.1:8071` and `localhost:8071` differ), beside view mode, sort order,
-  thumbnails toggle, and details-panel width. Theme applies across open tabs
-  immediately; the others apply on load.
+  thumbnails and timeline toggles, and details-panel width. Theme applies
+  across open tabs immediately; the others apply on load.
 - These are UI preferences, not derived from store content, so keeping them is
   no exception to `remove` leaving no copies behind.
 - Applied before first paint so dark mode never flashes light on load.
@@ -129,6 +136,9 @@ Bars above the results show how many matching files were taken in each year,
 month, or day (counting all matches, not just the visible page; on the map, only
 located files).
 
+- The *Timeline* switch in the results toolbar shows or hides it (shown by
+  default; the choice is [kept in this browser](#theme)). Hidden, it is not
+  loaded at all.
 - Years by default; switches to months for ranges of 3 years or less, and days
   for 2 months or less.
 - Click a bar or drag across several to set *Taken from* and *Taken before*
@@ -242,7 +252,7 @@ Bulk actions work on files selected in List, Grid, or Map-cluster results:
 | All visible | Header checkbox | *Select all* |
 
 - Actions: **Add tags**, **Remove tags**, **Correct** (taken time, location, or
-  undo corrections), and **[OCR](#ocr)**.
+  undo corrections), **[OCR](#ocr)**, and **[Delete](#deleting-files)**.
 - A new search clears the selection; only visible files stay selected.
 - Tags and corrections run as one request under one store lock with one log
   sync. OCR queues one request, writing each file's result as its job finishes.
@@ -251,8 +261,48 @@ Bulk actions work on files selected in List, Grid, or Map-cluster results:
 - Tag changes offer **Undo**, reverting only the files that changed (one request
   per tag; retryable if partially failed).
 - Multi-file corrections and tag changes to 50+ files ask for confirmation. OCR
-  does not, since it only adds text to un-OCRed files.
+  does not, since it only adds text to un-OCRed files. Deleting always asks,
+  with the number of files typed (for one file, the start of its name).
 - Limits: up to 10,000 files and 100 tags per change.
+
+## Deleting files
+
+Removes files from the store for good, as [`castle remove`](commands.md#remove)
+does ([what that means](store.md#remove)).
+
+- **Single file:** *Delete from the store* at the bottom of the details panel
+  (in any view, including Folders and Duplicates).
+- **Bulk selection:** *Delete* in the selection bar (up to 10,000 files).
+- The dialog names the file and every path it was ingested from (or the first
+  10 files and their total size), and warns that deleting cannot be undone,
+  forgets tags, corrections, and source paths on every device, blocks
+  re-ingesting unless `ingest --allow-removed`, and reaches replicas on the
+  next `replicate` but not earlier backups.
+
+| Deleting | Type to confirm |
+|----------|-----------------|
+| One file | The first 4 characters of its name as the details panel shows it (the whole name if shorter) |
+| Several files | The number of files |
+
+- The name is matched exactly, case and spaces included (only a number of
+  files may have spaces around it). Characters count as a reader
+  sees them (an emoji or accented letter is one), and non-UTF-8 bytes are typed
+  as shown (`\xff`). Content with several paths uses the name in the details
+  header, which may differ from the name a list row shows.
+- The server checks the number too: a request whose confirmed count differs
+  from its files removes nothing.
+- Runs as one request under one store lock: tombstones logged with one sync,
+  logs rewritten once. If the store is busy, nothing is deleted; try again.
+- Files already removed meanwhile are skipped and reported; the rest are
+  deleted. If deleting the blobs fails after the removal is logged, the error
+  says so; `castle verify` lists what is left, and `castle remove` finishes it.
+- Cancels OCR jobs of deleted files, closes their details, and refreshes
+  results, timeline, and folders.
+- Logged under the hostname of the machine running `serve`, like tags.
+- Tailnet devices signed in may delete too ([Security](#security)).
+- `serve.allow_remove = false` in the [config file](config.md) hides every
+  delete button, and the server refuses deletions. Restart `serve` (or
+  `castle service restart`) after changing it.
 
 ## Previews
 
@@ -397,13 +447,16 @@ How `--tailscale` manages `tailscale serve`:
   the listener so the route never points at a released port. A second signal
   exits immediately, leaving the route recorded to replace on next start.
 - All mutating requests (adding files, tags, corrections, starting or
-  canceling OCR) must come from the UI's own page.
+  canceling OCR, deleting files) must come from the UI's own page.
 - Uploads must be sent as `application/octet-stream`, which a form on
   another page cannot send.
 - Uploaded paths must be absolute, at most 4096 bytes, with no empty, `.` or
   `..` parts. Device names must be non-empty, at most 80 characters, without
   control characters or leading or trailing spaces, and short enough to name
   their log file (`%XX` per byte of punctuation and non-ASCII characters).
+- Deleting is allowed to every signed-in browser, local or tailnet, unless
+  `serve.allow_remove = false`. A lost device that is signed in can delete
+  files: sign it out with `--tailscale-reset`, or turn deleting off.
 - OCR runs `pdftoppm`, `tesseract`, and `ffmpeg` directly without a shell, using
   installed language names and local files only (no network).
 - Only images (excluding SVG), video, audio, and PDFs render inline; everything

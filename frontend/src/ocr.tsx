@@ -39,7 +39,8 @@ type Ocr = {
   cancel: (id: number) => Promise<void>;
   /** Cancel every job waiting. */
   cancelWaiting: () => Promise<void>;
-  /** Ask about the jobs again: some were queued elsewhere (by *Add files*). */
+  /** Ask about the jobs again now: some were queued elsewhere (by *Add
+   *  files*), or files were removed (theirs are gone). */
   refresh: () => void;
   /** Call `listener` with the files whose OCR finished and kept text (or found none). */
   onFinished: (listener: (hashes: string[]) => void) => () => void;

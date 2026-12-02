@@ -446,6 +446,35 @@ pub fn remove(
         }
     }
 
+    let forgotten = remove_resolved(store, conn, &hashes, &logged, device)?;
+    say!("removed {} blob(s), {}", hashes.len(), human_bytes(total));
+    match forgotten {
+        Ok(f) => report_forgotten(&f),
+        Err(e) => say!(
+            "warn: the log still has the history of removed content \
+             (source paths, tags): {e:#}. `castle reindex` tries again"
+        ),
+    }
+    Ok(())
+}
+
+/// Remove `hashes` (whole hashes, each once) without asking: log a tombstone
+/// for each one in the index or in the log (`logged`: those the log has
+/// sources of; only consulted for hashes not in the index), update the index,
+/// make the log forget their history, then delete the blobs and their OCR
+/// text. Call with the exclusive lock held.
+///
+/// Fails only before the tombstones are logged (nothing removed) or while
+/// deleting files (removed, but a blob left on disk: running `castle remove`
+/// again finishes). Failing to forget the history is not an error but the
+/// inner result, since the removal stands and `reindex` tries again.
+pub fn remove_resolved(
+    store: &Store,
+    conn: &mut Connection,
+    hashes: &[String],
+    logged: &HashSet<String>,
+    device: &str,
+) -> Result<Result<log::Forgotten>> {
     let now = unix_secs(SystemTime::now()).unwrap_or(0);
     let indexed = db::indexed_set(conn)?;
     let mut log = LogWriter::open(store, device)?;
@@ -462,7 +491,7 @@ pub fn remove(
     log.sync()?;
     let tx = conn.transaction()?;
     db::set_applied(&tx, log.last_seq())?;
-    for h in &hashes {
+    for h in hashes {
         if indexed.contains(h) {
             db::remove_blob(&tx, h, now)?;
         } else if logged.contains(h) {
@@ -483,19 +512,19 @@ pub fn remove(
     // Failing to forget is no reason to keep the blobs: the removal is
     // logged, and `verify` lists the history that is left.
     let forgotten = log::forget_removed(store, &unlogged);
-    discard_abandoned_rebuild(store)?;
-    for h in &hashes {
-        store.delete(h)?;
-    }
-    say!("removed {} blob(s), {}", hashes.len(), human_bytes(total));
-    match forgotten {
-        Ok(f) => report_forgotten(&f),
-        Err(e) => say!(
-            "warn: the log still has the history of removed content \
-             (source paths, tags): {e:#}. `castle reindex` tries again"
-        ),
-    }
-    Ok(())
+    let cleanup = || -> Result<()> {
+        discard_abandoned_rebuild(store)?;
+        for h in hashes {
+            store.delete(h)?;
+        }
+        Ok(())
+    };
+    cleanup().context(
+        "the removal is logged, but deleting its files failed; `castle verify` \
+         lists what is left, and running `castle remove` with those hashes again \
+         finishes it",
+    )?;
+    Ok(forgotten)
 }
 
 /// Delete a new index that a rebuild left behind before swapping it in (it
