@@ -2,9 +2,9 @@
 //!
 //! The UI (`frontend/`, built into `frontend/dist` by `build.rs`) is embedded
 //! in the binary. It talks to a small JSON API under `/api`, which reads the
-//! store and changes only tags and corrections (`annotate`) and, by OCR jobs
-//! (`ocr_jobs`), adds OCR text of files never OCRed: it never changes or
-//! deletes stored files.
+//! store, adds files uploaded to it (`web_ingest`), and changes only tags and
+//! corrections (`annotate`) and, by OCR jobs (`ocr_jobs`), adds OCR text of
+//! files never OCRed: it never changes or deletes stored files.
 //!
 //! The store is private, so is the server: it listens on 127.0.0.1 only,
 //! answers only requests addressed to a loopback host name (no DNS
@@ -23,11 +23,14 @@
 //! the store, the API answers 503 and the UI says so. A tag or correction
 //! takes the exclusive lock the same way, waiting a moment for readers to
 //! finish. Previews read only the blob, which needs no lock, as does OCR
-//! until it keeps its result, and a folder's zip once its contents are known. Requests that change something must come from
-//! the UI's own origin.
+//! until it keeps its result, and a folder's zip once its contents are known.
+//! An upload is copied into `tmp/` without it, then published under the
+//! exclusive lock (see `web_ingest`). Requests that change something must
+//! come from the UI's own origin.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -51,7 +54,7 @@ use crate::store::{Busy, Store};
 use crate::tailscale::{self, Tailnet};
 use crate::{
     annotate, archive, db, export, folder_export, folders, maintenance, ocr, ocr_jobs, source_path,
-    thumb,
+    thumb, web_ingest,
 };
 
 #[derive(Embed)]
@@ -68,6 +71,8 @@ const MAX_LIMIT: usize = 10_000;
 /// Tags added and removed in one change to many files: each is a pass over
 /// all of them, under the exclusive lock.
 const MAX_BATCH_TAGS: usize = 100;
+/// A check before uploading: `web_ingest::MAX_CHECK` paths, each up to 4 KiB.
+const CHECK_BODY_LIMIT: usize = 64 << 20;
 const KINDS: [&str; 7] = [
     "image", "video", "audio", "document", "text", "archive", "other",
 ];
@@ -82,6 +87,8 @@ pub struct Options {
     pub ocr_langs: String,
     /// OCR jobs run at once.
     pub ocr_jobs: usize,
+    /// *Add files* offers to OCR new scans (`ocr.on_ingest`).
+    pub ocr_on_ingest: bool,
     /// The UI's theme where the browser has not chosen one.
     pub theme: Theme,
     /// Run as `castle service` does: write the sign-in link to this file
@@ -104,6 +111,8 @@ struct App {
     ocr_langs: String,
     /// Languages tesseract has data for, asked once it can say.
     ocr_installed: std::sync::OnceLock<Vec<String>>,
+    /// `ocr.on_ingest`: what *Add files* starts with.
+    ocr_on_ingest: bool,
     /// The UI's default theme, written into index.html.
     theme: Theme,
     /// With `--tailscale`.
@@ -122,15 +131,18 @@ impl App {
             previews: Arc::new(tokio::sync::Semaphore::new(cores)),
             ocr_langs: crate::config::DEFAULT_OCR_LANG.to_string(),
             ocr_installed: std::sync::OnceLock::new(),
+            ocr_on_ingest: false,
             theme: Theme::System,
             tailnet: None,
         }
     }
 
-    /// With these OCR settings: `jobs` at once, `langs` by default.
-    fn with_ocr(mut self, langs: String, jobs: usize) -> App {
+    /// With these OCR settings: `jobs` at once, `langs` by default, and
+    /// whether *Add files* OCRs new scans by default.
+    fn with_ocr(mut self, langs: String, jobs: usize, on_ingest: bool) -> App {
         self.ocr = ocr_jobs::Queue::new(self.root.clone(), jobs);
         self.ocr_langs = langs;
+        self.ocr_on_ingest = on_ingest;
         self
     }
 
@@ -196,7 +208,7 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
             token,
             format!("castle_session_{port}"),
         )
-        .with_ocr(opts.ocr_langs, opts.ocr_jobs)
+        .with_ocr(opts.ocr_langs, opts.ocr_jobs, opts.ocr_on_ingest)
         .with_theme(opts.theme);
         // `tailscale serve` forwards to a listener of its own, on any free port.
         let mut tailnet_listener = None;
@@ -422,6 +434,16 @@ fn router_for(app: Shared, side: Side) -> Router {
         .route("/ocr/languages", get(ocr_languages))
         .route("/ocr/cancel-waiting", post(ocr_cancel_waiting))
         .route("/ocr/{id}/cancel", post(ocr_cancel))
+        .route(
+            "/ingest",
+            get(ingest_info)
+                .post(ingest_upload)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/ingest/check",
+            post(ingest_check).layer(axum::extract::DefaultBodyLimit::max(CHECK_BODY_LIMIT)),
+        )
         .route("/tailnet", get(tailnet_status))
         .route("/tailnet/codes", post(tailnet_code))
         .layer(middleware::from_fn_with_state(
@@ -1495,6 +1517,168 @@ async fn batch(
 }
 
 // ---------------------------------------------------------------------------
+// Adding files (`web_ingest`)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct IngestInfo {
+    /// `ocr.on_ingest`: whether OCR of new scans starts ticked.
+    ocr_on_ingest: bool,
+    /// Bytes free on the store's filesystem, if known.
+    free_bytes: Option<u64>,
+}
+
+/// What *Add files* starts with.
+async fn ingest_info(State(app): State<Shared>) -> Result<Response, ApiError> {
+    let root = app.root.clone();
+    let free_bytes = tokio::task::spawn_blocking(move || web_ingest::free_bytes(&root))
+        .await
+        .ok()
+        .flatten();
+    Ok(no_store(IngestInfo {
+        ocr_on_ingest: app.ocr_on_ingest,
+        free_bytes,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckRequest {
+    device: String,
+    files: Vec<web_ingest::FileEntry>,
+}
+
+#[derive(Serialize)]
+struct CheckReply {
+    /// For each file: it need not be sent (`web_ingest::unchanged`).
+    unchanged: Vec<bool>,
+}
+
+/// Which of the files picked need not be uploaded.
+async fn ingest_check(
+    State(app): State<Shared>,
+    axum::Json(req): axum::Json<CheckRequest>,
+) -> Result<Response, ApiError> {
+    web_ingest::check_device(&req.device).map_err(bad_request)?;
+    if req.files.len() > web_ingest::MAX_CHECK {
+        return Err(bad_request(format!(
+            "at most {} files can be checked at once",
+            web_ingest::MAX_CHECK
+        )));
+    }
+    for f in &req.files {
+        web_ingest::source_path(&f.path).map_err(bad_request)?;
+    }
+    let unchanged = with_index(&app, move |store, conn| {
+        Ok(web_ingest::unchanged(store, conn, &req.device, &req.files)?)
+    })
+    .await?;
+    Ok(no_store(CheckReply { unchanged }))
+}
+
+#[derive(Serialize)]
+struct UploadReply {
+    /// For each file of the upload, in its order.
+    files: Vec<web_ingest::FileReply>,
+    /// OCR jobs queued for new scans, when asked for.
+    ocr_queued: usize,
+    /// Why new scans were not queued for OCR, if they were not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ocr_error: Option<String>,
+}
+
+/// Receive an upload (see `web_ingest`). Its bytes go to a blocking thread
+/// as they arrive, which copies them into the store.
+async fn ingest_upload(State(app): State<Shared>, body: Body) -> Result<Response, ApiError> {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let root = app.root.clone();
+    let work = tokio::task::spawn_blocking(move || {
+        web_ingest::receive(
+            &root,
+            &mut ChannelReader {
+                rx,
+                chunk: axum::body::Bytes::new(),
+            },
+        )
+    });
+    let mut stream = body.into_data_stream();
+    loop {
+        let next =
+            std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut stream), cx))
+                .await;
+        let sent = match next {
+            None => break,
+            Some(Ok(bytes)) => tx.send(Ok(bytes)).await,
+            Some(Err(e)) => {
+                let _ = tx.send(Err(std::io::Error::other(e))).await;
+                break;
+            }
+        };
+        // Done reading (or failed): the rest is not needed.
+        if sent.is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    let received = work
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(|f| match f {
+            web_ingest::Failure::Bad(e) => bad_request(format!("{e:#}")),
+            web_ingest::Failure::Busy => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "another castle command is using the store; the files are sent again \
+                 when it has finished",
+            ),
+            web_ingest::Failure::Store(e) => {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+            }
+        })?;
+    let (mut ocr_queued, mut ocr_error) = (0, None);
+    if received.ocr && !received.without_text.is_empty() {
+        let n = received.without_text.len();
+        match queue_ocr(&app, received.without_text, None, false).await {
+            Ok(reply) => {
+                ocr_queued = reply.jobs.len();
+                if let Some(e) = reply.errors.first() {
+                    ocr_error = Some(format!(
+                        "{} of {n} new scans were not queued for OCR: {}",
+                        reply.errors.len(),
+                        e.error
+                    ));
+                }
+            }
+            Err(e) => ocr_error = Some(e.message),
+        }
+    }
+    Ok(no_store(UploadReply {
+        files: received.files,
+        ocr_queued,
+        ocr_error,
+    }))
+}
+
+/// A request body, chunk by chunk from the async side, read as a file is.
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<axum::body::Bytes>>,
+    chunk: axum::body::Bytes,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.chunk.is_empty() {
+            match self.rx.blocking_recv() {
+                None => return Ok(0),
+                Some(chunk) => self.chunk = chunk?,
+            }
+        }
+        let n = buf.len().min(self.chunk.len());
+        buf[..n].copy_from_slice(&self.chunk.split_to(n));
+        Ok(n)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // OCR jobs
 // ---------------------------------------------------------------------------
 
@@ -1600,14 +1784,25 @@ async fn ocr_start(
             "at most {MAX_LIMIT} files can be OCRed at once"
         )));
     }
+    Ok(no_store(
+        queue_ocr(&app, req.hashes, req.lang, req.images).await?,
+    ))
+}
+
+/// Queue OCR of these files (hashes or prefixes of them) in `lang`, else
+/// the default languages.
+async fn queue_ocr(
+    app: &Shared,
+    prefixes: Vec<String>,
+    lang: Option<String>,
+    images: bool,
+) -> Result<OcrReply, ApiError> {
     // Only languages tesseract has: the value goes to it as an argument.
-    let installed = installed_langs(&app).await.map_err(bad_request)?;
-    let lang = req.lang.unwrap_or_else(|| app.ocr_langs.clone());
+    let installed = installed_langs(app).await.map_err(bad_request)?;
+    let lang = lang.unwrap_or_else(|| app.ocr_langs.clone());
     let options = ocr::Options::with_installed(&lang, &installed, "the languages asked for")
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    let images = req.images;
-    let prefixes = req.hashes;
-    let (targets, mut errors) = with_index(&app, move |store, conn| {
+    let (targets, mut errors) = with_index(app, move |store, conn| {
         let mut seen = std::collections::HashSet::new();
         let mut targets = Vec::new();
         let mut errors = Vec::new();
@@ -1634,7 +1829,7 @@ async fn ocr_start(
             .into_iter()
             .map(|(hash, error)| BatchError { hash, error }),
     );
-    Ok(no_store(OcrReply { jobs, errors }))
+    Ok(OcrReply { jobs, errors })
 }
 
 /// Cancel an OCR job: one waiting does not run, one running stops.
@@ -2838,7 +3033,7 @@ mod tests {
                 "secret".into(),
                 "castle_session_1".into(),
             )
-            .with_ocr("eng".into(), 2),
+            .with_ocr("eng".into(), 2, false),
         ));
         let c = Some("castle_session_1=secret");
         let post = |uri: &str, body: serde_json::Value, origin: &str| {
@@ -2981,7 +3176,7 @@ mod tests {
                 "secret".into(),
                 "castle_session_1".into(),
             )
-            .with_ocr("xx_nope+eng".into(), 1),
+            .with_ocr("xx_nope+eng".into(), 1, false),
         ));
         let (_, _, body) = call(&other, get("/api/ocr/languages", c)).await;
         assert_eq!(json(&body)["default"], "eng", "{body}");
@@ -3086,6 +3281,107 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _, _) = call(&app, get("/api/timeline", None)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_added_from_the_ui() {
+        let (_dir, store, conn) = crate::ingest::tests::setup("web-add");
+        drop(conn);
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "host".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
+        let own = "http://localhost:1";
+        let post = |uri: &str, content_type: &str, body: Vec<u8>, origin: &str| {
+            Request::post(uri)
+                .header(header::HOST, "localhost:1")
+                .header(header::COOKIE, "castle_session_1=secret")
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::ORIGIN, origin)
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let upload = |files: &[(&str, &[u8])]| {
+            let manifest = serde_json::json!({
+                "device": "phone",
+                "files": files.iter().map(|(p, c)| serde_json::json!(
+                    {"path": p, "size": c.len(), "modified": 1_700_000_000_000_i64}
+                )).collect::<Vec<_>>(),
+            });
+            let mut body = manifest.to_string().into_bytes();
+            body.push(b'\n');
+            for (_, c) in files {
+                body.extend_from_slice(c);
+            }
+            body
+        };
+        let json = |body: &str| -> serde_json::Value { serde_json::from_str(body).unwrap() };
+        let check = serde_json::json!({"device": "phone", "files": [
+            {"path": "/Notes/a.txt", "size": 5, "modified": 1_700_000_000_000_i64}]})
+        .to_string()
+        .into_bytes();
+
+        let (status, _, body) =
+            call(&app, get("/api/ingest", Some("castle_session_1=secret"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json(&body)["ocr_on_ingest"], false);
+
+        // Only from the UI's own page.
+        let body = upload(&[("/Notes/a.txt", b"hello")]);
+        let req = post(
+            "/api/ingest",
+            "application/octet-stream",
+            body.clone(),
+            "http://evil.example",
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::FORBIDDEN);
+
+        let req = post("/api/ingest/check", "application/json", check.clone(), own);
+        let (status, _, reply) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(json(&reply)["unchanged"], serde_json::json!([false]));
+
+        let req = post("/api/ingest", "application/octet-stream", body, own);
+        let (status, _, reply) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(json(&reply)["files"][0]["status"], "stored");
+        assert!(store.log_dir().join("phone.jsonl").is_file());
+
+        let req = post("/api/ingest/check", "application/json", check, own);
+        let (_, _, reply) = call(&app, req).await;
+        assert_eq!(json(&reply)["unchanged"], serde_json::json!([true]));
+
+        // Bigger than one chunk of a body, and a file the store has.
+        let big = vec![7u8; 3 << 20];
+        let body = upload(&[("/Video/big.bin", &big), ("/Notes/copy.txt", b"hello")]);
+        let req = post("/api/ingest", "application/octet-stream", body, own);
+        let (status, _, reply) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let reply = json(&reply);
+        assert_eq!(reply["files"][0]["status"], "stored");
+        assert_eq!(reply["files"][1]["status"], "known");
+        let hash = reply["files"][0]["hash"].as_str().unwrap();
+        assert_eq!(std::fs::read(store.blob_path(hash)).unwrap(), big);
+
+        // A relative path, or a busy store.
+        let req = post(
+            "/api/ingest",
+            "application/octet-stream",
+            upload(&[("a.txt", b"x")]),
+            own,
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::BAD_REQUEST);
+        let lock = store.lock_exclusive().unwrap();
+        let req = post(
+            "/api/ingest",
+            "application/octet-stream",
+            upload(&[("/b.txt", b"y")]),
+            own,
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        drop(lock);
     }
 
     #[tokio::test]

@@ -48,6 +48,7 @@ import {DetailFrame} from '../components/DetailFrame';
 import {FolderView} from '../components/FolderView';
 import type {FolderStatus} from '../folderTree';
 import {OcrJobList} from '../components/Ocr';
+import {AddFilesBanner} from '../components/AddFiles';
 import {MapView} from '../components/MapView';
 import type {Area} from '../components/MapView';
 import {PhotoGrid} from '../components/PhotoGrid';
@@ -55,6 +56,7 @@ import {Timeline} from '../components/Timeline';
 import {Preview} from '../components/Preview';
 import {bytes, count, splitPath, takenAt, unixDate} from '../format';
 import {boxParam, nearParam, parseBox, parseCircle, radiusParam} from '../map/geo';
+import {useIngest} from '../ingest';
 import {useOcr} from '../ocr';
 import {tagItem, tagSource} from '../tagSource';
 
@@ -270,6 +272,10 @@ export function SearchPage({
   // load again by themselves (DetailFrame).
   const ocr = useOcr();
   useEffect(() => ocr?.onFinished(() => setRetry(r => r + 1)), [ocr]);
+  // Files added: they may match.
+  const ingest = useIngest();
+  const onIngested = ingest?.onFinished;
+  useEffect(() => onIngested?.(() => setRetry(r => r + 1)), [onIngested]);
 
   // The place Near named, unless that search failed: then the one shown
   // is an earlier search's.
@@ -596,6 +602,7 @@ export function SearchPage({
           }}
           onSignedOut={onSignedOut}
         />
+        <AddFilesBanner />
         <OcrJobList onSelect={onSelect} onSignedOut={onSignedOut} />
         {error != null && (
           <Banner

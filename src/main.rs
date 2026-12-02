@@ -32,6 +32,7 @@ mod thumb;
 mod tools;
 mod video;
 mod web;
+mod web_ingest;
 
 use std::path::{Path, PathBuf};
 
@@ -622,6 +623,7 @@ fn main() -> Result<()> {
                 device: hostname,
                 ocr_langs: config.ocr_languages.value.join("+"),
                 ocr_jobs: config.ocr_jobs.value,
+                ocr_on_ingest: config.ocr_on_ingest.value,
                 theme: config.serve_theme.value,
                 tailscale: tailscale.value.then_some(data_dir),
             },

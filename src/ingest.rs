@@ -247,7 +247,6 @@ fn write_results(
         for (c, result) in receiver {
             summary.processed += 1;
             let raw = source_path::raw(&c.path);
-            let path = source_path::text(&raw);
             let (result, stat, changed) = match result {
                 Ok((outcome, stat, changed)) => (Ok(outcome), stat, changed),
                 Err(e) => (
@@ -313,23 +312,21 @@ fn write_results(
                         },
                     };
                     let log = log.as_mut().expect("log is open unless dry run");
-                    let mtime = stat.mtime_ns.map(|ns| ns.div_euclid(1_000_000_000));
-                    let seq = log.append(Record::Ingest {
-                        seq: 0,
-                        hash: hash.clone(),
-                        size: stat.size,
-                        device: opts.device.clone(),
-                        path_hex: source_path::hex_if_needed(&path, &raw),
-                        path: path.clone(),
-                        mtime,
-                        mtime_ns: stat.mtime_ns,
-                        at: now,
-                    })?;
-                    if opts.allow_removed {
-                        db::unmark_removed(&tx, &hash)?;
-                    }
+                    log_and_index(
+                        &tx,
+                        log,
+                        &Ingested {
+                            device: &opts.device,
+                            raw: &raw,
+                            hash: &hash,
+                            size: stat.size,
+                            mtime_ns: stat.mtime_ns,
+                            analysis: new.as_ref(),
+                            allow_removed: opts.allow_removed,
+                            at: now,
+                        },
+                    )?;
                     if let Some(a) = &new {
-                        db::put_blob(&tx, &hash, stat.size, a, now)?;
                         if extract::is_pdf_without_text(a) {
                             without_text.insert(hash.clone());
                         } else {
@@ -342,20 +339,6 @@ fn write_results(
                         summary.new_blobs += 1;
                         summary.new_bytes += stat.size;
                     }
-                    db::add_provenance(
-                        &tx,
-                        &db::Source {
-                            device: &opts.device,
-                            path: &path,
-                            raw: &raw,
-                            hash: &hash,
-                            size: stat.size,
-                            mtime,
-                            mtime_ns: stat.mtime_ns,
-                            at: now,
-                            seq,
-                        },
-                    )?;
                     if changed {
                         say!(
                             "error: {} changed while being ingested; the version read \
@@ -388,6 +371,68 @@ fn write_results(
         summary.pdfs_without_text = without_text.len();
     }
     Ok(())
+}
+
+/// One source whose content is in the store, to log and index.
+pub struct Ingested<'a> {
+    pub device: &'a str,
+    /// The source path's exact bytes.
+    pub raw: &'a [u8],
+    pub hash: &'a str,
+    pub size: u64,
+    pub mtime_ns: Option<i64>,
+    /// The content's analysis, if it is new to the index.
+    pub analysis: Option<&'a Analysis>,
+    /// The content may have been removed before (`--allow-removed`).
+    pub allow_removed: bool,
+    pub at: i64,
+}
+
+/// Log the ingest of a source (the log is synced later, before the index
+/// transaction `tx` is committed) and index it, as replaying the record
+/// would: `castle ingest` and the web UI's uploads write the same.
+pub fn log_and_index(tx: &Connection, log: &mut LogWriter, i: &Ingested) -> Result<()> {
+    let path = source_path::text(i.raw);
+    let mtime = i.mtime_ns.map(|ns| ns.div_euclid(1_000_000_000));
+    let seq = log.append(Record::Ingest {
+        seq: 0,
+        hash: i.hash.to_string(),
+        size: i.size,
+        device: i.device.to_string(),
+        path_hex: source_path::hex_if_needed(&path, i.raw),
+        path: path.clone(),
+        mtime,
+        mtime_ns: i.mtime_ns,
+        at: i.at,
+    })?;
+    if i.allow_removed {
+        db::unmark_removed(tx, i.hash)?;
+    }
+    if let Some(a) = i.analysis {
+        db::put_blob(tx, i.hash, i.size, a, i.at)?;
+    }
+    db::add_provenance(
+        tx,
+        &db::Source {
+            device: i.device,
+            path: &path,
+            raw: i.raw,
+            hash: i.hash,
+            size: i.size,
+            mtime,
+            mtime_ns: i.mtime_ns,
+            at: i.at,
+            seq,
+        },
+    )
+}
+
+/// Whether a file or folder of this name is skipped by default: Syncthing
+/// internals and OS litter. `castle ingest --exclude` adds names.
+pub fn excluded_by_default(name: &str) -> bool {
+    DEFAULT_EXCLUDES.contains(&name)
+        || name.starts_with(".syncthing.")
+        || name.starts_with("~syncthing~")
 }
 
 /// Hash and (unless a dry run) store one source. Its size and mtime are taken
@@ -468,10 +513,8 @@ fn walk(
     let store_root = store.root().to_path_buf();
     let excluded = |e: &DirEntry| {
         let name = e.file_name().to_string_lossy();
-        DEFAULT_EXCLUDES.contains(&name.as_ref())
+        excluded_by_default(&name)
             || opts.exclude.iter().any(|x| *x == name)
-            || name.starts_with(".syncthing.")
-            || name.starts_with("~syncthing~")
             || e.path().starts_with(&store_root)
     };
 

@@ -351,8 +351,7 @@ impl Store {
         copy: impl FnOnce(&Path) -> Result<()>,
         changed: impl FnOnce() -> String,
     ) -> Result<Put> {
-        let dest = self.blob_path(hash);
-        if dest.is_file() {
+        if self.blob_path(hash).is_file() {
             return Ok(Put::Existing);
         }
         let tmp = self.tmp_path();
@@ -364,23 +363,79 @@ impl Store {
             if copied != hash {
                 bail!("{}", changed());
             }
-            let dir = dest.parent().expect("blob path has a parent");
-            create_dirs_synced(dir)?;
-            let put = match fs::hard_link(&tmp, &dest) {
-                Ok(()) => Put::New,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Put::Existing,
-                // Filesystems without hard links: a rename, checked first.
-                Err(_) if !dest.exists() => {
-                    fs::rename(&tmp, &dest)?;
-                    Put::New
-                }
-                Err(_) => Put::Existing,
-            };
-            sync_dir(dir)?;
-            Ok(put)
+            self.link(&tmp, hash)
         })();
         let _ = fs::remove_file(&tmp);
         result
+    }
+
+    /// Publish `tmp`, a read-only, synced copy that hashes to `hash`, as
+    /// that blob, and sync the new directory entries.
+    fn link(&self, tmp: &Path, hash: &str) -> Result<Put> {
+        let dest = self.blob_path(hash);
+        let dir = dest.parent().expect("blob path has a parent");
+        create_dirs_synced(dir)?;
+        let put = match fs::hard_link(tmp, &dest) {
+            Ok(()) => Put::New,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Put::Existing,
+            // Filesystems without hard links: a rename, checked first.
+            Err(_) if !dest.exists() => {
+                fs::rename(tmp, &dest)?;
+                Put::New
+            }
+            Err(_) => Put::Existing,
+        };
+        sync_dir(dir)?;
+        Ok(put)
+    }
+
+    /// Copy exactly `size` bytes of `src` (a file uploaded to `castle serve`)
+    /// into `tmp/`, make the copy read-only, sync and hash it: everything
+    /// `put` does but publishing it, which `publish` does. Needs no lock, so
+    /// an upload keeps nothing else waiting. In return, the copy can be
+    /// deleted meanwhile by a command emptying `tmp/` (`clean_tmp`, under the
+    /// exclusive lock), which `publish` finds out.
+    ///
+    /// Fails if `src` ends early; reads no more than `size` bytes of it.
+    pub fn stage(&self, src: &mut dyn io::Read, size: u64) -> Result<Staged> {
+        let path = self.tmp_path();
+        create_dirs_synced(path.parent().expect("tmp/ path has a parent"))?;
+        let mut file = private_options()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        // From here on, dropped on failure, the copy is deleted.
+        let mut staged = Staged {
+            identity: file_identity(&file.metadata()?),
+            path,
+            hash: String::new(),
+            size,
+        };
+        let copied = io::copy(&mut io::Read::take(src, size), &mut file)?;
+        if copied != size {
+            bail!("the file ended after {copied} of {size} bytes");
+        }
+        make_private(&staged.path, 0o400)?;
+        crate::fsync::sync(&file)?;
+        drop(file);
+        staged.hash = hash_file(&staged.path)?;
+        Ok(staged)
+    }
+
+    /// Publish a copy made by `stage` as its blob. Call only under the
+    /// exclusive lock. Fails with `Interrupted` if the copy is no longer in
+    /// `tmp/`.
+    pub fn publish(&self, staged: &Staged) -> Result<Put> {
+        // Not ours if another file took its name (`tmp_name` is unique to
+        // this process, but a process with this pid may have run before).
+        match fs::symlink_metadata(&staged.path) {
+            Ok(md) if file_identity(&md) == staged.identity => {}
+            Ok(_) => return Err(Interrupted.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Interrupted.into()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", staged.path.display())),
+        }
+        self.link(&staged.path, &staged.hash)
     }
 
     /// Delete a blob and its OCR text. Returns false if the blob was not there.
@@ -554,6 +609,59 @@ fn acquire(file: File, exclusive: bool) -> Result<StoreLock> {
     }
     Ok(StoreLock { _file: file })
 }
+
+/// A file staged in `tmp/` by `Store::stage`, read-only and synced. Dropped,
+/// it is deleted (if it is still there: a blob links to it, not the reverse).
+#[derive(Debug)]
+pub struct Staged {
+    path: PathBuf,
+    identity: (u64, u64),
+    /// Its content hash.
+    pub hash: String,
+    pub size: u64,
+}
+
+impl Staged {
+    /// Where the copy is, to analyse it before it is published.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path).is_ok_and(|md| file_identity(&md) == self.identity) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Device and inode: which file a path names.
+fn file_identity(md: &fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (md.dev(), md.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        (0, 0)
+    }
+}
+
+/// A staged copy was deleted before it could be published: a command
+/// emptied `tmp/` meanwhile. Staging it again succeeds.
+#[derive(Debug)]
+pub struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("interrupted by another castle command; send it again")
+    }
+}
+
+impl std::error::Error for Interrupted {}
 
 /// Another castle process holds the store lock.
 #[derive(Debug)]

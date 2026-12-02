@@ -48,6 +48,8 @@ XDG specification).
   be non-empty). Other commands always log under the hostname.
 - Non-UTF-8 source paths are kept byte for byte (see
   [Source paths](store.md#source-paths)) and shown with invalid bytes as `\xNN`.
+- The web UI can add files too, from any browser it serves: see
+  [Adding files](web-ui.md#adding-files).
 
 ## find
 

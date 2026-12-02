@@ -56,6 +56,13 @@ pub fn analyze(store: &Store, hash: &str, ocr: Option<&ocr::Options>) -> Result<
     })
 }
 
+/// Analyse a copy of blob `hash` not yet in `blobs/` (an upload staged in
+/// `tmp/`), as `analyze` without OCR analyses the blob: from its bytes and
+/// any OCR text kept for it.
+pub fn analyze_staged(store: &Store, path: &Path, hash: &str) -> Result<Analysis> {
+    analyze_file(path, |_| kept(store.read_ocr(hash)))
+}
+
 /// The text the index holds for a stored blob whose kept OCR text is
 /// `text` (which need not be in the store yet), as `analyze` finds it.
 pub fn text_with_kept(store: &Store, hash: &str, text: &str) -> Result<Option<String>> {
