@@ -198,8 +198,9 @@ Bulk actions work on files selected in List, Grid, or Map-cluster results:
 - Phone HEIC photos are tiled; `ffmpeg` 7.1 and 8.0 read only untiled HEIC and
   produce no preview rather than one tile. `ffprobe` locates tiles and skips
   iPhone HDR gain maps.
-- Generated on demand in memory (max 320 × 320 px via pipe from `ffmpeg`), never
-  written to disk. `ffmpeg` reads only the detected format with networking off.
+- Generated on demand in memory (at most 320 × 320 px; `ffmpeg` pipes frames
+  directly to Castle), never written to disk. `ffmpeg` reads only the detected
+  format with networking off.
 - Formats a browser cannot render (HEIC, TIFF, RAW, unplayable videos) show
   their preview in the details panel.
 - A photo's details list up to 12 similar photos within the default 8-bit pHash

@@ -142,8 +142,9 @@ castle ocr --lang deu+eng 6d941b40
 
 ## show, stats, dups
 
-- `show HASH`: prints all metadata, provenance, tags, corrections, similar
-  photos, and text excerpt for one blob (a hash prefix is enough).
+- `show HASH`: prints metadata, provenance, tags, corrections, and a text
+  excerpt for one blob (a hash prefix is enough; `--json` also includes similar
+  photos and OCR state).
 - `stats`: summarizes sources, unique blobs, deduplication, and metadata
   coverage.
 - `dups`: lists content ingested from multiple paths, largest first (`--limit`,
@@ -206,8 +207,8 @@ castle show 6d941b40 --json | jq .stored_at
   - `stored_at`, `stored_at_hex` (blob file in the store; CLI only, not in the
     web API)
 - `export`:
-  - `to`, `to_hex` (destination directory, created folder, or archive path),
-    `archive` (boolean), `bytes` (total size)
+  - `to`, `to_hex` (destination directory; with `--folder`, the created or
+    updated folder, or the archive), `archive` (boolean), `bytes` (total size)
   - Each file: `hash`, `path`, `path_hex`, `version` (older version number or
     `null`), `reused` (true if an identical file was already there)
 - Absent values are `null`, except optional `*_hex` fields which are omitted

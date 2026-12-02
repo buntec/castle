@@ -17,7 +17,8 @@ tmp/                   staging directory for files being ingested
 
 - Blobs and logs are the source of truth; everything else is derived.
 - Permissions are owner-only: directories `0700`, files `0600`, blobs `0400`.
-- Both the index and log contain filenames and extracted file text.
+- The log and index contain filenames; the index (and `ocr/`) also holds
+  extracted file text.
 - Each device writes its own log file, named after its hostname (or
   `ingest --device`).
 - Stores with a newer format version are refused cleanly rather than misread.
@@ -34,7 +35,7 @@ preserves exact bytes everywhere:
 |----------|----------------|
 | Log `path` | Text: valid UTF-8 verbatim, invalid bytes as `\xNN` |
 | Log `path_hex` | Exact bytes in lowercase hex (omitted if `path` is already exact) |
-| Index `provenance` | `path` (display text) and `raw` (exact bytes, primary key) |
+| Index `provenance` | `path` (display text) and `raw` (exact bytes, part of primary key) |
 | `--json` / Web API | `path`, plus `path_hex` only when `path` is not exact ([details](commands.md#paths-that-are-not-utf-8)) |
 
 - Skipping unchanged files, `verify`, and `export` all operate on exact bytes.
@@ -91,10 +92,10 @@ How `castle ocr` and web UI OCR jobs update the store (see
   order.
 - Legacy records without sequence numbers replay first, ordered by timestamp.
 - Any other unreadable line is damage, not an interrupted write. Every command
-  reading the log there stops with its file, line number, and recovery steps
-  (see [A damaged log](backups.md#a-damaged-log)), keeping the previous index.
-  A damaged last line also stops read-only commands (`find`, `serve`), which
-  check the index against the log's end.
+  reading the log stops with its file, line number, and recovery steps (see
+  [A damaged log](backups.md#a-damaged-log)), keeping the previous index. A
+  damaged last line also stops read-only commands (`find`, `serve`), which check
+  the index against the log's end.
 
 ## reindex
 
