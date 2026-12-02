@@ -1,6 +1,5 @@
 import {useCallback, useEffect, useState} from 'react';
 import {AppShell} from '@astryxdesign/core/AppShell';
-import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack} from '@astryxdesign/core/Layout';
 import {Center} from '@astryxdesign/core/Center';
 import {Spinner} from '@astryxdesign/core/Spinner';
@@ -13,6 +12,7 @@ import {SearchPage} from './pages/SearchPage';
 import type {ResultView} from './pages/SearchPage';
 import {StatsPage} from './pages/StatsPage';
 import {ConnectDevice} from './components/ConnectDevice';
+import {SignedOut} from './components/SignedOut';
 import {TailnetSignIn} from './components/TailnetSignIn';
 import {ThemeToggle} from './components/ThemeToggle';
 import {access, codeFromUrl} from './tailnet';
@@ -185,15 +185,7 @@ export function App({
   } else if (session === 'signed-out' || typeof session === 'object') {
     body = (
       <Center>
-        <EmptyState
-          title={typeof session === 'object' ? 'Could not sign in' : 'Not signed in'}
-          description={
-            (typeof session === 'object' ? `${session.error}. ` : '') +
-            'Open the link that `castle serve` printed when it started. ' +
-            'It signs this browser in until the server stops.'
-          }
-          headingLevel={1}
-        />
+        <SignedOut error={typeof session === 'object' ? session.error : null} />
       </Center>
     );
   } else if (page === 'stats') {
