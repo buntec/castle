@@ -50,7 +50,13 @@ import {DetailFrame} from '../components/DetailFrame';
 import {FolderView} from '../components/FolderView';
 import {InfoCheckbox} from '../components/InfoCheckbox';
 import type {FolderStatus} from '../folderTree';
-import {isEmpty, NO_PICKS, selectionContext, selectionRequest} from '../folderSelection';
+import {
+  isEmpty,
+  NO_PICKS,
+  selectionContext,
+  selectionRequest,
+  withoutUnused,
+} from '../folderSelection';
 import type {FolderPicks} from '../folderSelection';
 import {OcrJobList} from '../components/Ocr';
 import {AddFilesBanner} from '../components/AddFiles';
@@ -204,9 +210,13 @@ export function SearchPage({
     const abort = new AbortController();
     const timer = window.setTimeout(() => {
       folderSelection(filters, selectionRequest(folderPicks), true, abort.signal)
-        .then(r =>
-          setFolderCount({picks: folderPicks, retry, files: r.files, paths: r.paths, error: null}),
-        )
+        .then(r => {
+          // Ticks of rows no longer shown (an edit took them out of the
+          // search) select nothing: dropped, the count stays theirs.
+          const kept = withoutUnused(folderPicks, r.unused);
+          if (kept !== folderPicks) setFolderPicks(p => (p === folderPicks ? kept : p));
+          setFolderCount({picks: kept, retry, files: r.files, paths: r.paths, error: null});
+        })
         .catch((e: unknown) => {
           if (abort.signal.aborted) return;
           if (e instanceof SignedOut) onSignedOut();
@@ -445,6 +455,10 @@ export function SearchPage({
   // Files removed from the store: out of the details, the selection and the
   // files at one spot, and the results searched again.
   const removed = (hashes: string[]) => {
+    // Whatever deleted them (the selection bar, a file's details), the
+    // Folders selection goes: a tick on a path may now select an earlier
+    // version that became current.
+    if (hashes.length > 0) setFolderPicks(NO_PICKS);
     const gone = new Set(hashes);
     if (selected != null && gone.has(selected)) onSelect(null);
     setPicked(p => new Set([...p].filter(h => !gone.has(h))));
@@ -702,11 +716,7 @@ export function SearchPage({
             // Open details load again only if their file changed.
             if (selected != null && changed.includes(selected)) setRevision(r => r + 1);
           }}
-          onRemoved={hashes => {
-            removed(hashes);
-            // Deleted: nothing of it is left to select.
-            if (isFolders && hashes.length > 0) setFolderPicks(NO_PICKS);
-          }}
+          onRemoved={removed}
           onSignedOut={onSignedOut}
         />
         <AddFilesBanner />

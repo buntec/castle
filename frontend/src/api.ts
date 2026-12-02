@@ -471,6 +471,8 @@ export type FolderSelection = {
     other_paths: OtherPath[];
     other_path_count: number;
   };
+  /** The rows given (positions in `marks` and `versions`) that select nothing. */
+  unused: {marks: number[]; versions: number[]};
 };
 
 /** The files a Folders selection holds; with `summary`, only how many. */

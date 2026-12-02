@@ -1331,6 +1331,15 @@ struct SelectionReply {
     /// `hits` only (a lookup per file).
     #[serde(skip_serializing_if = "Option::is_none")]
     elsewhere: Option<ElsewhereReply>,
+    /// The rows given that select nothing: dropping them changes nothing.
+    unused: UnusedReply,
+}
+
+/// Positions in the request's `marks` and `versions`.
+#[derive(Serialize)]
+struct UnusedReply {
+    marks: Vec<usize>,
+    versions: Vec<usize>,
 }
 
 #[derive(Serialize)]
@@ -1413,6 +1422,10 @@ async fn folder_selection(
             bytes: s.bytes,
             hits,
             elsewhere,
+            unused: UnusedReply {
+                marks: s.unused_marks,
+                versions: s.unused_versions,
+            },
         })
     })
     .await?;
@@ -3016,6 +3029,11 @@ mod tests {
         );
         assert_eq!(s["files"], 1, "{s}");
         assert_eq!(s["elsewhere"]["files"], 1, "{s}");
+        assert_eq!(
+            s["unused"],
+            serde_json::json!({"marks": [], "versions": []}),
+            "{s}"
+        );
 
         // Many rows with long paths: more than axum's default body limit.
         let long = source_path::to_hex(format!("/{}/", "x".repeat(150)).as_bytes());

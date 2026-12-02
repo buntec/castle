@@ -10,6 +10,7 @@ import {
   selectionRequest,
   setPicked,
   setVersionPicked,
+  withoutUnused,
 } from './folderSelection';
 import type {FolderPicks, Node} from './folderSelection';
 
@@ -98,7 +99,7 @@ test('earlier versions are ticked by themselves and go when a folder above is un
 
 test('what the dialogs say: the files also elsewhere, what was ticked and left out', () => {
   const p = tick(tick(NO_PICKS, pics), y2023, false);
-  const reply = {files: 2, paths: 3, bytes: 9};
+  const reply = {files: 2, paths: 3, bytes: 9, unused: {marks: [], versions: []}};
   expect(selectionContext(reply, p)).toEqual({
     elsewhere: new Set(),
     elsewhereDevices: [],
@@ -117,4 +118,19 @@ test('what the dialogs say: the files also elsewhere, what was ticked and left o
   );
   expect([...c.elsewhere]).toEqual(['h']);
   expect([c.elsewhereDevices, c.otherPaths, c.otherPathCount]).toEqual([['phone'], [other], 3]);
+});
+
+test('rows that select nothing are dropped, by their place in the request', () => {
+  const v = {...notes, hash: 'a'.repeat(64), label: 'laptop:/home/sam/pics/notes.txt'};
+  let p = tick(tick(tick(NO_PICKS, pics), y2023, false), phone);
+  p = setVersionPicked(p, v, true);
+  expect(withoutUnused(p, {marks: [], versions: []})).toBe(p);
+  const q = withoutUnused(p, {marks: [0, 1], versions: [0]});
+  // What the request listed second and first is gone: pics and 2023.
+  expect(selectionRequest(q)).toEqual({
+    marks: [{device: 'phone', path: '', include: true}],
+    versions: [],
+  });
+  expect(pickState(q, pics)).toBe(false);
+  expect(pickState(q, phone)).toBe(true);
 });

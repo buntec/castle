@@ -230,9 +230,14 @@ content matches the filters).
 - [Deleting](#deleting-files) also lists what was ticked, warns about files also
   elsewhere with up to 10 of their other paths, and offers *Keep files also
   elsewhere* to delete only files found nowhere else.
-- A new search, leaving Folders view, or deleting clears the selection. Tags,
-  corrections, and OCR finishing keep it (counted again). It is separate from
-  the List and Grid selection.
+- A new search, leaving Folders view, or deleting files (from the selection
+  bar or a file's details) clears the selection. Tags, corrections, and OCR
+  finishing keep it, counted again.
+- Each count drops ticks that no longer select or leave out anything: a file
+  an edit took out of the search, a folder whose files are gone, an earlier
+  version whose file is no longer shown. What is selected stays the same; *Undo*
+  of a tag change brings a file back unticked.
+- It is separate from the List and Grid selection.
 
 ### Download as zip
 

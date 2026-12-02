@@ -145,6 +145,23 @@ export function selectionRequest(picks: FolderPicks) {
   };
 }
 
+/**
+ * Without the rows the server found select nothing (`unused`: positions in
+ * `selectionRequest(picks)`): ticks of rows the tree no longer shows, or
+ * left over above them. The same `picks` if there are none.
+ */
+export function withoutUnused(
+  picks: FolderPicks,
+  unused: {marks: number[]; versions: number[]},
+): FolderPicks {
+  if (unused.marks.length === 0 && unused.versions.length === 0) return picks;
+  const drop = <T>(m: ReadonlyMap<string, T>, at: number[]) => {
+    const gone = new Set(at);
+    return new Map([...m].filter((_, i) => !gone.has(i)));
+  };
+  return {marks: drop(picks.marks, unused.marks), versions: drop(picks.versions, unused.versions)};
+}
+
 /** What was ticked, as the delete dialog names it, and how many rows under it were unticked. */
 export function pickScope(picks: FolderPicks): {labels: string[]; excluded: number} {
   const marks = [...picks.marks.values()];
