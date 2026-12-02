@@ -55,6 +55,9 @@ const MAX_LOG_NAME: usize = 220;
 /// shared one only briefly), as tags and corrections do.
 const LOCK_PATIENCE: Duration = Duration::from_secs(2);
 
+/// Held while an upload publishes, so uploads in this process take turns.
+static PUBLISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// What an upload holds, sent as its first line.
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -299,6 +302,13 @@ pub fn receive(root: &Path, body: &mut dyn Read) -> Result<Received, Failure> {
             Err(e) => return Err(Failure::Store(anyhow!(e).context("reading the upload"))),
         }
     }
+    // Uploads received at once publish one after the other: waiting for
+    // each other is no reason to give up (`Busy`) and have the browser send
+    // their files again. Only other holders of the lock count against
+    // `LOCK_PATIENCE`.
+    let _turn = PUBLISHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let lock = lock_exclusive(&store)?;
     let received = publish(&store, &manifest, pending)?;
     drop(lock);
@@ -456,8 +466,12 @@ pub fn unchanged(
             };
             let raw = source_path(&f.path)?;
             Ok(match db::last_ingest(conn, device, &raw)? {
+                // At the browser's precision (milliseconds): `castle ingest`
+                // may have logged this path with nanoseconds.
                 Some((size, Some(m), hash)) => {
-                    size == f.size as i64 && m == mtime_ns && store.has(&hash)
+                    size == f.size as i64
+                        && m.div_euclid(1_000_000).checked_mul(1_000_000) == Some(mtime_ns)
+                        && store.has(&hash)
                 }
                 _ => false,
             })

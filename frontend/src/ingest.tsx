@@ -25,6 +25,9 @@ const PARALLEL = 3;
 const CHECK_CHUNK = 2000;
 /** How long to wait before trying again while another castle command has the store. */
 const BUSY_WAIT_MS = 3000;
+/** The longest wait: each "busy" doubles it up to this, so a long castle
+ *  command does not get the same files sent in full every few seconds. */
+const MAX_BUSY_WAIT_MS = 60_000;
 /** Times a file whose copy was deleted meanwhile is sent again. */
 const MAX_ATTEMPTS = 3;
 
@@ -106,11 +109,15 @@ export function useIngest(): Ingest | null {
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise(resolve => {
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener('abort', () => {
+    const onAbort = () => {
       clearTimeout(timer);
       resolve();
-    });
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, {once: true});
   });
 }
 
@@ -320,6 +327,14 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
       const show = () => setRun({...state, failures: [...state.failures]});
       show();
       let signedOut = false;
+      // How long the next wait for a busy store is; back to the shortest
+      // once the store answers.
+      let busyWait = BUSY_WAIT_MS;
+      const waitForStore = async (until: AbortSignal) => {
+        const ms = busyWait;
+        busyWait = Math.min(busyWait * 2, MAX_BUSY_WAIT_MS);
+        await sleep(ms, until);
+      };
       const fail = (entries: Entry[], error: string) =>
         state.failures.push(...entries.map(entry => ({entry, error})));
 
@@ -347,6 +362,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
             else toSend.push(e);
           });
           state.isWaiting = false;
+          busyWait = BUSY_WAIT_MS;
           checked += chunk.length;
         } catch (e) {
           if (signal.aborted) break;
@@ -356,7 +372,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
           } else if (e instanceof ApiError && e.status === 503) {
             state.isWaiting = true;
             show();
-            await sleep(BUSY_WAIT_MS, signal);
+            await waitForStore(signal);
           } else state.stopError = messageOf(e);
         }
         show();
@@ -410,6 +426,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
             );
             inFlight.delete(id);
             state.isWaiting = false;
+            busyWait = BUSY_WAIT_MS;
             const again: Entry[] = [];
             reply.files.forEach((f, i) => {
               const entry = group.entries[i];
@@ -462,7 +479,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
               queue.unshift(group);
               progress();
               show();
-              await sleep(BUSY_WAIT_MS, uploads.signal);
+              await waitForStore(uploads.signal);
             } else if (e instanceof ApiError && (e.status === 0 || e.status === 400)) {
               // These files only: a file that cannot be read, or a broken connection.
               fail(group.entries, e.message);

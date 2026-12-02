@@ -85,7 +85,9 @@ How it runs:
   and the others carry on. **Retry failed** sends the failed ones again.
   Errors every file would hit (a full disk) stop the run.
 - While another Castle command holds the store, uploads wait and retry by
-  themselves.
+  themselves: after 3 seconds, then twice as long each time, up to a minute.
+  The server learns the store is busy only after receiving a request's
+  files, so each retry sends them again.
 - When done, search results and open folders refresh.
 - Works the same over [Tailscale](#over-tailscale) for signed-in devices, so a
   phone can add its photos.

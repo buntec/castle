@@ -425,10 +425,17 @@ impl Store {
                 Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
             }
         };
+        let identity = match file.metadata() {
+            Ok(md) => file_identity(&md),
+            Err(e) => {
+                let _ = fs::remove_file(&path);
+                return Err(e).with_context(|| format!("reading {}", path.display()));
+            }
+        };
         // From here on, dropped on failure, the copy is deleted.
         let copied = io::copy(&mut io::Read::take(src, size), &mut file);
         let mut staged = Staged {
-            identity: file_identity(&file.metadata()?),
+            identity,
             file,
             path,
             hash: String::new(),
