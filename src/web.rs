@@ -1763,7 +1763,7 @@ async fn ingest_upload(
             "an upload is sent as application/octet-stream",
         ));
     }
-    let _permit = app
+    let permit = app
         .uploads
         .clone()
         .acquire_owned()
@@ -1772,6 +1772,9 @@ async fn ingest_upload(
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     let root = app.root.clone();
     let work = tokio::task::spawn_blocking(move || {
+        // Held until the copies are published or deleted, even if the
+        // browser goes away and this request is dropped meanwhile.
+        let _permit = permit;
         web_ingest::receive(
             &root,
             &mut ChannelReader {

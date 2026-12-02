@@ -86,7 +86,9 @@ How it runs:
 - **Cancel** stops sending. Files already added stay in the store.
 - A file that fails (unreadable, connection lost) is listed with its reason,
   and the others carry on. **Retry failed** sends the failed ones again.
-  Errors every file would hit (a full disk) stop the run.
+  Errors every file would hit (a full disk) stop the run: the files of the
+  request that failed are listed as not confirmed (some may be stored, and
+  sending them again is safe), the rest as not sent.
 - Content [deleted](#deleting-files) or removed by `castle remove` while it
   is being sent counts as removed: it is skipped, unless *Ingest previously
   removed content* is ticked. Deleting never touches uploads still being
@@ -108,7 +110,7 @@ How uploads reach the store (see [Store](store.md#adding-files-from-the-web-ui))
   log it (one sync per request) and index it. The order of writes is the
   same as `castle ingest`'s.
 - A `castle ingest` or `replicate` that starts meanwhile empties `tmp/`. The
-  files it deleted are sent again (up to 3 times).
+  files it deleted are sent again (up to 3 tries in all).
 - Nothing is written outside the store. The browser keeps nothing it sent.
 
 ## Theme

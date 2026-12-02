@@ -211,7 +211,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
       if (all.length > MAX_FILES) {
         errors = [
           ...errors,
-          `At most ${MAX_FILES.toLocaleString()} files can be added at once: add the rest afterwards.`,
+          `Not added: at most ${MAX_FILES.toLocaleString()} files can be added at once. Add fewer at a time.`,
         ];
       } else select(all);
       if (errors.length > 0) setSelectionErrors(e => [...e, ...errors]);
@@ -328,12 +328,17 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
       show();
       let signedOut = false;
       // How long the next wait for a busy store is; back to the shortest
-      // once the store answers.
+      // once the store answers. Uploads told "busy" during the same wait
+      // share it, rather than each doubling the next.
       let busyWait = BUSY_WAIT_MS;
+      let waitUntil = 0;
       const waitForStore = async (until: AbortSignal) => {
-        const ms = busyWait;
-        busyWait = Math.min(busyWait * 2, MAX_BUSY_WAIT_MS);
-        await sleep(ms, until);
+        const now = Date.now();
+        if (now >= waitUntil) {
+          waitUntil = now + busyWait;
+          busyWait = Math.min(busyWait * 2, MAX_BUSY_WAIT_MS);
+        }
+        await sleep(waitUntil - now, until);
       };
       const fail = (entries: Entry[], error: string) =>
         state.failures.push(...entries.map(entry => ({entry, error})));
@@ -387,7 +392,9 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
       // Stops the uploads: cancelling does, and so does an error every
       // upload would get, which then need not run to their end.
       const uploads = new AbortController();
-      signal.addEventListener('abort', () => uploads.abort());
+      // Cancelled while checking: the abort event has fired already.
+      if (signal.aborted) uploads.abort();
+      else signal.addEventListener('abort', () => uploads.abort(), {once: true});
       const stop = (error: string) => {
         state.stopError = error;
         uploads.abort();
@@ -486,8 +493,16 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
               state.finished += group.entries.length;
               doneBytes += groupBytes;
             } else {
-              // The store's own trouble (a full disk, say): every file would fail.
-              queue.unshift(group);
+              // The store's own trouble (a full disk, say): every file would
+              // fail. This request's files were sent, and some may have been
+              // stored before it failed: sending them again is safe, as those
+              // come back already in the store.
+              fail(
+                group.entries,
+                `Not confirmed: ${messageOf(e)}. Some may be stored; Retry failed is safe.`,
+              );
+              state.finished += group.entries.length;
+              doneBytes += groupBytes;
               stop(messageOf(e));
             }
           }
