@@ -27,14 +27,91 @@ running at login, see [In the background](#in-the-background).
   or dragging narrows the date range.
 - Displays photos, videos, audio, and PDFs inline, downloads individual files
   under their original names, and exports [folders as zips](#download-as-zip).
-- Mutates the store in four ways only (single file or bulk): tags, corrections,
-  [OCR](#ocr) of un-OCRed files, and [deleting files](#deleting-files) (unless
-  turned off). Never modifies stored files.
-- Logs tags and corrections under the hostname of the machine running `serve`.
+- Changes the store in five ways only: [adds files](#adding-files) dropped or
+  picked in the browser (as `castle ingest`), and, for single files or in
+  bulk, tags, corrections, [OCR](#ocr) of un-OCRed files, and
+  [deleting files](#deleting-files) (unless turned off). Never modifies stored
+  files.
+- Logs tags and corrections under the hostname of the machine running `serve`,
+  and added files under the device named in the dialog.
 - Explanations of fields and options (date formats, what a checkbox does) are
   in info tips: hover, focus, or tap the ⓘ next to a label.
 - If another Castle command holds the write lock, the UI reports that the store
   is busy instead of waiting; previews continue serving.
+
+## Adding files
+
+Click **Add files** in the header, or drop files or folders anywhere on the
+page. The dialog takes any number of drops, plus *Choose files…* and *Choose
+folder…*, then shows the file count and size before anything is sent.
+
+| Field | Meaning |
+|-------|---------|
+| *Device* | Logged as the files' device, as `ingest --device` (default `web`, remembered in this browser) |
+| *Folder* | Optional absolute path put before every logged path, e.g. `/Users/sam` |
+| *OCR new scans* | Queues new PDFs without text as [OCR](#ocr) jobs; starts ticked with `ocr.on_ingest` |
+| *Ingest previously removed content* | As `ingest --allow-removed`; off by default and not remembered |
+
+What gets logged:
+
+- Browsers give no real paths, only paths relative to what was picked or
+  dropped. A dropped `Trip` folder's files are logged as `/Trip/Day1/a.jpg`,
+  single files as `/a.jpg`, under *Folder* if given. The [Folders](#folders)
+  view shows them under the device.
+- The modification time is the browser's (millisecond precision). Some phone
+  photo pickers report the time of picking instead.
+- The same name sent again to the same device and path, with other content
+  (two phones' `IMG_0001.jpg`), becomes a newer version of that path, as with
+  `castle ingest`. Pick different device names to keep them apart.
+
+How it runs:
+
+- Skips what `castle ingest` skips: `.DS_Store`, Syncthing folders and temp
+  files (in the browser, and again on the server).
+- Before sending, asks which files are unchanged (same device, path, size and
+  time as an earlier ingest, content still stored) and skips them. Sending a
+  folder again sends only what is new.
+- Sends up to 3 requests at once. Small files go up to 50 (32 MiB) per
+  request, files from 8 MiB one per request. The server receives 3 at a
+  time; more, from other browsers, wait their turn. No size limit: files
+  stream to disk. If the selection is larger than the store's free disk space, the
+  dialog warns.
+- Each request answers once its files are logged and synced, so "new" means
+  stored for good, as a successful `castle ingest` does.
+- Progress shows files and bytes sent and a tally: new, already in the store,
+  unchanged, removed before, skipped by name, failed. The dialog can be
+  closed; the upload goes on, the header button shows its percentage, and a
+  banner on the search page shows how it's going (**Show** reopens it).
+  Leaving the page asks first, since it stops the upload.
+- **Cancel** stops sending. Files already added stay in the store.
+- A file that fails (unreadable, connection lost) is listed with its reason,
+  and the others carry on. **Retry failed** sends the failed ones again.
+  Errors every file would hit (a full disk) stop the run: the files of the
+  request that failed are listed as not confirmed (some may be stored, and
+  sending them again is safe), the rest as not sent.
+- Content [deleted](#deleting-files) or removed by `castle remove` while it
+  is being sent counts as removed: it is skipped, unless *Ingest previously
+  removed content* is ticked. Deleting never touches uploads still being
+  received.
+- While another Castle command holds the store, uploads wait and retry by
+  themselves: after 3 seconds, then twice as long each time, up to a minute.
+  The server learns the store is busy only after receiving a request's
+  files, so each retry sends them again.
+- When done, search results and open folders refresh.
+- Works the same over [Tailscale](#over-tailscale) for signed-in devices, so a
+  phone can add its photos.
+
+How uploads reach the store (see [Store](store.md#adding-files-from-the-web-ui)):
+
+- Each file streams into the store's `tmp/` and is made read-only, synced,
+  hashed and analysed there, without the store lock. Searches, tags, OCR and
+  other uploads go on meanwhile.
+- The exclusive lock is then taken briefly to link each file into `blobs/`,
+  log it (one sync per request) and index it. The order of writes is the
+  same as `castle ingest`'s.
+- A `castle ingest` or `replicate` that starts meanwhile empties `tmp/`. The
+  files it deleted are sent again (up to 3 tries in all).
+- Nothing is written outside the store. The browser keeps nothing it sent.
 
 ## Theme
 
@@ -331,8 +408,8 @@ castle service uninstall
   token within a second, signing out every tailnet device without a restart.
 - One token serves all stores on the machine: a device signed in on a port stays
   signed in if another store is served on that port.
-- Signed-in tailnet devices have the same access as the local browser, including
-  making codes for other devices.
+- Signed-in tailnet devices have the same access as the local browser,
+  including adding files and making codes for other devices.
 - Set `--port` or `serve.port` to keep a stable tailnet URL if port 8071 might
   be taken.
 
@@ -371,8 +448,14 @@ How `--tailscale` manages `tailscale serve`:
 - On `Ctrl-C` or `SIGTERM`, Castle removes its Tailscale route before closing
   the listener so the route never points at a released port. A second signal
   exits immediately, leaving the route recorded to replace on next start.
-- All mutating requests (tags, corrections, starting or canceling OCR,
-  deleting files) must come from the UI's own page.
+- All mutating requests (adding files, tags, corrections, starting or
+  canceling OCR, deleting files) must come from the UI's own page.
+- Uploads must be sent as `application/octet-stream`, which a form on
+  another page cannot send.
+- Uploaded paths must be absolute, at most 4096 bytes, with no empty, `.` or
+  `..` parts. Device names must be non-empty, at most 80 characters, without
+  control characters or leading or trailing spaces, and short enough to name
+  their log file (`%XX` per byte of punctuation and non-ASCII characters).
 - Deleting is allowed to every signed-in browser, local or tailnet, unless
   `serve.allow_remove = false`. A lost device that is signed in can delete
   files: sign it out with `--tailscale-reset`, or turn deleting off.

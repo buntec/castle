@@ -7,11 +7,13 @@ import {Spinner} from '@astryxdesign/core/Spinner';
 import {TopNav, TopNavHeading, TopNavItem} from '@astryxdesign/core/TopNav';
 import {DEFAULT_SORT, NO_FILTERS, SORT_KEYS, signIn} from './api';
 import type {Filters, Sort} from './api';
+import {IngestProvider} from './ingest';
 import {OcrProvider} from './ocr';
 import {DupsPage} from './pages/DupsPage';
 import {SearchPage} from './pages/SearchPage';
 import type {ResultView} from './pages/SearchPage';
 import {StatsPage} from './pages/StatsPage';
+import {AddFilesButton, AddFilesDialog} from './components/AddFiles';
 import {ConnectDevice} from './components/ConnectDevice';
 import {SignedOut} from './components/SignedOut';
 import {TailnetSignIn} from './components/TailnetSignIn';
@@ -177,6 +179,7 @@ export function App({
       }
       endContent={
         <HStack gap={2} vAlign="center">
+          {session === 'ready' && <AddFilesButton />}
           {session === 'ready' && <ConnectDevice onSignedOut={onSignedOut} />}
           <ThemeToggle value={theme} onChange={onThemeChange} />
         </HStack>
@@ -234,9 +237,16 @@ export function App({
     );
   }
 
+  if (session !== 'ready') return <AppShell topNav={nav}>{body}</AppShell>;
+  // Around the header too: its Add files button follows the upload.
   return (
-    <AppShell topNav={nav}>
-      {session === 'ready' ? <OcrProvider onSignedOut={onSignedOut}>{body}</OcrProvider> : body}
-    </AppShell>
+    <OcrProvider onSignedOut={onSignedOut}>
+      <IngestProvider onSignedOut={onSignedOut}>
+        <AppShell topNav={nav}>
+          {body}
+          <AddFilesDialog onSignedOut={onSignedOut} />
+        </AppShell>
+      </IngestProvider>
+    </OcrProvider>
   );
 }

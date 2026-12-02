@@ -858,7 +858,7 @@ fn rewrite_without(path: &Path, tmp: &Path, drop: &HashSet<usize>) -> Result<()>
 /// share a file. On case-insensitive filesystems (the macOS default), names
 /// differing only in case do share one; that is harmless, because every record
 /// carries its device, and replay reads records, not file names.
-fn file_name_for(device: &str) -> Result<String> {
+pub fn file_name_for(device: &str) -> Result<String> {
     if device.trim().is_empty() {
         bail!("the device name must not be empty");
     }

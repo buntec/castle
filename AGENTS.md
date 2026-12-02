@@ -54,6 +54,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/folder_export.rs`| `export --folder`: a folder's tree, to a dir or archive |
 | `src/archive.rs`    | zip / tar.gz writer, streaming to any `Write`           |
 | `src/web.rs`        | `serve`                                                 |
+| `src/web_ingest.rs` | `serve`'s *Add files*: uploads into the store           |
 | `src/service.rs`    | `service`: `serve` under launchd / systemd              |
 | `src/tailscale.rs`  | `serve --tailscale`: route, one-time codes, login token |
 | `src/thumb.rs`      | in-memory photo previews                                |
