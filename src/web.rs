@@ -2,9 +2,10 @@
 //!
 //! The UI (`frontend/`, built into `frontend/dist` by `build.rs`) is embedded
 //! in the binary. It talks to a small JSON API under `/api`, which reads the
-//! store and changes only tags and corrections (`annotate`) and, by OCR jobs
-//! (`ocr_jobs`), adds OCR text of files never OCRed: it never changes or
-//! deletes stored files.
+//! store and changes only tags and corrections (`annotate`), adds OCR text of
+//! files never OCRed, by OCR jobs (`ocr_jobs`), and removes files from the
+//! store as `castle remove` does (`maintenance::remove_resolved`), unless
+//! `serve.allow_remove` is off: it never changes stored files.
 //!
 //! The store is private, so is the server: it listens on 127.0.0.1 only,
 //! answers only requests addressed to a loopback host name (no DNS
@@ -20,8 +21,8 @@
 //!
 //! Every request that reads the index takes the shared store lock just long
 //! enough to do so, without waiting for it: while an ingest or removal holds
-//! the store, the API answers 503 and the UI says so. A tag or correction
-//! takes the exclusive lock the same way, waiting a moment for readers to
+//! the store, the API answers 503 and the UI says so. A tag, a correction or
+//! a removal takes the exclusive lock the same way, waiting a moment for readers to
 //! finish. Previews read only the blob, which needs no lock, as does OCR
 //! until it keeps its result, and a folder's zip once its contents are known. Requests that change something must come from
 //! the UI's own origin.
@@ -76,7 +77,7 @@ pub struct Options {
     pub port: Option<u16>,
     /// Open the UI in the default browser.
     pub open: bool,
-    /// Recorded with the tags and corrections made in the UI.
+    /// Recorded with the tags, corrections and removals made in the UI.
     pub device: String,
     /// OCR languages when a request names none, as `deu+eng`.
     pub ocr_langs: String,
@@ -1571,6 +1572,7 @@ async fn remove(
             hashes.len()
         )));
     }
+    let ocr = Arc::clone(&app.ocr);
     let reply = with_index_mut(&app, move |store, conn, device| {
         let sizes = (|| -> Result<Vec<Option<i64>>> {
             let mut size = conn.prepare("SELECT size FROM blobs WHERE hash = ?1")?;
@@ -1598,6 +1600,9 @@ async fn remove(
         if !found.is_empty() {
             // Every one is in the index, so none needs the log's word.
             let logged = std::collections::HashSet::new();
+            // Before removing: even if that fails halfway, no job keeps
+            // a removed file's name, or spends time on its text.
+            ocr.forget_hashes(&found.iter().cloned().collect());
             let forgotten = maintenance::remove_resolved(store, conn, &found, &logged, device)
                 .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
             say!(
@@ -1622,9 +1627,6 @@ async fn remove(
         })
     })
     .await?;
-    // Their results would be discarded; do not spend time making them.
-    app.ocr
-        .cancel_hashes(&reply.removed.iter().cloned().collect());
     Ok(axum::Json(reply).into_response())
 }
 

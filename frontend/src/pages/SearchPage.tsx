@@ -354,7 +354,10 @@ export function SearchPage({
     const gone = new Set(hashes);
     if (selected != null && gone.has(selected)) onSelect(null);
     setPicked(p => new Set([...p].filter(h => !gone.has(h))));
-    setSpot(s => (s == null ? s : s.filter(h => !gone.has(h.hash))));
+    setSpot(s => {
+      const left = s?.filter(h => !gone.has(h.hash)) ?? [];
+      return left.length > 0 ? left : null;
+    });
     setRetry(r => r + 1);
   };
 

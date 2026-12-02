@@ -31,6 +31,11 @@ export function namePrefix(name: string): string {
   return prefix;
 }
 
+/** Whether a file's name is typed whole to confirm: it is that short. */
+export function isWholeName(name: string): boolean {
+  return namePrefix(name) === name.normalize('NFC');
+}
+
 /**
  * What to type to confirm removing these files: for one, the start of its
  * name; for several, how many.

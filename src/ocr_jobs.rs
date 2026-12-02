@@ -376,6 +376,9 @@ struct Job {
     target: Target,
     options: Arc<ocr::Options>,
     cancel: Arc<AtomicBool>,
+    /// Its file was removed from the store: not listed, and dropped once
+    /// it has stopped running, so the file's name is not kept.
+    forgotten: bool,
 }
 
 /// Runs a job: what became of it, and why if it failed.
@@ -487,6 +490,7 @@ impl Queue {
                 target,
                 options: Arc::clone(&options),
                 cancel: Arc::new(AtomicBool::new(false)),
+                forgotten: false,
             });
         }
         prune(&mut state.jobs);
@@ -498,14 +502,22 @@ impl Queue {
     /// Every job remembered, oldest first.
     pub fn list(&self) -> Vec<JobInfo> {
         let state = self.state.lock().unwrap();
-        state.jobs.iter().map(|j| j.info.clone()).collect()
+        state
+            .jobs
+            .iter()
+            .filter(|j| !j.forgotten)
+            .map(|j| j.info.clone())
+            .collect()
     }
 
     /// Cancel a job: one waiting does not run, one running stops (its tools
     /// are killed). None if there is no such job.
     pub fn cancel(&self, id: u64) -> Option<JobInfo> {
         let mut state = self.state.lock().unwrap();
-        let job = state.jobs.iter_mut().find(|j| j.info.id == id)?;
+        let job = state
+            .jobs
+            .iter_mut()
+            .find(|j| j.info.id == id && !j.forgotten)?;
         match job.info.status {
             Status::Queued => job.info.status = Status::Cancelled,
             Status::Running => job.cancel.store(true, Ordering::Relaxed),
@@ -530,23 +542,29 @@ impl Queue {
         n
     }
 
-    /// Cancel the jobs, waiting or running, of these files (removed from the
-    /// store: their results would be discarded anyway); returns how many.
-    pub fn cancel_hashes(&self, hashes: &HashSet<String>) -> usize {
+    /// Forget the jobs of these files (removed from the store), finished
+    /// or not, so that nothing lists their names: one waiting is dropped,
+    /// one running is cancelled (its result would be discarded anyway) and
+    /// dropped when it stops. Returns how many were waiting or running.
+    pub fn forget_hashes(&self, hashes: &HashSet<String>) -> usize {
         let mut state = self.state.lock().unwrap();
         let mut n = 0;
-        for job in state.jobs.iter_mut() {
+        state.jobs.retain_mut(|job| {
             if !hashes.contains(&job.info.hash) {
-                continue;
+                return true;
             }
             match job.info.status {
-                Status::Queued => job.info.status = Status::Cancelled,
-                Status::Running => job.cancel.store(true, Ordering::Relaxed),
-                _ => continue,
+                Status::Queued => n += 1,
+                Status::Running => {
+                    n += 1;
+                    job.cancel.store(true, Ordering::Relaxed);
+                    job.forgotten = true;
+                    return true;
+                }
+                _ => {}
             }
-            n += 1;
-        }
-        prune(&mut state.jobs);
+            false
+        });
         n
     }
 
@@ -623,6 +641,7 @@ impl Queue {
                 job.info.status = status;
                 job.info.error = error.filter(|_| status != Status::Cancelled);
             }
+            state.jobs.retain(|j| !(j.forgotten && j.info.id == id));
             state.running -= 1;
             prune(&mut state.jobs);
             drop(state);
@@ -995,30 +1014,34 @@ mod tests {
     }
 
     #[test]
-    fn jobs_of_removed_files_are_cancelled() {
-        let runner = |_: &Target, _: &ocr::Options, cancel: &AtomicBool| {
+    fn jobs_of_removed_files_are_forgotten() {
+        // The first file's job finishes at once, the others run until cancelled.
+        let runner = |t: &Target, _: &ocr::Options, cancel: &AtomicBool| {
+            if t.hash == target(3).hash {
+                return (Status::Done, None);
+            }
             while !cancel.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));
             }
             (Status::Failed, Some("cancelled".to_string()))
         };
         let queue = Queue::with_runner(1, Arc::new(runner));
-        let (jobs, _) = queue.submit((0..3).map(target).collect(), options());
-        wait_for(&queue, jobs[0].id, Status::Running);
-        // The running one and one waiting; the other waits on.
-        let removed = [target(0).hash, target(2).hash].into_iter().collect();
-        assert_eq!(queue.cancel_hashes(&removed), 2);
-        wait_for(&queue, jobs[0].id, Status::Cancelled);
-        let status = |id| {
-            queue
-                .list()
-                .into_iter()
-                .find(|j| j.id == id)
-                .unwrap()
-                .status
-        };
-        assert_eq!(status(jobs[2].id), Status::Cancelled);
-        assert_ne!(status(jobs[1].id), Status::Cancelled);
+        let (jobs, _) = queue.submit([3, 0, 1, 2].map(target).to_vec(), options());
+        wait_for(&queue, jobs[0].id, Status::Done);
+        wait_for(&queue, jobs[1].id, Status::Running);
+        // A finished one, the running one and one waiting; the other waits on.
+        let removed = [3, 0, 2].map(|i| target(i).hash).into_iter().collect();
+        assert_eq!(queue.forget_hashes(&removed), 2);
+        let ids = || queue.list().iter().map(|j| j.id).collect::<Vec<_>>();
+        assert_eq!(ids(), [jobs[2].id]);
+        // The running one is dropped once it has stopped, and the next runs.
+        wait_for(&queue, jobs[2].id, Status::Running);
+        let start = Instant::now();
+        while queue.state.lock().unwrap().jobs.len() > 1 {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ids(), [jobs[2].id]);
         queue.shutdown(Duration::from_secs(5));
     }
 

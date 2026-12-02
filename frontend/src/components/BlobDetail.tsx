@@ -3,7 +3,6 @@ import {AspectRatio} from '@astryxdesign/core/AspectRatio';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {ClickableCard} from '@astryxdesign/core/ClickableCard';
-import {Dialog} from '@astryxdesign/core/Dialog';
 import {Code} from '@astryxdesign/core/Code';
 import {CodeBlock} from '@astryxdesign/core/CodeBlock';
 import {Grid} from '@astryxdesign/core/Grid';
@@ -26,7 +25,6 @@ import {removeAllowed} from '../remove';
 import {CorrectionForm, TagEditor} from './Annotations';
 import {OcrSection} from './Ocr';
 import {Preview} from './Preview';
-import {RemoveForm} from './Remove';
 
 type Props = {
   hash: string;
@@ -37,8 +35,8 @@ type Props = {
   onFindNearby?: (latlon: string) => void;
   /** Its tags or corrections changed. */
   onChanged?: () => void;
-  /** It was removed from the store. Without this, it cannot be removed here. */
-  onRemoved?: (hashes: string[]) => void;
+  /** Asks to remove it from the store. Without this, it cannot be removed here. */
+  onDelete?: (blob: Blob) => void;
   onSignedOut: () => void;
   /** In a bottom sheet, which brings its own top inset. */
   isCompact?: boolean;
@@ -92,7 +90,7 @@ export function BlobDetail({
   onSelect,
   onFindNearby,
   onChanged,
-  onRemoved,
+  onDelete,
   onSignedOut,
   isCompact = false,
 }: Props) {
@@ -101,8 +99,6 @@ export function BlobDetail({
   const [error, setError] = useState<string | null>(null);
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
   const [failed, setFailed] = useState<Failed>(null);
-  const [isRemoving, setIsRemoving] = useState(false);
-  const [isSavingRemoval, setIsSavingRemoval] = useState(false);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -393,36 +389,15 @@ export function BlobDetail({
         </Section>
       )}
 
-      {onRemoved != null && removeAllowed() && (
+      {onDelete != null && removeAllowed() && (
         <Section variant="transparent" padding={4} dividers={['top']}>
           <Button
             label="Delete from the store"
             size="sm"
             variant="destructive"
             icon={<Icon icon={Trash2} size="sm" />}
-            onClick={() => setIsRemoving(true)}
+            onClick={() => onDelete(blob)}
           />
-          <Dialog
-            isOpen={isRemoving}
-            // Stays open while it deletes: its reply belongs to it.
-            onOpenChange={open => !open && !isSavingRemoval && setIsRemoving(false)}
-            width={480}
-            purpose="form">
-            {isRemoving && (
-              <RemoveForm
-                files={[{hash: blob.hash, size: blob.size, paths: blob.sources.map(s => s.path)}]}
-                blob={blob}
-                isSaving={isSavingRemoval}
-                onSavingChange={setIsSavingRemoval}
-                onClose={() => setIsRemoving(false)}
-                onDone={reply => {
-                  setIsRemoving(false);
-                  onRemoved(reply.removed);
-                }}
-                onSignedOut={onSignedOut}
-              />
-            )}
-          </Dialog>
         </Section>
       )}
     </VStack>

@@ -176,6 +176,9 @@ export function BulkActions({
   onSignedOut,
 }: Props) {
   const [action, setAction] = useState<Action | null>(null);
+  // The files to delete, as selected when asked: a search again (after an
+  // OCR job, say) must not change what the open dialog deletes.
+  const [deleting, setDeleting] = useState<Hit[]>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [undoError, setUndoError] = useState<string | null>(null);
@@ -239,7 +242,10 @@ export function BulkActions({
                   variant={a === 'delete' ? 'destructive' : undefined}
                   // Not while an undo runs: its outcome would replace this one's.
                   isDisabled={selected.length === 0 || isUndoing}
-                  onClick={() => setAction(a)}
+                  onClick={() => {
+                    if (a === 'delete') setDeleting(selected);
+                    setAction(a);
+                  }}
                 />
               ))}
             </HStack>
@@ -319,7 +325,7 @@ export function BulkActions({
         )}
         {action === 'delete' && (
           <RemoveForm
-            files={selected}
+            files={deleting}
             isSaving={isSaving}
             onSavingChange={setIsSaving}
             onClose={() => setAction(null)}
@@ -329,6 +335,7 @@ export function BulkActions({
               setOutcome(removeOutcomeOf(reply));
               onRemoved(reply.removed);
             }}
+            onMaybeChanged={() => onRemoved([])}
             onSignedOut={onSignedOut}
           />
         )}

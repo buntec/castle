@@ -1,6 +1,6 @@
 import {readFileSync} from 'node:fs';
 import {expect, test} from 'bun:test';
-import {confirmation, isConfirmed, namePrefix, removeAllowed} from './remove';
+import {confirmation, isConfirmed, isWholeName, namePrefix, removeAllowed} from './remove';
 
 function docWith(content: string | null) {
   return {
@@ -46,4 +46,14 @@ test('several files are confirmed by their number', () => {
   expect(confirmation(1, 'notes.txt')).toBe('note');
   expect(confirmation(37, null)).toBe('37');
   expect(confirmation(1, null)).toBe('1');
+});
+
+test('a name is typed whole when it has no more characters than asked', () => {
+  expect(isWholeName('abc')).toBe(true);
+  expect(isWholeName('abcd')).toBe(true);
+  expect(isWholeName('abcde')).toBe(false);
+  // Characters as a reader counts them, not UTF-16 units.
+  expect(isWholeName('\u{1F468}‍\u{1F469}‍\u{1F467}')).toBe(true);
+  expect(isWholeName('\u{1F389}\u{1F38A}')).toBe(true);
+  expect(isWholeName('été')).toBe(true);
 });
