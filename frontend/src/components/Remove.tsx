@@ -97,6 +97,8 @@ export function RemoveForm({
   const oneHash = one?.hash ?? null;
 
   useEffect(() => {
+    // Of another file, or of none now (Keep files also elsewhere).
+    setLoadError(null);
     if (oneHash == null || given != null) return;
     const abort = new AbortController();
     fetchBlob(oneHash, abort.signal)
@@ -302,7 +304,7 @@ export function RemoveForm({
                 isDisabled={isSaving}
               />
             )}
-            {n === 0 && (
+            {n === 0 && isKeeping && (
               <Text color="secondary">
                 Every selected file is also elsewhere: nothing to delete.
               </Text>

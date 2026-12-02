@@ -47,8 +47,10 @@ export type ResolvedSelection = {
   paths: number | null;
   /** Why they could not be counted. */
   error: string | null;
+  /** Rows are ticked, even if they hold no file (any more). */
+  hasTicks: boolean;
   /** The files and what to say about them. Replaced when the selection changes. */
-  resolve: () => Promise<{hits: Hit[]; context: SelectionContext}>;
+  resolve: (signal: AbortSignal) => Promise<{hits: Hit[]; context: SelectionContext}>;
 };
 
 type Props = {
@@ -206,11 +208,16 @@ export function BulkActions({
   // The action whose files the server is working out, and why it could not.
   const [resolving, setResolving] = useState<Action | null>(null);
   const [resolveError, setResolveError] = useState<string | null>(null);
-  // The latest selection: a reply for an earlier one opens no dialog.
-  const latest = useRef(resolved?.resolve);
+  // The files being worked out: given up when the selection changes (or the
+  // view), so that a reply for an earlier one opens no dialog.
+  const inflight = useRef<AbortController | null>(null);
   useEffect(() => {
-    latest.current = resolved?.resolve;
     setResolveError(null);
+    return () => {
+      inflight.current?.abort();
+      inflight.current = null;
+      setResolving(null);
+    };
   }, [resolved?.resolve]);
   const [isSaving, setIsSaving] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
@@ -263,9 +270,11 @@ export function BulkActions({
   else if (n == null) selectionText = 'Counting…';
   else if (n === 0)
     selectionText =
-      resolved != null
-        ? 'Tick folders or files to change many at once'
-        : 'Pick files to change many at once';
+      resolved == null
+        ? 'Pick files to change many at once'
+        : resolved.hasTicks
+          ? `${files(0)} selected`
+          : 'Tick folders or files to change many at once';
   else if (isTooMany)
     selectionText = `${files(n)} selected: at most ${count(MAX_FILES)} at once. Select fewer folders.`;
   else
@@ -279,20 +288,36 @@ export function BulkActions({
       setAction(a);
       return;
     }
-    const resolve = resolved.resolve;
+    inflight.current?.abort();
+    const controller = new AbortController();
+    inflight.current = controller;
     setResolving(a);
-    resolve()
+    resolved
+      .resolve(controller.signal)
       .then(({hits, context: c}) => {
-        if (latest.current !== resolve) return;
+        if (controller.signal.aborted) return;
+        // Counted before files changed: none of them is left.
+        if (hits.length === 0) {
+          setResolveError(
+            'None of the selected files is left: deleted, or no longer matching the search.',
+          );
+          return;
+        }
         setTarget(hits);
         setContext(c);
         setAction(a);
       })
       .catch((e: unknown) => {
+        if (controller.signal.aborted) return;
         if (e instanceof SignedOut) onSignedOut();
-        else if (latest.current === resolve) setResolveError(messageOf(e));
+        else setResolveError(messageOf(e));
       })
-      .finally(() => setResolving(null));
+      .finally(() => {
+        // Only its own: a later request may be running.
+        if (inflight.current !== controller) return;
+        inflight.current = null;
+        setResolving(null);
+      });
   };
 
   return (
@@ -334,7 +359,7 @@ export function BulkActions({
                 label="Unselect all"
                 size="sm"
                 variant="ghost"
-                isDisabled={n === 0}
+                isDisabled={resolved != null ? !resolved.hasTicks : n === 0}
                 onClick={onClearSelection}
               />
             </HStack>

@@ -274,6 +274,9 @@ export function FolderView({
     },
   });
 
+  // The tree shown is an earlier search's until this one's arrives: ticks
+  // would go to rows the new search may not have.
+  const isPickable = shown?.filters === filters;
   const columns = useMemo<TableColumn<Row>[]>(
     () => [
       {
@@ -297,6 +300,7 @@ export function FolderView({
                 size="sm"
                 value={isVersionPicked(picks, v)}
                 onChange={on => onPicksChange(p => setVersionPicked(p, v, on))}
+                isDisabled={!isPickable}
               />
             );
           }
@@ -313,6 +317,7 @@ export function FolderView({
               onChange={() =>
                 onPicksChange(p => setPicked(p, target.node, target.label, state !== true))
               }
+              isDisabled={!isPickable}
             />
           );
         },
@@ -468,7 +473,7 @@ export function FolderView({
         },
       },
     ],
-    [onSelect, onFilterFolder, loadMore, retryListing, picks, onPicksChange],
+    [onSelect, onFilterFolder, loadMore, retryListing, picks, onPicksChange, isPickable],
   );
 
   // The dialog belongs to the tree: when the tree goes (an error, no

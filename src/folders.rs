@@ -406,13 +406,16 @@ pub const OTHER_PATHS_SHOWN: usize = 10;
 /// is what changes when the selection is changed.
 #[derive(Debug, Default, PartialEq)]
 pub struct Selected {
-    /// Each content once, in the order of the paths it was found at.
+    /// Different contents.
+    pub files: usize,
+    /// Each content once, in the order of the paths it was found at: only
+    /// when kept (see [`select`]), else empty.
     pub hashes: Vec<String>,
     /// Different paths selected (one path may bring several contents).
     pub paths: usize,
     /// The contents' total size.
     pub bytes: u64,
-    /// The contents also elsewhere, when asked for.
+    /// The contents also elsewhere, with `hashes`.
     pub elsewhere: Option<Elsewhere>,
 }
 
@@ -427,7 +430,7 @@ pub struct Elsewhere {
     /// The first of those paths, by device and bytes, of the contents in
     /// the order of `hashes`.
     pub other_paths: Vec<OtherPath>,
-    /// How many of those paths there are.
+    /// How many different paths those are.
     pub other_path_count: usize,
 }
 
@@ -448,11 +451,17 @@ fn is_marked(marks: &std::collections::HashMap<&[u8], bool>, raw: &[u8]) -> bool
 }
 
 /// Whether a mark at `path` lies under an including mark of `marks`
-/// above it (not at it).
+/// above it (not at it): its device, or a folder it is in.
 fn under_include(marks: &std::collections::HashMap<&[u8], bool>, path: &[u8]) -> bool {
-    marks
-        .iter()
-        .any(|(&p, &inc)| inc && p.len() < path.len() && path.starts_with(p) && is_dir(p))
+    let above = |p: &[u8]| marks.get(p) == Some(&true);
+    // Not the folder's own `/`.
+    let inside = &path[..path.len().saturating_sub(1)];
+    !path.is_empty()
+        && (above(b"")
+            || inside
+                .iter()
+                .enumerate()
+                .any(|(i, &c)| c == b'/' && above(&path[..=i])))
 }
 
 /// A device (empty) or a folder (ending in `/`), not a file.
@@ -460,17 +469,32 @@ fn is_dir(path: &[u8]) -> bool {
     path.is_empty() || path.ends_with(b"/")
 }
 
+/// A content's hash as 32 bytes: a smaller key than its hex (always 64
+/// lowercase digits in the index).
+fn hash_key(hash: &str) -> [u8; 32] {
+    let digit = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+    let mut key = [0; 32];
+    for (k, pair) in key.iter_mut().zip(hash.as_bytes().chunks(2)) {
+        *k = digit(pair[0]) << 4 | pair.get(1).map_or(0, |&c| digit(c));
+    }
+    key
+}
+
 /// The contents a selection holds: the paths under its marks (as a folder
 /// lists them: each path's current content, of the paths whose current
-/// content matches `filter`), and the versions ticked by themselves. With
-/// `elsewhere_up_to`, also which of them are elsewhere, if there are at most
-/// that many: a lookup per content, the most of the work for a large one.
+/// content matches `filter`), and the versions ticked by themselves, of
+/// paths whose current content matches (as the tree shows them).
+///
+/// With `keep_up_to`, if there are at most that many contents, keeps their
+/// hashes and looks up which are also elsewhere (a lookup per content, most
+/// of the work for a large selection). Otherwise it only counts, keeping
+/// little per path.
 pub fn select(
     conn: &Connection,
     filter: &Filter,
     marks: &[Mark],
     versions: &[VersionPick],
-    elsewhere_up_to: Option<usize>,
+    keep_up_to: Option<usize>,
 ) -> Result<Selected> {
     use std::collections::{BTreeMap, HashMap};
     // Device by device; a later mark of the same row wins.
@@ -481,23 +505,32 @@ pub fn select(
             .or_default()
             .insert(&m.path, m.include);
     }
-    // (device, path, hash) selected.
-    let mut pairs: HashSet<(String, Vec<u8>, String)> = HashSet::new();
-    let mut paths: HashSet<(String, Vec<u8>)> = HashSet::new();
+    let keeps = |files: usize| keep_up_to.is_some_and(|k| files <= k);
     let mut out = Selected::default();
-    // `hashes` grows to thousands: whether one is in it, by a set beside it.
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    // (device, path, hash) selected, while the hashes are kept: what is not
+    // elsewhere.
+    let mut pairs: Option<HashSet<(String, Vec<u8>, String)>> = keeps(0).then(HashSet::new);
     let mut add = |device: &str, raw: &[u8], hash: &str, size: i64, out: &mut Selected| {
-        if seen.insert(hash.to_string()) {
-            out.hashes.push(hash.to_string());
+        if seen.insert(hash_key(hash)) {
+            out.files += 1;
             out.bytes += size.max(0) as u64;
+            if keeps(out.files) {
+                out.hashes.push(hash.to_string());
+            } else if pairs.is_some() {
+                // Too many to keep: counted only from here on.
+                out.hashes = Vec::new();
+                pairs = None;
+            }
         }
-        pairs.insert((device.to_string(), raw.to_vec(), hash.to_string()));
-        paths.insert((device.to_string(), raw.to_vec()));
+        if let Some(p) = &mut pairs {
+            p.insert((device.to_string(), raw.to_vec(), hash.to_string()));
+        }
     };
     for (device, dm) in &by_device {
         // The marks to read paths under: those that include and are not
-        // under another that does (it reads them already), by bytes.
+        // under another that does (it reads them already), by bytes. So
+        // each path is read once.
         let mut starts: Vec<&[u8]> = dm
             .iter()
             .filter(|&(&p, &inc)| inc && !under_include(dm, p))
@@ -512,27 +545,41 @@ pub fn select(
             };
             for_each_path(conn, scope, |p| {
                 if filter.matches(&p) && is_marked(dm, &p.raw) {
+                    out.paths += 1;
                     add(&p.device, &p.raw, &p.hash, p.size, &mut out);
                 }
                 Ok(())
             })?;
         }
     }
+    let no_marks = HashMap::new();
     let mut version = conn.prepare_cached(
         "SELECT size FROM provenance WHERE device = ?1 AND raw = ?2 AND hash = ?3",
     )?;
+    // Paths counted for their versions: those the marks did not select.
+    let mut version_paths: HashSet<(&str, &[u8])> = HashSet::new();
     for v in versions {
+        let mut current = None;
+        for_each_path(conn, Scope::Exact(&v.device, &v.path), |p| {
+            current = Some(p);
+            Ok(())
+        })?;
+        // As the tree shows it: under a file whose current content matches.
+        let Some(current) = current.filter(|c| filter.matches(c)) else {
+            continue;
+        };
         let size: Option<i64> = version
             .query_row(params![v.device, v.path, v.hash], |r| r.get(0))
             .optional()?;
-        if let Some(size) = size {
-            add(&v.device, &v.path, &v.hash, size, &mut out);
+        let Some(size) = size else { continue };
+        let dm = by_device.get(v.device.as_str()).unwrap_or(&no_marks);
+        if !is_marked(dm, &current.raw) && version_paths.insert((&v.device, &v.path)) {
+            out.paths += 1;
         }
+        add(&v.device, &v.path, &v.hash, size, &mut out);
     }
     drop(add);
-    out.paths = paths.len();
-
-    if elsewhere_up_to.is_some_and(|n| out.hashes.len() <= n) {
+    if let Some(pairs) = pairs {
         out.elsewhere = Some(elsewhere(conn, &out.hashes, &pairs)?);
     }
     Ok(out)
@@ -549,6 +596,8 @@ fn elsewhere(
     )?;
     let mut out = Elsewhere::default();
     let mut devices = std::collections::BTreeSet::new();
+    // A path once, though it had several of the contents.
+    let mut others: HashSet<(String, Vec<u8>)> = HashSet::new();
     for hash in hashes {
         let mut is_elsewhere = false;
         let mut q = rows.query([hash])?;
@@ -561,6 +610,9 @@ fn elsewhere(
             }
             let (device, raw, _) = key;
             is_elsewhere = true;
+            if !others.insert((device.clone(), raw.clone())) {
+                continue;
+            }
             out.other_path_count += 1;
             if out.other_paths.len() < OTHER_PATHS_SHOWN {
                 let path: String = r.get(2)?;
@@ -843,14 +895,16 @@ mod tests {
         let s = select(conn, filter, marks, versions, Some(usize::MAX)).unwrap();
         // Counting alone finds the same, and does not look elsewhere.
         let counted = select(conn, filter, marks, versions, None).unwrap();
+        assert_eq!(s.files, s.hashes.len());
         assert_eq!(
-            (
-                &counted.hashes,
-                counted.paths,
-                counted.bytes,
-                &counted.elsewhere
-            ),
-            (&s.hashes, s.paths, s.bytes, &None)
+            counted,
+            Selected {
+                files: s.files,
+                hashes: Vec::new(),
+                paths: s.paths,
+                bytes: s.bytes,
+                elsewhere: None,
+            }
         );
         s
     }
@@ -936,9 +990,14 @@ mod tests {
     fn content_elsewhere_is_looked_up_only_for_selections_small_enough() {
         let conn = fixture();
         let pics = [mark("laptop", "/home/sam/pics/", true)];
+        // Too many: counted only, the hashes not kept.
         let s = select(&conn, &Filter::default(), &pics, &[], Some(3)).unwrap();
-        assert_eq!((s.hashes.len(), s.elsewhere), (4, None));
+        assert_eq!(
+            (s.files, s.hashes.len(), s.paths, s.elsewhere),
+            (4, 0, 5, None)
+        );
         let s = select(&conn, &Filter::default(), &pics, &[], Some(4)).unwrap();
+        assert_eq!(s.hashes.len(), 4);
         assert!(s.elsewhere.is_some());
     }
 
@@ -976,6 +1035,64 @@ mod tests {
         };
         let s = picked(&conn, &images, &[mark("laptop", "", true)], &[]);
         assert_eq!((s.hashes.len(), s.paths), (3, 4));
+
+        // A version counts as the tree shows it: under a file whose current
+        // content matches. notes.txt's (v1) is no image.
+        let v2 = VersionPick {
+            device: "laptop".into(),
+            path: b"/home/sam/pics/notes.txt".to_vec(),
+            hash: hash_of("v2"),
+        };
+        let s = picked(&conn, &images, &[], std::slice::from_ref(&v2));
+        assert_eq!((s.files, s.paths), (0, 0));
+        let in_pics = Filter {
+            blobs: None,
+            path: Some("/pics/".into()),
+        };
+        assert_eq!(
+            picked(&conn, &in_pics, &[], std::slice::from_ref(&v2)).files,
+            1
+        );
+        let elsewhere_only = Filter {
+            blobs: None,
+            path: Some("/pics-old/".into()),
+        };
+        assert_eq!(picked(&conn, &elsewhere_only, &[], &[v2]).files, 0);
+    }
+
+    #[test]
+    fn a_path_elsewhere_is_named_once_whatever_it_held() {
+        // `/a/` holds two contents that `/b/doc.txt` had, one after the other.
+        let conn = db::memory().unwrap();
+        add(&conn, "d", b"/a/one.txt", "first", "text/plain", 1);
+        add(&conn, "d", b"/a/two.txt", "second", "text/plain", 2);
+        add(&conn, "d", b"/b/doc.txt", "first", "text/plain", 3);
+        add(&conn, "d", b"/b/doc.txt", "second", "text/plain", 4);
+        let s = picked(&conn, &Filter::default(), &[mark("d", "/a/", true)], &[]);
+        let e = others(&s);
+        assert_eq!(e.hashes.len(), 2);
+        assert_eq!(e.other_path_count, 1);
+        assert_eq!(e.other_paths.len(), 1);
+        assert_eq!(e.other_paths[0].path, "/b/doc.txt");
+    }
+
+    #[test]
+    fn marks_under_an_including_folder_are_read_with_it() {
+        let marks: std::collections::HashMap<&[u8], bool> = [
+            (&b"/a/"[..], true),
+            (&b"/a/b/"[..], false),
+            (&b"/c/"[..], false),
+        ]
+        .into();
+        assert!(!under_include(&marks, b"/a/"));
+        assert!(under_include(&marks, b"/a/b/"));
+        assert!(under_include(&marks, b"/a/b/c/x.txt"));
+        // `/ab/` is not in `/a/`; nor is anything under a folder left out.
+        assert!(!under_include(&marks, b"/ab/"));
+        assert!(!under_include(&marks, b"/c/d/"));
+        let device: std::collections::HashMap<&[u8], bool> = [(&b""[..], true)].into();
+        assert!(!under_include(&device, b""));
+        assert!(under_include(&device, b"/x/"));
     }
 
     #[test]

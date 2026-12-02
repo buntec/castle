@@ -177,10 +177,11 @@ export function SearchPage({
   const [revision, setRevision] = useState(0);
 
   // Rows ticked in the Folders view, and how many files they hold, as
-  // counted for those rows (`picks`).
+  // counted for those rows (`picks`) after files last changed (`retry`).
   const [folderPicks, setFolderPicks] = useState<FolderPicks>(NO_PICKS);
   const [folderCount, setFolderCount] = useState<{
     picks: FolderPicks;
+    retry: number;
     files: number | null;
     paths: number | null;
     error: string | null;
@@ -203,13 +204,16 @@ export function SearchPage({
     const abort = new AbortController();
     const timer = window.setTimeout(() => {
       folderSelection(filters, selectionRequest(folderPicks), true, abort.signal)
-        .then(r => setFolderCount({picks: folderPicks, files: r.files, paths: r.paths, error: null}))
+        .then(r =>
+          setFolderCount({picks: folderPicks, retry, files: r.files, paths: r.paths, error: null}),
+        )
         .catch((e: unknown) => {
           if (abort.signal.aborted) return;
           if (e instanceof SignedOut) onSignedOut();
           else
             setFolderCount({
               picks: folderPicks,
+              retry,
               files: null,
               paths: null,
               error:
@@ -225,25 +229,35 @@ export function SearchPage({
     };
   }, [isFolders, folderPicks, filters, retry, onSignedOut]);
   // Its files, when an action is picked: the ones the dialog then changes.
-  const resolveFolders = useCallback(async () => {
-    const r = await folderSelection(filters, selectionRequest(folderPicks), false);
-    if (r.hits == null) {
-      throw new Error(
-        `${count(r.files)} files selected: at most ${count(MAX_FILES)} at once. Select fewer folders.`,
-      );
-    }
-    return {hits: r.hits, context: selectionContext(r, folderPicks)};
-  }, [filters, folderPicks]);
+  const resolveFolders = useCallback(
+    async (signal: AbortSignal) => {
+      const r = await folderSelection(filters, selectionRequest(folderPicks), false, signal);
+      if (r.hits == null) {
+        throw new Error(
+          `${count(r.files)} files selected: at most ${count(MAX_FILES)} at once. Select fewer folders.`,
+        );
+      }
+      return {hits: r.hits, context: selectionContext(r, folderPicks)};
+    },
+    [filters, folderPicks],
+  );
   const folderSelected = useMemo<ResolvedSelection>(() => {
-    // Counted for other rows: counting again.
-    const counted =
-      isEmpty(folderPicks)
-        ? {files: 0, paths: 0, error: null}
-        : folderCount?.picks === folderPicks
-          ? folderCount
-          : {files: null, paths: null, error: null};
-    return {files: counted.files, paths: counted.paths, error: counted.error, resolve: resolveFolders};
-  }, [folderPicks, folderCount, resolveFolders]);
+    const isNone = isEmpty(folderPicks);
+    // Counted for other rows, or before files changed: counting again, the
+    // actions held until then.
+    const counted = isNone
+      ? {files: 0, paths: 0, error: null}
+      : folderCount?.picks === folderPicks && folderCount.retry === retry
+        ? folderCount
+        : {files: null, paths: null, error: null};
+    return {
+      files: counted.files,
+      paths: counted.paths,
+      error: counted.error,
+      hasTicks: !isNone || folderPicks.marks.size > 0,
+      resolve: resolveFolders,
+    };
+  }, [folderPicks, folderCount, retry, resolveFolders]);
   const clearFolderPicks = useCallback(() => setFolderPicks(NO_PICKS), []);
 
   const set = <K extends keyof Filters>(key: K, value: Filters[K]) => {

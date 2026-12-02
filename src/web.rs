@@ -73,6 +73,9 @@ const MAX_LIMIT: usize = 10_000;
 /// Tags added and removed in one change to many files: each is a pass over
 /// all of them, under the exclusive lock.
 const MAX_BATCH_TAGS: usize = 100;
+/// A Folders selection: `MAX_LIMIT` rows, each a path of up to 4 KiB in hex,
+/// with a hash for a version.
+const SELECTION_BODY_LIMIT: usize = MAX_LIMIT * (2 * 4096 + 256);
 /// A check before uploading: `web_ingest::MAX_CHECK` paths, each up to 4 KiB.
 const CHECK_BODY_LIMIT: usize = 64 << 20;
 const KINDS: [&str; 7] = [
@@ -447,7 +450,11 @@ fn router_for(app: Shared, side: Side) -> Router {
         .route("/timeline", get(timeline))
         .route("/folders", get(folders))
         .route("/folders/zip", get(folder_zip))
-        .route("/folders/selection", post(folder_selection))
+        .route(
+            "/folders/selection",
+            post(folder_selection)
+                .layer(axum::extract::DefaultBodyLimit::max(SELECTION_BODY_LIMIT)),
+        )
         .route("/stats", get(stats))
         .route("/dups", get(dups))
         .route("/ocr", get(ocr_list).post(ocr_start))
@@ -1384,10 +1391,13 @@ async fn folder_selection(
     let reply = with_index(&app, move |_, conn| {
         let filter =
             folders::Filter::of(conn, args.filter).map_err(|e| bad_request(format!("{e:#}")))?;
-        // Only for the dialogs: not to count, nor for more than they take.
+        // The files only for the dialogs: not to count, nor more than an
+        // action takes.
         let up_to = (!summary).then_some(MAX_LIMIT);
         let s = folders::select(conn, &filter, &marks, &versions, up_to)?;
-        let hits = (!summary && s.hashes.len() <= MAX_LIMIT)
+        let hits = s
+            .elsewhere
+            .is_some()
             .then(|| query::hits_of(conn, &s.hashes))
             .transpose()?;
         let elsewhere = s.elsewhere.map(|e| ElsewhereReply {
@@ -1398,7 +1408,7 @@ async fn folder_selection(
             other_path_count: e.other_path_count,
         });
         Ok(SelectionReply {
-            files: s.hashes.len(),
+            files: s.files,
             paths: s.paths,
             bytes: s.bytes,
             hits,
@@ -3006,6 +3016,16 @@ mod tests {
         );
         assert_eq!(s["files"], 1, "{s}");
         assert_eq!(s["elsewhere"]["files"], 1, "{s}");
+
+        // Many rows with long paths: more than axum's default body limit.
+        let long = source_path::to_hex(format!("/{}/", "x".repeat(150)).as_bytes());
+        let many: Vec<_> = (0..MAX_LIMIT)
+            .map(|_| serde_json::json!({"device": "test", "path": long, "include": true}))
+            .collect();
+        let many = serde_json::json!({"marks": many, "summary": true});
+        assert!(many.to_string().len() > 2 << 20);
+        let (status, _, body) = call(&app, post("/api/folders/selection", many)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
 
         for bad in [
             serde_json::json!({"marks": [{"device": "test", "path": "2F", "include": true}]}),

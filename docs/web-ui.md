@@ -207,7 +207,8 @@ original hierarchy.
 Ticking a device or folder selects every file under it, at any depth: each
 path's current content, of the paths the active filters match (what the
 folder's count says). Earlier versions are not included; tick an *Earlier
-version* row to select one.
+version* row to select one (counted while its file is shown, i.e. its current
+content matches the filters).
 
 - Unticking a folder or file inside a ticked folder leaves it out; ticking
   something inside that again puts it back. The nearest tick above a path
@@ -220,7 +221,8 @@ version* row to select one.
   *1,234 files selected (1,240 paths)*.
 - The server works out the files when an action is clicked (each action sends
   exactly those files, as from List). At most 10,000 at once: above that, the
-  actions stay disabled.
+  actions stay disabled. While the selection is counted again (files changed),
+  they wait for the count.
 - Content is *also elsewhere* when it has a path outside the selection (another
   folder, another device, or an earlier version elsewhere). Tags and
   corrections belong to the content, so they change it there too; each dialog
