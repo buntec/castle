@@ -348,6 +348,16 @@ export function SearchPage({
     setPicked(new Set());
     setAnchor(null);
   }, []);
+  // Files removed from the store: out of the details, the selection and the
+  // files at one spot, and the results searched again.
+  const removed = (hashes: string[]) => {
+    const gone = new Set(hashes);
+    if (selected != null && gone.has(selected)) onSelect(null);
+    setPicked(p => new Set([...p].filter(h => !gone.has(h))));
+    setSpot(s => (s == null ? s : s.filter(h => !gone.has(h.hash))));
+    setRetry(r => r + 1);
+  };
+
   const pickedHits = useMemo(() => hits.filter(h => picked.has(h.hash)), [hits, picked]);
   const isAllPicked = hits.length > 0 && pickedHits.length === hits.length;
   const selectionPlugin = useTableSelection<Hit>({
@@ -594,6 +604,7 @@ export function SearchPage({
             // Open details load again only if their file changed.
             if (selected != null && changed.includes(selected)) setRevision(r => r + 1);
           }}
+          onRemoved={removed}
           onSignedOut={onSignedOut}
         />
         <OcrJobList onSelect={onSelect} onSignedOut={onSignedOut} />
@@ -831,6 +842,7 @@ export function SearchPage({
         onFiltersChange({...filters, near: latlon, within: ''});
       }}
       onChanged={() => setRetry(r => r + 1)}
+      onRemoved={removed}
       onSignedOut={onSignedOut}
     />
   );

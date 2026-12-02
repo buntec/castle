@@ -40,6 +40,7 @@ port = 8080                  # --port [default: 8071, or a free port if taken, e
 open_browser = false         # --no-open / --open [default: true]
 theme = "dark"               # "system", "light", or "dark" [default: "system"]
 tailscale = true             # serve on the tailnet too: --tailscale / --no-tailscale [default: false]
+allow_remove = false         # let the web UI delete files [default: true]
 
 [find]
 limit = 100                  # --limit for plain `find` [default: 50]
@@ -59,6 +60,10 @@ ffmpeg = "/opt/ffmpeg/bin/ffmpeg"
   wins for that browser (see [Theme](web-ui.md#theme)).
 - `serve.tailscale` serves the web UI on the tailnet as well as localhost (see
   [Over Tailscale](web-ui.md#over-tailscale)).
+- `serve.allow_remove = false` hides the web UI's delete buttons and makes the
+  server refuse deletions, on localhost and the tailnet alike (see
+  [Deleting files](web-ui.md#deleting-files)). It has no CLI flag and does not
+  affect `castle remove`.
 - `find.limit` does not apply to `--export`, `--paths`, `--hashes`, or `--json`,
   which return all matches unless `--limit` is passed.
 

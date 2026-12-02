@@ -11,20 +11,25 @@ import {Tokenizer} from '@astryxdesign/core/Tokenizer';
 import {Toolbar} from '@astryxdesign/core/Toolbar';
 import type {SearchSource} from '@astryxdesign/core/Typeahead';
 import {ApiError, batch, SignedOut} from '../api';
-import type {BatchChange, BatchReply, Hit} from '../api';
-import {count} from '../format';
+import type {BatchChange, BatchReply, Hit, RemoveReply} from '../api';
+import {bytes, count} from '../format';
 import {useOcr} from '../ocr';
+import {removeAllowed} from '../remove';
 import {tagItem, tagSource} from '../tagSource';
 import {OcrForm} from './Ocr';
 import type {OcrOutcome} from './Ocr';
+import {RemoveForm} from './Remove';
 import type {TagItem} from '../tagSource';
 
 /** From this many files on, a change asks once more before it is made. */
 const CONFIRM_AT = 50;
 
-type Action = 'add' | 'remove' | 'correct' | 'ocr';
+type Action = 'add' | 'remove' | 'correct' | 'ocr' | 'delete';
 
-const ACTIONS: Action[] = ['add', 'remove', 'correct', 'ocr'];
+const ACTIONS: Action[] = ['add', 'remove', 'correct', 'ocr', 'delete'];
+
+/** The actions that change files' tags or corrections, in one batch. */
+type BatchAction = Exclude<Action, 'ocr' | 'delete'>;
 
 type Props = {
   /** The selected files, in the order they are shown. */
@@ -34,6 +39,8 @@ type Props = {
   onClearSelection: () => void;
   /** These files changed: the results and their details are out of date. */
   onChanged: (hashes: string[]) => void;
+  /** These files were removed from the store. */
+  onRemoved: (hashes: string[]) => void;
   onSignedOut: () => void;
 };
 
@@ -47,6 +54,8 @@ type Outcome = {
   errors: BatchReply['errors'];
   /** The change back, for tags only: one request per tag. */
   undo: UndoStep[] | null;
+  /** Done, but with something left to know about. */
+  isWarning?: boolean;
 };
 
 function files(n: number): string {
@@ -85,7 +94,7 @@ function failedText(errors: BatchReply['errors']): string {
   return errors.length > 0 ? `${files(errors.length)} could not be changed.` : '';
 }
 
-type Done = {action: Exclude<Action, 'ocr'>; tags: string[]; isReset: boolean; reply: BatchReply};
+type Done = {action: BatchAction; tags: string[]; isReset: boolean; reply: BatchReply};
 
 /** Errors listed at most; the rest are counted. */
 const ERRORS_SHOWN = 50;
@@ -101,6 +110,19 @@ function ocrOutcomeOf({reply, files: n}: OcrOutcome): Outcome {
         : 'Their text becomes searchable as each one is done.',
     errors: distinctErrors(reply.errors),
     undo: null,
+  };
+}
+
+function removeOutcomeOf(reply: RemoveReply): Outcome {
+  const n = reply.removed.length;
+  const errors = distinctErrors(reply.errors);
+  const notFound = errors.length > 0 ? `${files(errors.length)} could not be found.` : '';
+  return {
+    title: n > 0 ? `Deleted ${files(n)}, ${bytes(reply.bytes)}` : 'Nothing deleted',
+    description: [notFound, reply.warning ?? ''].filter(s => s !== '').join(' ') || null,
+    errors,
+    undo: null,
+    isWarning: reply.warning != null || n === 0,
   };
 }
 
@@ -150,6 +172,7 @@ export function BulkActions({
   hasResults,
   onClearSelection,
   onChanged,
+  onRemoved,
   onSignedOut,
 }: Props) {
   const [action, setAction] = useState<Action | null>(null);
@@ -158,6 +181,7 @@ export function BulkActions({
   const [undoError, setUndoError] = useState<string | null>(null);
   const [isUndoing, setIsUndoing] = useState(false);
   const hasOcr = useOcr() != null;
+  const canRemove = removeAllowed();
 
   // One request per tag. What was undone stays undone if a later step
   // fails; the steps left can be tried again.
@@ -192,7 +216,7 @@ export function BulkActions({
     }
   };
 
-  const status = undoError != null ? 'error' : outcome?.errors.length ? 'warning' : 'success';
+  const status = undoError != null ? 'error' : outcome?.errors.length || outcome?.isWarning ? 'warning' : 'success';
 
   return (
     <VStack gap={2}>
@@ -205,11 +229,14 @@ export function BulkActions({
           variant="muted"
           startContent={
             <HStack gap={1}>
-              {ACTIONS.filter(a => hasOcr || a !== 'ocr').map(a => (
+              {ACTIONS.filter(
+                a => (hasOcr || a !== 'ocr') && (canRemove || a !== 'delete'),
+              ).map(a => (
                 <Button
                   key={a}
                   label={TITLES[a]}
                   size="sm"
+                  variant={a === 'delete' ? 'destructive' : undefined}
                   // Not while an undo runs: its outcome would replace this one's.
                   isDisabled={selected.length === 0 || isUndoing}
                   onClick={() => setAction(a)}
@@ -290,7 +317,22 @@ export function BulkActions({
             onSignedOut={onSignedOut}
           />
         )}
-        {action != null && action !== 'ocr' && (
+        {action === 'delete' && (
+          <RemoveForm
+            files={selected}
+            isSaving={isSaving}
+            onSavingChange={setIsSaving}
+            onClose={() => setAction(null)}
+            onDone={reply => {
+              setAction(null);
+              setUndoError(null);
+              setOutcome(removeOutcomeOf(reply));
+              onRemoved(reply.removed);
+            }}
+            onSignedOut={onSignedOut}
+          />
+        )}
+        {action != null && action !== 'ocr' && action !== 'delete' && (
           <BulkForm
             action={action}
             selected={selected}
@@ -312,7 +354,7 @@ export function BulkActions({
 }
 
 type FormProps = {
-  action: Exclude<Action, 'ocr'>;
+  action: BatchAction;
   selected: Hit[];
   isSaving: boolean;
   onSavingChange: (isSaving: boolean) => void;
@@ -326,6 +368,7 @@ const TITLES: Record<Action, string> = {
   remove: 'Remove tags',
   correct: 'Correct',
   ocr: 'OCR',
+  delete: 'Delete',
 };
 
 /** The tags the selected files have, with how many of them have each. */

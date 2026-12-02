@@ -13,7 +13,7 @@
 //! left alone, and the result discarded. A crash between the two writes
 //! leaves the text kept but not searchable until `castle reindex`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -530,6 +530,26 @@ impl Queue {
         n
     }
 
+    /// Cancel the jobs, waiting or running, of these files (removed from the
+    /// store: their results would be discarded anyway); returns how many.
+    pub fn cancel_hashes(&self, hashes: &HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap();
+        let mut n = 0;
+        for job in state.jobs.iter_mut() {
+            if !hashes.contains(&job.info.hash) {
+                continue;
+            }
+            match job.info.status {
+                Status::Queued => job.info.status = Status::Cancelled,
+                Status::Running => job.cancel.store(true, Ordering::Relaxed),
+                _ => continue,
+            }
+            n += 1;
+        }
+        prune(&mut state.jobs);
+        n
+    }
+
     /// Stop: jobs waiting are cancelled, running ones too (their tools are
     /// killed), and the workers end. Waits up to `patience` for running
     /// jobs to end, so that one keeping its result finishes the write.
@@ -972,6 +992,34 @@ mod tests {
         let (jobs, refused) = queue.submit(vec![target(9)], options());
         assert!(jobs.is_empty());
         assert!(refused[0].1.contains("stopping"));
+    }
+
+    #[test]
+    fn jobs_of_removed_files_are_cancelled() {
+        let runner = |_: &Target, _: &ocr::Options, cancel: &AtomicBool| {
+            while !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (Status::Failed, Some("cancelled".to_string()))
+        };
+        let queue = Queue::with_runner(1, Arc::new(runner));
+        let (jobs, _) = queue.submit((0..3).map(target).collect(), options());
+        wait_for(&queue, jobs[0].id, Status::Running);
+        // The running one and one waiting; the other waits on.
+        let removed = [target(0).hash, target(2).hash].into_iter().collect();
+        assert_eq!(queue.cancel_hashes(&removed), 2);
+        wait_for(&queue, jobs[0].id, Status::Cancelled);
+        let status = |id| {
+            queue
+                .list()
+                .into_iter()
+                .find(|j| j.id == id)
+                .unwrap()
+                .status
+        };
+        assert_eq!(status(jobs[2].id), Status::Cancelled);
+        assert_ne!(status(jobs[1].id), Status::Cancelled);
+        queue.shutdown(Duration::from_secs(5));
     }
 
     #[test]

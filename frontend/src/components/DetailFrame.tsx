@@ -22,6 +22,8 @@ type Props = {
   onFindNearby?: (latlon: string) => void;
   /** The selected blob's tags or corrections changed. */
   onChanged?: () => void;
+  /** The selected blob was removed from the store (its details close). */
+  onRemoved?: (hashes: string[]) => void;
   onSignedOut: () => void;
 };
 
@@ -37,6 +39,7 @@ export function DetailFrame({
   onSelect,
   onFindNearby,
   onChanged,
+  onRemoved,
   onSignedOut,
 }: Props) {
   const isCompact = useMediaQuery(COMPACT_QUERY);
@@ -67,6 +70,10 @@ export function DetailFrame({
         onSelect={onSelect}
         onFindNearby={onFindNearby}
         onChanged={onChanged}
+        onRemoved={hashes => {
+          onSelect(null);
+          onRemoved?.(hashes);
+        }}
         onSignedOut={onSignedOut}
         isCompact={compact}
       />

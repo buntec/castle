@@ -1,0 +1,49 @@
+import {readFileSync} from 'node:fs';
+import {expect, test} from 'bun:test';
+import {confirmation, isConfirmed, namePrefix, removeAllowed} from './remove';
+
+function docWith(content: string | null) {
+  return {
+    querySelector: () =>
+      content == null ? null : {getAttribute: (name: string) => (name === 'content' ? content : null)},
+  } as unknown as Document;
+}
+
+test('the page says whether files may be removed', () => {
+  expect(removeAllowed(docWith('on'))).toBe(true);
+  expect(removeAllowed(docWith('off'))).toBe(false);
+  // Without the tag (Vite's dev server), the server decides.
+  expect(removeAllowed(docWith(null))).toBe(true);
+});
+
+test('index.html carries the tag castle serve replaces', () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  expect(html.includes('<meta name="castle-remove" content="on" />')).toBe(true);
+});
+
+test('one file is confirmed by the start of its name', () => {
+  expect(namePrefix('holiday.jpg')).toBe('holi');
+  expect(namePrefix('a.b')).toBe('a.b');
+  expect(namePrefix('')).toBe('');
+  // An accented letter, written as two code points, counts once, as does an emoji.
+  expect(namePrefix('Café menu.pdf')).toBe('Café');
+  expect(namePrefix('👨‍👩‍👧 trip.mov')).toBe('👨‍👩‍👧 tr');
+  // Bytes that are not UTF-8 are typed as shown.
+  expect(namePrefix('\\xff\\xfe.txt')).toBe('\\xff');
+});
+
+test('typing must match exactly', () => {
+  expect(isConfirmed('holi', 'holi')).toBe(true);
+  expect(isConfirmed('Holi', 'holi')).toBe(false);
+  expect(isConfirmed('hol', 'holi')).toBe(false);
+  expect(isConfirmed('holi ', 'holi')).toBe(false);
+  expect(isConfirmed('Café', 'Café')).toBe(true);
+  expect(isConfirmed(' 37 ', '37')).toBe(true);
+  expect(isConfirmed('36', '37')).toBe(false);
+});
+
+test('several files are confirmed by their number', () => {
+  expect(confirmation(1, 'notes.txt')).toBe('note');
+  expect(confirmation(37, null)).toBe('37');
+  expect(confirmation(1, null)).toBe('1');
+});

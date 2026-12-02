@@ -39,7 +39,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use clap::ValueEnum;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
@@ -90,6 +90,8 @@ pub struct Options {
     /// Serve the tailnet too, with the login kept in this directory
     /// (castle's data directory).
     pub tailscale: Option<PathBuf>,
+    /// Whether the UI may remove files from the store (`serve.allow_remove`).
+    pub allow_remove: bool,
 }
 
 struct App {
@@ -108,6 +110,9 @@ struct App {
     theme: Theme,
     /// With `--tailscale`.
     tailnet: Option<Arc<Tailnet>>,
+    /// `serve.allow_remove`: written into index.html, and checked by
+    /// `/api/remove`.
+    allow_remove: bool,
 }
 
 impl App {
@@ -124,6 +129,7 @@ impl App {
             ocr_installed: std::sync::OnceLock::new(),
             theme: Theme::System,
             tailnet: None,
+            allow_remove: true,
         }
     }
 
@@ -136,6 +142,11 @@ impl App {
 
     fn with_theme(mut self, theme: Theme) -> App {
         self.theme = theme;
+        self
+    }
+
+    fn with_allow_remove(mut self, allow: bool) -> App {
+        self.allow_remove = allow;
         self
     }
 
@@ -197,7 +208,8 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
             format!("castle_session_{port}"),
         )
         .with_ocr(opts.ocr_langs, opts.ocr_jobs)
-        .with_theme(opts.theme);
+        .with_theme(opts.theme)
+        .with_allow_remove(opts.allow_remove);
         // `tailscale serve` forwards to a listener of its own, on any free port.
         let mut tailnet_listener = None;
         if let (Some(dir), Some(tailnet_token)) = (&opts.tailscale, tailnet_token) {
@@ -410,6 +422,7 @@ fn router_for(app: Shared, side: Side) -> Router {
         .route("/blobs/{hash}/tags", put(set_tags))
         .route("/blobs/{hash}/corrections", post(correct))
         .route("/batch", post(batch))
+        .route("/remove", post(remove))
         .route("/tags", get(tags))
         .route("/blobs/{hash}/content", get(content))
         .route("/blobs/{hash}/thumbnail", get(thumbnail))
@@ -1494,6 +1507,127 @@ async fn batch(
     Ok(axum::Json(reply).into_response())
 }
 
+/// Remove files from the store, as `castle remove --yes` does.
+#[derive(Deserialize)]
+struct RemoveRequest {
+    /// Whole hashes, not prefixes: what is removed is exactly what the UI
+    /// showed.
+    hashes: Vec<String>,
+    /// The number of different files the user confirmed removing: must be the
+    /// number of different hashes given.
+    confirm: usize,
+}
+
+#[derive(Serialize)]
+struct RemoveReply {
+    /// The hashes of the files removed.
+    removed: Vec<String>,
+    /// Their total size.
+    bytes: i64,
+    /// The files that were not found, such as one removed meanwhile.
+    errors: Vec<BatchError>,
+    /// Set if the log still has the removed files' history (source paths,
+    /// tags), which `castle reindex` tries again to forget.
+    warning: Option<String>,
+}
+
+/// Permanently remove files from the store: tombstones in the log, the
+/// log's history of them forgotten, blobs and OCR text deleted (see
+/// `maintenance::remove_resolved`). Refused unless `serve.allow_remove`.
+/// Files no longer in the index are skipped and listed; the rest are
+/// removed in one write.
+async fn remove(
+    State(app): State<Shared>,
+    axum::Json(req): axum::Json<RemoveRequest>,
+) -> Result<Response, ApiError> {
+    if !app.allow_remove {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "removing files is turned off in the config (serve.allow_remove = false)",
+        ));
+    }
+    if req.hashes.is_empty() {
+        return Err(bad_request("no files given"));
+    }
+    if req.hashes.len() > MAX_LIMIT {
+        return Err(bad_request(format!(
+            "at most {MAX_LIMIT} files can be removed at once"
+        )));
+    }
+    let mut hashes = Vec::new();
+    for h in req.hashes {
+        if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad_request(format!("{h}: not a whole hash")));
+        }
+        let h = h.to_ascii_lowercase();
+        if !hashes.contains(&h) {
+            hashes.push(h);
+        }
+    }
+    if req.confirm != hashes.len() {
+        return Err(bad_request(format!(
+            "confirmed removing {} files, but {} were given; nothing was removed",
+            req.confirm,
+            hashes.len()
+        )));
+    }
+    let reply = with_index_mut(&app, move |store, conn, device| {
+        let sizes = (|| -> Result<Vec<Option<i64>>> {
+            let mut size = conn.prepare("SELECT size FROM blobs WHERE hash = ?1")?;
+            let sizes = hashes
+                .iter()
+                .map(|h| size.query_row([h], |r| r.get(0)).optional());
+            Ok(sizes.collect::<rusqlite::Result<_>>()?)
+        })()?;
+        let mut found = Vec::new();
+        let mut errors = Vec::new();
+        let mut bytes = 0;
+        for (h, size) in hashes.into_iter().zip(sizes) {
+            match size {
+                Some(s) => {
+                    bytes += s;
+                    found.push(h);
+                }
+                None => errors.push(BatchError {
+                    error: format!("no file {h} (removed meanwhile?)"),
+                    hash: h,
+                }),
+            }
+        }
+        let mut warning = None;
+        if !found.is_empty() {
+            // Every one is in the index, so none needs the log's word.
+            let logged = std::collections::HashSet::new();
+            let forgotten = maintenance::remove_resolved(store, conn, &found, &logged, device)
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+            say!(
+                "removed {} file(s), {}, from the web UI",
+                found.len(),
+                query::human_bytes(bytes)
+            );
+            if let Err(e) = forgotten {
+                let w = format!(
+                    "the log still has the history of the removed files (source paths, \
+                     tags): {e:#}. `castle reindex` tries again"
+                );
+                say!("warn: {w}");
+                warning = Some(w);
+            }
+        }
+        Ok(RemoveReply {
+            removed: found,
+            bytes,
+            errors,
+            warning,
+        })
+    })
+    .await?;
+    // Their results would be discarded; do not spend time making them.
+    app.ocr
+        .cancel_hashes(&reply.removed.iter().cloned().collect());
+    Ok(axum::Json(reply).into_response())
+}
+
 // ---------------------------------------------------------------------------
 // OCR jobs
 // ---------------------------------------------------------------------------
@@ -1852,6 +1986,11 @@ const THEME_META: &str = r#"<meta name="castle-theme" content="system" />"#;
 const ACCESS_META: &str = r#"<meta name="castle-access" content="local" />"#;
 const TAILNET_ACCESS_META: &str = r#"<meta name="castle-access" content="tailnet" />"#;
 
+/// index.html says in this tag whether the UI may remove files
+/// (`serve.allow_remove`); `/api/remove` checks it too.
+const REMOVE_META: &str = r#"<meta name="castle-remove" content="on" />"#;
+const NO_REMOVE_META: &str = r#"<meta name="castle-remove" content="off" />"#;
+
 /// index.html with the configured default theme in its `castle-theme` tag.
 fn with_theme(html: &[u8], theme: Theme) -> Vec<u8> {
     let html = String::from_utf8_lossy(html);
@@ -1905,7 +2044,12 @@ async fn asset(
             ),
         ],
         if path == "index.html" {
-            let html = with_theme(&file.data, app.theme);
+            let mut html = with_theme(&file.data, app.theme);
+            if !app.allow_remove {
+                html = String::from_utf8_lossy(&html)
+                    .replacen(REMOVE_META, NO_REMOVE_META, 1)
+                    .into_bytes();
+            }
             Body::from(match side {
                 Side::Local => html,
                 Side::Tailnet => String::from_utf8_lossy(&html)
@@ -1933,6 +2077,109 @@ mod tests {
             parts.headers,
             String::from_utf8_lossy(&body).into_owned(),
         )
+    }
+
+    #[tokio::test]
+    async fn files_are_removed_from_the_ui_only_as_confirmed_and_allowed() {
+        let (dir, store, mut conn) = crate::ingest::tests::setup("web-remove");
+        crate::ingest::ingest(
+            &store,
+            &mut conn,
+            &[dir.join("src")],
+            &crate::ingest::tests::opts(),
+        )
+        .unwrap();
+        let fox = crate::maintenance::tests::hash_of(&conn, "note.txt");
+        let other = crate::maintenance::tests::hash_of(&conn, "other.txt");
+        drop(conn);
+        let app = |allow| {
+            router(Arc::new(
+                App::new(
+                    store.root().to_path_buf(),
+                    "web".into(),
+                    "secret".into(),
+                    "castle_session_1".into(),
+                )
+                .with_allow_remove(allow),
+            ))
+        };
+        let post = |body: serde_json::Value, origin: &str| {
+            Request::post("/api/remove")
+                .header(header::HOST, "localhost:1")
+                .header(header::COOKIE, "castle_session_1=secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, origin)
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let own = "http://localhost:1";
+        let json = |body: &str| -> serde_json::Value { serde_json::from_str(body).unwrap() };
+        let there = |h: &str| store.blob_path(h).exists();
+
+        // Turned off: the page says so, and the server refuses.
+        let off = app(false);
+        let (_, _, body) = call(&off, get("/", None)).await;
+        assert!(body.contains(NO_REMOVE_META), "{body}");
+        let req = post(serde_json::json!({"hashes": [fox], "confirm": 1}), own);
+        assert_eq!(call(&off, req).await.0, StatusCode::FORBIDDEN);
+        assert!(there(&fox));
+
+        let app = app(true);
+        let (_, _, body) = call(&app, get("/", None)).await;
+        assert!(body.contains(REMOVE_META), "{body}");
+        // Same rules as the other changes: the UI's own page, signed in.
+        let req = post(
+            serde_json::json!({"hashes": [fox], "confirm": 1}),
+            "http://evil.example",
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::FORBIDDEN);
+        let req = Request::post("/api/remove")
+            .header(header::HOST, "localhost:1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(r#"{{"hashes":["{fox}"],"confirm":1}}"#)))
+            .unwrap();
+        assert_eq!(call(&app, req).await.0, StatusCode::UNAUTHORIZED);
+
+        // Requests that cannot be carried out remove nothing: no files, a
+        // prefix, a count that is not what was confirmed, too many.
+        for bad in [
+            serde_json::json!({"hashes": [], "confirm": 0}),
+            serde_json::json!({"hashes": [&fox[..12]], "confirm": 1}),
+            serde_json::json!({"hashes": [fox], "confirm": 2}),
+            serde_json::json!({"hashes": [fox, other], "confirm": 1}),
+            serde_json::json!({"hashes": [fox]}),
+            serde_json::json!({"hashes": vec![fox.clone(); MAX_LIMIT + 1], "confirm": 1}),
+        ] {
+            let (status, _, body) = call(&app, post(bad.clone(), own)).await;
+            assert!(status.is_client_error(), "{bad}: {status} {body}");
+        }
+        assert!(there(&fox) && there(&other));
+
+        // The same file twice counts once; one gone meanwhile is reported.
+        let gone = "f".repeat(64);
+        let req = post(
+            serde_json::json!({"hashes": [fox, fox.to_uppercase(), gone], "confirm": 2}),
+            own,
+        );
+        let (status, _, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply = json(&body);
+        assert_eq!(reply["removed"], serde_json::json!([fox]));
+        assert!(reply["bytes"].as_i64().unwrap() > 0);
+        assert_eq!(reply["errors"][0]["hash"], gone);
+        assert!(reply["warning"].is_null());
+        assert!(!there(&fox) && there(&other));
+        let log = std::fs::read_to_string(store.log_dir().join("web.jsonl")).unwrap();
+        assert!(log.contains("\"remove\"") && log.contains(&fox), "{log}");
+        let (status, _, _) = call(
+            &app,
+            get(
+                &format!("/api/blobs/{fox}"),
+                Some("castle_session_1=secret"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
