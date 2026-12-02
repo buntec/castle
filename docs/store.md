@@ -76,15 +76,18 @@ How [*Add files*](web-ui.md#adding-files) writes uploads (`src/web_ingest.rs`):
 - Each request carries a JSON line naming its files (device, paths, sizes,
   times), then their bytes.
 - Without the store lock, each file is written to `tmp/`, made read-only,
-  fsynced and hashed. Files whose content the store lacks are also analysed
-  there. A file that cannot be analysed is not stored.
+  fsynced and hashed, all through the file kept open (never its path).
+  Files whose content the store lacks are also analysed there. A file that
+  cannot be analysed is not stored.
 - Then, under the exclusive lock, each copy is checked to still be the file
   written (same inode), linked into `blobs/`, and logged and indexed as
   `castle ingest` does. The log is synced once per request, before the
   index commits.
-- A command that cleans `tmp/` meanwhile (`ingest`, `reindex`, `replicate`)
-  deletes the copies. They are reported as interrupted and sent again.
-  Nothing unlogged reaches `blobs/`.
+- A command that cleans `tmp/` meanwhile (`ingest`, `replicate`) deletes the
+  copies. Held open, they keep their inode, so no other file can pass for
+  them. They are reported as interrupted and sent again. Nothing unlogged
+  reaches `blobs/`.
+- A request carrying more bytes than its files is refused as a whole.
 - A crash leaves at worst copies in `tmp/`, which the next `castle ingest`
   deletes.
 - Records are ordinary `ingest` records: nothing in the store format changes.
@@ -119,6 +122,8 @@ How `castle ocr` and web UI OCR jobs update the store (see
 
 ## reindex
 
+- Leaves `tmp/` as it is: it also runs on its own when the index is behind
+  the log, then also in `castle serve`, whose uploads are in `tmp/`.
 - First scrubs the log of removed content's history, as `remove` does (older
   versions kept it). Content re-ingested afterward stays.
 - Builds a new index beside the old one and swaps it in atomically. An index

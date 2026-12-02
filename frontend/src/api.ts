@@ -232,9 +232,15 @@ async function get<T>(url: string, signal?: AbortSignal): Promise<T> {
 }
 
 /** A request that changes something, with a JSON body; replies with JSON. */
-async function send<T>(method: 'POST' | 'PUT', url: string, body: unknown): Promise<T> {
+async function send<T>(
+  method: 'POST' | 'PUT',
+  url: string,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const res = await fetch(url, {
     method,
+    signal,
     credentials: 'same-origin',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body),
@@ -681,8 +687,14 @@ export function ingestInfo(signal?: AbortSignal): Promise<IngestInfo> {
 export async function ingestCheck(
   device: string,
   files: {path: string; size: number; modified: number}[],
+  signal?: AbortSignal,
 ): Promise<boolean[]> {
-  const reply = await send<{unchanged: boolean[]}>('POST', '/api/ingest/check', {device, files});
+  const reply = await send<{unchanged: boolean[]}>(
+    'POST',
+    '/api/ingest/check',
+    {device, files},
+    signal,
+  );
   return reply.unchanged;
 }
 

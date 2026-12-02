@@ -69,8 +69,9 @@ How it runs:
   time as an earlier ingest, content still stored) and skips them. Sending a
   folder again sends only what is new.
 - Sends up to 3 requests at once. Small files go up to 50 (32 MiB) per
-  request, files from 8 MiB one per request. No size limit: files stream to
-  disk. If the selection is larger than the store's free disk space, the
+  request, files from 8 MiB one per request. The server receives 3 at a
+  time; more, from other browsers, wait their turn. No size limit: files
+  stream to disk. If the selection is larger than the store's free disk space, the
   dialog warns.
 - Each request answers once its files are logged and synced, so "new" means
   stored for good, as a successful `castle ingest` does.
@@ -97,7 +98,7 @@ How uploads reach the store (see [Store](store.md#adding-files-from-the-web-ui))
 - The exclusive lock is then taken briefly to link each file into `blobs/`,
   log it (one sync per request) and index it. The order of writes is the
   same as `castle ingest`'s.
-- A `castle ingest` or `reindex` that starts meanwhile empties `tmp/`. The
+- A `castle ingest` or `replicate` that starts meanwhile empties `tmp/`. The
   files it deleted are sent again (up to 3 times).
 - Nothing is written outside the store. The browser keeps nothing it sent.
 
@@ -395,9 +396,12 @@ How `--tailscale` manages `tailscale serve`:
   exits immediately, leaving the route recorded to replace on next start.
 - All mutating requests (adding files, tags, corrections, starting or
   canceling OCR) must come from the UI's own page.
-- Uploaded paths must be absolute, with no empty, `.` or `..` parts. Device
-  names must be non-empty, at most 80 characters, without control characters
-  or leading or trailing spaces.
+- Uploads must be sent as `application/octet-stream`, which a form on
+  another page cannot send.
+- Uploaded paths must be absolute, at most 4096 bytes, with no empty, `.` or
+  `..` parts. Device names must be non-empty, at most 80 characters, without
+  control characters or leading or trailing spaces, and short enough to name
+  their log file (`%XX` per byte of punctuation and non-ASCII characters).
 - OCR runs `pdftoppm`, `tesseract`, and `ffmpeg` directly without a shell, using
   installed language names and local files only (no network).
 - Only images (excluding SVG), video, audio, and PDFs render inline; everything

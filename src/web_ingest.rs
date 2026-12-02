@@ -9,10 +9,11 @@
 //! and indexed, the log synced once for the request. The write order is
 //! `castle ingest`'s.
 //!
-//! A command that empties `tmp/` meanwhile (another `ingest`, `reindex` or
-//! `replicate`, under the exclusive lock) deletes the copies being made.
-//! Publishing finds that out (`store::Interrupted`), and the browser sends
-//! those files again.
+//! A command that empties `tmp/` meanwhile (`castle ingest` or `replicate`,
+//! under the exclusive lock) deletes the copies being made. A copy is held
+//! open and worked on through that, so it is still received in full;
+//! analysing or publishing it then finds it gone (`store::Interrupted`), and
+//! the browser sends it again.
 //!
 //! Browsers give no file's real path: a dropped or picked folder's files
 //! come with paths relative to it. The UI logs them as `/` + that path, under
@@ -34,18 +35,22 @@ use crate::log::LogWriter;
 use crate::store::{Busy, Interrupted, Put, Staged, Store, StoreLock};
 
 /// Files in one upload. Each is held open until it is published (see
-/// `store::Staged`), so few: the UI sends at most 50 at once, 3 uploads at
-/// a time, well within the usual limit of 256 open files.
-pub const MAX_FILES: usize = 100;
+/// `store::Staged`), so few: with `MAX_UPLOADS` at once, well within the
+/// usual limit of 256 open files.
+pub const MAX_FILES: usize = 50;
+/// Uploads received at once; more wait their turn (`castle serve`).
+pub const MAX_UPLOADS: usize = 3;
 /// Paths the UI may ask about at once, before uploading (`unchanged`).
 pub const MAX_CHECK: usize = 10_000;
 /// The manifest line: `MAX_FILES` paths of `MAX_PATH` bytes, and some.
 const MAX_MANIFEST: u64 = 1 << 20;
 /// Longest source path accepted, as Linux's `PATH_MAX`.
 const MAX_PATH: usize = 4096;
-/// Longest device name: its log file's name must fit in 255 bytes, with
-/// every byte encoded as `%XX` and `.jsonl` appended.
+/// Longest device name, in characters, as the UI shows it.
 const MAX_DEVICE: usize = 80;
+/// Longest log file name for a device, before `.jsonl`: with
+/// `.jsonl.torn-<pid>-<secs>` (`log::repair_tail`), it fits in 255 bytes.
+const MAX_LOG_NAME: usize = 220;
 /// How long publishing waits for the exclusive lock (readers hold the
 /// shared one only briefly), as tags and corrections do.
 const LOCK_PATIENCE: Duration = Duration::from_secs(2);
@@ -177,6 +182,10 @@ pub fn check_device(device: &str) -> Result<()> {
     if device.chars().any(char::is_control) {
         bail!("the device name holds control characters");
     }
+    // Most characters but ASCII letters and digits take 3 bytes or more.
+    if crate::log::file_name_for(device)?.len() > MAX_LOG_NAME {
+        bail!("the device name is too long for the name of its log file: shorten it");
+    }
     Ok(())
 }
 
@@ -275,6 +284,21 @@ pub fn receive(root: &Path, body: &mut dyn Read) -> Result<Received, Failure> {
             .then(|| extract::analyze_staged(&store, staged.path(), &staged.hash));
         pending.push(Pending::Staged(Box::new((staged, analysis))));
     }
+    // Every byte belongs to a file: more than the manifest says is a
+    // malformed upload, whose files may not be what they are said to be.
+    let mut more = [0u8; 1];
+    loop {
+        match body.read(&mut more) {
+            Ok(0) => break,
+            Ok(_) => {
+                return Err(Failure::Bad(anyhow!(
+                    "the upload is longer than the files it names"
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Failure::Store(anyhow!(e).context("reading the upload"))),
+        }
+    }
     let lock = lock_exclusive(&store)?;
     let received = publish(&store, &manifest, pending)?;
     drop(lock);
@@ -359,29 +383,29 @@ fn publish_one(
     if removed.contains(hash) {
         return Ok(FileReply::of(Status::Removed, Some(hash)));
     }
-    // Unreadable as received: not stored, rather than stored unlogged.
-    let analysis = match analysis.transpose() {
-        Ok(a) => a,
-        Err(e) => return Ok(FileReply::failed(Some(hash), &e)),
+    let interrupted = || FileReply::of(Status::Interrupted, Some(hash));
+    let indexed = db::has_blob(tx, hash)?;
+    // Analysed before it is published: content that cannot be analysed is
+    // not stored, rather than stored unlogged.
+    let new = match (indexed, analysis) {
+        (true, _) => None,
+        (false, Some(Ok(a))) => Some(a),
+        // The store had it when it arrived, and has lost it since (removed,
+        // and ingested again with `allow_removed`): analysed now.
+        (false, None) => match extract::analyze_staged(store, staged.path(), hash) {
+            Ok(a) => Some(a),
+            Err(_) if !staged.is_present()? => return Ok(interrupted()),
+            Err(e) => return Ok(FileReply::failed(Some(hash), &e)),
+        },
+        // Deleted while it was analysed: that is why it failed.
+        (false, Some(Err(_))) if !staged.is_present()? => return Ok(interrupted()),
+        (false, Some(Err(e))) => return Ok(FileReply::failed(Some(hash), &e)),
     };
     match store.publish(staged) {
         Ok(Put::New | Put::Existing) => {}
-        Err(e) if e.is::<Interrupted>() => {
-            return Ok(FileReply::of(Status::Interrupted, Some(hash)));
-        }
+        Err(e) if e.is::<Interrupted>() => return Ok(interrupted()),
         Err(e) => return Ok(FileReply::failed(Some(hash), &e)),
     }
-    let indexed = db::has_blob(tx, hash)?;
-    let new = match (indexed, analysis) {
-        (true, _) => None,
-        (false, Some(a)) => Some(a),
-        // The store had it when it arrived, and has lost it from its index
-        // since (a removal, say, that was then ingested again).
-        (false, None) => match extract::analyze(store, hash, None) {
-            Ok(a) => Some(a),
-            Err(e) => return Ok(FileReply::failed(Some(hash), &e)),
-        },
-    };
     let raw = source_path(&f.path)?;
     ingest::log_and_index(
         tx,
@@ -413,7 +437,8 @@ fn publish_one(
 /// For each file, whether it need not be uploaded: as `castle ingest`
 /// skips a file, the same device and path were ingested before with the
 /// same size and modification time, and that content is still stored.
-/// Paths it would exclude count as unchanged too: they are not sent.
+/// Paths it would exclude are not: the UI skips them itself, and the
+/// server reports them as excluded if sent.
 pub fn unchanged(
     store: &Store,
     conn: &Connection,
@@ -424,7 +449,7 @@ pub fn unchanged(
         .iter()
         .map(|f| {
             if excluded(&f.path) {
-                return Ok(true);
+                return Ok(false);
             }
             let Some(mtime_ns) = f.mtime_ns() else {
                 return Ok(false);
@@ -563,7 +588,7 @@ mod tests {
         ];
         assert_eq!(
             unchanged(&store, &conn, "phone", &files).unwrap(),
-            [true, false, false, true]
+            [true, false, false, false]
         );
         assert_eq!(
             unchanged(&store, &conn, "laptop", &files[..1]).unwrap(),
@@ -618,6 +643,97 @@ mod tests {
             b"other",
             "not ours to delete"
         );
+    }
+
+    /// An upload during which `castle ingest` empties `tmp/`, after `at`
+    /// bytes of it have been read.
+    struct CleanedMidway<'a> {
+        body: &'a [u8],
+        read: usize,
+        at: usize,
+        store: &'a Store,
+    }
+
+    impl Read for CleanedMidway<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.read >= self.at && self.at != usize::MAX {
+                self.store.clean_tmp().unwrap();
+                self.at = usize::MAX;
+            }
+            let n = buf.len().min(self.body.len()).min(16);
+            buf[..n].copy_from_slice(&self.body[..n]);
+            self.body = &self.body[n..];
+            self.read += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn copies_deleted_while_received_are_interrupted() {
+        let (_dir, store, _) = setup("web-ingest-cleaned");
+        let content = vec![b'x'; 200];
+        let body = upload(
+            serde_json::json!({"device": "web", "files": [
+                file("/a.txt", &content, None), file("/b.txt", b"second", None)]}),
+            &[&content, b"second"],
+        );
+        let manifest_len = body.iter().position(|&b| b == b'\n').unwrap() + 1;
+        // Deleted while the first file streams in: it, not the request,
+        // is interrupted; the second, staged after, is stored.
+        let r = receive(
+            store.root(),
+            &mut CleanedMidway {
+                body: &body,
+                read: 0,
+                at: manifest_len + 50,
+                store: &store,
+            },
+        )
+        .unwrap();
+        assert_eq!(statuses(&r), [Status::Interrupted, Status::Stored]);
+        let hash = r.files[0].hash.clone().unwrap();
+        assert!(!store.has(&hash));
+        assert_eq!(
+            std::fs::read_dir(store.root().join("tmp")).unwrap().count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_rebuild_keeps_copies_being_received() {
+        let (_dir, store, _) = setup("web-ingest-rebuild");
+        let staged = store.stage(&mut &b"content"[..], 7).unwrap();
+        crate::maintenance::reindex(&store, None).unwrap();
+        assert!(staged.is_present().unwrap());
+        assert_eq!(store.publish(&staged).unwrap(), Put::New);
+    }
+
+    #[test]
+    fn a_long_upload_is_refused() {
+        let (_dir, store, _) = setup("web-ingest-long");
+        let body = upload(
+            serde_json::json!({"device": "web", "files": [file("/a.txt", b"one", None)]}),
+            &[b"one", b"more"],
+        );
+        assert!(matches!(
+            receive(store.root(), &mut &body[..]),
+            Err(Failure::Bad(_))
+        ));
+        assert!(crate::log::read_all(&store).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_dir(store.root().join("tmp")).unwrap().count(),
+            0
+        );
+    }
+
+    #[test]
+    fn device_names_must_make_log_file_names() {
+        assert!(check_device(&"x".repeat(80)).is_ok());
+        assert!(check_device(&"東".repeat(24)).is_ok());
+        assert!(check_device(&"東".repeat(25)).is_err());
+        // Punctuation is `%XX` in the file name.
+        assert!(check_device(&"!".repeat(73)).is_ok());
+        assert!(check_device(&"!".repeat(74)).is_err());
     }
 
     #[test]

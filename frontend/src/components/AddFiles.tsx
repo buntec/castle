@@ -146,9 +146,10 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
   if (ingest == null) return null;
   const {selection} = ingest;
   const total = selection.reduce((n, e) => n + e.file.size, 0);
-  const skipped = selection.filter(e => isExcluded(e.path)).length;
   const deviceError = deviceProblem(device);
   const prefix = folderPrefix(folder);
+  // As the server checks it: with the folder put before it.
+  const skipped = selection.filter(e => isExcluded((prefix ?? '') + e.path)).length;
   const isOcr = ocr ?? info?.ocr_on_ingest ?? false;
   const isTight = info?.free_bytes != null && total > info.free_bytes;
   const canStart = selection.length > 0 && deviceError == null && prefix != null && !ingest.isReading;

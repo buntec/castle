@@ -225,6 +225,8 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
   // browser open the file in place of the page, so every drop of files is.
   useEffect(() => {
     let depth = 0;
+    /** Drops whose folders are being read. */
+    let reading = 0;
     const onEnter = (e: DragEvent) => {
       if (!hasFiles(e)) return;
       e.preventDefault();
@@ -251,14 +253,19 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
         return;
       }
       const {entries, files} = droppedEntries(e.dataTransfer);
+      // A finished run's summary gives way to the files dropped.
+      setRun(null);
       setDialogOpen(true);
+      reading += 1;
       setIsReading(true);
       void (async () => {
         const out: Entry[] = files.map(file => ({file, path: relativePath(file.name, '')}));
         const errors: string[] = [];
         for (const entry of entries) await readEntry(entry, out, errors);
         add(out, errors);
-        setIsReading(false);
+        // Done once every drop is read.
+        reading -= 1;
+        if (reading === 0) setIsReading(false);
       })();
     };
     window.addEventListener('dragenter', onEnter);
@@ -318,27 +325,31 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
 
       const included: Entry[] = [];
       for (const e of given) {
-        if (isExcluded(e.path)) state.excluded += 1;
+        // As the server checks it: with the folder put before it.
+        if (isExcluded(options.prefix + e.path)) state.excluded += 1;
         else if (isBadPath(options.prefix + e.path)) fail([e], 'Its path cannot be logged');
         else included.push(e);
       }
 
       // Which files need not be sent.
       const toSend: Entry[] = [];
-      for (let i = 0; i < included.length && !signal.aborted && state.stopError == null; ) {
-        const chunk = included.slice(i, i + CHECK_CHUNK);
+      let checked = 0;
+      while (checked < included.length && !signal.aborted && state.stopError == null) {
+        const chunk = included.slice(checked, checked + CHECK_CHUNK);
         try {
           const unchanged = await ingestCheck(
             options.device,
             chunk.map(e => fileInfo(e, options.prefix)),
+            signal,
           );
           chunk.forEach((e, j) => {
             if (unchanged[j]) state.unchanged += 1;
             else toSend.push(e);
           });
           state.isWaiting = false;
-          i += CHECK_CHUNK;
+          checked += chunk.length;
         } catch (e) {
+          if (signal.aborted) break;
           if (e instanceof SignedOut) {
             signedOut = true;
             state.stopError = 'Signed out';
@@ -350,10 +361,21 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
         }
         show();
       }
+      // Stopped while checking: what was not checked is not sent either.
+      const unchecked = included.slice(checked);
       state.toSend = toSend.length;
       state.bytes = toSend.reduce((n, e) => n + e.file.size, 0);
       state.phase = 'uploading';
       show();
+
+      // Stops the uploads: cancelling does, and so does an error every
+      // upload would get, which then need not run to their end.
+      const uploads = new AbortController();
+      signal.addEventListener('abort', () => uploads.abort());
+      const stop = (error: string) => {
+        state.stopError = error;
+        uploads.abort();
+      };
 
       type Group = {entries: Entry[]; attempt: number};
       const queue: Group[] = groupUploads(toSend).map(entries => ({entries, attempt: 1}));
@@ -367,7 +389,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
       };
 
       const worker = async () => {
-        while (!signal.aborted && state.stopError == null) {
+        while (!uploads.signal.aborted && state.stopError == null) {
           const group = queue.shift();
           if (group == null) return;
           const id = nextId++;
@@ -384,7 +406,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
                 progress();
                 show();
               },
-              signal,
+              uploads.signal,
             );
             inFlight.delete(id);
             state.isWaiting = false;
@@ -425,18 +447,22 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
             }
           } catch (e) {
             inFlight.delete(id);
-            if (signal.aborted) return;
+            if (uploads.signal.aborted) {
+              // Stopped by another upload's error: listed as not sent.
+              if (!signal.aborted) queue.unshift(group);
+              return;
+            }
             if (e instanceof SignedOut) {
               signedOut = true;
-              state.stopError = 'Signed out';
               queue.unshift(group);
+              stop('Signed out');
             } else if (e instanceof ApiError && e.status === 503) {
               // Sent again once the store is free.
               state.isWaiting = true;
               queue.unshift(group);
               progress();
               show();
-              await sleep(BUSY_WAIT_MS, signal);
+              await sleep(BUSY_WAIT_MS, uploads.signal);
             } else if (e instanceof ApiError && (e.status === 0 || e.status === 400)) {
               // These files only: a file that cannot be read, or a broken connection.
               fail(group.entries, e.message);
@@ -444,8 +470,8 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
               doneBytes += groupBytes;
             } else {
               // The store's own trouble (a full disk, say): every file would fail.
-              state.stopError = messageOf(e);
               queue.unshift(group);
+              stop(messageOf(e));
             }
           }
           progress();
@@ -456,6 +482,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
 
       if (!signal.aborted && state.stopError != null) {
         for (const g of queue) fail(g.entries, `Not sent: ${state.stopError}`);
+        fail(unchecked, `Not sent: ${state.stopError}`);
       }
       state.isWaiting = false;
       state.phase = signal.aborted ? 'cancelled' : state.stopError != null ? 'stopped' : 'done';

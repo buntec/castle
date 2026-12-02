@@ -8,6 +8,7 @@ import {
   groupUploads,
   isBadPath,
   isExcluded,
+  logNameLength,
   relativePath,
   uploadBody,
   withoutRepeats,
@@ -46,12 +47,20 @@ test('device names are checked as the server checks them', () => {
   expect(deviceProblem(' web') != null).toBe(true);
   expect(deviceProblem('x'.repeat(81)) != null).toBe(true);
   expect(deviceProblem('a\nb') != null).toBe(true);
+  // As long as its log file's name may be, as the server counts it.
+  expect(deviceProblem('東'.repeat(24))).toBeNull();
+  expect(deviceProblem('東'.repeat(25)) != null).toBe(true);
+  expect(deviceProblem('!'.repeat(73))).toBeNull();
+  expect(deviceProblem('!'.repeat(74)) != null).toBe(true);
+  expect(logNameLength('.a.b')).toBe(6);
 });
 
 test('bad paths', () => {
   expect(isBadPath('/a/b')).toBe(false);
   expect(isBadPath('/a/../b')).toBe(true);
   expect(isBadPath('/a//b')).toBe(true);
+  expect(isBadPath(`/${'a'.repeat(4095)}`)).toBe(false);
+  expect(isBadPath(`/${'a'.repeat(4096)}`)).toBe(true);
 });
 
 test('small files are grouped, big ones go alone', () => {

@@ -246,8 +246,9 @@ pub fn reindex(store: &Store, ocr: Option<&ocr::Options>) -> Result<ReindexSumma
     let replayed = replay(store)?;
     let root = store.root();
     // Restored from a backup, the store may lack tmp/, which keeping OCR
-    // text needs.
-    store.clean_tmp()?;
+    // text needs. What is in it stays: a rebuild runs on its own when the
+    // index is behind, also in `castle serve`, whose uploads are in tmp/.
+    store.ensure_tmp()?;
     let new_path = root.join(NEW_INDEX);
     for f in with_companions(&new_path) {
         let _ = fs::remove_file(f);

@@ -292,7 +292,14 @@ impl Store {
         self.root.join("tmp").join(tmp_name())
     }
 
-    /// Delete leftovers of interrupted copies. Call only under the exclusive lock.
+    /// Make sure `tmp/` exists (a store restored from a backup may lack it),
+    /// keeping what is in it.
+    pub fn ensure_tmp(&self) -> Result<()> {
+        create_dirs_synced(&self.root.join("tmp"))
+    }
+
+    /// Delete leftovers of interrupted copies. Call only under the exclusive
+    /// lock. Deletes uploads `castle serve` is staging too (see `stage`).
     pub fn clean_tmp(&self) -> Result<()> {
         let tmp = self.root.join("tmp");
         create_dirs_synced(&tmp)?;
@@ -397,14 +404,27 @@ impl Store {
     /// exclusive lock), which `publish` finds out.
     ///
     /// Fails if `src` ends early; reads no more than `size` bytes of it.
+    /// Once the copy is created, works on it through its open file, never
+    /// its path: deleted meanwhile, it is still written, synced and hashed,
+    /// and `publish` finds out.
     pub fn stage(&self, src: &mut dyn io::Read, size: u64) -> Result<Staged> {
-        let path = self.tmp_path();
-        create_dirs_synced(path.parent().expect("tmp/ path has a parent"))?;
-        let mut file = private_options()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .with_context(|| format!("creating {}", path.display()))?;
+        create_dirs_synced(&self.root.join("tmp"))?;
+        // A name left by a crashed process that had this pid is taken: try
+        // the next.
+        let mut tries = 0;
+        let (path, mut file) = loop {
+            let path = self.tmp_path();
+            match private_options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => break (path, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 100 => tries += 1,
+                Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+            }
+        };
         // From here on, dropped on failure, the copy is deleted.
         let copied = io::copy(&mut io::Read::take(src, size), &mut file);
         let mut staged = Staged {
@@ -418,9 +438,18 @@ impl Store {
         if copied != size {
             bail!("the file ended after {copied} of {size} bytes");
         }
-        make_private(&staged.path, 0o400)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staged
+                .file
+                .set_permissions(fs::Permissions::from_mode(0o400))?;
+        }
         crate::fsync::sync(&staged.file)?;
-        staged.hash = hash_file(&staged.path)?;
+        io::Seek::rewind(&mut staged.file)?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(BufReader::with_capacity(1 << 20, &staged.file))?;
+        staged.hash = hasher.finalize().to_hex().to_string();
         Ok(staged)
     }
 
@@ -430,13 +459,8 @@ impl Store {
     pub fn publish(&self, staged: &Staged) -> Result<Put> {
         // Not ours if another file took its name (`tmp_name` is unique to
         // this process, but a process with this pid may have run before).
-        // The copy is held open, so its inode number cannot have been given
-        // to that file.
-        match fs::symlink_metadata(&staged.path) {
-            Ok(md) if file_identity(&md) == staged.identity => {}
-            Ok(_) => return Err(Interrupted.into()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Interrupted.into()),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", staged.path.display())),
+        if !staged.is_present()? {
+            return Err(Interrupted.into());
         }
         self.link(&staged.path, &staged.hash)
     }
@@ -632,11 +656,21 @@ impl Staged {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Whether the copy is still in `tmp/` under its name. (Held open, it
+    /// keeps its inode number, which no other file can take meanwhile.)
+    pub fn is_present(&self) -> Result<bool> {
+        match fs::symlink_metadata(&self.path) {
+            Ok(md) => Ok(file_identity(&md) == self.identity),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("reading {}", self.path.display())),
+        }
+    }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path).is_ok_and(|md| file_identity(&md) == self.identity) {
+        if self.is_present().unwrap_or(false) {
             let _ = fs::remove_file(&self.path);
         }
     }

@@ -47,13 +47,39 @@ export function deviceProblem(device: string): string | null {
   // Control characters: the server refuses them.
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f-\u009f]/.test(device)) return 'No control characters';
+  if (logNameLength(device) > MAX_LOG_NAME) return 'Too long to name its log file: shorten it';
   return null;
 }
 
-/** Whether a path has a part the server refuses: `.` or `..`, which a browser
- *  should never give, or a NUL. */
+/** The longest log file name of a device, before `.jsonl` (`MAX_LOG_NAME` in
+ *  `src/web_ingest.rs`). */
+const MAX_LOG_NAME = 220;
+
+/** Bytes of a device's log file name: ASCII letters, digits, `-`, `_` and
+ *  `.` (not first) as they are, every other UTF-8 byte as `%XX`. */
+export function logNameLength(device: string): number {
+  let n = 0;
+  new TextEncoder().encode(device).forEach((b, i) => {
+    const c = String.fromCharCode(b);
+    n += /[A-Za-z0-9_-]/.test(c) || (c === '.' && i > 0) ? 1 : 3;
+  });
+  return n;
+}
+
+/** Longest path the server takes, in UTF-8 bytes. */
+const MAX_PATH = 4096;
+
+/** Whether the server refuses a path: a part `.` or `..`, which a browser
+ *  should never give, a NUL, or more than 4096 bytes. */
 export function isBadPath(path: string): boolean {
-  return path.includes('\0') || path.split('/').slice(1).some(p => p === '' || p === '.' || p === '..');
+  return (
+    path.includes('\0') ||
+    new TextEncoder().encode(path).length > MAX_PATH ||
+    path
+      .split('/')
+      .slice(1)
+      .some(p => p === '' || p === '.' || p === '..')
+  );
 }
 
 /** Drop entries listed twice (the same folder dropped again): same path, size and time. */

@@ -113,6 +113,9 @@ struct App {
     ocr_installed: std::sync::OnceLock<Vec<String>>,
     /// `ocr.on_ingest`: what *Add files* starts with.
     ocr_on_ingest: bool,
+    /// Uploads received at once (`web_ingest::MAX_UPLOADS`): each holds its
+    /// files open, so more from several browsers wait their turn.
+    uploads: Arc<tokio::sync::Semaphore>,
     /// The UI's default theme, written into index.html.
     theme: Theme,
     /// With `--tailscale`.
@@ -132,6 +135,7 @@ impl App {
             ocr_langs: crate::config::DEFAULT_OCR_LANG.to_string(),
             ocr_installed: std::sync::OnceLock::new(),
             ocr_on_ingest: false,
+            uploads: Arc::new(tokio::sync::Semaphore::new(web_ingest::MAX_UPLOADS)),
             theme: Theme::System,
             tailnet: None,
         }
@@ -1589,7 +1593,29 @@ struct UploadReply {
 
 /// Receive an upload (see `web_ingest`). Its bytes go to a blocking thread
 /// as they arrive, which copies them into the store.
-async fn ingest_upload(State(app): State<Shared>, body: Body) -> Result<Response, ApiError> {
+async fn ingest_upload(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ApiError> {
+    // Not a type a form can send, as the JSON of other changes is not: a
+    // page elsewhere cannot post here without asking first (CORS).
+    let octets = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("application/octet-stream"));
+    if !octets {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "an upload is sent as application/octet-stream",
+        ));
+    }
+    let _permit = app
+        .uploads
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     let root = app.root.clone();
     let work = tokio::task::spawn_blocking(move || {
@@ -3342,6 +3368,10 @@ mod tests {
         let (status, _, reply) = call(&app, req).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
         assert_eq!(json(&reply)["unchanged"], serde_json::json!([false]));
+
+        // Not as a form could send it.
+        let req = post("/api/ingest", "text/plain", body.clone(), own);
+        assert_eq!(call(&app, req).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
         let req = post("/api/ingest", "application/octet-stream", body, own);
         let (status, _, reply) = call(&app, req).await;
