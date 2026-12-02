@@ -81,6 +81,9 @@ type Props = {
   /** Whether the list shows a preview of each file. */
   hasThumbnails: boolean;
   onThumbnailsChange: (on: boolean) => void;
+  /** Whether the timeline of capture dates shows above the results. */
+  hasTimeline: boolean;
+  onTimelineChange: (on: boolean) => void;
   sort: Sort;
   onSortChange: (sort: Sort) => void;
   onSignedOut: () => void;
@@ -121,6 +124,8 @@ export function SearchPage({
   onViewChange,
   hasThumbnails,
   onThumbnailsChange,
+  hasTimeline,
+  onTimelineChange,
   sort,
   onSortChange,
   onSignedOut,
@@ -658,6 +663,7 @@ export function SearchPage({
                 />
               </HStack>
             )}
+            <Switch label="Timeline" size="sm" value={hasTimeline} onChange={onTimelineChange} />
             {view === 'list' && (
               <Switch
                 label="Thumbnails"
@@ -702,17 +708,20 @@ export function SearchPage({
               />
             </SegmentedControl>
           </HStack>
-          {/* All files the search finds, over time; a period picked narrows it. */}
-          <Timeline
-            filters={filters}
-            located={isMap}
-            onRangeChange={(after, before) => {
-              setLimit(PAGE);
-              onFiltersChange({...filters, after, before});
-            }}
-            onSignedOut={onSignedOut}
-            revision={retry}
-          />
+          {/* All files the search finds, over time; a period picked narrows it.
+              Hidden, it is not mounted: nothing is asked of the server. */}
+          {hasTimeline && (
+            <Timeline
+              filters={filters}
+              located={isMap}
+              onRangeChange={(after, before) => {
+                setLimit(PAGE);
+                onFiltersChange({...filters, after, before});
+              }}
+              onSignedOut={onSignedOut}
+              revision={retry}
+            />
+          )}
           {/* A name can mean several places: say which one was searched,
               unless the search shown is not the one in the filters. */}
           {nearPlace != null && (
