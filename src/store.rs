@@ -406,19 +406,20 @@ impl Store {
             .open(&path)
             .with_context(|| format!("creating {}", path.display()))?;
         // From here on, dropped on failure, the copy is deleted.
+        let copied = io::copy(&mut io::Read::take(src, size), &mut file);
         let mut staged = Staged {
             identity: file_identity(&file.metadata()?),
+            file,
             path,
             hash: String::new(),
             size,
         };
-        let copied = io::copy(&mut io::Read::take(src, size), &mut file)?;
+        let copied = copied?;
         if copied != size {
             bail!("the file ended after {copied} of {size} bytes");
         }
         make_private(&staged.path, 0o400)?;
-        crate::fsync::sync(&file)?;
-        drop(file);
+        crate::fsync::sync(&staged.file)?;
         staged.hash = hash_file(&staged.path)?;
         Ok(staged)
     }
@@ -429,6 +430,8 @@ impl Store {
     pub fn publish(&self, staged: &Staged) -> Result<Put> {
         // Not ours if another file took its name (`tmp_name` is unique to
         // this process, but a process with this pid may have run before).
+        // The copy is held open, so its inode number cannot have been given
+        // to that file.
         match fs::symlink_metadata(&staged.path) {
             Ok(md) if file_identity(&md) == staged.identity => {}
             Ok(_) => return Err(Interrupted.into()),
@@ -615,6 +618,9 @@ fn acquire(file: File, exclusive: bool) -> Result<StoreLock> {
 #[derive(Debug)]
 pub struct Staged {
     path: PathBuf,
+    /// Held open: while it is, no other file gets its inode number, which
+    /// `identity` is.
+    file: File,
     identity: (u64, u64),
     /// Its content hash.
     pub hash: String,

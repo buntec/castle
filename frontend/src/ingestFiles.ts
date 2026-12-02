@@ -68,7 +68,7 @@ export function withoutRepeats(entries: Entry[]): Entry[] {
 }
 
 /** Small files go several to an upload, one log sync for all of them. */
-export const GROUP_MAX_FILES = 200;
+export const GROUP_MAX_FILES = 50;
 export const GROUP_MAX_BYTES = 32 * 1024 * 1024;
 /** Files this big go alone: one that fails or is sent again takes no others along. */
 export const ALONE_FROM_BYTES = 8 * 1024 * 1024;

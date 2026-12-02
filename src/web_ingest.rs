@@ -33,12 +33,14 @@ use crate::ingest::{self, Ingested};
 use crate::log::LogWriter;
 use crate::store::{Busy, Interrupted, Put, Staged, Store, StoreLock};
 
-/// Files in one upload. The UI sends far fewer: it groups small files only.
-pub const MAX_FILES: usize = 1000;
+/// Files in one upload. Each is held open until it is published (see
+/// `store::Staged`), so few: the UI sends at most 50 at once, 3 uploads at
+/// a time, well within the usual limit of 256 open files.
+pub const MAX_FILES: usize = 100;
 /// Paths the UI may ask about at once, before uploading (`unchanged`).
 pub const MAX_CHECK: usize = 10_000;
 /// The manifest line: `MAX_FILES` paths of `MAX_PATH` bytes, and some.
-const MAX_MANIFEST: u64 = 8 << 20;
+const MAX_MANIFEST: u64 = 1 << 20;
 /// Longest source path accepted, as Linux's `PATH_MAX`.
 const MAX_PATH: usize = 4096;
 /// Longest device name: its log file's name must fit in 255 bytes, with

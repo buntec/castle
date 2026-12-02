@@ -68,7 +68,7 @@ How it runs:
 - Before sending, asks which files are unchanged (same device, path, size and
   time as an earlier ingest, content still stored) and skips them. Sending a
   folder again sends only what is new.
-- Sends up to 3 requests at once. Small files go up to 200 (32 MiB) per
+- Sends up to 3 requests at once. Small files go up to 50 (32 MiB) per
   request, files from 8 MiB one per request. No size limit: files stream to
   disk. If the selection is larger than the store's free disk space, the
   dialog warns.
