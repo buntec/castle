@@ -17,10 +17,11 @@ import {MetadataList, MetadataListItem} from '@astryxdesign/core/MetadataList';
 import {Section} from '@astryxdesign/core/Section';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {Download, ExternalLink, X as CloseIcon} from 'lucide-react';
+import {Download, ExternalLink, Trash2, X as CloseIcon} from 'lucide-react';
 import {blob as fetchBlob, contentUrl, hasThumbnail, SignedOut, thumbnailUrl} from '../api';
 import type {Blob} from '../api';
 import {bytes, splitPath, takenAt, unixDate} from '../format';
+import {removeAllowed} from '../remove';
 import {CorrectionForm, TagEditor} from './Annotations';
 import {OcrSection} from './Ocr';
 import {Preview} from './Preview';
@@ -34,6 +35,8 @@ type Props = {
   onFindNearby?: (latlon: string) => void;
   /** Its tags or corrections changed. */
   onChanged?: () => void;
+  /** Asks to remove it from the store. Without this, it cannot be removed here. */
+  onDelete?: (blob: Blob) => void;
   onSignedOut: () => void;
   /** In a bottom sheet, which brings its own top inset. */
   isCompact?: boolean;
@@ -87,6 +90,7 @@ export function BlobDetail({
   onSelect,
   onFindNearby,
   onChanged,
+  onDelete,
   onSignedOut,
   isCompact = false,
 }: Props) {
@@ -382,6 +386,18 @@ export function BlobDetail({
               size="sm"
             />
           </VStack>
+        </Section>
+      )}
+
+      {onDelete != null && removeAllowed() && (
+        <Section variant="transparent" padding={4} dividers={['top']}>
+          <Button
+            label="Delete from the store"
+            size="sm"
+            variant="destructive"
+            icon={<Icon icon={Trash2} size="sm" />}
+            onClick={() => onDelete(blob)}
+          />
         </Section>
       )}
     </VStack>

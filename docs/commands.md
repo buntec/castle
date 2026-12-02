@@ -233,6 +233,8 @@ one rule:
   terminal).
 - Permanently deletes the blob, its OCR text, and its log history. See
   [Store: remove](store.md#remove).
+- The web UI does the same for the files it shows, unless turned off with
+  `serve.allow_remove = false` (see [Deleting files](web-ui.md#deleting-files)).
 
 ## replicate
 

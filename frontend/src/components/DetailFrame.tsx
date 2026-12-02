@@ -1,11 +1,14 @@
 import {useEffect, useState} from 'react';
 import type {ReactNode} from 'react';
 import {BottomSheet} from '@astryxdesign/core/BottomSheet';
+import {Dialog} from '@astryxdesign/core/Dialog';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {Layout, LayoutPanel} from '@astryxdesign/core/Layout';
 import {ResizeHandle, useResizable} from '@astryxdesign/core/Resizable';
+import type {Blob} from '../api';
 import {useOcr} from '../ocr';
 import {BlobDetail} from './BlobDetail';
+import {RemoveForm} from './Remove';
 
 // A phone has no width to spare for a side panel; it gets a sheet instead.
 const COMPACT_QUERY =
@@ -22,6 +25,11 @@ type Props = {
   onFindNearby?: (latlon: string) => void;
   /** The selected blob's tags or corrections changed. */
   onChanged?: () => void;
+  /**
+   * Files were removed from the store (the selected one's details close),
+   * or may have been, when a removal failed (none named): search again.
+   */
+  onRemoved?: (hashes: string[]) => void;
   onSignedOut: () => void;
 };
 
@@ -37,6 +45,7 @@ export function DetailFrame({
   onSelect,
   onFindNearby,
   onChanged,
+  onRemoved,
   onSignedOut,
 }: Props) {
   const isCompact = useMediaQuery(COMPACT_QUERY);
@@ -50,6 +59,13 @@ export function DetailFrame({
       }),
     [ocr, selected],
   );
+  // The file being deleted. Its dialog is here, not in the details: those
+  // load again (when its OCR finishes, say) without closing it.
+  const [deleting, setDeleting] = useState<Blob | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  // A removal failed in a way that may have removed the open file: its
+  // details load again, and say so if it is gone.
+  const [maybeRemoved, setMaybeRemoved] = useState(0);
   const width = useResizable({
     defaultSize: 440,
     minSize: 320,
@@ -61,12 +77,13 @@ export function DetailFrame({
     selected == null ? null : (
       // Keyed by the file: replies to edits of another file never land here.
       <BlobDetail
-        key={`${selected}:${revision}:${ocrDone}`}
+        key={`${selected}:${revision}:${ocrDone}:${maybeRemoved}`}
         hash={selected}
         onClose={() => onSelect(null)}
         onSelect={onSelect}
         onFindNearby={onFindNearby}
         onChanged={onChanged}
+        onDelete={onRemoved == null ? undefined : setDeleting}
         onSignedOut={onSignedOut}
         isCompact={compact}
       />
@@ -98,6 +115,35 @@ export function DetailFrame({
         padding={0}>
         {detail(true)}
       </BottomSheet>
+      <Dialog
+        isOpen={deleting != null}
+        // Stays open while it deletes: its reply belongs to it.
+        onOpenChange={open => !open && !isDeleting && setDeleting(null)}
+        width={480}
+        purpose="form">
+        {deleting != null && (
+          <RemoveForm
+            files={[
+              {hash: deleting.hash, size: deleting.size, paths: deleting.sources.map(s => s.path)},
+            ]}
+            blob={deleting}
+            isSaving={isDeleting}
+            onSavingChange={setIsDeleting}
+            onClose={() => setDeleting(null)}
+            onDone={reply => {
+              if (reply.removed.includes(deleting.hash)) onSelect(null);
+              onRemoved?.(reply.removed);
+              // Stays open to show what went wrong.
+              if (reply.warning == null && reply.errors.length === 0) setDeleting(null);
+            }}
+            onMaybeChanged={() => {
+              setMaybeRemoved(n => n + 1);
+              onRemoved?.([]);
+            }}
+            onSignedOut={onSignedOut}
+          />
+        )}
+      </Dialog>
     </>
   );
 }

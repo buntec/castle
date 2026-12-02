@@ -148,6 +148,7 @@ export function DupsPage({selected, onSelect, onSignedOut}: Props) {
       }
       selected={selected}
       onSelect={onSelect}
+      onRemoved={reload}
       onSignedOut={onSignedOut}
     />
   );

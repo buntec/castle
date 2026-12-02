@@ -532,6 +532,26 @@ export function batch(hashes: string[], change: BatchChange): Promise<BatchReply
   return send('POST', '/api/batch', {hashes, ...change});
 }
 
+export type RemoveReply = {
+  /** Hashes of the files removed. */
+  removed: string[];
+  /** Their total size. */
+  bytes: number;
+  /** Files not found, such as one removed meanwhile. */
+  errors: {hash: string; error: string}[];
+  /** The log still has their history, which `castle reindex` tries again to forget. */
+  warning: string | null;
+};
+
+/**
+ * Permanently remove files from the store, as `castle remove` does. `confirm`
+ * is how many different files the user confirmed; the server refuses a
+ * request naming a different number.
+ */
+export function removeFiles(hashes: string[], confirm: number): Promise<RemoveReply> {
+  return send('POST', '/api/remove', {hashes, confirm});
+}
+
 export type OcrStatus = 'queued' | 'running' | 'done' | 'no_text' | 'failed' | 'cancelled';
 
 export type OcrJob = {

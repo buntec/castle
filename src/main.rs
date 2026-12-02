@@ -624,6 +624,7 @@ fn main() -> Result<()> {
                 ocr_jobs: config.ocr_jobs.value,
                 theme: config.serve_theme.value,
                 tailscale: tailscale.value.then_some(data_dir),
+                allow_remove: config.serve_allow_remove.value,
             },
         );
     }
