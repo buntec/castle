@@ -26,6 +26,8 @@ const VIEW_KEY = 'castle-view';
 const SORT_KEY = 'castle-sort';
 /** `on` or `off`; anything else is off: the list without thumbnails. */
 const THUMBNAILS_KEY = 'castle-thumbnails';
+/** `on` or `off`; anything else is on: the timeline above the results. */
+const TIMELINE_KEY = 'castle-timeline';
 
 /** Stored as `name` or `name-desc`; anything else is the default. */
 function readSort(): Sort {
@@ -94,6 +96,11 @@ export function App({
   const changeThumbnails = useCallback((on: boolean) => {
     setHasThumbnails(on);
     writeStored(THUMBNAILS_KEY, on ? 'on' : 'off');
+  }, []);
+  const [hasTimeline, setHasTimeline] = useState(() => readStored(TIMELINE_KEY) !== 'off');
+  const changeTimeline = useCallback((on: boolean) => {
+    setHasTimeline(on);
+    writeStored(TIMELINE_KEY, on ? 'on' : 'off');
   }, []);
   const [sort, setSort] = useState<Sort>(readSort);
   const changeSort = useCallback((s: Sort) => {
@@ -218,6 +225,8 @@ export function App({
         onViewChange={changeView}
         hasThumbnails={hasThumbnails}
         onThumbnailsChange={changeThumbnails}
+        hasTimeline={hasTimeline}
+        onTimelineChange={changeTimeline}
         sort={sort}
         onSortChange={changeSort}
         onSignedOut={onSignedOut}

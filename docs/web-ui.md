@@ -45,8 +45,8 @@ live). Arrow keys move between them.
 
 - Saved in browser `localStorage` (`castle-theme`) per browser and origin
   (`127.0.0.1:8071` and `localhost:8071` differ), beside view mode, sort order,
-  thumbnails toggle, and details-panel width. Theme applies across open tabs
-  immediately; the others apply on load.
+  thumbnails and timeline toggles, and details-panel width. Theme applies
+  across open tabs immediately; the others apply on load.
 - These are UI preferences, not derived from store content, so keeping them is
   no exception to `remove` leaving no copies behind.
 - Applied before first paint so dark mode never flashes light on load.
@@ -57,6 +57,9 @@ Bars above the results show how many matching files were taken in each year,
 month, or day (counting all matches, not just the visible page; on the map, only
 located files).
 
+- The *Timeline* switch in the results toolbar shows or hides it (shown by
+  default; the choice is [kept in this browser](#theme)). Hidden, it is not
+  loaded at all.
 - Years by default; switches to months for ranges of 3 years or less, and days
   for 2 months or less.
 - Click a bar or drag across several to set *Taken from* and *Taken before*
