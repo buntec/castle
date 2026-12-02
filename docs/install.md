@@ -1,32 +1,32 @@
 # Installing
 
-| option            | needs                 | command                                          |
-|-------------------|-----------------------|--------------------------------------------------|
-| release binary    | nothing               | download from [releases], see below              |
-| Homebrew          | the tap (see below)   | `brew install buntec/tap/castle`                 |
-| Nix               | flakes enabled        | `nix profile add github:buntec/castle`           |
-| from source       | Rust, [Bun], checkout | `cargo install --path . --locked`                |
+| Method | Requirements | Command |
+|--------|--------------|---------|
+| Release binary | None | Download from [GitHub Releases][releases] |
+| Homebrew | Tap below | `brew install buntec/tap/castle` |
+| Nix | Flakes enabled | `nix profile add github:buntec/castle` |
+| From source | Rust, [Bun], git checkout | `cargo install --path . --locked` |
 
 [releases]: https://github.com/buntec/castle/releases
 [Bun]: https://bun.sh
 
-Every option includes the web UI (`castle serve`): it is embedded in the binary.
+Every build embeds the web UI (`castle serve`) in the single binary.
 
-`castle replicate HOST:PATH` needs castle on that host too
-([Commands](commands.md#to-another-machine)); a static Linux binary is the easiest
-way to get it there.
+`castle replicate HOST:PATH` also requires `castle` on the remote host (see
+[Replicating over SSH](commands.md#to-another-machine)); the static Linux binary
+is usually the simplest way to install it there.
 
 ## Release binaries
 
-| platform            | archive                                        |
-|---------------------|------------------------------------------------|
-| macOS, Apple silicon | `castle-<version>-aarch64-apple-darwin.tar.gz` |
-| macOS, Intel        | `castle-<version>-x86_64-apple-darwin.tar.gz`  |
-| Linux, x86_64       | `castle-<version>-x86_64-unknown-linux-musl.tar.gz` |
-| Linux, arm64        | `castle-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| Platform | Archive |
+|----------|---------|
+| macOS (Apple silicon) | `castle-<version>-aarch64-apple-darwin.tar.gz` |
+| macOS (Intel) | `castle-<version>-x86_64-apple-darwin.tar.gz` |
+| Linux (x86_64) | `castle-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (arm64) | `castle-<version>-aarch64-unknown-linux-musl.tar.gz` |
 
-- Linux binaries are static (musl): they run on any distribution.
-- Each archive has a `.sha256` file; `SHA256SUMS` lists them all.
+- Linux binaries are statically linked (musl) and run on any distribution.
+- Each archive has a `.sha256` file; `SHA256SUMS` lists all archives.
 
 ```sh
 v=0.3.0 t=aarch64-apple-darwin
@@ -37,157 +37,112 @@ tar xzf castle-$v-$t.tar.gz
 mkdir -p ~/.local/bin && install castle-$v-$t/castle ~/.local/bin/
 ```
 
-macOS binaries are signed with a Developer ID and notarized by Apple, once
-the maintainer has set up [signing](#signing-and-notarizing-macos-binaries);
-v0.1.0 is not.
+macOS binaries are signed with a Developer ID and notarized by Apple once
+[signing](#signing-and-notarizing-macos-binaries) is configured (`v0.1.0` is
+unsigned).
 
-- Downloaded with a browser, macOS quarantines the archive and what it
-  unpacks. A notarized `castle` runs anyway; macOS checks with Apple online
-  on the first run, since a bare binary cannot carry its ticket ("stapling").
-- Offline on that first run, or with an unsigned release:
-  `xattr -d com.apple.quarantine castle` lets it run.
-- `curl` and Homebrew do not quarantine.
-- Check a binary: `spctl -a -vv -t install castle` says
-  `source=Notarized Developer ID`.
+- Browser downloads are quarantined by macOS. A notarized `castle` binary runs after an online notarization check on first launch (bare binaries cannot carry stapled tickets).
+- If offline on first launch, or using an unsigned release, clear quarantine with `xattr -d com.apple.quarantine castle`.
+- Downloads via `curl` and Homebrew are not quarantined.
+- Verify a binary with `spctl -a -vv -t install castle` (expects `source=Notarized Developer ID`).
 
 ## Homebrew
 
-Each release has a `castle.rb` formula for its binaries (macOS and Linux).
-It lives in a tap, the repository `buntec/homebrew-tap`:
+Each release ships a `castle.rb` formula for macOS and Linux in the
+`buntec/homebrew-tap` repository:
 
 ```sh
 brew install buntec/tap/castle
 ```
 
-- If Homebrew refuses an untrusted tap: `brew trust buntec/tap`.
-- The formula's caveats list the optional tools to `brew install`.
+- If Homebrew rejects an untrusted tap, run `brew trust buntec/tap`.
+- Formula caveats list the optional tools to install with `brew install`.
 
-How the tap stays current:
+Tap automation:
 
-- Each release's workflow renders `castle.rb` for it and commits it to the tap
-  as `Formula/castle.rb`, with the `HOMEBREW_TAP_TOKEN` secret (a fine-grained
-  token that can write to the tap). Pre-releases leave the tap alone.
-- The `HOMEBREW_TAP` variable overrides the tap repository. Without the token,
-  copy `castle.rb` from the release into the tap by hand.
-
-The template is [`packaging/homebrew/castle.rb`](../packaging/homebrew/castle.rb);
-`packaging/homebrew/render.sh <version> SHA256SUMS` fills it in.
+- The release workflow renders `castle.rb` from [`packaging/homebrew/castle.rb`](../packaging/homebrew/castle.rb) using `packaging/homebrew/render.sh <version> SHA256SUMS` and commits `Formula/castle.rb` to the tap via the `HOMEBREW_TAP_TOKEN` secret. Pre-releases do not update the tap.
+- `HOMEBREW_TAP` overrides the target tap repository. Without a token, copy `castle.rb` from the release into the tap manually.
 
 ## Nix
 
 ```sh
 nix run github:buntec/castle -- --help     # run without installing
 nix profile add github:buntec/castle       # install (older Nix: profile install)
-nix develop                                # dev shell, in a checkout
+nix develop                                # dev shell in a checkout
 ```
 
-- The dev shell has Rust, Bun, `just` and all the optional tools below.
-- The package links nixpkgs' SQLite (nixpkgs policy); the other builds use
-  the SQLite bundled with rusqlite.
-- `nix build` runs the installed binary against a temporary store.
-- `nix flake check` also checks the [Home Manager module](#home-manager),
-  without Home Manager: [`nix/home-manager-check.nix`](../nix/home-manager-check.nix)
-  evaluates it with stand-ins for the options it sets and builds its config
-  files.
-- The web UI's npm packages are a fixed-output derivation. After
-  `frontend/bun.lock` changes, update `outputHash` in
-  [`nix/package.nix`](../nix/package.nix): build, and copy the hash that
-  `nix build` reports. The Nix CI workflow fails until then.
+- The dev shell includes Rust, Bun, `just`, and all optional tools.
+- The Nix package dynamically links nixpkgs' SQLite (per nixpkgs policy); other builds use rusqlite's bundled SQLite.
+- `nix build` smoke-tests the built binary against a temporary store.
+- `nix flake check` also validates the [Home Manager module](#home-manager) without Home Manager via [`nix/home-manager-check.nix`](../nix/home-manager-check.nix).
+- The frontend's npm dependencies are a fixed-output derivation. When `frontend/bun.lock` changes, update `outputHash` in [`nix/package.nix`](../nix/package.nix) with the hash reported by `nix build` (Nix CI fails until updated).
 
 ### Home Manager
 
-The flake has a Home Manager module, `homeManagerModules.default` (also
-`homeModules.default`). It installs castle, writes its
-[config file](config.md) and points `[tools]` at the optional tools in the
-Nix store, so they are not added to your `PATH`.
+The flake exports `homeManagerModules.default` (aliased as `homeModules.default`).
+It installs Castle, generates the [config file](config.md), and wires `[tools]`
+to Nix store paths without adding those tools to your `PATH`:
 
 ```nix
 {
   inputs.castle.url = "github:buntec/castle";
-  # in your Home Manager modules:
+  # In your Home Manager modules:
   imports = [ inputs.castle.homeManagerModules.default ];
   programs.castle = {
     enable = true;
-    settings = {                     # config.toml, as Nix
+    settings = {                     # rendered as config.toml
       store = "~/archive/castle";
       ocr.languages = [ "deu" "eng" ];
       serve.open_browser = false;
     };
-    tools.djvulibre = null;          # leave djvutxt to the PATH
+    tools.djvulibre = null;          # fall back to PATH for djvutxt
   };
 }
 ```
 
-| option            | default                          | sets in `[tools]`                  |
-|-------------------|----------------------------------|------------------------------------|
-| `tools.poppler`   | `pkgs.poppler-utils`             | `pdftotext`, `pdfinfo`, `pdftoppm` |
-| `tools.djvulibre` | `pkgs.djvulibre`                 | `djvutxt`                          |
-| `tools.ffmpeg`    | `pkgs.ffmpeg`                    | `ffprobe`, `ffmpeg`                |
-| `tools.tesseract` | `pkgs.tesseract` (all languages) | `tesseract`                        |
+| Option | Default | Sets in `[tools]` |
+|--------|---------|-------------------|
+| `tools.poppler` | `pkgs.poppler-utils` | `pdftotext`, `pdfinfo`, `pdftoppm` |
+| `tools.djvulibre` | `pkgs.djvulibre` | `djvutxt` |
+| `tools.ffmpeg` | `pkgs.ffmpeg` | `ffprobe`, `ffmpeg` |
+| `tools.tesseract` | `pkgs.tesseract` (all languages) | `tesseract` |
 
-- `null` drops a tool from `[tools]`; a path in `settings.tools` wins.
-- `package` is castle itself: the flake's, built with the nixpkgs in its lock
-  file. `inputs.castle.inputs.nixpkgs.follows = "nixpkgs"` builds it with
-  yours instead. `null` manages only the config file.
-- The config file is checked with `castle config` when it is built: an
-  unknown key or a wrong type fails `home-manager switch`, naming the key.
-  Not when cross-compiling, where castle cannot run during the build, nor
-  with `package = null`.
-- So is each tool path from `tools.*`: a package without that executable
-  (say `pkgs.poppler`, not `pkgs.poppler-utils`) fails the build.
-- It goes in Home Manager's `xdg.configHome`, but castle reads
-  `$XDG_CONFIG_HOME`, else `~/.config`. If you change `xdg.configHome`, set
-  `xdg.enable = true` too, which exports `XDG_CONFIG_HOME`.
-- Home Manager owns the file: it is read-only, and `castle config init`
-  leaves it alone. Move an existing `config.toml` into `settings` first.
-- Run `castle reindex` after adding a tool (`--ocr` for OCR), as without Nix.
+- Setting a `tools.*` option to `null` omits it from `[tools]`; explicit entries in `settings.tools` take precedence.
+- `package` defaults to the flake's build (using its locked nixpkgs). Set `inputs.castle.inputs.nixpkgs.follows = "nixpkgs"` to build against yours, or `package = null` to manage only the config file.
+- The generated config is validated with `castle config` at build time (skipped when cross-compiling or when `package = null`), so unknown keys, invalid types, or packages missing the expected binary (e.g., `pkgs.poppler` instead of `pkgs.poppler-utils`) fail `home-manager switch`.
+- The config is written under Home Manager's `xdg.configHome`. If you customize `xdg.configHome`, also set `xdg.enable = true` so `XDG_CONFIG_HOME` is exported for Castle.
+- Home Manager manages the file read-only, and `castle config init` will not touch it. Migrate any existing `config.toml` into `settings` first.
+- Run `castle reindex` after enabling a new tool (`--ocr` for OCR).
 
 #### The web UI in the background
 
-`service.enable = true` runs `castle serve` in the background, started at
-login, as [`castle service install`](web-ui.md#in-the-background) would:
+Setting `service.enable = true` runs `castle serve` at login, matching
+[`castle service install`](web-ui.md#in-the-background):
 
 ```nix
 programs.castle.service = {
   enable = true;
-  tailscale = true;                  # serve the tailnet too: --tailscale
+  tailscale = true;                  # pass --tailscale to the service
 };
 ```
 
-| option                | default | what                                             |
-|-----------------------|---------|--------------------------------------------------|
-| `service.enable`      | `false` | the launchd agent or systemd user unit           |
-| `service.tailscale`   | `false` | `--tailscale` for the service only; `false` leaves it to `settings.serve.tailscale` |
-| `service.environment` | `{ }`   | more environment variables, or other values for those below |
+| Option | Default | Effect |
+|--------|---------|--------|
+| `service.enable` | `false` | Creates the launchd agent or systemd user unit |
+| `service.tailscale` | `false` | Passes `--tailscale` to the service; `false` defers to `settings.serve.tailscale` |
+| `service.environment` | `{ }` | Extra or overridden environment variables for the service |
 
-- Same label (`com.castle.serve`), unit (`castle-serve.service`), restart
-  policy, stop timeout, log and sign-in link file as `castle service`:
-  `castle service open`, `status` and `restart` work with it.
-- `castle service install` and `uninstall` refuse it: Home Manager owns it.
-  Turn it off with `service.enable = false`. The marker they look for is
-  `CASTLE_SERVICE_MANAGER=home-manager` in its environment.
-- It runs castle from the Nix store with `--config` naming the config file
-  in the store: `home-manager switch` restarts it after a new castle or a
-  config change (on Linux, with `systemd.user.startServices` on, the
-  default). Each restart makes a new sign-in link: sign in again with
-  `castle service open`.
-- Its `PATH` is your Home Manager profile's `bin`, then the system's (on
-  Linux, NixOS's `/run/wrappers/bin` first), so `tailscale` and tools left
-  to the `PATH` are found.
-- With `xdg.enable = true` it gets `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and
-  `XDG_STATE_HOME` from Home Manager's `xdg`, as your session does. Without,
-  none of them (castle's defaults). If you export any yourself (say in
-  `.zshrc`), set them in `service.environment` too: otherwise the service
-  keeps its sign-in link, login token and default store elsewhere than
-  `castle service open` and the other commands look. The same goes for
-  `CASTLE_STORE`, which `castle service install` passes on as `--store`.
-- Needs `package` (not `null`). macOS and Linux only.
-- Before turning it on, remove a service from `castle service install` with
-  `castle service uninstall`: its unit file is in Home Manager's way.
+- Uses the same label (`com.castle.serve`), unit (`castle-serve.service`), restart policy, stop timeout, log location, and sign-in link file as `castle service`, so `castle service open`, `status`, and `restart` work as usual.
+- `castle service install` and `uninstall` refuse to modify a Home Manager service (detected via `CASTLE_SERVICE_MANAGER=home-manager`). Disable it with `service.enable = false`.
+- Because the unit references the Nix store paths of both `castle` and the config file, `home-manager switch` restarts it on upgrades or config changes (on Linux, assuming the default `systemd.user.startServices`). Each restart generates a new sign-in link; run `castle service open` to sign in again.
+- Service `PATH` includes your Home Manager profile `bin` followed by system paths (plus `/run/wrappers/bin` first on NixOS) so `tailscale` and any unconfigured tools on `PATH` are found.
+- With `xdg.enable = true`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `XDG_STATE_HOME` are passed through from Home Manager. If you export custom XDG variables or `CASTLE_STORE` in your shell profile instead, pass them via `service.environment` so the service and CLI agree on file locations.
+- Requires a non-null `package`. Supported on macOS and Linux.
+- Run `castle service uninstall` first if you previously installed a service outside Home Manager.
 
 ## From source
 
-Needs Rust (stable) and Bun: `build.rs` builds the web UI with it.
+Requires stable Rust and Bun (`build.rs` builds the web UI with Bun):
 
 ```sh
 git clone https://github.com/buntec/castle && cd castle
@@ -196,107 +151,70 @@ cargo install --path . --locked     # or: just install
 
 ## Optional tools
 
-Used when on `PATH`, or at the paths `[tools]` in the [config file](config.md)
-gives. Run `castle reindex` after installing one (`--ocr` for OCR).
+Castle uses these tools when found on `PATH` or configured under `[tools]` in
+the [config file](config.md). Run `castle reindex` after installing a tool
+(`--ocr` for OCR).
 
-| tool                     | for                                 |
-|--------------------------|-------------------------------------|
-| `pdftotext` (poppler)    | text of PDFs                        |
-| `djvutxt` (djvulibre)    | text of DjVu files                  |
-| `ffprobe` (ffmpeg)       | capture time, GPS, camera of videos |
-| `ffmpeg` (8.1+ for HEIC) | previews of videos and HEIC; similar HEIC; OCR of HEIC |
-| poppler + `tesseract`    | OCR of scanned PDFs and photos of documents (`--ocr`, `castle ocr`, web UI) |
+| Tool | Enables |
+|------|---------|
+| `pdftotext` (poppler) | PDF text extraction |
+| `djvutxt` (djvulibre) | DjVu text extraction |
+| `ffprobe` (ffmpeg) | Video capture time, GPS, and camera metadata |
+| `ffmpeg` (8.1+ for HEIC) | Video and HEIC previews, similar HEIC detection, HEIC OCR |
+| poppler + `tesseract` | OCR for scanned PDFs and document photos (`--ocr`, `castle ocr`, web UI) |
 
 ```sh
 brew install poppler djvulibre ffmpeg tesseract                       # macOS
-sudo apt install poppler-utils djvulibre-bin ffmpeg tesseract-ocr     # Debian, Ubuntu
+sudo apt install poppler-utils djvulibre-bin ffmpeg tesseract-ocr     # Debian / Ubuntu
 ```
 
 ## Making a release
 
-1. Bump `version` in `Cargo.toml` (and `Cargo.lock`: `cargo check`), merge.
+1. Bump `version` in `Cargo.toml` (and update `Cargo.lock` with `cargo check`), then merge to `main`.
 2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
-3. [`release.yml`](../.github/workflows/release.yml) checks the tag matches
-   `Cargo.toml`, builds the four archives with
-   [`scripts/release-build.sh`](../scripts/release-build.sh), checks each
-   binary with [`scripts/release-smoke.sh`](../scripts/release-smoke.sh)
-   (static or system-only linkage; a run against a temporary store), and
-   publishes them with `SHA256SUMS` and `castle.rb` as a GitHub release.
-   It publishes only once CI and the Nix build pass on Linux and macOS
-   (run for the tag; pull requests test Linux only, see
-   [CI](development.md#ci)), so it may wait for a macOS runner.
-   It then updates the tap's formula.
-   With the signing secrets set, a separate job signs and notarizes the
-   macOS binaries and rewrites their archives before the checksums and the
-   formula are made, so these are of the signed binaries.
+3. [`release.yml`](../.github/workflows/release.yml) verifies the tag matches `Cargo.toml`, builds all four targets with [`scripts/release-build.sh`](../scripts/release-build.sh), runs [`scripts/release-smoke.sh`](../scripts/release-smoke.sh) (linkage checks and a test run against a temporary store), and—once CI and the Nix build pass on Linux and macOS (see [CI](development.md#ci))—publishes the archives, `SHA256SUMS`, and `castle.rb` to GitHub Releases and updates the Homebrew tap. When signing secrets are configured, a dedicated `sign` job signs and notarizes the macOS binaries before checksums and the formula are generated.
 
-- A tag with a `-` (`v0.2.0-rc.1`, with that version in `Cargo.toml`) makes
-  a pre-release and leaves the tap alone.
-- If only the tap update fails, re-run its job: the release stays.
-- If the tag's macOS checks fail, nothing is published: fix on `main`, then
-  `git push --delete origin v0.2.0`, re-tag and push.
+- Tags containing `-` (e.g. `v0.2.0-rc.1`) publish as pre-releases and skip the Homebrew tap update.
+- If only the tap update fails, re-run that job; the GitHub release stays intact.
+- If macOS checks fail on a tag, nothing is published: fix on `main`, delete the tag (`git push --delete origin v0.2.0`), re-tag, and push.
 
-Pull requests that change the release workflow or the packaging run the same
-builds without publishing. `scripts/release-build.sh <target>` builds one
-archive locally into `dist/`.
+Pull requests touching the release workflow or packaging run the build jobs
+without publishing. Run `scripts/release-build.sh <target>` locally to build an
+archive into `dist/`.
 
 ## Signing and notarizing macOS binaries
 
-The release workflow's `sign` job runs
-[`scripts/macos-sign.sh`](../scripts/macos-sign.sh) on each macOS archive:
+The `sign` job runs [`scripts/macos-sign.sh`](../scripts/macos-sign.sh) on each
+macOS archive:
 
-- It imports the certificate into a temporary keychain (deleted afterwards),
-  signs `castle` with the hardened runtime and a secure timestamp, and
-  submits it to Apple's notary service with `xcrun notarytool`. A rejected
-  submission fails the run and prints Apple's log. It then rewrites the
-  archive and its `.sha256`.
-- The smoke test then checks the signature (`codesign --verify --strict`),
-  the Developer ID, the timestamp and Apple's notarization ticket.
-- The job has the secrets; the build job does not, so build scripts and npm
-  packages never see them.
-- Release tags and manual runs sign with the Developer ID. Pull requests
-  sign a copy ad hoc to test the job, and ship unsigned.
-- Without the secrets, the job logs that the binaries ship unsigned, and
-  releases work as before. Some but not all of them set fails the run.
-- Not shipped: a `.dmg` or `.pkg`, which could carry a stapled ticket. A
-  `.dmg` is more to download and unpack for a single binary, a `.pkg` needs a
-  second (Developer ID Installer) certificate, and Homebrew and `curl`
-  installs never need the ticket.
-- Locally: `MACOS_SIGN_IDENTITY=- scripts/macos-sign.sh dist/<archive>`
-  signs ad hoc (no certificate, no notarization), and
-  `scripts/release-smoke.sh <castle> --signed` checks that signature.
+- Imports the signing certificate into a temporary keychain (deleted on exit), signs `castle` with the hardened runtime and a secure timestamp, submits it via `xcrun notarytool` (failing with Apple's log if rejected), and rewrites the archive and `.sha256`.
+- The smoke test verifies `codesign --verify --strict`, the Developer ID, timestamp, and notarization ticket.
+- Only the `sign` job receives signing secrets, isolating them from build scripts and npm dependencies.
+- Release tags and manual runs sign with the Developer ID; pull requests test the job with ad-hoc signing and publish unsigned artifacts.
+- If no signing secrets are set, releases proceed unsigned; partial secret configuration fails the run.
+- Castle distributes `.tar.gz` archives rather than `.dmg`/`.pkg` installers because single-binary downloads via `curl` and Homebrew do not need stapled tickets.
+- Local ad-hoc signing test: `MACOS_SIGN_IDENTITY=- scripts/macos-sign.sh dist/<archive>`, verified with `scripts/release-smoke.sh <castle> --signed`.
 
-One-time setup, by the maintainer:
+One-time maintainer setup:
 
-1. Join the [Apple Developer Program](https://developer.apple.com/programs/)
-   (paid, yearly). Only its Account Holder can create the certificate.
-2. Create a certificate signing request: Keychain Access, Certificate
-   Assistant, *Request a Certificate From a Certificate Authority*, *Saved to
-   disk*.
-3. At [Certificates](https://developer.apple.com/account/resources/certificates/list),
-   add a **Developer ID Application** certificate (G2 Sub-CA) from that
-   request. Download it and open it, which adds it to the login keychain.
-4. In Keychain Access, *My Certificates*, export
-   *Developer ID Application: <name> (<team ID>)* with its private key as a
-   `.p12` file, with a strong password.
-5. In [App Store Connect](https://appstoreconnect.apple.com/access/integrations/api),
-   *Users and Access*, *Integrations*, generate a **Team Key** with the
-   **Developer** role. Download its `.p8` file (possible only once) and note
-   its Key ID and the Issuer ID above the list.
-6. Set the secrets, in a checkout:
+1. Join the [Apple Developer Program](https://developer.apple.com/programs/) (Account Holder role required to create the certificate).
+2. In Keychain Access, open *Certificate Assistant -> Request a Certificate From a Certificate Authority* and save the CSR to disk.
+3. Under [Apple Certificates](https://developer.apple.com/account/resources/certificates/list), create a **Developer ID Application** certificate (G2 Sub-CA) from the CSR, download it, and open it to add it to your login keychain.
+4. In Keychain Access (*My Certificates*), export *Developer ID Application: <name> (<team ID>)* with its private key as a `.p12` file using a strong password.
+5. In [App Store Connect](https://appstoreconnect.apple.com/access/integrations/api) (*Users and Access -> Integrations*), create a **Team Key** with the **Developer** role. Download the `.p8` file (available once) and record the Key ID and Issuer ID.
+6. Upload the GitHub Actions secrets:
 
    ```sh
    base64 < developer-id.p12 | tr -d '\n' | gh secret set MACOS_CERTIFICATE
-   gh secret set MACOS_CERTIFICATE_PASSWORD        # prompts for the password
+   gh secret set MACOS_CERTIFICATE_PASSWORD        # prompts for password
    gh secret set APPLE_API_KEY < AuthKey_<key ID>.p8
    gh secret set APPLE_API_KEY_ID --body '<key ID>'
    gh secret set APPLE_API_ISSUER_ID --body '<issuer ID>'
    ```
 
-7. Delete the `.p12` and `.p8` files, or keep them somewhere safe.
-8. Try it without publishing: `gh workflow run release.yml`. The `sign`
-   jobs' logs say `signed and notarized castle-<version>-<target>`.
+7. Delete or securely store the `.p12` and `.p8` files.
+8. Test without publishing via `gh workflow run release.yml` and confirm the `sign` job logs `signed and notarized castle-<version>-<target>`.
 
-The certificate is valid for five years. Binaries signed before it expires
-stay valid (the timestamp proves when); renew it and set
-`MACOS_CERTIFICATE` and `MACOS_CERTIFICATE_PASSWORD` again.
+Developer ID certificates expire after five years. Previously signed binaries
+remain valid thanks to the secure timestamp; upon renewal, update
+`MACOS_CERTIFICATE` and `MACOS_CERTIFICATE_PASSWORD`.

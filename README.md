@@ -3,88 +3,74 @@
 [![CI](https://github.com/buntec/castle/actions/workflows/ci.yml/badge.svg)](https://github.com/buntec/castle/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A self-hosted, content-addressed archive for immutable personal files: photos,
-videos, PDFs, scans, exported documents. Files are stored under their BLAKE3
-hash and found by their metadata, not by folder.
+Castle is a content-addressed store (CAS) for archiving personal files: photos,
+videos, PDFs, and other documents. Files are stored read-only under the BLAKE3
+hash of their contents alongside an append-only log, and indexed in SQLite with
+source paths, ingestion times, EXIF and video metadata, full text, and tags.
 
-**Status: early.** The [store format](docs/store-format.md) is stable: later
-castles read it.
+It ships as a single self-contained binary with both a CLI and an embedded web
+UI for searching, browsing, tagging, and exporting. Any subset of the store can
+be exported back to the original folder hierarchy it was ingested from.
+
+**Status: early.** The [store format](https://buntec.github.io/castle/store-format/)
+is stable. **Docs:** [buntec.github.io/castle](https://buntec.github.io/castle/).
 
 ## Install
 
-- Binaries for macOS and Linux (static): [releases](https://github.com/buntec/castle/releases)
-- Homebrew: `brew install buntec/tap/castle`
-- Nix: `nix profile add github:buntec/castle`, or try `nix run github:buntec/castle -- --help`; also a [Home Manager module](docs/install.md#home-manager)
-- From a checkout, with Rust and [Bun](https://bun.sh): `cargo install --path . --locked`
+- **Release binaries** (macOS, static Linux): [GitHub Releases](https://github.com/buntec/castle/releases)
+- **Homebrew:** `brew install buntec/tap/castle`
+- **Nix:** `nix profile add github:buntec/castle`, or `nix run github:buntec/castle -- --help` ([Home Manager module](https://buntec.github.io/castle/install/#home-manager))
+- **From source** (Rust + [Bun](https://bun.sh)): `cargo install --path . --locked`
 
-Optional tools add text of PDFs and DjVu, video metadata, video and HEIC
-previews, and OCR: poppler, djvulibre, ffmpeg, tesseract.
-See [Installing](docs/install.md).
+Optional tools (`poppler`, `djvulibre`, `ffmpeg`, `tesseract`) enable PDF/DjVu
+text extraction, video metadata, video/HEIC previews, and OCR. See
+[Installing](https://buntec.github.io/castle/install/).
 
 ## Usage
 
 ```sh
-castle ingest --dry-run ~/Pictures          # what would be stored, how much is duplicate
-castle ingest ~/Pictures ~/Documents/scans  # copy into the store; originals are untouched
-castle stats                                # sources, blobs, duplication, metadata coverage
+castle ingest --dry-run ~/Pictures          # preview what would be stored
+castle ingest ~/Pictures ~/Documents/scans  # copy into the store; originals stay untouched
+castle stats
 
-castle find 'lease AND 2019'                # full text (SQLite FTS5 syntax)
+castle find 'lease AND 2019'                # full-text search (SQLite FTS5)
 castle find --kind image --after 2019-06 --before 2019-07
-castle find --near 'Paris, Texas'           # a place or LAT,LON; within 5 km or --radius
-castle find --mime application/pdf --no-text  # PDFs without text: usually scans
-castle show 6d941b40                        # everything known about one blob
+castle find --near 'Paris, Texas'           # offline place lookup or LAT,LON
+castle find --mime application/pdf --no-text  # scanned PDFs without a text layer
+castle show 6d941b40                        # details for a blob
 
-castle dups                                 # same content from several paths
-castle dups --similar                       # photos that look alike: resized, re-encoded
+castle dups                                 # identical content from multiple paths
+castle dups --similar                       # visually similar photos
 
 castle find --near Lisbon --after 2019 --before 2020 --hashes | castle tag 'Lisbon 2019' -
-castle find --tag 'lisbon 2019'             # tags ignore case; `tags` lists them
 castle correct 6d941b40 --taken '2019-06-14 12:30' --location Lisbon
-castle find --mime application/pdf --no-text --hashes | castle ocr -   # OCR scans
+castle find --mime application/pdf --no-text --hashes | castle ocr -
 
-castle open 6d941b40                        # open with the default app
+castle open 6d941b40                        # open in the default app
 castle find --tag 'lisbon 2019' --export ~/Desktop/lisbon
-castle export --folder laptop:/home/sam/taxes -o taxes.zip   # a folder's tree, as ingested
+castle export --folder laptop:/home/sam/taxes -o taxes.zip
 
-castle serve                                # web UI: search, previews, map, timeline, bulk tagging
-castle service install                      # keep it running, from login on (launchd, systemd)
+castle serve                                # start the web UI
+castle service install                      # run the web UI at login (launchd, systemd)
 
-castle replicate /Volumes/Backup/castle     # copy what a second store lacks
-castle replicate user@nas:castle            # the same over SSH
-castle remove 6d941b40                      # delete for good (asks first)
-castle verify --full                        # check log, store, index; re-hash blobs
+castle replicate /Volumes/Backup/castle     # sync to a second store
+castle replicate user@nas:castle            # sync over SSH
+castle remove 6d941b40                      # permanently delete a blob
+castle verify --full                        # verify log, index, and blob hashes
 ```
 
-Good to know:
+By default, the store lives at `~/.local/share/castle/store` (override with
+`--store`, `CASTLE_STORE`, or the [config file](https://buntec.github.io/castle/config/)).
+Re-ingesting skips unchanged files, tags and corrections are stored in the log
+and replicate with the store, and exports never overwrite existing files.
 
-- The store lives in `~/.local/share/castle/store` (`--store`, `CASTLE_STORE`
-  or the [config file](docs/config.md)).
-- Re-ingesting skips unchanged files. `ingest` exits non-zero if any file
-  failed, so scripts can gate deleting originals on it.
-- `find` shows 50 results (`--limit`); `--export`, `--paths`, `--hashes` give all.
-- Tags and corrections are log records: they survive `reindex` and replicate.
-- Exports never overwrite: name clashes get a numbered name.
+## Documentation
 
-## Docs
+Full documentation is at **[buntec.github.io/castle](https://buntec.github.io/castle/)**:
 
-Also on the web: [buntec.github.io/castle](https://buntec.github.io/castle/).
-
-- [Installing](docs/install.md): binaries, Homebrew, Nix, from source, optional tools
-- [Commands](docs/commands.md): ingest, find, tags, corrections, export,
-  [`--near`](docs/commands.md#--near), [replicate over SSH](docs/commands.md#to-another-machine)
-- [Config file](docs/config.md): `~/.config/castle/config.toml`, `castle config`
-- [Metadata and OCR](docs/metadata.md): what gets indexed,
-  [similar photos](docs/metadata.md#similar-photos)
-- [Web UI](docs/web-ui.md): `castle serve`, the [map](docs/web-ui.md#map),
-  [timeline](docs/web-ui.md#timeline),
-  [bulk changes](docs/web-ui.md#changing-many-files-at-once),
-  [over Tailscale](docs/web-ui.md#over-tailscale), security
-- [Store](docs/store.md): layout, crash safety, log, index, verify, remove;
-  the frozen [format 1](docs/store-format.md)
-- [Backups](docs/backups.md): restic, a second store, `castle locked`
-- [Agent skill](docs/agent-skill.md): let a coding agent use castle: `npx skills add buntec/castle`
-- [Development](docs/development.md): building, testing, the frontend,
-  [done so far](docs/development.md#done-so-far)
+- [Installing](https://buntec.github.io/castle/install/) &middot; [Commands](https://buntec.github.io/castle/commands/) &middot; [Config file](https://buntec.github.io/castle/config/)
+- [Web UI](https://buntec.github.io/castle/web-ui/) &middot; [Metadata and OCR](https://buntec.github.io/castle/metadata/) &middot; [Backups](https://buntec.github.io/castle/backups/)
+- [Store](https://buntec.github.io/castle/store/) &middot; [Store format 1](https://buntec.github.io/castle/store-format/) &middot; [Agent skill](https://buntec.github.io/castle/agent-skill/) &middot; [Development](https://buntec.github.io/castle/development/)
 
 ## License
 

@@ -101,9 +101,10 @@ Guidance for AI coding agents working on castle. Human docs are in
 - Keep the README under 100 lines. Details go in `docs/`.
 - Prefer short bullets and tables over long paragraphs.
 - Update the matching doc in `docs/` when behavior changes.
-- `docs/` and the README are the only source of the website. `site/` only
-  renders them (title from the `# ` heading, links rewritten at build time):
-  never copy docs into it or add frontmatter to them. New docs appear under
-  "More" unless `site/astro.config.ts` puts them in a group.
+- `docs/` is the only source of the website (`docs/index.md` is the landing
+  page). `site/` only renders `docs/` (title from the `# ` heading, links
+  rewritten at build time): never copy docs into it or add frontmatter to them.
+  New docs appear under "More" unless `site/astro.config.ts` puts them in a
+  group.
 - Links between docs are relative (`store.md#reindex`); `just docs-build`
   fails on a broken link or anchor.

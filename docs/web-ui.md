@@ -1,385 +1,208 @@
 # Web UI
 
 ```sh
-castle serve               # 127.0.0.1:8071 (or a free port), opens the browser
+castle serve               # listens on 127.0.0.1:8071 (or a free port) and opens the browser
 castle serve --port 9000
-castle serve --no-open     # only print the link
-castle serve --tailscale   # also on your tailnet, over HTTPS (see below)
+castle serve --no-open     # print the sign-in URL without opening a browser
+castle serve --tailscale   # also serve over HTTPS on your tailnet (see below)
 ```
 
-`serve.port` and `serve.open_browser` in the [config file](config.md) set
-defaults for `--port` and `--no-open`; `--open` overrides the latter.
-`serve.theme` sets the default [theme](#theme), `serve.tailscale` whether it
-serves the [tailnet](#over-tailscale) (`--no-tailscale` overrides it). To keep
-it running, started at login, see [in the background](#in-the-background).
+Defaults can be set in the [config file](config.md) via `serve.port`,
+`serve.open_browser` (overridden by `--open`/`--no-open`), `serve.theme`, and
+`serve.tailscale` (overridden by `--tailscale`/`--no-tailscale`). To run it
+automatically at login, see [In the background](#in-the-background).
 
 ## What it does
 
-- Searches with the same filters as `find`, plus a box drawn on the map, as a
-  list, a grid of photo and video previews, a [map](#map), or by the
-  [folders](#folders) files were ingested from.
-- The list shows each file's name, *Taken* (capture time), *Added*, type and
-  size. Click a column header to sort by it, as the sort control does.
-- The list's *Thumbnails* switch adds a preview of each file. Off (the
-  default), rows are compact and no previews are loaded.
-- *Added* is when the content was first ingested (since its last `remove`),
-  in the browser's local time: what `find --sort added` sorts by. The grid
-  and map don't show it; a file's details do. (In [Folders](#folders),
-  *Added* is per path.)
-- A [timeline](#timeline) shows when the files found were taken; a period
-  picked on it narrows the search.
-- Shows photos, videos, audio and PDFs; downloads files under their original
-  names, and [folders as zips](#download-as-zip).
-- It changes the store in three ways only, in a file's details or for many
-  files at once: tags, corrections, and [OCR](#ocr) of files never OCRed.
-  It never changes or deletes files.
-- Tags and corrections are logged under the device name of the machine running `serve`.
-- Once running, while another castle command changes the store, the UI says so
-  instead of waiting. Previews keep coming.
+- Searches using all `castle find` filters—plus map bounding boxes—across four views: list, thumbnail grid, [map](#map), and [folders](#folders).
+- The list shows filename, *Taken*, *Added*, type, and size, with clickable column headers for sorting. An optional *Thumbnails* toggle enables inline row previews (off by default to keep rows compact and avoid loading thumbnails).
+- *Added* shows when the content was first ingested (since its last `remove`) in browser local time, matching `find --sort added`. (In [Folders](#folders), *Added* is per source path.)
+- A [timeline](#timeline) charts capture dates across matching files and lets you click or drag to narrow the date range.
+- Displays photos, videos, audio, and PDFs inline, downloads individual files under their original names, and exports [folders as zips](#download-as-zip).
+- The web UI can only mutate the store in three ways—single-file or bulk: tags, corrections, and [OCR](#ocr) of un-OCRed files. It never modifies or deletes stored files.
+- Tags and corrections are logged under the hostname of the machine running `serve`.
+- If another Castle command locks the store for writing, the UI reports that the store is busy instead of hanging; previews continue serving.
 
 ## Theme
 
-The header's switch picks the colors: Light, Dark or System (the operating
-system's setting, followed as it changes). Arrow keys move between them.
+The header switcher chooses between Light, Dark, and System (follows OS theme
+changes live). Arrow keys navigate the switcher.
 
-| the theme comes from                      | when                                 |
-|-------------------------------------------|--------------------------------------|
-| the choice made in this browser           | once one was made, System included   |
-| `serve.theme` in the [config file](config.md) | until then                       |
-| the system's setting                      | with neither                         |
+| Priority | Source |
+|----------|--------|
+| 1 | Browser choice (once explicitly set, including System) |
+| 2 | `serve.theme` in the [config file](config.md) |
+| 3 | Operating system preference |
 
-- The choice is kept in the browser's `localStorage` (`castle-theme`), per
-  browser and per address (`127.0.0.1:8071` and `localhost:8071` differ),
-  beside the list/grid/map/folders view, the sort order, the list's
-  thumbnails switch and the width of the details panel. The theme applies to
-  the browser's other tabs at once; the others when a tab is opened or reloaded.
-- These are UI preferences, not derived from stored files, so keeping them
-  is no exception to `remove` leaving no copies behind.
-- It is applied before the page is first drawn: a dark choice never flashes
-  light while the UI loads.
+- Saved in browser `localStorage` (`castle-theme`), per browser and origin (`127.0.0.1:8071` and `localhost:8071` are separate), alongside view mode, sort order, thumbnail toggle, and details-panel width. Theme changes sync immediately across open tabs; other UI preferences apply on load.
+- Because these are purely UI preferences (not derived from store content), they do not violate `remove`'s no-leftover-copies guarantee.
+- Applied before first paint to prevent light flashes in dark mode.
 
 ## Timeline
 
-Above the results, bars show how many files the search finds were taken in
-each year, month or day. They count every file found, not just those shown,
-and on the map only those with a location.
+Bars above the results show how many matching files were taken in each year,
+month, or day (counting all matches, not just the visible page; in Map view,
+counting only located files).
 
-- Years by default; months once the dates searched span three years or
-  less, days once they span two months or less.
-- Click a bar to search that period, or drag across several: it fills
-  *Taken from* and *Taken before*, as `find --after/--before`. The list,
-  grid and map show only those files.
-- *Show 2019* (or *All time*) widens the dates searched again.
-- Keyboard: Tab to the bars, ← → pick one (Home, End), Shift with ← → several,
-  Enter or Space searches them, Esc lets go, − widens.
-- A capture time counts in the period its own digits say: local time, as the
-  camera had it, whatever its UTC offset. `2019-12-31T23:30-05:00` is 2019.
-- Files without a capture time are counted apart (*N without a date*), as are
-  those whose time is less precise than the bars, such as a correction to
-  just a year among months.
-- Counted in the index, per request; only the counts reach the browser.
-  They load again after a change to files or a Retry.
+- Displays years by default, switches to months for ranges of 3 years or less, and days for 2 months or less.
+- Click a bar or drag across a range to set *Taken from* and *Taken before* (matching `find --after`/`--before`). Click *Show 2019* or *All time* to widen again.
+- **Keyboard:** `Tab` to focus bars, `←`/`→` (`Home`/`End`) to move, `Shift+←`/`→` to select a range, `Enter`/`Space` to apply, `Esc` to clear, `-` to widen.
+- Dates are bucketed by their recorded local digits regardless of UTC offset (`2019-12-31T23:30-05:00` counts in 2019).
+- Files with no capture date, or with coarser precision than the active bar scale (e.g. a year-only correction in month view), are counted separately.
+- Computed in SQLite per query; only aggregate counts are sent to the browser.
 
 ## Map
 
-- The Map view shows the search results that have a location (up to 10,000)
-  as points, grouped into numbered clusters where they crowd.
-- Click a point to open the file, a cluster to zoom in on it. A cluster that
-  zooming cannot split (files taken at one spot) lists its files below the map.
-- Drag to move. Ctrl + scroll (⌘ + scroll on a Mac), a pinch on a trackpad or
-  the + and − buttons zoom; arrow keys and + / − keys work too. On a touch
-  screen, only the buttons and keys zoom.
-- A plain scroll or two-finger swipe over the map scrolls the page, and a hint
-  shows how to zoom.
-- **Search a box**: drag a box to show only files taken in it. It fills
-  *Within* (`south,west,north,east` in degrees; west > east crosses 180°).
-- **Search a circle**: drag from the middle out. It fills *Near* and *Radius*.
-- A new area replaces the one before, as does *Find nearby* in a file's
-  details. The other filters still apply.
-- Locations are personal data, so the map is offline: country outlines from
-  Natural Earth are built into castle and drawn in the browser. The page asks
-  nothing of any other server: no tiles, no CDN, no geocoding.
-- Only the *Map* link in a file's details goes to OpenStreetMap, and only
-  when clicked.
+- Plots up to 10,000 matching files that have GPS coordinates, clustering nearby points into numbered markers.
+- Click a point to inspect the file, or a cluster to zoom in. Clusters that cannot split further (co-located files) list their files below the map.
+- Drag to pan. Zoom with `Ctrl`+scroll (`⌘`+scroll on macOS), trackpad pinch, `+`/`-` buttons, or arrow and `+`/`-` keys. Plain scroll scrolls the page. (On touch screens, use the buttons or keys to zoom.)
+- **Search a box:** drag a rectangle to filter by bounding box (*Within*: `south,west,north,east`, supporting antimeridian wrap when `west > east`).
+- **Search a circle:** drag outward from a center point to set *Near* and *Radius*.
+- Drawing a new area (or clicking *Find nearby* in a file's details) replaces the previous area filter while preserving other filters.
+- Fully offline: Natural Earth country outlines are embedded in the binary and rendered locally—no tile servers, CDNs, or external geocoding.
+- Only the *Map* link inside a file's details panel opens OpenStreetMap, and only when clicked.
 
 ## Folders
 
-The Folders view shows the paths files were ingested from, as folders, device
-by device: the folders as they were on each machine.
+Shows ingested source paths organized into a directory tree per device,
+preserving each machine's original hierarchy.
 
-- The top level is the device (`ingest --device`). Folders that hold nothing
-  but one folder show as one row: `/home/sam/Pictures`, not one level each.
-- A folder's contents load when it is opened, never the whole tree. A folder
-  shows how many files it holds and their size, at every depth below it.
-  Files come by name, 500 at a time (*Show 500 more*).
-- A file shows its current content: what was last ingested from its path
-  (after A, B, then A again: A). Click its name to open it.
-- A path that had other content shows *N versions*. Open it to list them,
-  newest first, each with *Added* (when this path first had it), *Modified*
-  (the file's time then) and size. Click one to open it. Any content ever
-  ingested from the path counts, even if it is also stored from another.
-- The same content ingested from several paths is at each of them.
-- Content that was [removed](commands.md#remove) leaves no trace here: its
-  version simply disappears, and the one before it becomes the path's
-  current content. A path with nothing else ingested disappears too.
-- After a change to files (tags, corrections, OCR), what is open loads again
-  in place: open folders, versions and pages of files stay open, and so do
-  the file count and "No files match" until the new ones arrive.
-- The search's filters apply: only files whose current content matches show,
-  folders without any are hidden, and counts are of matches. *Path contains*
-  tests each path itself, not the other paths of its content.
-- The filter button of a folder (*Show only this folder*) sets *Path
-  contains* to its path, ending in `/`.
-- The download button of a folder or device (*Download as zip*) downloads it
-  as a zip, as [`export --folder`](commands.md#--folder) writes one: rooted
-  at the folder's name (a device's at the device's), each path's current
-  content under its own name. [Below](#download-as-zip).
-- The [timeline](#timeline) counts contents, so its numbers can differ from
-  the tree's paths: content at two paths is one file there, two here.
-- Paths that are not UTF-8 show their other bytes as `\xNN`; castle still
-  tells them apart from a path with those characters.
-- No picking files for a change to many at once in this view yet.
+- Top-level entries are devices (`ingest --device`). Single-child directory chains collapse into one row (e.g. `/home/sam/Pictures`).
+- Folders load lazily on expand, displaying recursive file counts and total size. Files sort alphabetically in pages of 500 (*Show 500 more*).
+- Each file shows its current content (the most recently ingested version at that path). Paths with multiple historical contents show *N versions*, expandable newest first with *Added*, *Modified*, and size.
+- Content ingested from multiple paths appears at each path.
+- [Removed](commands.md#remove) content vanishes from the tree, exposing any prior version as current (or removing the path if none remain).
+- After tags, corrections, or OCR complete, open folders and version lists refresh in place.
+- Active search filters apply to each path's current content, hiding empty folders; *Path contains* matches each path directly.
+- Each folder has a *Show only this folder* filter button (sets *Path contains* to `<path>/`) and a *Download as zip* button ([below](#download-as-zip)).
+- Because the [timeline](#timeline) counts unique content hashes, its totals can differ from folder path counts when duplicates exist across paths.
+- Non-UTF-8 bytes render as `\xNN`, while Castle still distinguishes them internally from literal `\xNN` strings.
+- Bulk selection is not yet available in Folders view.
 
 ### Download as zip
 
-- A dialog shows the zip's name, how many files it holds and their size
-  before anything downloads. *Include earlier versions* adds each path's
-  older contents, as `notes-v1.txt`, `notes-v2.txt`, ... (numbered oldest
-  first; the current content keeps its name), and counts them.
-- The search's filters apply as in the tree: paths whose current content
-  matches, with all their versions when included.
-- Names, times and what is stored or deflated are as `export --folder`'s zip
-  (see [there](commands.md#--folder)); paths with a `.` or `..` part are left
-  out, and the dialog says how many.
-- The server makes the zip as it sends it: nothing is written to disk but the
-  download itself. So the browser knows no total size, and can't resume a
-  download that was cut off: it starts over.
-- Closing the tab or cancelling the download stops the server's work.
-- Stopping `serve` (Ctrl-C, `castle service`) gives downloads still running
-  2 seconds, then cuts them off: the browser shows them as failed.
-- The store is locked only to work out what goes in the zip, as for any
-  page. Stored files never change, so an ingest can run while it downloads.
-  A file [removed](commands.md#remove) meanwhile fails the download (the
-  browser shows it as failed), rather than leaving it out silently.
-- Over [Tailscale](#over-tailscale) it works the same, for signed-in devices.
+- Displays a confirmation dialog with archive name, file count, and total size before starting. *Include earlier versions* adds prior versions as `notes-v1.txt`, `notes-v2.txt`, etc. (oldest first; latest keeps the original name).
+- Respects active search filters (matching paths include all versions when *Include earlier versions* is enabled).
+- Naming, timestamps, and compression match [`export --folder`](commands.md#--folder) zip archives; skipped `.` / `..` paths are reported in the dialog.
+- Streams the zip directly to the HTTP response without writing temporary files on the server. Consequently, browsers do not receive a `Content-Length` and cannot resume interrupted downloads.
+- Closing the tab or canceling the download stops server work immediately. Shutting down `serve` gives active downloads a 2-second grace period before aborting them.
+- Holds the store lock only while resolving the file list, not while streaming. Concurrent ingests are safe; if a queued file is [removed](commands.md#remove) mid-stream, the download fails loudly rather than silently omitting it.
+- Works identically over [Tailscale](#over-tailscale) for signed-in devices.
 
 ## OCR
 
-Reads the text of scanned PDFs and photos of documents, and makes it
-searchable, as [`castle ocr`](commands.md#ocr) does.
+Extracts searchable text from scanned PDFs and photos of documents, matching
+[`castle ocr`](commands.md#ocr).
 
-- In a file's details: *OCR*, with the languages to read. Shown for PDFs
-  without a text layer and photos (JPEG, PNG, TIFF, WebP, BMP, HEIC) never
-  OCRed.
-- For files picked in the results: *OCR*. Photos only if *Include photos*
-  is ticked; PDFs with a text layer and files OCRed before are skipped, and
-  the UI says which and why.
-- Languages: those tesseract has installed (`tesseract --list-langs`); the
-  default is `ocr.languages`. The server accepts no others.
-- Requests return at once. Jobs run in the background, `ocr.jobs` at a time
-  (default 1, see [config](config.md)); at most 500 wait, more are refused
-  until some have run.
-- A banner lists the jobs: waiting, running, done (text found or none),
-  failed (and why) or cancelled. Cancel stops one; *Cancel waiting* all that
-  wait. Stopping `serve` cancels them all.
-- When a job is done, the search runs again and the file's details show its text.
-- Each file is OCRed once: no re-OCR, see [metadata](metadata.md#ocr-only-once).
-- Jobs run without the store lock, while other commands change the store,
-  and keep their result under it, waiting up to 10 minutes for it. A file
-  removed meanwhile is left alone.
-- Jobs live in the server's memory: stopping `serve` stops them; nothing is
-  kept of a job that did not finish.
+- **Single file:** click *OCR* in the details panel (available for scanned PDFs without a text layer and supported photo formats that have not been OCRed).
+- **Bulk selection:** click *OCR* in the selection bar. Photos require ticking *Include photos*; ineligible files (existing text layer, already OCRed, unsupported format) are skipped and reported.
+- **Languages:** defaults to `ocr.languages` and accepts only languages installed in Tesseract (`tesseract --list-langs`).
+- **Background queue:** requests return immediately and run up to `ocr.jobs` workers concurrently (default 1; see [Config file](config.md)). Up to 500 jobs may queue at once.
+- **Status banner:** tracks queued, running, completed, failed, and canceled jobs, with per-job cancel and *Cancel waiting*. Stopping `serve` cancels all queued and running jobs; nothing is persisted for unfinished jobs.
+- Completed jobs automatically refresh the search results and details panel.
+- Files are OCRed at most once (see [OCR only once](metadata.md#ocr-only-once)).
+- OCR runs unlocked so other commands can write to the store; saving each result acquires the exclusive lock (waiting up to 10 minutes) and silently discards results if the file was removed meanwhile.
 
 ## Changing many files at once
 
-Like `castle find ... --hashes | castle tag X -`, for the files picked in the results.
+Bulk operations work on files selected in List, Grid, or Map-cluster results:
 
-| to pick              | list                     | grid                                 |
-|----------------------|--------------------------|--------------------------------------|
-| one file             | its checkbox             | its checkbox, or Ctrl/⌘/Shift-click  |
-| a range              | Shift-click a checkbox   | Shift-click a checkbox or tile       |
-| everything shown     | the header checkbox      | Select all                           |
+| Selection | List | Grid |
+|-----------|------|------|
+| Single file | Checkbox | Checkbox, or `Ctrl`/`⌘`/`Shift`-click |
+| Range | `Shift`-click checkbox | `Shift`-click checkbox or tile |
+| All visible | Header checkbox | *Select all* |
 
-- On the map: the files of a spot, listed below it, are picked as in the grid.
-- Then: Add tags, Remove tags, Correct (taken time, location, or undo
-  corrections), or [OCR](#ocr).
-- A new search unpicks everything. Only files shown stay picked.
-- Tags and corrections: one request, one write: all records under one lock,
-  with one log sync. OCR is one request too, but each file's result is
-  written when its job is done.
-- The UI says how many files changed, how many already were as asked, and
-  which could not be found (such as one removed meanwhile).
-- Tag changes offer Undo, which changes back only the files that changed:
-  one request per tag. If one fails, Undo can be tried again for the rest.
-- Corrections of several files, and any tag change to 50 or more, ask once
-  more first. OCR does not: it adds text, and only to files never OCRed.
-- At most 10,000 files and 100 tags per change.
+- Available actions: **Add tags**, **Remove tags**, **Correct** (capture time, location, or reset), and **[OCR](#ocr)**.
+- Starting a new search clears the selection; only visible items stay selected.
+- Tag and correction batches commit atomically under a single store lock and log sync. OCR queues one request, writing each file's result as its job finishes.
+- Reports counts of modified, already-matching, and missing (e.g. concurrently removed) files.
+- Tag changes offer **Undo**, reverting only the files that actually changed (one request per tag; retryable if partially failed).
+- Multi-file corrections and tag edits affecting 50+ files require confirmation. OCR does not, since it only adds text to un-OCRed files.
+- Limits: up to 10,000 files and 100 tags per batch.
 
 ## Previews
 
-| type                            | preview                               | needs         |
-|---------------------------------|---------------------------------------|---------------|
-| JPEG, PNG, GIF, WebP, TIFF, BMP | the photo                             |               |
-| camera RAW                      | the largest JPEG embedded in the file |               |
-| HEIC, AVIF                      | the photo                             | `ffmpeg` 8.1+ |
-| videos                          | the frame at 1 s (or the first)       | `ffmpeg`      |
+| Type | Preview source | Requires |
+|------|----------------|----------|
+| JPEG, PNG, GIF, WebP, TIFF, BMP | Decoded photo | — |
+| Camera RAW | Largest embedded JPEG | — |
+| HEIC, AVIF | Decoded photo | `ffmpeg` 8.1+ |
+| Videos | Frame at 1 s (or first frame) | `ffmpeg` |
 
-- Photos and RAW files up to 256 MiB. HEIC, AVIF and videos of any size:
-  ffmpeg scales the frame down before castle sees it.
-- RAW: CR2, CR3, NEF, ARW, DNG, PEF, RAF, ORF, RW2 and other TIFF-based ones.
-- Videos: MP4, MOV, 3GP, MKV, WebM, AVI, WMV, MPEG, FLV.
-- HEIC from phones is tiled: ffmpeg 7.1 and 8.0 read only untiled HEIC.
-  With them, a tiled photo gets no preview rather than one of its tiles.
-- A tiled photo's tiles are found with `ffprobe` (part of ffmpeg); its HDR
-  gain map, tiled too in iPhone photos, is never taken for the photo.
-- Made on request, never written to disk. ffmpeg pipes its frame to castle
-  (at most 320 × 320 pixels).
-- ffmpeg reads a file only as the type castle found, and no network.
-- Photos a browser cannot show (HEIC, TIFF, RAW) show their preview in a
-  file's details. So does a video the browser cannot play.
-- A photo's details list up to 12 similar photos, closest first: those
-  within the default `dups --similar` threshold (8 bits) of it. Not the
-  whole transitive group `dups --similar` would show.
-- The browser is told not to cache previews or files, so no copy outlives a `castle remove`.
+- Standard photos and RAW files are supported up to 256 MiB. HEIC, AVIF, and videos have no size cap because `ffmpeg` downscales before piping to Castle.
+- Supported RAW formats: CR2, CR3, NEF, ARW, DNG, PEF, RAF, ORF, RW2, and other TIFF-based RAWs. Supported video containers: MP4, MOV, 3GP, MKV, WebM, AVI, WMV, MPEG, FLV.
+- Phone HEIC photos are tiled; `ffmpeg` 7.1 and 8.0 only decode untiled HEIC and produce no preview rather than a cropped tile. `ffprobe` detects tile structure and skips iPhone HDR gain maps.
+- Generated on demand in memory (max 320 × 320 px via pipe from `ffmpeg`) and never cached on disk. `ffmpeg` is restricted to the detected format with networking disabled.
+- Formats browsers cannot render natively (HEIC, TIFF, RAW, unsupported video codecs) display their preview in the details panel.
+- A photo's details panel shows up to 12 closest similar photos within the default 8-bit pHash threshold (direct neighbors, not the full transitive `dups --similar` component).
+- Responses send `Cache-Control: no-store` so browser caches do not retain copies after `castle remove`.
 
 ## In the background
 
 ```sh
-castle service install     # start now and at every login
-castle service open        # open the UI in the browser, signed in
+castle service install     # install and start now (runs at login)
+castle service open        # open the UI signed in
 castle service status
-castle service restart     # after an upgrade or a config change
+castle service restart     # apply an upgrade or config change
 castle service uninstall
 ```
 
 | | macOS | Linux |
-|-|-|-|
-| runs as | launchd agent `com.castle.serve` | systemd user unit `castle-serve.service` |
-| unit file | `~/Library/LaunchAgents/com.castle.serve.plist` | `~/.config/systemd/user/castle-serve.service`, under systemd's `XDG_CONFIG_HOME` if it has one |
-| log | `~/Library/Logs/castle/serve.log` | `journalctl --user -u castle-serve.service` |
+|-|-------|-------|
+| Service | launchd agent `com.castle.serve` | systemd user unit `castle-serve.service` |
+| Unit file | `~/Library/LaunchAgents/com.castle.serve.plist` | `~/.config/systemd/user/castle-serve.service` (or systemd's `XDG_CONFIG_HOME`) |
+| Logs | `~/Library/Logs/castle/serve.log` | `journalctl --user -u castle-serve.service` |
 
-- It runs `castle serve` as your user. It reads the [config file](config.md)
-  at each start: `castle service restart` applies a change.
-- `--store` and `--config` given to `install` (or `CASTLE_STORE` and
-  `CASTLE_CONFIG` set then) are kept in the unit, as are `PATH`, so tools
-  like `tesseract` are found, and the XDG directories castle looks in (those
-  not set then are not taken from systemd's environment either).
-  Run `install` again to change them; `install --print` shows the unit.
-- `install` refuses a store that is not there, and `[tools]` that are not.
-  It keeps the path castle was run by, symlinks included
-  (`~/.nix-profile/bin/castle` stays): run it from a castle that stays where
-  it is, not a build directory.
-- It listens on `serve.port` (8071 by default) and never on another port: if
-  that is taken, it fails and says so in the log.
-- It never opens a browser, and prints no sign-in link. It writes the link to
-  `$XDG_STATE_HOME/castle/serve-url` (else `~/.local/state/castle/serve-url`),
-  readable by you only, and removes it when it stops. `castle service open`
-  opens it once the server has accepted its token, as the browser will. It
-  runs the opener as [`castle open`](commands.md#export-open) does.
-- The link changes at each start, as for any `serve`: after a restart or a
-  reboot, sign in again with `castle service open`.
-- `install` and `restart` wait up to 30 seconds for the service to be up and
-  say `ready`. Otherwise (rebuilding the index, waiting for an ingest,
-  failing) they say it is still starting; `status` and the log say why.
-- After a failure it starts again: on macOS at most once a minute, on Linux
-  after 10 seconds, giving up after 5 failures in 5 minutes. A store on a
-  drive that is not mounted yet is a failure. `restart` and `install` try
-  again at once.
-- When stopped (`uninstall`, `install` again, logout, shutdown), OCR jobs stop
-  as with Ctrl-C. It gets 45 seconds before it is killed.
-- `uninstall` keeps the unit if the service could not be stopped, so it can
-  be run again.
-- With Home Manager, `programs.castle.service` installs it instead
-  ([Home Manager](install.md#the-web-ui-in-the-background)): `install` and
-  `uninstall` then refuse, `open`, `status` and `restart` work.
-- With `serve.tailscale = true` in the config file, it serves the
-  [tailnet](#over-tailscale) too, and removes its route when stopped. It shows
-  no QR code: sign devices in with **Connect a device** in the UI.
+- Runs `castle serve` under your user account and reads the [config file](config.md) on every start.
+- `install` captures `--store`, `--config` (or `CASTLE_STORE`/`CASTLE_CONFIG`), `PATH`, and active XDG variables into the unit definition. Re-run `install` to update them, or `install --print` to inspect the unit.
+- `install` verifies that the store and configured `[tools]` exist and records the invoked binary path (preserving symlinks like `~/.nix-profile/bin/castle`). Install from a permanent binary path, not a build directory.
+- Always binds `serve.port` (default 8071) strictly—if the port is taken, it fails and logs the error rather than picking a random port.
+- Never auto-opens a browser. Instead it writes the session sign-in URL to `$XDG_STATE_HOME/castle/serve-url` (fallback `~/.local/state/castle/serve-url`) with `0600` permissions and deletes it on stop. `castle service open` verifies the server accepts the token and launches the browser like [`castle open`](commands.md#export-open). Each restart rotates the token.
+- `install` and `restart` wait up to 30 seconds for readiness; if still initializing (e.g. reindexing or waiting on an ingest), check `castle service status` and the logs.
+- Auto-restarts on failure (macOS: throttled to once per minute; Linux: 10-second delay, stopping after 5 failures in 5 minutes—e.g. if an external drive is unmounted). `restart` or `install` retries immediately.
+- On stop, active OCR jobs are canceled with a 45-second shutdown timeout. `uninstall` keeps the unit file if stopping fails so you can retry cleanly.
+- If managed by Home Manager (`programs.castle.service`, see [Home Manager](install.md#the-web-ui-in-the-background)), `install` and `uninstall` are refused while `open`, `status`, and `restart` work normally.
+- Setting `serve.tailscale = true` in config enables [Tailscale](#over-tailscale) on the service (removing the route on stop). Use **Connect a device** in the UI to sign in mobile or remote devices.
 
 ## Over Tailscale
 
-`castle serve --tailscale` serves the UI to your other devices (a phone, a
-tablet, another computer) at `https://<machine>.<tailnet>.ts.net:<port>`, the
-same port as on 127.0.0.1.
+`castle serve --tailscale` exposes the web UI to other devices on your tailnet
+at `https://<machine>.<tailnet>.ts.net:<port>` (matching the local port).
 
-1. Install [Tailscale](https://tailscale.com) on this machine and the other
-   devices. Turn on [MagicDNS](https://tailscale.com/kb/1081/magicdns) and
-   [HTTPS certificates](https://tailscale.com/kb/1153/enabling-https) for the
-   tailnet. castle runs the `tailscale` CLI: on `PATH`, or on macOS the one
-   inside the Tailscale app.
-2. Start `castle serve --tailscale`. It prints the tailnet URL once it is
-   up and, in a terminal, a QR code that signs one device in.
-3. In the UI on a device that is signed in (this machine's browser, say),
-   choose the **Connect a device** button in the header. It shows a QR code
-   and a code such as `ABCDE-FGHJK`.
-4. On the new device, scan the QR code and press **Sign in**, or open the
-   tailnet URL and type the code.
+1. Install [Tailscale](https://tailscale.com) on the host and client devices, and enable [MagicDNS](https://tailscale.com/kb/1081/magicdns) and [HTTPS certificates](https://tailscale.com/kb/1153/enabling-https) for your tailnet. Castle invokes `tailscale` from `PATH` (or the macOS Tailscale app bundle).
+2. Run `castle serve --tailscale`. When ready, it prints the HTTPS URL and (in a terminal) a one-time sign-in QR code.
+3. To add more devices later, open **Connect a device** in the header of a signed-in session to generate a fresh QR code and short code (e.g. `ABCDE-FGHJK`).
+4. On the new device, scan the QR code and tap **Sign in**, or visit the URL and enter the code.
 
-| one-time code             |                                               |
-|---------------------------|-----------------------------------------------|
-| works                     | once, for two minutes; **New code** makes another |
-| typing                    | case, spaces and dashes don't matter; `O`, `I`, `L` count as `0`, `1`, `1` |
-| opening the QR code's link | doesn't use it up: only **Sign in** does, so a link preview can't |
-| signed in                 | for 400 days (a cookie), across restarts of `serve` |
+| One-time code | Behavior |
+|---------------|----------|
+| Lifetime | Single-use, valid for 2 minutes (**New code** generates another) |
+| Input | Ignores case, spaces, and dashes; maps `O`/`I`/`L` to `0`/`1`/`1` |
+| Link previews | Opening the QR URL does not consume the code—only clicking **Sign in** does |
+| Session | 400-day cookie, persists across `serve` restarts |
 
-- `castle serve --tailscale-reset` signs every device out, then exits: it
-  makes a new login token, kept in `~/.local/share/castle/tailnet-token`
-  (`$XDG_DATA_HOME/castle/`), outside the store. A running
-  `castle serve --tailscale` takes the new token within a second: its
-  devices are signed out without a restart.
-- One token serves every store: a device signed in while one store is served
-  on a port stays signed in when another store is served there.
-- A device signed in on the tailnet can do what this machine's browser can,
-  including making codes for other devices.
-- With no `--port`, a taken 8071 means another port, and so another tailnet
-  URL: set `--port` or `serve.port` for one that stays the same.
+- `castle serve --tailscale-reset` rotates the signing key in `~/.local/share/castle/tailnet-token` (`$XDG_DATA_HOME/castle/`), immediately signing out every tailnet device within a second (no restart needed).
+- The token is shared across stores on the same machine, so a device signed in on a port stays signed in if you serve a different store on that port.
+- Signed-in tailnet devices have the same capabilities as the local browser, including generating codes for additional devices.
+- Set `--port` or `serve.port` to keep a stable tailnet URL if port 8071 might be occupied.
 
-What `--tailscale` does with `tailscale serve`:
+How `--tailscale` manages `tailscale serve`:
 
-- It forwards HTTPS for the tailnet name and port to a second listener of
-  castle's, on 127.0.0.1. Tailscale terminates TLS.
-- It never replaces another route on that port, or shares the port: another
-  path served there would share the UI's origin and see its cookie. Nor
-  does it serve a port Funnel opens to the public internet; if Funnel is
-  turned on for castle's port later, castle removes its route. castle keeps
-  serving locally and says why: remove that route or choose another `--port`.
-- If Tailscale isn't running, or the route disappears (Tailscale restarted),
-  castle says so, keeps serving locally and tries again every 10 seconds.
-- Stopping `serve` removes only the route castle created. A route left by a
-  castle that was killed is recorded in `tailscale-routes/` beside the token,
-  and the next start on that port replaces it.
+- Forwards HTTPS on `<machine>.<tailnet>.ts.net:<port>` to a dedicated local listener on `127.0.0.1` (Tailscale terminates TLS).
+- Never overwrites or shares an existing route on that port (sharing an origin would expose the auth cookie), and refuses ports exposed publicly via Tailscale Funnel (removing its route if Funnel is enabled later). Local serving continues with a warning.
+- If Tailscale is offline or drops the route, Castle keeps serving locally and retries every 10 seconds.
+- Clean exit removes only Castle's route. Routes left behind by a killed process are tracked in `tailscale-routes/` next to the token and cleaned up on the next start on that port.
 
 ## Security
 
-- Answers only requests for `localhost`, `127.0.0.1` or `[::1]`.
-- The printed link (for the [service](#in-the-background), the link file)
-  carries a random token that signs a browser in until the server stops. Only signed-in browsers get the API.
-- With `--tailscale`, the tailnet's listener answers only requests for the
-  machine's tailnet name and port, and serves the API only to browsers
-  signed in with a one-time code. That signs them in to the tailnet only, not
-  on 127.0.0.1, and the startup link doesn't sign in there. The listeners are
-  told apart by the connection, so no forwarded header is trusted.
-- Codes are 10 random characters (50 bits), work once and briefly, and at most
-  16 wait at once. The cookie (`__Host-castle_tailnet_<port>`) is
-  `HttpOnly`, `Secure` and `SameSite=Strict`; its `__Host-` prefix keeps
-  other paths and plain-HTTP services on the host from shadowing it.
-- Browsers send a host's cookies to all its ports, so other HTTPS services on
-  the machine's tailnet name (other `tailscale serve` ports) receive the
-  tailnet cookie too. Only the machine's owner can add those; if one may be
-  untrustworthy, `--tailscale-reset` after removing it.
-- On exit (Ctrl-C, or SIGTERM as when the [service](#in-the-background)
-  stops), castle removes its route before it stops listening, so the route
-  never points at a port castle has let go. A second one stops at once and
-  leaves the route, recorded for the next start on that port to replace.
-- Changes, one file's or many at once, must also come from the UI's own page.
-  That covers all three kinds: tags, corrections and starting or cancelling OCR.
-- OCR runs `pdftoppm` and `tesseract` as other commands do: directly, never
-  through a shell, each file read as the type castle found (HEIC by ffmpeg,
-  local files only, no network). Languages must be ones tesseract has
-  installed: they are passed to it as an argument.
-- Files are shown inline only if they are images (not SVG), video, audio or
-  PDF. Everything else is a download.
-- The UI's own CSP allows requests only to castle itself (`default-src 'self'`).
-- Every file except PDFs is served with a `sandbox` CSP. PDFs are not,
-  because Chrome refuses to show sandboxed PDFs; its viewer runs PDF scripts
-  apart from the page.
+- The local listener accepts only `localhost`, `127.0.0.1`, or `[::1]` `Host` headers.
+- Local API access requires the random per-run token embedded in the startup link (or `serve-url` file).
+- The tailnet listener accepts only the machine's `<machine>.<tailnet>.ts.net:<port>` host and authenticates solely via one-time codes—the local startup token does not grant tailnet access, and listeners are distinguished by socket rather than forwarded headers.
+- One-time codes have 50 bits of entropy (10 characters), expire quickly, and cap at 16 pending codes. Tailnet session cookies (`__Host-castle_tailnet_<port>`) are `HttpOnly`, `Secure`, and `SameSite=Strict`.
+- Because browsers scope cookies by host rather than port, other HTTPS services on the same tailnet hostname receive the cookie. Only the machine owner can configure `tailscale serve` routes; run `--tailscale-reset` if you ever remove an untrusted service.
+- On `Ctrl-C` or `SIGTERM`, Castle removes its Tailscale route before closing the listener so the port cannot be rebound behind the route. A second signal exits immediately, leaving the route recorded for cleanup on next start.
+- All mutating API requests (tags, corrections, OCR start/cancel) require same-origin verification from the UI page.
+- OCR executes `pdftoppm`, `tesseract`, and `ffmpeg` directly without a shell, using validated language names and local-only input with networking disabled.
+- Only images (excluding SVG), video, audio, and PDFs render inline; all other file types force download.
+- The UI serves with `Content-Security-Policy: default-src 'self'`. Inline files add a `sandbox` CSP directive except for PDFs (Chrome refuses to display sandboxed PDFs, and its viewer isolates PDF scripts).

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
-import { BASE, DOCS_DIR, README, REPO_URL, ROOT, landing, nextFence, plainText, read, rewriteLinks, splitTitle } from '../src/sources';
+import { BASE, DOCS_DIR, INDEX, REPO_URL, ROOT, docFiles, landing, nextFence, plainText, read, rewriteLinks, splitTitle } from '../src/sources';
 
 // A doc that need not exist: links resolve against the real repo around it.
 const DOC = join(DOCS_DIR, 'example.md');
@@ -38,14 +38,14 @@ describe('nextFence', () => {
 describe('rewriteLinks', () => {
 	const rw = (md: string) => rewriteLinks(md, DOC);
 
-	test('docs become site pages, the README the landing page', () => {
-		expect(rw('[a](commands.md#find) [b](../README.md#usage) [c](../README.md)')).toBe(
-			`[a](${BASE}/commands/#find) [b](${BASE}/#usage) [c](${BASE}/)`,
+	test('docs become site pages, docs/index.md the landing page', () => {
+		expect(rw('[a](commands.md#find) [b](index.md#quick-tour) [c](index.md)')).toBe(
+			`[a](${BASE}/commands/#find) [b](${BASE}/#quick-tour) [c](${BASE}/)`,
 		);
 	});
-	test('other repo files and directories go to GitHub', () => {
-		expect(rw('[j](../justfile) [f](../frontend)')).toBe(
-			`[j](${REPO_URL}/blob/main/justfile) [f](${REPO_URL}/tree/main/frontend)`,
+	test('other repo files (including README.md) and directories go to GitHub', () => {
+		expect(rw('[r](../README.md) [j](../justfile) [f](../frontend)')).toBe(
+			`[r](${REPO_URL}/blob/main/README.md) [j](${REPO_URL}/blob/main/justfile) [f](${REPO_URL}/tree/main/frontend)`,
 		);
 	});
 	test('reference definitions, titles and angle brackets', () => {
@@ -87,31 +87,28 @@ describe('landing', () => {
 	const md = [
 		'# castle',
 		'',
-		'[![CI](https://example.com/badge.svg)](https://example.com/ci)',
-		'',
 		'An **archive** for [files](https://example.com).',
 		'',
-		'Also on the web: [the site](https://buntec.github.io/castle/).',
-		'',
-		'## Install',
+		'## Quick tour',
 		'',
 		'text',
 	].join('\n');
-	test('intro becomes the tagline; badges and the self link go', () => {
+	test('first paragraph becomes the tagline', () => {
 		expect(landing(md)).toEqual({
 			title: 'castle',
 			tagline: 'An archive for files.',
-			body: '## Install\n\ntext',
+			body: '## Quick tour\n\ntext',
 		});
 	});
 	test('blank lines in code blocks are kept', () => {
 		expect(landing('# c\n\nintro\n\n```\na\n\n\nb\n```').body).toBe('```\na\n\n\nb\n```');
 	});
-	test('the real README has an intro and sections', () => {
-		const l = landing(rewriteLinks(read(README), README));
+	test('docs/index.md has an intro and sections, and is excluded from docFiles()', () => {
+		const l = landing(rewriteLinks(read(INDEX), INDEX));
 		expect(l.title).toBe('castle');
 		expect(l.tagline.length).toBeGreaterThan(20);
-		expect(l.body).toContain('## Install');
+		expect(l.body).toContain('## Quick tour');
+		expect(docFiles().map((d) => d.slug)).not.toContain('index');
 	});
 });
 

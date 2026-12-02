@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import {
 	BASE,
 	DOCS_DIR,
-	README,
+	INDEX,
 	REPO_URL,
 	docFiles,
 	editUrl,
@@ -16,7 +16,7 @@ import {
 	splitTitle,
 } from './sources';
 
-// Pages come straight from ../docs/*.md and ../README.md: nothing is copied.
+// Pages come straight from ../docs/*.md: nothing is copied.
 function repoDocsLoader(): Loader {
 	return {
 		name: 'castle-repo-docs',
@@ -24,7 +24,7 @@ function repoDocsLoader(): Loader {
 			await loadAll(context);
 			const { watcher, logger } = context;
 			if (!watcher) return;
-			watcher.add([DOCS_DIR, README]);
+			watcher.add([DOCS_DIR]);
 			// One reload at a time; changes during a reload trigger one more.
 			let running: Promise<void> | null = null;
 			let again = false;
@@ -41,7 +41,7 @@ function repoDocsLoader(): Loader {
 				running = null;
 			};
 			watcher.on('all', (_event, changed) => {
-				if (changed === README || changed === DOCS_DIR || changed.startsWith(DOCS_DIR + sep)) void reload();
+				if (changed === DOCS_DIR || changed.startsWith(DOCS_DIR + sep)) void reload();
 			});
 		},
 	};
@@ -52,29 +52,29 @@ async function loadAll({ store, parseData, renderMarkdown, generateDigest }: Loa
 	// Links are rewritten in the whole file first, so errors name the right line.
 	const pages: { id: string; path: string; data: Record<string, unknown>; body: string }[] = [];
 
-	const readme = landing(rewriteLinks(read(README), README));
+	const home = landing(rewriteLinks(read(INDEX), INDEX));
 	pages.push({
 		id: 'index',
-		path: README,
+		path: INDEX,
 		data: {
 			// The tab reads "Overview | castle", not "castle | castle".
 			title: 'Overview',
-			description: readme.tagline,
+			description: home.tagline,
 			template: 'splash',
 			hero: {
-				title: escapeHtml(readme.title),
-				tagline: escapeHtml(readme.tagline),
+				title: escapeHtml(home.title),
+				tagline: escapeHtml(home.tagline),
 				actions: [
 					{ text: 'Get started', link: `${BASE}/install/`, icon: 'right-arrow' },
+					{ text: 'Commands', link: `${BASE}/commands/`, variant: 'secondary' },
 					{ text: 'GitHub', link: REPO_URL, icon: 'github', variant: 'minimal' },
 				],
 			},
 		},
-		body: readme.body,
+		body: home.body,
 	});
 
 	for (const { slug, path } of docFiles()) {
-		if (slug === 'index') throw new Error('docs/index.md would replace the landing page (the README): rename it');
 		const { title, body } = splitTitle(rewriteLinks(read(path), path), path);
 		pages.push({ id: slug, path, data: { title }, body });
 	}

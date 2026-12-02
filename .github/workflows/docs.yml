@@ -1,8 +1,8 @@
 name: Docs
 
-# The website at https://buntec.github.io/castle/, rendered from docs/ and the
-# README by site/. Pull requests build it (and check its links); pushes to
-# main deploy it to GitHub Pages.
+# The website at https://buntec.github.io/castle/, rendered from docs/ by site/.
+# Pull requests build it (and check its links); pushes to main deploy it to
+# GitHub Pages.
 
 # No path filters: docs link to files anywhere in the repo, so any change can
 # break a link.

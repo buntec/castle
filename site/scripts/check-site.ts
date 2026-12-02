@@ -1,6 +1,6 @@
 // Checks the built site in dist/:
 // - every internal link and anchor points at a page and an id that exist,
-//   and so does every link to the site from skills/*/SKILL.md;
+//   and so does every link to the site from README.md and skills/*/SKILL.md;
 // - every file a page loads exists, and none comes from another host
 //   (fonts, scripts, styles, images).
 // Exits non-zero on any problem, so `bun run build` fails.
@@ -167,17 +167,16 @@ function cssLoads(css: string): string[] {
 if (import.meta.main) {
 	const dist = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
 	const skills = join(ROOT, 'skills');
-	const linkingIn = Object.fromEntries(
-		(existsSync(skills) ? readdirSync(skills) : [])
-			.map((s) => join('skills', s, 'SKILL.md'))
-			.filter((f) => existsSync(join(ROOT, f)))
-			.map((f) => [f, readFileSync(join(ROOT, f), 'utf8')]),
-	);
+	const inboundFiles = [
+		'README.md',
+		...(existsSync(skills) ? readdirSync(skills) : []).map((s) => join('skills', s, 'SKILL.md')),
+	].filter((f) => existsSync(join(ROOT, f)));
+	const linkingIn = Object.fromEntries(inboundFiles.map((f) => [f, readFileSync(join(ROOT, f), 'utf8')]));
 	const problems = checkSite(dist, BASE, linkingIn);
 	if (problems.length) {
 		console.error(problems.join('\n'));
 		console.error(`\n${problems.length} problem(s) in the built site`);
 		process.exit(1);
 	}
-	console.log(`checked ${walk(dist).filter((f) => f.endsWith('.html')).length} pages: links, anchors, no third-party requests; links from ${Object.keys(linkingIn).join(', ') || 'no skills'}`);
+	console.log(`checked ${walk(dist).filter((f) => f.endsWith('.html')).length} pages: links, anchors, no third-party requests; inbound links from ${Object.keys(linkingIn).join(', ') || 'none'}`);
 }

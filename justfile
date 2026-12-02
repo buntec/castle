@@ -64,7 +64,7 @@ check-frontend:
 scale *args:
     scripts/scale.sh "$@"
 
-# Serve the docs website (site/, rendered from docs/ and the README) with live reload
+# Serve the docs website (site/, rendered from docs/) with live reload
 docs:
     cd site && bun install --frozen-lockfile && bun run dev --open
 
