@@ -46,6 +46,7 @@ import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
 import {BulkActions} from '../components/BulkActions';
 import {DetailFrame} from '../components/DetailFrame';
 import {FolderView} from '../components/FolderView';
+import {InfoCheckbox} from '../components/InfoCheckbox';
 import type {FolderStatus} from '../folderTree';
 import {OcrJobList} from '../components/Ocr';
 import {MapView} from '../components/MapView';
@@ -451,7 +452,7 @@ export function SearchPage({
         {(isFolders ? folderStatus.isLoading : isLoading) && <ProgressBar label="Searching" isLabelHidden isIndeterminate />}
         <Section variant="transparent" padding={4}>
           <VStack gap={3}>
-            <HStack gap={3} vAlign="end" wrap="wrap">
+            <HStack gap={3} vAlign="center" wrap="wrap">
               <StackItem size="fill">
                 <TextInput
                   label="Text"
@@ -466,9 +467,9 @@ export function SearchPage({
                   hasAutoFocus
                 />
               </StackItem>
-              <CheckboxInput
+              <InfoCheckbox
                 label="Without text"
-                description="Files with no searchable text, such as scans"
+                info="Files with no searchable text, such as scans"
                 value={filters.noText}
                 onChange={v => set('noText', v)}
                 isDisabled={filters.text.trim() !== ''}

@@ -2,7 +2,6 @@ import {useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {Tokenizer} from '@astryxdesign/core/Tokenizer';
 import {ApiError, correct, setTags, SignedOut} from '../api';
@@ -16,6 +15,9 @@ type Props = {
   onBlobChange: (blob: Blob) => void;
   onSignedOut: () => void;
 };
+
+/** Said in a corrected field's tip. */
+const CLEAR = ' Clear it to go back to what the file itself says.';
 
 function messageOf(e: unknown): string {
   if (e instanceof ApiError && e.status === 503) {
@@ -117,7 +119,7 @@ export function CorrectionForm({blob, onBlobChange, onSignedOut, onDone}: Correc
       <TextInput
         label="Taken"
         size="sm"
-        description="2019-06-14 12:30, 2019-06-14, 2019-06 or 2019. Local time."
+        labelTooltip={`2019-06-14 12:30, 2019-06-14, 2019-06 or 2019. Local time.${isTakenCorrected ? CLEAR : ''}`}
         placeholder={isTakenCorrected ? 'Empty: as the file says' : 'Unknown'}
         value={taken}
         onChange={setTaken}
@@ -127,18 +129,13 @@ export function CorrectionForm({blob, onBlobChange, onSignedOut, onDone}: Correc
       <TextInput
         label="Location"
         size="sm"
-        description="A city or town (Lisbon, or Paris, Texas) or latitude,longitude."
+        labelTooltip={`A city or town (Lisbon, or Paris, Texas) or latitude,longitude.${blob.location_corrected ? CLEAR : ''}`}
         placeholder={blob.location_corrected ? 'Empty: as the file says' : 'Unknown'}
         value={location}
         onChange={setLocation}
         onEnter={hasChange ? save : undefined}
         hasClear
       />
-      {(isTakenCorrected || blob.location_corrected) && (
-        <Text type="supporting" color="secondary">
-          Clear a field to go back to what the file itself says.
-        </Text>
-      )}
       {error != null && <Banner status="error" title="Not saved" description={error} />}
       <HStack gap={2}>
         <Button

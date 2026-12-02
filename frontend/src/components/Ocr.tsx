@@ -1,8 +1,8 @@
 import {useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {DialogHeader} from '@astryxdesign/core/Dialog';
+import {InfoTip} from '@astryxdesign/core/InfoTip';
 import {HStack, Layout, LayoutContent, LayoutFooter, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {List, ListItem} from '@astryxdesign/core/List';
@@ -13,6 +13,7 @@ import {ApiError, isOcrPhoto, SignedOut} from '../api';
 import type {Blob, Hit, OcrLanguages, OcrReply} from '../api';
 import {count} from '../format';
 import {isActive, statusText, useOcr} from '../ocr';
+import {InfoCheckbox} from './InfoCheckbox';
 
 function messageOf(e: unknown): string {
   if (e instanceof ApiError && e.status === 503) {
@@ -48,7 +49,7 @@ function LanguagePicker({
     <MultiSelector
       label="Languages"
       size="sm"
-      description="Of the text, as tesseract has them installed"
+      labelTooltip="Of the text, as tesseract has them installed"
       options={languages.languages}
       value={value}
       onChange={onChange}
@@ -73,6 +74,8 @@ export function OcrSection({blob, onSignedOut}: {blob: Blob; onSignedOut: () => 
 
   const what = blob.ocr.source === 'pdf' ? 'this scan' : 'this photo';
   let body;
+  // Said in a tip by the heading while OCR is offered.
+  let about: string | null = null;
   if (blob.ocr.kept) {
     if (blob.text != null) return null;
     body = (
@@ -125,14 +128,13 @@ export function OcrSection({blob, onSignedOut}: {blob: Blob; onSignedOut: () => 
         </Text>
       );
     } else {
+      about = `${
+        blob.ocr.source === 'pdf'
+          ? 'This PDF has no text layer, probably a scan. OCR reads its text and makes it searchable.'
+          : 'If this photo shows a document, OCR reads its text and makes it searchable.'
+      } Each file is OCRed only once.`;
       body = (
         <VStack gap={2}>
-          <Text type="supporting" color="secondary">
-            {blob.ocr.source === 'pdf'
-              ? 'This PDF has no text layer, probably a scan. OCR reads its text and makes it searchable.'
-              : 'If this photo shows a document, OCR reads its text and makes it searchable.'}{' '}
-            Each file is OCRed only once.
-          </Text>
           {job != null && (job.status === 'failed' || job.status === 'cancelled') && (
             <Banner status={job.status === 'failed' ? 'error' : 'info'} title={statusText(job)} />
           )}
@@ -163,7 +165,10 @@ export function OcrSection({blob, onSignedOut}: {blob: Blob; onSignedOut: () => 
   return (
     <Section variant="transparent" padding={4} dividers={['top']}>
       <VStack gap={2}>
-        <Heading level={3}>OCR</Heading>
+        <HStack gap={1} vAlign="center">
+          <Heading level={3}>OCR</Heading>
+          {about != null && <InfoTip label="About OCR" content={about} />}
+        </HStack>
         {body}
       </VStack>
     </Section>
@@ -220,16 +225,21 @@ export function OcrForm({
   return (
     <Layout
       header={
-        <DialogHeader title="OCR" subtitle={files(n)} onOpenChange={isSaving ? undefined : onClose} />
+        <DialogHeader
+          title="OCR"
+          subtitle={files(n)}
+          endContent={
+            <InfoTip
+              label="About OCR"
+              content="Reads the text of scanned PDFs, and of photos of documents if included, and makes it searchable. Only files never OCRed are: PDFs with a text layer and files OCRed before are skipped. Runs in the background, a file or two at a time."
+            />
+          }
+          onOpenChange={isSaving ? undefined : onClose}
+        />
       }
       content={
         <LayoutContent>
           <VStack gap={3}>
-            <Text type="supporting" color="secondary">
-              Reads the text of scanned PDFs, and of photos of documents if included, and makes it
-              searchable. Only files never OCRed are: PDFs with a text layer and files OCRed before
-              are skipped. Runs in the background, a file or two at a time.
-            </Text>
             {languages == null ? (
               <Text type="supporting">Asking what OCR can do…</Text>
             ) : !languages.available ? (
@@ -243,9 +253,9 @@ export function OcrForm({
               />
             )}
             {photos > 0 && (
-              <CheckboxInput
+              <InfoCheckbox
                 label={`Include ${count(photos)} ${photos === 1 ? 'photo' : 'photos'}`}
-                description="Photos are OCRed only when asked for: most show no text."
+                info="Photos are OCRed only when asked for: most show no text."
                 value={images}
                 onChange={setImages}
                 isDisabled={isSaving}

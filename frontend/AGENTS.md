@@ -2,6 +2,20 @@
 
 Project-specific guidance for AI coding agents.
 
+## castle rules
+
+- Explanations go in info tips, not visible text. A label stays short and
+  visible; anything that explains it (formats, examples, what an option does,
+  a dialog's or section's intro) goes in the design system's `InfoTip`:
+  - fields with `labelTooltip` (TextInput, Selector, MultiSelector, Switch, …):
+    pass it there, never `description`;
+  - checkboxes: `InfoCheckbox` (`src/components/InfoCheckbox.tsx`), as
+    CheckboxInput has no `labelTooltip`;
+  - dialogs: an `InfoTip` in `DialogHeader`'s `endContent`; sections: an
+    `InfoTip` next to the heading.
+- Keep visible what the user must see to act: state (counts, what is left out
+  or selected), errors, banners, empty states.
+
 <!-- ASTRYX:START -->
 Astryx v0.7.17 · 174 components
 CLI: run every command as `bunx astryx <cmd>` (shown below as `astryx ...`).
