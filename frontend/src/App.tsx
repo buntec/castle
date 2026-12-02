@@ -2,6 +2,7 @@ import {useCallback, useEffect, useState} from 'react';
 import {AppShell} from '@astryxdesign/core/AppShell';
 import {HStack} from '@astryxdesign/core/Layout';
 import {Center} from '@astryxdesign/core/Center';
+import {useAnnounce} from '@astryxdesign/core/hooks';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {TopNav, TopNavHeading, TopNavItem} from '@astryxdesign/core/TopNav';
 import {DEFAULT_SORT, NO_FILTERS, SORT_KEYS, signIn} from './api';
@@ -117,6 +118,8 @@ export function App({
     setSession('ready');
   }, []);
 
+  const announce = useAnnounce();
+
   useEffect(() => {
     if (ACCESS === 'tailnet') return;
     const token = tokenFromUrl();
@@ -125,8 +128,13 @@ export function App({
     window.history.replaceState(null, '', '#/');
     signIn(token)
       .then(() => setSession('ready'))
-      .catch((e: unknown) => setSession({error: e instanceof Error ? e.message : String(e)}));
-  }, []);
+      .catch((e: unknown) => {
+        const error = e instanceof Error ? e.message : String(e);
+        setSession({error});
+        // The banner is only seen: say why signing in ended, too.
+        announce(`Could not sign in: ${error}`, 'assertive');
+      });
+  }, [announce]);
 
   useEffect(() => {
     const onHash = () => {

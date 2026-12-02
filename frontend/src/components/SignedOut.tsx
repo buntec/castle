@@ -15,9 +15,10 @@ export function SignedOut({error}: {error: string | null}) {
         <Heading level={1}>Not signed in</Heading>
         {error != null && <Banner status="error" title="Could not sign in" description={error} />}
         <Text color="secondary">
-          Open the link that <Code size="inherit">castle serve</Code> printed when it started. If
-          castle runs as a service, run <Code size="inherit">castle service open</Code> instead.
-          Either signs this browser in until the server stops.
+          Open the link that <Code size="inherit">castle serve</Code> printed when it started; it
+          signs this browser in until the server stops. If castle runs as a service, run{' '}
+          <Code size="inherit">castle service open</Code> instead: it opens castle, signed in, in
+          your default browser.
         </Text>
       </VStack>
     </Card>
