@@ -552,7 +552,7 @@ export function removeFiles(hashes: string[], confirm: number): Promise<RemoveRe
   return send('POST', '/api/remove', {hashes, confirm});
 }
 
-export type OcrStatus ='queued' | 'running' | 'done' | 'no_text' | 'failed' | 'cancelled';
+export type OcrStatus = 'queued' | 'running' | 'done' | 'no_text' | 'failed' | 'cancelled';
 
 export type OcrJob = {
   id: number;

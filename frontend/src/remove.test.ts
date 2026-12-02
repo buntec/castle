@@ -33,13 +33,15 @@ test('one file is confirmed by the start of its name', () => {
 });
 
 test('typing must match exactly', () => {
-  expect(isConfirmed('holi', 'holi')).toBe(true);
-  expect(isConfirmed('Holi', 'holi')).toBe(false);
-  expect(isConfirmed('hol', 'holi')).toBe(false);
-  expect(isConfirmed('holi ', 'holi')).toBe(false);
-  expect(isConfirmed('Café', 'Café')).toBe(true);
-  expect(isConfirmed(' 37 ', '37')).toBe(true);
-  expect(isConfirmed('36', '37')).toBe(false);
+  expect(isConfirmed('holi', 'holi', false)).toBe(true);
+  expect(isConfirmed('Holi', 'holi', false)).toBe(false);
+  expect(isConfirmed('hol', 'holi', false)).toBe(false);
+  expect(isConfirmed('holi ', 'holi', false)).toBe(false);
+  expect(isConfirmed('Café', 'Café', false)).toBe(true);
+  expect(isConfirmed(' 37 ', '37', true)).toBe(true);
+  expect(isConfirmed('36', '37', true)).toBe(false);
+  // A name that starts with digits is still matched exactly.
+  expect(isConfirmed(' 2024', '2024', false)).toBe(false);
 });
 
 test('several files are confirmed by their number', () => {

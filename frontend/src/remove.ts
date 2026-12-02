@@ -46,9 +46,10 @@ export function confirmation(files: number, name: string | null): string {
 
 /**
  * Whether `typed` confirms: exactly what was asked, case and all (in the
- * same Unicode form). Spaces around a number do not count.
+ * same Unicode form). Spaces around a number of files (`isCount`) do not
+ * count; around a name that starts with digits, they do.
  */
-export function isConfirmed(typed: string, expected: string): boolean {
+export function isConfirmed(typed: string, expected: string, isCount: boolean): boolean {
   const t = typed.normalize('NFC');
-  return /^\d+$/.test(expected) ? t.trim() === expected : t === expected;
+  return isCount ? t.trim() === expected : t === expected;
 }

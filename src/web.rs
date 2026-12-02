@@ -1600,10 +1600,26 @@ async fn remove(
         if !found.is_empty() {
             // Every one is in the index, so none needs the log's word.
             let logged = std::collections::HashSet::new();
-            // Before removing: even if that fails halfway, no job keeps
-            // a removed file's name, or spends time on its text.
-            ocr.forget_hashes(&found.iter().cloned().collect());
-            let forgotten = maintenance::remove_resolved(store, conn, &found, &logged, device)
+            let removed = maintenance::remove_resolved(store, conn, &found, &logged, device);
+            // After removing, so that jobs queued meanwhile go too, and only
+            // for files that are gone: a removal failing before its
+            // tombstones are logged leaves the files, and their jobs. A job
+            // running cannot keep its result before this (the lock is held).
+            // Only the files asked about are looked up, not the whole index;
+            // if that fails, all their jobs go (better than names kept).
+            let gone = (|| -> Result<std::collections::HashSet<String>> {
+                let mut indexed = conn.prepare("SELECT 1 FROM blobs WHERE hash = ?1")?;
+                let mut gone = std::collections::HashSet::new();
+                for h in &found {
+                    if !indexed.exists([h])? {
+                        gone.insert(h.clone());
+                    }
+                }
+                Ok(gone)
+            })()
+            .unwrap_or_else(|_| found.iter().cloned().collect());
+            ocr.forget_hashes(&gone);
+            let forgotten = removed
                 .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
             say!(
                 "removed {} file(s), {}, from the web UI",

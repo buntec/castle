@@ -95,7 +95,7 @@ export function RemoveForm({
 
   const isReady = one == null || blob != null;
   const expected = confirmation(n, blob?.name ?? null);
-  const confirmed = isReady && isConfirmed(typed, expected);
+  const confirmed = isReady && isConfirmed(typed, expected, one == null);
   const [it, its, itWas] = n === 1 ? ['it', 'its', 'it was'] : ['them', 'their', 'they were'];
   const total = targets.reduce((sum, f) => sum + f.size, 0);
 

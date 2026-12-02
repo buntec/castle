@@ -182,7 +182,7 @@ Bulk actions work on files selected in List, Grid, or Map-cluster results:
   per tag; retryable if partially failed).
 - Multi-file corrections and tag changes to 50+ files ask for confirmation. OCR
   does not, since it only adds text to un-OCRed files. Deleting always asks,
-  with the number of files typed.
+  with the number of files typed (for one file, the start of its name).
 - Limits: up to 10,000 files and 100 tags per change.
 
 ## Deleting files
@@ -204,7 +204,8 @@ does ([what that means](store.md#remove)).
 | One file | The first 4 characters of its name as the details panel shows it (the whole name if shorter) |
 | Several files | The number of files |
 
-- The name is matched exactly, case included. Characters count as a reader
+- The name is matched exactly, case and spaces included (only a number of
+  files may have spaces around it). Characters count as a reader
   sees them (an emoji or accented letter is one), and non-UTF-8 bytes are typed
   as shown (`\xff`). Content with several paths uses the name in the details
   header, which may differ from the name a list row shows.

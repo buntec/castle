@@ -63,6 +63,9 @@ export function DetailFrame({
   // load again (when its OCR finishes, say) without closing it.
   const [deleting, setDeleting] = useState<Blob | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  // A removal failed in a way that may have removed the open file: its
+  // details load again, and say so if it is gone.
+  const [maybeRemoved, setMaybeRemoved] = useState(0);
   const width = useResizable({
     defaultSize: 440,
     minSize: 320,
@@ -74,7 +77,7 @@ export function DetailFrame({
     selected == null ? null : (
       // Keyed by the file: replies to edits of another file never land here.
       <BlobDetail
-        key={`${selected}:${revision}:${ocrDone}`}
+        key={`${selected}:${revision}:${ocrDone}:${maybeRemoved}`}
         hash={selected}
         onClose={() => onSelect(null)}
         onSelect={onSelect}
@@ -133,7 +136,10 @@ export function DetailFrame({
               // Stays open to show what went wrong.
               if (reply.warning == null && reply.errors.length === 0) setDeleting(null);
             }}
-            onMaybeChanged={() => onRemoved?.([])}
+            onMaybeChanged={() => {
+              setMaybeRemoved(n => n + 1);
+              onRemoved?.([]);
+            }}
             onSignedOut={onSignedOut}
           />
         )}
