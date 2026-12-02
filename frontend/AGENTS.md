@@ -15,6 +15,10 @@ Project-specific guidance for AI coding agents.
     `InfoTip` next to the heading.
 - Keep visible what the user must see to act: state (counts, what is left out
   or selected), errors, banners, empty states.
+- `.claude/CLAUDE.md` only imports this file (`@../AGENTS.md` between the
+  Astryx markers), so Claude Code gets these rules too. After `astryx upgrade`
+  or `astryx init`, check that it still does: they may write a copy of the
+  Astryx block back into it.
 
 <!-- ASTRYX:START -->
 Astryx v0.7.17 · 174 components
