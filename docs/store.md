@@ -18,9 +18,12 @@ tmp/                   staging directory for files being ingested
 - Blobs and logs are the source of truth; everything else is derived.
 - Permissions are owner-only: directories `0700`, files `0600`, blobs `0400`.
 - Both the index and log contain filenames and extracted file text.
-- Each device appends to its own log file named after its hostname (or `ingest --device`).
+- Each device writes its own log file, named after its hostname (or
+  `ingest --device`).
 - Stores with a newer format version are refused cleanly rather than misread.
-- Pre-format-1 stores (`{"castle_store": 1}` or `2`) are readable as-is and upgraded to the format 1 marker before Castle's first log write (older binaries then refuse them).
+- Pre-format-1 stores (`{"castle_store": 1}` or `2`) are readable as-is and
+  upgraded to the format 1 marker before Castle first writes to their log (older
+  versions then refuse them).
 
 ## Source paths
 
@@ -35,14 +38,20 @@ preserves exact bytes everywhere:
 | `--json` / Web API | `path`, plus `path_hex` only when `path` is not exact ([details](commands.md#paths-that-are-not-utf-8)) |
 
 - Skipping unchanged files, `verify`, and `export` all operate on exact bytes.
-- Legacy records from older builds store only a lossy `path` (`U+FFFD`); re-ingesting those files hashes them again and logs their exact path bytes.
+- Legacy records from older builds store only a lossy `path` (`U+FFFD`);
+  re-ingesting those files hashes them again and logs their exact path bytes.
 
 ## Ingesting a file, step by step
 
-1. Copy the file into `tmp/`, mark it read-only (`0400`), fsync it, re-hash it, and link it into `blobs/`. Every newly created parent directory is fsynced as well.
-2. Check file size and mtime before and after copying; if the source changed mid-copy, fail rather than logging mismatched metadata.
-3. Read files sequentially rather than memory-mapping them, so truncated files or failing disks return I/O errors instead of crashing with `SIGBUS`.
-4. Append and fsync the log record, then update `index.sqlite`. Log syncs and index commits batch every 5,000 files.
+1. Copy the file into `tmp/`, mark it read-only (`0400`), fsync it, re-hash it,
+   and link it into `blobs/`. Every newly created parent directory is fsynced as
+   well.
+2. Check file size and mtime before and after copying; if the source changed
+   mid-copy, fail rather than logging mismatched metadata.
+3. Read files sequentially rather than memory-mapping them, so truncated files
+   or failing disks return I/O errors instead of crashing with `SIGBUS`.
+4. Append and fsync the log record, then update `index.sqlite`. Log syncs and
+   index commits batch every 5,000 files.
 
 On macOS, durability requires `F_FULLFSYNC`, which flushes the entire drive
 cache. Threads syncing concurrently share a single flush (`src/fsync.rs`) on
@@ -51,87 +60,146 @@ flushes. Network and FUSE filesystems sync each file individually.
 
 Crash safety:
 
-- At worst, a crash leaves an unlogged blob in `blobs/`, which `castle verify` reports.
-- `index.sqlite` tracks the last applied log sequence number (`log_state`); if an index update is interrupted, the next command rebuilds it automatically.
-- A torn log line at the end of a file is moved aside before the next write (or completed if only its trailing newline was missing).
+- At worst, a crash leaves an unlogged blob in `blobs/`, which `castle verify`
+  reports.
+- `index.sqlite` records the last log sequence number it applied (`log_state`);
+  if an index update failed or was interrupted, the next command rebuilds it
+  first.
+- A torn log line at the end of a file is moved aside the next time Castle
+  writes to that log (or completed if only its trailing newline is missing).
 
 ## OCR on demand
 
-How `castle ocr` and web UI OCR jobs update the store (see [OCR](metadata.md#ocr)):
+How `castle ocr` and web UI OCR jobs update the store (see
+[OCR](metadata.md#ocr)):
 
-- OCR runs without holding the store lock: blobs are immutable and pages pipe directly to Tesseract without temporary files.
-- Saving a result acquires the exclusive lock, writes `ocr/ab/cd/<hash>` via `tmp/` (write, fsync, rename, fsync parent), and updates the index text to match what `reindex` produces.
-- If the target was removed or OCRed concurrently, the result is discarded.
-- A crash between writing `ocr/` and updating the index leaves saved text unindexed until the next `castle reindex`.
-- Only files without existing `ocr/` entries can be OCRed, because replication copies OCR text only where absent.
+- OCR runs without holding the store lock: blobs never change, and pages pipe
+  directly to Tesseract without temporary files.
+- Saving a result acquires the exclusive lock, writes `ocr/ab/cd/<hash>` via
+  `tmp/` (write, fsync, rename, fsync parent), and updates the index text so it
+  matches what `reindex` produces.
+- If the file was removed or OCRed concurrently, the result is discarded.
+- A crash between writing `ocr/` and updating the index leaves saved text
+  unindexed until the next `castle reindex`.
+- Only files without saved OCR text are OCRed: replication copies kept OCR text
+  only where absent, so changed text would not reach replicas.
 
 ## Log replay
 
-- Every record gets a monotonically increasing sequence number under the exclusive store lock across all device logs. Rebuilds replay in sequence order.
+- Every record receives a monotonically increasing sequence number under the
+  exclusive store lock across all device logs. Rebuilds replay in sequence
+  order.
 - Legacy records without sequence numbers replay first, ordered by timestamp.
-- Any unreadable non-trailing line is treated as corruption, not an interrupted write. Commands reading the log abort with the file, line number, and recovery instructions (see [A damaged log](backups.md#a-damaged-log)) while leaving the existing index intact. Even read-only commands (`find`, `serve`) check the tail of the log and fail if the last line is damaged.
+- Any other unreadable line is damage, not an interrupted write. Every command
+  reading the log there stops with its file, line number, and recovery steps
+  (see [A damaged log](backups.md#a-damaged-log)), keeping the previous index.
+  A damaged last line also stops read-only commands (`find`, `serve`), which
+  check the index against the log's end.
 
 ## reindex
 
-- Scrubs log history of previously removed content (from older versions that retained it), while preserving content later re-ingested with `--allow-removed`.
-- Builds a fresh index beside the old one and swaps it into place atomically, ensuring deleted rows cannot linger in SQLite free pages.
-- Runs automatically if the index is missing or from a different schema version.
-- Fails if any logged blob is missing or unreadable, keeping the previous index if it was still current.
+- First scrubs the log of removed content's history, as `remove` does (older
+  versions kept it). Content re-ingested afterward stays.
+- Builds a new index beside the old one and swaps it in atomically. An index
+  from a version before this scrubbing is rebuilt automatically, so deleted rows
+  do not linger in its free pages.
+- Runs automatically when the index is missing or from another schema version.
+- Fails if a logged blob is missing or unreadable, keeping the previous index if
+  it was still current.
 
 ## verify
 
 Checks the store directly against the log:
 
-- Damaged log lines, with file and line number (if any exist, verification stops since further checks require a valid log)
+- Damaged log lines, with file and line number (if any exist, further checks
+  stop because they require a readable log)
 - Logged blobs missing from disk
 - Blobs on disk with no log entry
 - Removed blobs still present on disk
-- Removed content whose pre-removal history (paths, tags) still appears in the log (cleaned up by `reindex`)
-- Mismatches between `index.sqlite` and the log (blobs, sources, tombstones, tags, corrections)
+- Removed content whose history (paths, tags) still appears in the log
+  (`reindex` scrubs it)
+- Mismatches between `index.sqlite` and the log (blobs, sources, tombstones,
+  tags, corrections)
 - Stray files inside `blobs/` outside expected hash paths
 
-`verify --full` additionally re-hashes every blob, distinguishing I/O read errors
-from hash mismatches.
+`verify --full` also re-hashes every blob, reporting read errors separately from
+hash mismatches.
 
 ## remove
 
-- Appends a tombstone record before deleting anything, so `reindex` never revives the content.
+- Logs a tombstone before deleting anything, so `reindex` never brings the
+  content back.
 - Deletes the blob and its saved OCR text.
-- Blocks future ingests of the same hash unless `--allow-removed` is passed.
-- Also accepts hashes of unlogged blobs on disk (cleaning up `verify` findings after interrupted ingests or removals) without writing a tombstone, so the file can still be ingested later.
-- Rewrites log files atomically before deleting the blob, stripping all pre-removal ingests (source paths), tags, corrections, earlier removals, and torn lines referencing that hash while leaving only the tombstone. An interrupted removal leaves the blob on disk so `verify` detects it and re-running `remove` finishes cleanup.
-- Uses SQLite `secure_delete` (including FTS5) to overwrite deleted index rows, and deletes any abandoned `index.sqlite.new`.
-- Cannot erase data retained by the filesystem, SSD wear-leveling, or external backups. See [Removing content from backups](backups.md#removing-content-from-backups).
+- Blocks future ingests of the same content unless `--allow-removed` is passed.
+- Also accepts hashes of unlogged blobs on disk (to clean up `verify` findings
+  after an interrupted ingest or removal) without writing a tombstone, so the
+  original can still be ingested later.
+- Rewrites log files atomically before deleting the blob so removed content
+  keeps only its tombstone: its ingests (source paths), tags, corrections, and
+  earlier removals are dropped, along with incomplete lines mentioning it (torn
+  last lines and `*.torn-*` files). Traces of an unlogged blob (such as a torn
+  ingest record) are removed too. An interruption leaves the blob on disk so
+  `verify` reports it and re-running `remove` finishes cleanup.
+- Overwrites deleted index rows via SQLite `secure_delete` (including FTS5) and
+  deletes any abandoned `index.sqlite.new`.
+- Cannot erase data retained by the filesystem, SSD wear-leveling, or backups.
+  See [Removing content from backups](backups.md#removing-content-from-backups).
 
 ## Replication
 
-How `castle replicate TO` synchronizes stores (see [`replicate`](commands.md#replicate)):
+How `castle replicate TO` copies what `TO` lacks (see
+[`replicate`](commands.md#replicate)):
 
-- Records are matched by content equality ignoring `seq`; each store assigns its own sequence numbers.
-- Missing records are appended to the matching device log in source replay order.
-- Pre-removal history from older stores is never copied.
-- Records for content tombstoned in `TO` are skipped unless they follow a tombstone `TO` holds (either its own if shared, or a newer one being copied), ensuring only content re-ingested with `--allow-removed` returns.
-- Tombstones are always propagated. Copying a tombstone into `TO` deletes the blob and scrubs its history just like `remove`.
-- Missing blobs referenced by `TO`'s existing log are restored if present in the source.
-- Write order mirrors ingest: copy, fsync, re-hash, and link blobs (plus OCR text), then append and fsync log records, then update the index incrementally to match `reindex`.
-- New `ocr/` files for blobs `TO` already holds are indexed and copied on subsequent runs.
-- Crash recovery is idempotent: re-running finishes any unrecorded blobs, pending OCR copies, or unlinked tombstoned blobs.
-- Verifies the source has every blob its log references before writing anything to `TO`.
-- Conflicting concurrent edits to the same blob in both stores (e.g. tagging in one and untagging in the other) replay in each store's local receive order and can diverge; resolve by re-applying the desired edit in one store and replicating.
-- Local two-store locking acquires locks in canonical path order to prevent deadlocks during simultaneous bidirectional replication.
+- Records are matched by content equality ignoring `seq`; each store assigns its
+  own sequence numbers.
+- Missing records are appended to the matching device log, numbered after all of
+  `TO`'s existing records, in source replay order.
+- Records from before the source's last removal of their content (history kept
+  by an older version) are never copied.
+- Records of content `TO` removed are skipped unless they follow a removal `TO`
+  will have (its own last one if the source shares it, or one copied now), so
+  only content re-ingested with `--allow-removed` returns.
+- Removals are always copied. Content removed in both stores (even at different
+  times) ends up with the same tombstone in both. Copying a removal into `TO`
+  deletes its blob and scrubs its history, as `remove` does.
+- Missing blobs referenced by `TO`'s log are copied back if the source has them.
+- Write order mirrors ingest: copy, fsync, re-hash, and link blobs (with their
+  OCR text), then append and fsync log records, then update the index
+  incrementally so it matches `reindex`.
+- OCR text for blobs `TO` already holds goes into the index first, then into
+  `ocr/`, so text added by `castle ocr`, the web UI, or `reindex --ocr` reaches
+  replicas that lack it.
+- Crash recovery is idempotent: a crash leaves at worst blobs without records,
+  OCR text not yet copied, or removed blobs still on disk; running again
+  finishes all of them.
+- Verifies the source has every blob its log references before writing anything
+  to `TO`.
+- Concurrent conflicting edits to the same blob in both stores (e.g. tagging in
+  one and untagging in the other) each land last in the other store and can
+  diverge; re-apply the desired change in one store and replicate.
+- Local two-store locks are acquired in canonical path order, preventing
+  deadlocks during simultaneous bidirectional replication.
 
 ### Over SSH
 
 `castle replicate HOST:PATH` runs `ssh -T HOST castle replicate-receive PATH`
 (`src/remote.rs`):
 
-- Exchanges newline-delimited JSON control messages on stdin/stdout, streaming raw blob payloads after size headers in batches (no per-blob round trips).
-- Forwards remote stderr locally, rendering `\x01castle-progress` updates as local progress bars.
-- Handshakes protocol version, Castle version, and source store format upfront; incompatible versions or unsupported formats fail before writing.
-- Streams each blob into remote `tmp/` and verifies its hash before linking; log records are written only after all blobs succeed.
-- Validates all received log records, device log filenames, and requested hashes on both sides.
-- Passes `-T` to `ssh` to disable PTY allocation (which would corrupt binary framing) regardless of `~/.ssh/config`.
-- Holds a shared lock on the source for the full transfer and uses a non-blocking exclusive lock attempt on the destination to prevent deadlocks if two machines replicate to each other concurrently.
+- Exchanges newline-delimited JSON messages on stdin/stdout, streaming raw blob
+  bytes after size headers in batches (no per-blob round trips).
+- Forwards remote stderr locally, rendering `\x01castle-progress` lines as local
+  progress bars.
+- Handshakes protocol version, Castle version, and source store format upfront;
+  incompatible protocols or newer formats fail before anything is written.
+- Streams each blob into remote `tmp/` and re-hashes it before linking; log
+  records are written only after every blob has arrived intact.
+- The destination checks every received record and device log filename before
+  writing anything; the source checks every hash it is asked for.
+- Passes `-T` to `ssh` to disable PTY allocation (which would corrupt binary
+  framing), overriding `~/.ssh/config`.
+- Holds a shared lock on the source for the whole run and uses a non-blocking
+  exclusive lock attempt on the destination, preventing deadlocks if two
+  machines replicate to each other at once.
 
 ## Index tables
 

@@ -1,29 +1,39 @@
 # Performance
 
-Benchmarks for stores with hundreds of thousands of files, and how to reproduce
-them. All measurements use a synthetic corpus—no personal files are involved.
+Benchmarks for stores with hundreds of thousands of files, and how to measure
+again. All numbers use a synthetic corpus; no personal files are involved.
 
 ## Measuring
 
 ```sh
 just scale                          # 100,000 files in a temp directory
 just scale 500000                   # larger corpus
-just scale 20000 /tmp/castle-20k    # kept in a custom directory
+just scale 20000 /tmp/castle-20k    # kept in a directory of your own
 ```
 
-- `examples/synth_corpus.rs` deterministically generates a mixed corpus for a given `N` and seed: small JPEGs with EXIF dates (2000–2024) and GPS near a dozen cities, resized/re-encoded near-duplicates, exact duplicates, text notes, and PDFs.
-- `scripts/scale.sh` ingests the corpus into a fresh store and times CLI commands, re-ingest, `reindex`, `verify`, and web API calls (search, timeline, map, folders, bulk tagging), printing wall time, CPU usage (user + system as a percentage of one core), and peak RSS (floor of 5–8 MiB from the Perl timeout wrapper).
-- Never touches a real store or your config file. Temporary directories are deleted on exit unless `KEEP=1`; named directories are kept and must be empty or contain a `.castle-scale` marker from a prior run.
-- Corpus disk usage is ~10 KB per file (~5 GB for 500k files). Refuses to run if estimated usage exceeds `MAX_GB` (default 20) or half of free disk space.
-- `STEP_TIMEOUT` (default 3600 s) caps every step so hangs fail cleanly.
-- Set `CASTLE_BIN=path` to benchmark another binary, or `REUSE_STORE=1` on a kept directory to skip ingest.
+- `examples/synth_corpus.rs` deterministically generates a mixed corpus for a
+  given `N` and seed: small JPEGs with EXIF dates (2000-2024) and GPS near a
+  dozen cities, resized/re-encoded near-duplicates, exact copies, text notes,
+  and PDFs.
+- `scripts/scale.sh` ingests the corpus into a fresh store and times CLI
+  commands, re-ingest, `reindex`, `verify`, and web API calls (search, timeline,
+  map, folders, bulk tagging), printing wall time, CPU (user + system as a share
+  of one core), and peak RSS (at least 5-8 MiB from the Perl timeout wrapper).
+- Never uses a real store or your config file. Temporary directories are deleted
+  on exit unless `KEEP=1`; a named directory is kept and must be empty or have a
+  `.castle-scale` marker from an earlier run.
+- Disk use is ~10 KB per file (~5 GB for 500k files). Refuses to start beyond
+  `MAX_GB` (default 20) or half of free disk space.
+- `STEP_TIMEOUT` (default 3600 s) bounds every step so a hang fails cleanly.
+- Set `CASTLE_BIN=path` to test another build, or `REUSE_STORE=1` on a kept
+  directory to skip ingest.
 
 ## Results
 
-Measured on an Apple silicon Mac (arm64, APFS) under light background load;
-treat small differences as noise. "Before" is `v0.1.0` (`main` at `cda4249`),
-measured with an earlier generator producing identical counts, types, and sizes
-(391 MB at 100k files) with different pixel patterns.
+Measured on an Apple silicon Mac (arm64, APFS), shared with other work; treat
+small differences as noise. "Before" is `v0.1.0` (`main` at `cda4249`), measured
+with an earlier generator whose photos differed only in pixel patterns (file
+count, kinds, and sizes were identical: 391 MB at 100k).
 
 ### 100k files
 
@@ -61,16 +71,17 @@ measured with an earlier generator producing identical counts, types, and sizes
 | serve (whole session) | | | | 32 | 42 |
 
 - `v0.1.0` did not record CPU percentage; its ingest used ~40% of one core.
-- `dups --similar` changed primarily because the older generator's pixel patterns collapsed into one large similarity cluster.
-- `reindex` ranged from 7.7–10.4 s across runs (normal shared-machine variance).
+- `dups --similar` changed mainly because the older generator's pixel patterns
+  fell into one huge cluster of "similar" photos.
+- `reindex` ran in 7.7-10.4 s across runs (normal shared-machine variance).
 - Store size: 583 MB (161 MB index) for the 391 MB corpus.
 
 ### The Folders view, 100k files
 
-Measured later on the same machine across 100k paths on one device. Listing a
-folder scans its prefix range on `provenance`'s primary key (no secondary
-index), so the device root is slowest while leaf folders scan only their own
-entries:
+Measured later on the same kind of machine, with 100k paths on one device. A
+folder listing scans its prefix range on `provenance`'s primary key (no
+secondary index), so the device root is slowest while a leaf folder scans only
+its own entries:
 
 | Request | Wall (s) |
 |---------|---------:|
@@ -84,10 +95,10 @@ entries:
 
 ### 500k files
 
-"Before" times `v0.1.0` queries against a 500k store built by the newer binary
-(`v0.1.0` hung during ingest; see below). "After" numbers predate a fix applying
-the 64 MiB SQLite page cache to newly created indexes too (which later sped up
-100k ingest by 10% and `reindex` by 25%).
+"Before" times `v0.1.0` queries on a 500k store built by the new build (`v0.1.0`
+hung during ingest; see below). "After" numbers were measured before a fix that
+also gave newly created indexes the 64 MiB page cache (instead of SQLite's 2 MiB
+default), which sped up 100k ingest by 10% and `reindex` by 25%.
 
 | Step | Before (s) | After (s) | After CPU | Before MiB | After MiB |
 |------|-----------:|----------:|----------:|-----------:|----------:|
@@ -121,22 +132,28 @@ Additional 500k steps (after):
 | serve (whole session) | | | 65 |
 
 - Store size: 2.8 GB (734 MB index) for the 2.0 GB corpus.
-- `reindex` was slower than `v0.1.0` at 500k (57–71 s vs. 44 s); tracked as a follow-up.
+- `reindex` was slower than `v0.1.0` at 500k (57-71 s vs. 44 s); tracked as a
+  follow-up.
 
 ### The old build hangs
 
-`v0.1.0` could deadlock permanently when ingesting many photos (observed at 4,500
-files on 20k and 100k runs, 0% CPU). Profiling with `sample` revealed a rayon
-thread-pool deadlock:
+`v0.1.0` could hang permanently during an ingest of many photos. It hung at 100k
+and at 20k files of this corpus (at 4,500 files), with 0% CPU. Profiling with
+`sample` showed a rayon thread-pool deadlock:
 
-- All ingest workers (on rayon's global pool) blocked sending to a full writer channel.
-- The writer thread decoded a JPEG for perceptual hashing via `jpeg-decoder`, which dispatched parallel work onto the same global rayon pool and waited for it.
-- Because every global pool thread was already blocked on the writer, decoding never made progress.
+- Every ingest worker (on rayon's global pool) blocked sending to a full writer
+  channel.
+- The writer decoded a JPEG for perceptual hashing via `jpeg-decoder`, which
+  dispatched parallel work onto the same global rayon pool and waited for it.
+- Because every global pool thread was already blocked on the writer, no thread
+  was left to decode.
 
-This triggered whenever duplicate races forced the writer to decode a blob
-already stored but not yet indexed. Giving ingest workers a dedicated thread
-pool fixed it (covered by `writer_decoding_photos_does_not_hang` in
-`src/ingest.rs`).
+This triggered when duplicate races forced the writer to decode a blob already
+stored but not yet indexed. Giving workers their own thread pool fixed it. The
+test `writer_decoding_photos_does_not_hang` (`src/ingest.rs`) forces the writer
+to decode every file with a two-slot channel: on the old code it hung in each of
+two runs (failing after its 120 s timeout); with the fix it takes about a
+second.
 
 ## What changed
 
@@ -145,7 +162,7 @@ pool fixed it (covered by `writer_decoding_photos_does_not_hang` in
 | Serialized per-file `F_FULLFSYNC` flushes on macOS (~40% of one core) | Coalesce concurrent flushes into one `F_FULLFSYNC` ([`src/fsync.rs`](../src/fsync.rs)); write order in [Store](store.md) unchanged |
 | SQLite rollback journal rewritten every 500 files | Batch commits and log syncs every 5,000 files; 64 MiB page cache |
 | Sequential stat and per-file lookups on re-ingest | Parallel stat and blob checks in chunks of 4,096 files |
-| `verify` allocating owned strings for every provenance row | Stream SQLite rows against borrowed replayed log entries |
+| `verify` allocating owned strings for every source | Stream SQLite rows against borrowed replayed log entries |
 | Queries without `--near` sorting all matches before paginating | Push `LIMIT` into SQL for bounded top-N sorting |
 | Global rayon pool deadlock during ingest | Dedicated thread pool for ingest workers |
 
@@ -153,21 +170,27 @@ pool fixed it (covered by `writer_decoding_photos_does_not_hang` in
 
 Replacing rowid tables with `WITHOUT ROWID` hash-keyed tables plus
 `provenance(hash, path)` and `blobs(kind, hash)` indexes sped up `stats` and
-`find --sort name` at 500k files, but caused random B-tree inserts across an
-800 MB index exceeding SQLite's page cache—regressing 500k ingest from 1866 s
-to 2671 s. Kept the existing schema (version 15).
+`find --sort name` at 500k files, but caused random inserts across an 800 MB
+index far larger than SQLite's page cache (2 MiB in those runs). That regressed
+500k ingest to 2671 s at 50% CPU, compared to 1866 s at 68% CPU with the
+existing schema (version 15).
 
 ## What is still slow
 
-- Ingest is bottlenecked by filesystem metadata syscalls (`clone`, `link`, `chmod`, `mkdir`, `unlink`, which APFS serializes per directory) and the single SQLite writer thread (~1+ core total CPU).
-- `verify` holds the full replayed log in memory (~855 MiB at 500k files, ~1.7 KB/file).
-- `reindex` and `verify --full` saturate all cores on hashing and image decoding.
+- Ingest is bound by filesystem metadata syscalls (`clone`, `link`, `chmod`,
+  `mkdir`, `unlink`, which APFS serializes per directory) and the single SQLite
+  writer thread (just over one core total CPU).
+- `verify` keeps the full replayed log in memory (855 MiB peak at 500k files,
+  ~1.7 KB/file).
+- `reindex` and `verify --full` saturate all cores on hashing and image
+  decoding.
 
 ## Follow-ups
 
-- Secondary/covering indexes for `stats` and `find --sort name` built after ingest rather than updated randomly mid-ingest.
-- Sorting ingest batches by hash before committing to improve B-tree locality.
-- Larger SQLite page cache or WAL mode during ingest.
-- Preparing SQLite rows on worker threads to reduce single-writer load.
-- Lower-memory `verify` without holding the full replayed log in RAM.
+- Hash-keyed or covering indexes for `stats` and `find --sort name`, built after
+  ingest rather than updated randomly mid-ingest.
+- Sorting ingest batches by hash before committing to touch fewer index pages.
+- Larger SQLite page cache or WAL mode during ingest only.
+- Preparing index rows in worker threads to reduce single-writer load.
+- Lower-memory `verify` without keeping the full replayed log in RAM.
 - Investigating the 500k `reindex` regression relative to `v0.1.0`.
