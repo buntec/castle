@@ -1,4 +1,4 @@
-// Turns the repo's Markdown (docs/*.md and the README) into Starlight pages.
+// Turns the repo's Markdown (docs/*.md) into Starlight pages.
 // docs/ stays the only source: nothing here is copied into the site.
 //
 // Plain functions of the Markdown text, so the loader, the sidebar in
@@ -15,15 +15,15 @@ export const BASE = '/castle';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const DOCS_DIR = join(ROOT, 'docs');
-export const README = join(ROOT, 'README.md');
+export const INDEX = join(DOCS_DIR, 'index.md');
 
 /** Pages are docs/*.md, except those starting with `_`. */
 const isPage = (file: string) => file.endsWith('.md') && !file.startsWith('_');
 
-/** The pages under docs/: slug (file name without `.md`) and path. */
+/** Sidebar pages under docs/: slug (file name without `.md`) and path, excluding index.md. */
 export function docFiles(): { slug: string; path: string }[] {
 	return readdirSync(DOCS_DIR)
-		.filter(isPage)
+		.filter((f) => isPage(f) && f !== 'index.md')
 		.sort()
 		.map((f) => ({ slug: f.slice(0, -3), path: join(DOCS_DIR, f) }));
 }
@@ -89,10 +89,10 @@ const isUrl = (t: string) => /^[a-z][a-z0-9+.-]*:/i.test(t) || t.startsWith('//'
 
 /**
  * Rewrites relative links in `markdown` (the file at `path`) for the site:
- * other docs become site pages, the README the landing page, anything
- * else in the repo a link to it on GitHub. Absolute URLs and `#anchors`
- * stay. Throws on a link to a file that does not exist, and on relative
- * images (the site does not serve them yet).
+ * docs/index.md becomes the landing page, other docs become site pages, and
+ * anything else in the repo becomes a link to it on GitHub. Absolute URLs and
+ * `#anchors` stay. Throws on a link to a file that does not exist, and on
+ * relative images (the site does not serve them yet).
  */
 export function rewriteLinks(markdown: string, path: string): string {
 	const errors: string[] = [];
@@ -149,7 +149,7 @@ function siteUrl(target: string, from: string): string {
 		throw new Error(`outside the repo: ${target}`);
 	}
 	if (!existsSync(abs)) throw new Error(`no such file: ${target}`);
-	if (abs === README) return `${BASE}/${hash}`;
+	if (abs === INDEX) return `${BASE}/${hash}`;
 	if (dirname(abs) === DOCS_DIR && isPage(basename(abs))) {
 		return `${BASE}/${basename(abs, '.md')}/${hash}`;
 	}
@@ -158,19 +158,14 @@ function siteUrl(target: string, from: string): string {
 }
 
 /**
- * The README as the landing page: intro paragraph as tagline (plain text),
- * badges and the pointer to this website dropped.
+ * docs/index.md as the landing page: first paragraph as the hero tagline (plain
+ * text), remaining blocks as the page body.
  */
 export function landing(markdown: string): { title: string; tagline: string; body: string } {
-	const { title, body } = splitTitle(markdown, README);
+	const { title, body } = splitTitle(markdown, INDEX);
 	const blocks = splitBlocks(body.trim());
-	// Badge lines: only images wrapped in links.
-	const isBadges = (b: string) => /^(\s*\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)\s*)+$/.test(b);
-	// "Also on the web: <this site>" makes no sense on the site itself.
-	const isSelfLink = (b: string) => !b.includes('\n') && b.includes(`](${SITE}${BASE}/)`);
-	const rest = blocks.filter((b) => !isBadges(b) && !isSelfLink(b));
-	const intro = rest.shift() ?? '';
-	return { title, tagline: plainText(intro), body: rest.join('\n\n') };
+	const intro = blocks.shift() ?? '';
+	return { title, tagline: plainText(intro), body: blocks.join('\n\n') };
 }
 
 /** Markdown split at blank lines, except those inside fenced code blocks. */
