@@ -73,6 +73,9 @@ const MAX_LIMIT: usize = 10_000;
 /// Tags added and removed in one change to many files: each is a pass over
 /// all of them, under the exclusive lock.
 const MAX_BATCH_TAGS: usize = 100;
+/// A Folders selection: `MAX_LIMIT` rows, each a path of up to 4 KiB in hex,
+/// with a hash for a version.
+const SELECTION_BODY_LIMIT: usize = MAX_LIMIT * (2 * 4096 + 256);
 /// A check before uploading: `web_ingest::MAX_CHECK` paths, each up to 4 KiB.
 const CHECK_BODY_LIMIT: usize = 64 << 20;
 const KINDS: [&str; 7] = [
@@ -447,6 +450,11 @@ fn router_for(app: Shared, side: Side) -> Router {
         .route("/timeline", get(timeline))
         .route("/folders", get(folders))
         .route("/folders/zip", get(folder_zip))
+        .route(
+            "/folders/selection",
+            post(folder_selection)
+                .layer(axum::extract::DefaultBodyLimit::max(SELECTION_BODY_LIMIT)),
+        )
         .route("/stats", get(stats))
         .route("/dups", get(dups))
         .route("/ocr", get(ocr_list).post(ocr_start))
@@ -1276,6 +1284,153 @@ impl futures_core::Stream for ChunkStream {
     ) -> std::task::Poll<Option<Chunk>> {
         self.0.poll_recv(cx)
     }
+}
+
+/// A selection in the Folders view: rows ticked and unticked, and earlier
+/// versions ticked by themselves.
+#[derive(Deserialize)]
+struct SelectionRequest {
+    marks: Vec<MarkRequest>,
+    #[serde(default)]
+    versions: Vec<VersionRequest>,
+    /// Only the counts, not the files.
+    #[serde(default)]
+    summary: bool,
+}
+
+#[derive(Deserialize)]
+struct MarkRequest {
+    device: String,
+    /// Exact bytes in lowercase hex: empty for the whole device, ending in
+    /// `/` for a folder, else a file.
+    path: String,
+    include: bool,
+}
+
+#[derive(Deserialize)]
+struct VersionRequest {
+    device: String,
+    /// The file's exact bytes in lowercase hex.
+    path: String,
+    /// The version's whole hash.
+    hash: String,
+}
+
+#[derive(Serialize)]
+struct SelectionReply {
+    /// Different contents: what an action changes.
+    files: usize,
+    /// Different paths selected.
+    paths: usize,
+    bytes: u64,
+    /// The files, as `/find` lists them, unless `summary` or there are more
+    /// than an action takes (`MAX_LIMIT`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hits: Option<Vec<query::Hit>>,
+    /// The files also ingested from paths outside the selection; with
+    /// `hits` only (a lookup per file).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elsewhere: Option<ElsewhereReply>,
+    /// The rows given that select nothing: dropping them changes nothing.
+    unused: UnusedReply,
+}
+
+/// Positions in the request's `marks` and `versions`.
+#[derive(Serialize)]
+struct UnusedReply {
+    marks: Vec<usize>,
+    versions: Vec<usize>,
+}
+
+#[derive(Serialize)]
+struct ElsewhereReply {
+    files: usize,
+    /// Their hashes, with `hits`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hashes: Option<Vec<String>>,
+    /// The devices of their other paths, the first of those paths, and how
+    /// many there are.
+    devices: Vec<String>,
+    other_paths: Vec<folders::OtherPath>,
+    other_path_count: usize,
+}
+
+/// What a selection in the Folders view holds: each different content once,
+/// with the counts the toolbar and dialogs show. Takes the filters of `/find`
+/// in the query, as `/folders` does: a folder selects the paths it lists.
+/// Only reads: actions then take the hashes, as for files picked in a list.
+async fn folder_selection(
+    State(app): State<Shared>,
+    Query(mut q): Query<FindQuery>,
+    axum::Json(req): axum::Json<SelectionRequest>,
+) -> Result<Response, ApiError> {
+    if req.marks.len() + req.versions.len() > MAX_LIMIT {
+        return Err(bad_request(format!(
+            "at most {MAX_LIMIT} rows can be ticked or unticked"
+        )));
+    }
+    let bytes = |h: &str| {
+        source_path::from_hex(h).ok_or_else(|| bad_request(format!("{h}: not lowercase hex bytes")))
+    };
+    let mut marks = Vec::with_capacity(req.marks.len());
+    for m in req.marks {
+        marks.push(folders::Mark {
+            path: bytes(&m.path)?,
+            device: m.device,
+            include: m.include,
+        });
+    }
+    let mut versions = Vec::with_capacity(req.versions.len());
+    for v in req.versions {
+        if v.hash.len() != 64 || !v.hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad_request(format!("{}: not a whole hash", v.hash)));
+        }
+        versions.push(folders::VersionPick {
+            path: bytes(&v.path)?,
+            device: v.device,
+            hash: v.hash.to_ascii_lowercase(),
+        });
+    }
+    let summary = req.summary;
+    (q.sort, q.order, q.limit, q.unit, q.offset) = (None, None, None, None, None);
+    (q.device, q.dir, q.versions, q.summary) = (None, None, false, false);
+    let args = tokio::task::spawn_blocking(move || q.into_args())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))??;
+    let reply = with_index(&app, move |_, conn| {
+        let filter =
+            folders::Filter::of(conn, args.filter).map_err(|e| bad_request(format!("{e:#}")))?;
+        // The files only for the dialogs: not to count, nor more than an
+        // action takes.
+        let up_to = (!summary).then_some(MAX_LIMIT);
+        let s = folders::select(conn, &filter, &marks, &versions, up_to)?;
+        let hits = s
+            .elsewhere
+            .is_some()
+            .then(|| query::hits_of(conn, &s.hashes))
+            .transpose()?;
+        let elsewhere = s.elsewhere.map(|e| ElsewhereReply {
+            files: e.hashes.len(),
+            hashes: hits.as_ref().map(|_| e.hashes),
+            devices: e.devices,
+            other_paths: e.other_paths,
+            other_path_count: e.other_path_count,
+        });
+        Ok(SelectionReply {
+            files: s.files,
+            paths: s.paths,
+            bytes: s.bytes,
+            hits,
+            elsewhere,
+            unused: UnusedReply {
+                marks: s.unused_marks,
+                versions: s.unused_versions,
+            },
+        })
+    })
+    .await?;
+    // Paths and tags of the user's files: never kept by the browser.
+    Ok(no_store(reply))
 }
 
 #[derive(Serialize)]
@@ -2774,6 +2929,131 @@ mod tests {
                 StatusCode::BAD_REQUEST,
                 "{bad}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn folder_selections_resolve_to_files() {
+        let (dir, store, mut conn) = crate::ingest::tests::setup("web-folder-selection");
+        crate::ingest::ingest(
+            &store,
+            &mut conn,
+            &[dir.join("src")],
+            &crate::ingest::tests::opts(),
+        )
+        .unwrap();
+        drop(conn);
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "test".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
+        let c = Some("castle_session_1=secret");
+        let json = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap();
+        let post = |uri: &str, body: serde_json::Value| {
+            Request::post(uri)
+                .header(header::HOST, "localhost:1")
+                .header(header::COOKIE, "castle_session_1=secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, "http://localhost:1")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let top = json(&call(&app, get("/api/folders?device=test", c)).await.2);
+        let src_dir = top["folders"][0]["dir"].as_str().unwrap().to_string();
+        let src = json(
+            &call(
+                &app,
+                get(&format!("/api/folders?device=test&dir={src_dir}"), c),
+            )
+            .await
+            .2,
+        );
+        let b_dir = src["folders"][1]["dir"].as_str().unwrap().to_string();
+
+        let b = serde_json::json!({"marks": [{"device": "test", "path": b_dir, "include": true}]});
+        let (status, headers, body) = call(&app, post("/api/folders/selection", b.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers[header::CACHE_CONTROL], NO_STORE);
+        let s = json(&body);
+        // copy.txt's content is also a/note.txt's.
+        assert_eq!(
+            (s["files"].as_u64(), s["paths"].as_u64()),
+            (Some(2), Some(2)),
+            "{s}"
+        );
+        let e = &s["elsewhere"];
+        assert_eq!(e["files"], 1, "{s}");
+        assert_eq!(e["devices"], serde_json::json!(["test"]));
+        let other = e["other_paths"][0]["path"].as_str().unwrap();
+        assert!(other.ends_with("/src/a/note.txt"), "{s}");
+        assert_eq!(e["other_path_count"], 1);
+        let hits = s["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{s}");
+        assert_eq!(e["hashes"].as_array().unwrap().len(), 1, "{s}");
+        assert!(
+            hits.iter()
+                .all(|h| h["tags"].is_array() && h["mime"].is_string()),
+            "{s}"
+        );
+
+        // Filters as the tree has them; counts only, without the files.
+        let mut summary = b.clone();
+        summary["summary"] = true.into();
+        let s = json(
+            &call(&app, post("/api/folders/selection?text=fox", summary))
+                .await
+                .2,
+        );
+        assert_eq!(s["files"], 1, "{s}");
+        assert!(
+            s.get("hits").is_none() && s.get("elsewhere").is_none(),
+            "{s}"
+        );
+
+        // The whole device, a folder left out.
+        let s = json(
+            &call(
+                &app,
+                post(
+                    "/api/folders/selection",
+                    serde_json::json!({"marks": [
+                        {"device": "test", "path": "", "include": true},
+                        {"device": "test", "path": b_dir, "include": false},
+                    ]}),
+                ),
+            )
+            .await
+            .2,
+        );
+        assert_eq!(s["files"], 1, "{s}");
+        assert_eq!(s["elsewhere"]["files"], 1, "{s}");
+        assert_eq!(
+            s["unused"],
+            serde_json::json!({"marks": [], "versions": []}),
+            "{s}"
+        );
+
+        // Many rows with long paths: more than axum's default body limit.
+        let long = source_path::to_hex(format!("/{}/", "x".repeat(150)).as_bytes());
+        let many: Vec<_> = (0..MAX_LIMIT)
+            .map(|_| serde_json::json!({"device": "test", "path": long, "include": true}))
+            .collect();
+        let many = serde_json::json!({"marks": many, "summary": true});
+        assert!(many.to_string().len() > 2 << 20);
+        let (status, _, body) = call(&app, post("/api/folders/selection", many)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        for bad in [
+            serde_json::json!({"marks": [{"device": "test", "path": "2F", "include": true}]}),
+            serde_json::json!({"marks": [], "versions": [{"device": "test", "path": "2f", "hash": "ab"}]}),
+            serde_json::json!({"marks": vec![
+                serde_json::json!({"device": "test", "path": "", "include": true}); MAX_LIMIT + 1
+            ]}),
+        ] {
+            let (status, _, body) = call(&app, post("/api/folders/selection", bad)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         }
     }
 

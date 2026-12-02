@@ -11,6 +11,8 @@ import type {
   FolderListing,
 } from './api';
 import {bytes} from './format';
+import {pathHex} from './folderSelection';
+import type {Node} from './folderSelection';
 
 /** A folder's contents, as far as they are loaded. */
 export type Loaded =
@@ -37,8 +39,16 @@ export type Row =
       children: Row[];
     }
   | {type: 'folder'; id: string; device: string; folder: Folder; key: string; children: Row[]}
-  | {type: 'file'; id: string; file: FolderFile; children: Row[]}
-  | {type: 'version'; id: string; version: FileVersion; isCurrent: boolean}
+  | {type: 'file'; id: string; device: string; file: FolderFile; children: Row[]}
+  | {
+      type: 'version';
+      id: string;
+      device: string;
+      /** The file it is a version of. */
+      file: FolderFile;
+      version: FileVersion;
+      isCurrent: boolean;
+    }
   /** The rest of a folder's files, not loaded yet. */
   | {type: 'more'; id: string; key: string; device: string; dir: string; count: number;
       isLoading: boolean; error: ApiError | null}
@@ -92,6 +102,7 @@ function contents(key: string, device: string, dir: string, loaded: Loaded | und
     rows.push({
       type: 'file',
       id,
+      device,
       file,
       // Expandable only with several versions; listed newest first.
       children:
@@ -99,6 +110,8 @@ function contents(key: string, device: string, dir: string, loaded: Loaded | und
           ? file.versions.map((version, j) => ({
               type: 'version',
               id: `${id}\u0000${j}`,
+              device,
+              file,
               version,
               isCurrent: j === 0,
             }))
@@ -248,4 +261,25 @@ export function zipTarget(row: Row): ZipTarget | null {
 /** "3 files, 1.5 KiB" */
 export function zipSummaryLabel(files: number, size: number): string {
   return `${files.toLocaleString()} ${files === 1 ? 'file' : 'files'}, ${bytes(size)}`;
+}
+
+/** What ticking a row selects, and how the delete dialog names it: a
+ *  device, a folder or a file (not a version, nor the rows that load). */
+export function pickTarget(row: Row): {node: Node; label: string} | null {
+  switch (row.type) {
+    case 'device':
+      return {node: {device: row.device.name, path: ''}, label: row.device.name};
+    case 'folder':
+      return {
+        node: {device: row.device, path: row.folder.dir},
+        label: `${row.device}:${row.folder.path}`,
+      };
+    case 'file':
+      return {
+        node: {device: row.device, path: pathHex(row.file)},
+        label: `${row.device}:${row.file.path}`,
+      };
+    default:
+      return null;
+  }
 }

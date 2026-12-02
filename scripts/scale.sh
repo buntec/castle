@@ -262,6 +262,16 @@ folders "GET /api/folders (a device's top)" "$URL/folders?device=bench"
 folders "GET /api/folders (corpus folder, all paths)" "$URL/folders?device=bench&dir=$(hex "$SRC/")"
 folders "GET /api/folders (one folder of files)" "$URL/folders?device=bench&dir=$(hex "$SRC/photos/0000/")"
 folders "GET /api/folders text=invoice" "$URL/folders?device=bench&dir=$(hex "$SRC/")&text=invoice"
+# Selections in the Folders view: a whole device counted (as the toolbar does
+# while rows are ticked), and one folder's files fetched (as an action does).
+selection() {
+    api "$1" -H 'Content-Type: application/json' -d "$2" "$URL/folders/selection"
+    grep -q '"files":[1-9]' "$DIR/reply.json" || fail "$1: selects nothing"
+}
+selection "POST /api/folders/selection (a device, counted)" \
+    '{"marks":[{"device":"bench","path":"","include":true}],"summary":true}'
+selection "POST /api/folders/selection (one folder, its files)" \
+    "{\"marks\":[{\"device\":\"bench\",\"path\":\"$(hex "$SRC/photos/0000/")\",\"include\":true}]}"
 api "GET /api/stats" "$URL/stats"
 api "GET /api/tags" "$URL/tags"
 hashes=$(head -10000 "$DIR/photos.txt" | awk 'BEGIN {ORS=""} {printf "%s\"%s\"", (NR > 1 ? "," : ""), $0}')

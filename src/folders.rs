@@ -8,6 +8,9 @@
 //!
 //! Folders are addressed by their exact bytes (`raw`, ending in `/`), never by
 //! their text, which is lossy for paths that are not UTF-8.
+//!
+//! Rows ticked in the view (devices, folders, files, earlier versions) are
+//! resolved here too ([`select`]): to the contents an action then changes.
 
 use std::collections::HashSet;
 
@@ -140,8 +143,19 @@ struct PathRow {
     last_at: i64,
 }
 
+/// Which paths [`for_each_path`] reads.
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    /// Every path, device by device.
+    All,
+    /// The paths on a device that start with these bytes (empty: all of them).
+    Under(&'a str, &'a [u8]),
+    /// One path.
+    Exact(&'a str, &'a [u8]),
+}
+
 /// Call `f` with each path's current row, path by path in the order of
-/// `raw` (device by device without one), under `prefix` on `device`.
+/// `raw` (device by device for [`Scope::All`]), of the paths in `scope`.
 ///
 /// The current row is the latest ingest by `last_seq`, then `last_at` (log
 /// records from before sequence numbers all have 0), then hash: the order of
@@ -149,31 +163,39 @@ struct PathRow {
 /// tie it may pick another.)
 fn for_each_path(
     conn: &Connection,
-    device: Option<&str>,
-    prefix: &[u8],
+    scope: Scope,
     mut f: impl FnMut(PathRow) -> Result<()>,
 ) -> Result<()> {
     let cols = "SELECT device, raw, path, hash, size, last_seq, last_at FROM provenance";
     let mut stmt;
-    let mut rows = match (device, prefix.split_last()) {
-        (None, _) => {
-            stmt = conn.prepare(&format!("{cols} ORDER BY device, raw, hash"))?;
+    let mut rows = match scope {
+        Scope::All => {
+            stmt = conn.prepare_cached(&format!("{cols} ORDER BY device, raw, hash"))?;
             stmt.query([])?
         }
-        (Some(d), None) => {
-            stmt = conn.prepare(&format!("{cols} WHERE device = ?1 ORDER BY raw, hash"))?;
-            stmt.query([d])?
-        }
-        (Some(d), Some((last, head))) => {
-            // Every path that starts with `prefix` sorts between it and the
-            // prefix with its last byte (`/`) one higher.
-            let mut end = head.to_vec();
-            end.push(last + 1);
-            stmt = conn.prepare(&format!(
-                "{cols} WHERE device = ?1 AND raw >= ?2 AND raw < ?3 ORDER BY raw, hash"
+        Scope::Exact(d, raw) => {
+            stmt = conn.prepare_cached(&format!(
+                "{cols} WHERE device = ?1 AND raw = ?2 ORDER BY raw, hash"
             ))?;
-            stmt.query(params![d, prefix, end])?
+            stmt.query(params![d, raw])?
         }
+        Scope::Under(d, prefix) => match prefix.split_last() {
+            None => {
+                stmt =
+                    conn.prepare_cached(&format!("{cols} WHERE device = ?1 ORDER BY raw, hash"))?;
+                stmt.query([d])?
+            }
+            Some((last, head)) => {
+                // Every path that starts with `prefix` sorts between it and the
+                // prefix with its last byte (`/`) one higher.
+                let mut end = head.to_vec();
+                end.push(last + 1);
+                stmt = conn.prepare_cached(&format!(
+                    "{cols} WHERE device = ?1 AND raw >= ?2 AND raw < ?3 ORDER BY raw, hash"
+                ))?;
+                stmt.query(params![d, prefix, end])?
+            }
+        },
     };
     let mut current: Option<PathRow> = None;
     while let Some(r) = rows.next()? {
@@ -213,7 +235,7 @@ fn for_each_path(
 /// The devices with paths that match, by name.
 pub fn devices(conn: &Connection, filter: &Filter) -> Result<Vec<Device>> {
     let mut out: Vec<Device> = Vec::new();
-    for_each_path(conn, None, b"", |p| {
+    for_each_path(conn, Scope::All, |p| {
         if !filter.matches(&p) {
             return Ok(());
         }
@@ -286,7 +308,7 @@ pub fn list(
             bytes: p.bytes,
         });
     };
-    for_each_path(conn, Some(device), dir, |p| {
+    for_each_path(conn, Scope::Under(device, dir), |p| {
         if !filter.matches(&p) {
             return Ok(());
         }
@@ -347,6 +369,344 @@ pub fn list(
         files: page,
         more_files: files.len() - end,
     })
+}
+
+/// A row ticked or unticked in the Folders view: a whole device (`path`
+/// empty), a folder (its bytes, ending in `/`) or a file (its path's bytes).
+/// The nearest mark at or above a path says whether it is selected.
+#[derive(Debug, Clone)]
+pub struct Mark {
+    pub device: String,
+    pub path: Vec<u8>,
+    pub include: bool,
+}
+
+/// One content of one path, ticked by itself: an earlier version.
+#[derive(Debug, Clone)]
+pub struct VersionPick {
+    pub device: String,
+    pub path: Vec<u8>,
+    pub hash: String,
+}
+
+/// A path the content was also ingested from, outside the selection.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct OtherPath {
+    pub device: String,
+    /// As text: bytes that are not UTF-8 as `\xNN`.
+    pub path: String,
+    /// The exact bytes of `path` in hex, only when `path` does not say them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_hex: Option<String>,
+}
+
+/// Other paths named, at most, of the contents also elsewhere.
+pub const OTHER_PATHS_SHOWN: usize = 10;
+
+/// What a selection in the Folders view holds: different contents, which
+/// is what changes when the selection is changed.
+#[derive(Debug, Default, PartialEq)]
+pub struct Selected {
+    /// Different contents.
+    pub files: usize,
+    /// Each content once, in the order of the paths it was found at: only
+    /// when kept (see [`select`]), else empty.
+    pub hashes: Vec<String>,
+    /// Different paths selected (one path may bring several contents).
+    pub paths: usize,
+    /// The contents' total size.
+    pub bytes: u64,
+    /// The contents also elsewhere, with `hashes`.
+    pub elsewhere: Option<Elsewhere>,
+    /// The marks (their positions in those given) that select or leave out
+    /// nothing, or the same as the marks above them: of rows no longer
+    /// shown, or left over. Dropping them changes nothing selected.
+    pub unused_marks: Vec<usize>,
+    /// The versions (positions) not selected: gone, or of a file not shown.
+    pub unused_versions: Vec<usize>,
+}
+
+/// The contents of a selection with a path outside it: on any device, as
+/// any version. They lose those paths too when deleted.
+#[derive(Debug, Default, PartialEq)]
+pub struct Elsewhere {
+    /// In the order of [`Selected::hashes`].
+    pub hashes: Vec<String>,
+    /// The devices of those paths, by name.
+    pub devices: Vec<String>,
+    /// The first of those paths, by device and bytes, of the contents in
+    /// the order of `hashes`.
+    pub other_paths: Vec<OtherPath>,
+    /// How many different paths those are.
+    pub other_path_count: usize,
+}
+
+type Marks<'a> = std::collections::HashMap<&'a [u8], bool>;
+
+/// The mark that decides a path: the nearest at or above it (`marks`: one
+/// device's, by bytes), and whether it selects. None: not selected.
+fn nearest<'a>(marks: &Marks<'a>, raw: &[u8]) -> Option<(&'a [u8], bool)> {
+    let at = |p: &[u8]| marks.get_key_value(p).map(|(&k, &v)| (k, v));
+    if let Some(m) = at(raw) {
+        return Some(m);
+    }
+    nearest_above(marks, raw)
+}
+
+/// The nearest mark above a path, not at it: a folder it is in, or its device.
+fn nearest_above<'a>(marks: &Marks<'a>, path: &[u8]) -> Option<(&'a [u8], bool)> {
+    let at = |p: &[u8]| marks.get_key_value(p).map(|(&k, &v)| (k, v));
+    if path.is_empty() {
+        return None;
+    }
+    // Not a folder's own `/`.
+    let mut end = path.len() - 1;
+    while let Some(i) = path[..end].iter().rposition(|&c| c == b'/') {
+        if let Some(m) = at(&path[..=i]) {
+            return Some(m);
+        }
+        end = i;
+    }
+    at(b"")
+}
+
+/// Whether a path is selected: by the mark that decides it.
+fn is_marked(marks: &Marks, raw: &[u8]) -> bool {
+    nearest(marks, raw).is_some_and(|(_, include)| include)
+}
+
+/// Whether a mark at `path` lies under an including mark of `marks`
+/// above it (not at it): its device, or a folder it is in.
+fn under_include(marks: &Marks, path: &[u8]) -> bool {
+    let above = |p: &[u8]| marks.get(p) == Some(&true);
+    // Not the folder's own `/`.
+    let inside = &path[..path.len().saturating_sub(1)];
+    !path.is_empty()
+        && (above(b"")
+            || inside
+                .iter()
+                .enumerate()
+                .any(|(i, &c)| c == b'/' && above(&path[..=i])))
+}
+
+/// A device (empty) or a folder (ending in `/`), not a file.
+fn is_dir(path: &[u8]) -> bool {
+    path.is_empty() || path.ends_with(b"/")
+}
+
+/// A content's hash as 32 bytes: a smaller key than its hex (always 64
+/// lowercase digits in the index).
+fn hash_key(hash: &str) -> [u8; 32] {
+    let digit = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+    let mut key = [0; 32];
+    for (k, pair) in key.iter_mut().zip(hash.as_bytes().chunks(2)) {
+        *k = digit(pair[0]) << 4 | pair.get(1).map_or(0, |&c| digit(c));
+    }
+    key
+}
+
+/// The contents a selection holds: the paths under its marks (as a folder
+/// lists them: each path's current content, of the paths whose current
+/// content matches `filter`), and the versions ticked by themselves, of
+/// paths whose current content matches (as the tree shows them).
+///
+/// With `keep_up_to`, if there are at most that many contents, keeps their
+/// hashes and looks up which are also elsewhere (a lookup per content, most
+/// of the work for a large selection). Otherwise it only counts, keeping
+/// little per path.
+pub fn select(
+    conn: &Connection,
+    filter: &Filter,
+    marks: &[Mark],
+    versions: &[VersionPick],
+    keep_up_to: Option<usize>,
+) -> Result<Selected> {
+    use std::collections::{BTreeMap, HashMap};
+    // Device by device; a later mark of the same row wins.
+    let mut by_device: BTreeMap<&str, HashMap<&[u8], bool>> = BTreeMap::new();
+    for m in marks {
+        by_device
+            .entry(&m.device)
+            .or_default()
+            .insert(&m.path, m.include);
+    }
+    let keeps = |files: usize| keep_up_to.is_some_and(|k| files <= k);
+    let mut out = Selected::default();
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    // (device, path, hash) selected, while the hashes are kept: what is not
+    // elsewhere.
+    let mut pairs: Option<HashSet<(String, Vec<u8>, String)>> = keeps(0).then(HashSet::new);
+    let mut add = |device: &str, raw: &[u8], hash: &str, size: i64, out: &mut Selected| {
+        if seen.insert(hash_key(hash)) {
+            out.files += 1;
+            out.bytes += size.max(0) as u64;
+            if keeps(out.files) {
+                out.hashes.push(hash.to_string());
+            } else if pairs.is_some() {
+                // Too many to keep: counted only from here on.
+                out.hashes = Vec::new();
+                pairs = None;
+            }
+        }
+        if let Some(p) = &mut pairs {
+            p.insert((device.to_string(), raw.to_vec(), hash.to_string()));
+        }
+    };
+    // (device, mark) of the marks that decide a path that matches.
+    let mut deciding: HashSet<(&str, &[u8])> = HashSet::new();
+    for (device, dm) in &by_device {
+        // The marks to read paths under: those that include and are not
+        // under another that does (it reads them already), by bytes. So
+        // each path is read once.
+        let mut starts: Vec<&[u8]> = dm
+            .iter()
+            .filter(|&(&p, &inc)| inc && !under_include(dm, p))
+            .map(|(&p, _)| p)
+            .collect();
+        starts.sort();
+        for start in starts {
+            let scope = if is_dir(start) {
+                Scope::Under(device, start)
+            } else {
+                Scope::Exact(device, start)
+            };
+            for_each_path(conn, scope, |p| {
+                if !filter.matches(&p) {
+                    return Ok(());
+                }
+                let Some((at, include)) = nearest(dm, &p.raw) else {
+                    return Ok(());
+                };
+                deciding.insert((*device, at));
+                if include {
+                    out.paths += 1;
+                    add(&p.device, &p.raw, &p.hash, p.size, &mut out);
+                }
+                Ok(())
+            })?;
+        }
+    }
+    let no_marks = HashMap::new();
+    let mut version = conn.prepare_cached(
+        "SELECT size FROM provenance WHERE device = ?1 AND raw = ?2 AND hash = ?3",
+    )?;
+    // Paths counted for their versions: those the marks did not select.
+    let mut version_paths: HashSet<(&str, &[u8])> = HashSet::new();
+    for (i, v) in versions.iter().enumerate() {
+        out.unused_versions.push(i);
+        let mut current = None;
+        for_each_path(conn, Scope::Exact(&v.device, &v.path), |p| {
+            current = Some(p);
+            Ok(())
+        })?;
+        // As the tree shows it: under a file whose current content matches.
+        let Some(current) = current.filter(|c| filter.matches(c)) else {
+            continue;
+        };
+        let size: Option<i64> = version
+            .query_row(params![v.device, v.path, v.hash], |r| r.get(0))
+            .optional()?;
+        let Some(size) = size else { continue };
+        let dm = by_device.get(v.device.as_str()).unwrap_or(&no_marks);
+        if !is_marked(dm, &current.raw) && version_paths.insert((&v.device, &v.path)) {
+            out.paths += 1;
+        }
+        add(&v.device, &v.path, &v.hash, size, &mut out);
+        out.unused_versions.pop();
+    }
+    drop(add);
+    out.unused_marks = unused_marks(marks, &by_device, &deciding);
+    if let Some(pairs) = pairs {
+        out.elsewhere = Some(elsewhere(conn, &out.hashes, &pairs)?);
+    }
+    Ok(out)
+}
+
+/// The marks (positions in `marks`) to drop: those that decide no path
+/// that matches, or decide as the marks kept above them would; and the
+/// earlier of two at the same row. Top down, so that a mark is weighed
+/// against the marks above it that stay.
+fn unused_marks(
+    marks: &[Mark],
+    by_device: &std::collections::BTreeMap<&str, Marks>,
+    deciding: &HashSet<(&str, &[u8])>,
+) -> Vec<usize> {
+    let mut kept: std::collections::BTreeMap<&str, Marks> = std::collections::BTreeMap::new();
+    for (device, dm) in by_device {
+        let mut rows: Vec<(&[u8], bool)> = dm.iter().map(|(&p, &inc)| (p, inc)).collect();
+        rows.sort_by_key(|(p, _)| p.len());
+        let k = kept.entry(device).or_default();
+        for (path, include) in rows {
+            let above = nearest_above(k, path).is_some_and(|(_, inc)| inc);
+            if deciding.contains(&(*device, path)) && include != above {
+                k.insert(path, include);
+            }
+        }
+    }
+    // A later mark of the same row is the one that counts.
+    let mut last: std::collections::HashMap<(&str, &[u8]), usize> =
+        std::collections::HashMap::new();
+    for (i, m) in marks.iter().enumerate() {
+        last.insert((&m.device, &m.path), i);
+    }
+    marks
+        .iter()
+        .enumerate()
+        .filter(|&(i, m)| {
+            last[&(m.device.as_str(), m.path.as_slice())] != i
+                || !kept
+                    .get(m.device.as_str())
+                    .is_some_and(|k| k.contains_key(m.path.as_slice()))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Which of `hashes` have a path not among `pairs` (device, path, hash).
+fn elsewhere(
+    conn: &Connection,
+    hashes: &[String],
+    pairs: &HashSet<(String, Vec<u8>, String)>,
+) -> Result<Elsewhere> {
+    let mut rows = conn.prepare_cached(
+        "SELECT device, raw, path FROM provenance WHERE hash = ?1 ORDER BY device, raw",
+    )?;
+    let mut out = Elsewhere::default();
+    let mut devices = std::collections::BTreeSet::new();
+    // A path once, though it had several of the contents.
+    let mut others: HashSet<(String, Vec<u8>)> = HashSet::new();
+    for hash in hashes {
+        let mut is_elsewhere = false;
+        let mut q = rows.query([hash])?;
+        while let Some(r) = q.next()? {
+            let device: String = r.get(0)?;
+            let raw: Vec<u8> = r.get(1)?;
+            let key = (device, raw, hash.clone());
+            if pairs.contains(&key) {
+                continue;
+            }
+            let (device, raw, _) = key;
+            is_elsewhere = true;
+            if !others.insert((device.clone(), raw.clone())) {
+                continue;
+            }
+            out.other_path_count += 1;
+            if out.other_paths.len() < OTHER_PATHS_SHOWN {
+                let path: String = r.get(2)?;
+                out.other_paths.push(OtherPath {
+                    path_hex: source_path::hex_if_needed(&path, &raw),
+                    path,
+                    device: device.clone(),
+                });
+            }
+            devices.insert(device);
+        }
+        if is_elsewhere {
+            out.hashes.push(hash.clone());
+        }
+    }
+    out.devices = devices.into_iter().collect();
+    Ok(out)
 }
 
 /// Every content of one path, latest ingest first.
@@ -593,6 +953,296 @@ mod tests {
         let top = dir(&conn, "laptop", "", &in_2023);
         assert_eq!(names(&top), (vec![("/home/sam/pics/2023", 2)], vec![]));
         assert_eq!(top.folders[0].bytes, 10);
+    }
+
+    fn mark(device: &str, path: &str, include: bool) -> Mark {
+        Mark {
+            device: device.into(),
+            path: path.as_bytes().to_vec(),
+            include,
+        }
+    }
+
+    fn picked(
+        conn: &Connection,
+        filter: &Filter,
+        marks: &[Mark],
+        versions: &[VersionPick],
+    ) -> Selected {
+        let s = select(conn, filter, marks, versions, Some(usize::MAX)).unwrap();
+        // Counting alone finds the same, and does not look elsewhere.
+        let counted = select(conn, filter, marks, versions, None).unwrap();
+        assert_eq!(s.files, s.hashes.len());
+        assert_eq!(
+            counted,
+            Selected {
+                files: s.files,
+                hashes: Vec::new(),
+                paths: s.paths,
+                bytes: s.bytes,
+                elsewhere: None,
+                unused_marks: s.unused_marks.clone(),
+                unused_versions: s.unused_versions.clone(),
+            }
+        );
+        s
+    }
+
+    fn others(s: &Selected) -> &Elsewhere {
+        s.elsewhere.as_ref().expect("asked for")
+    }
+
+    #[test]
+    fn a_folder_selects_the_current_content_of_every_path_under_it() {
+        let conn = fixture();
+        let all = Filter::default();
+        let pics = picked(&conn, &all, &[mark("laptop", "/home/sam/pics/", true)], &[]);
+        // Not pics-old, though its bytes start the same; beach at two paths.
+        // By path: copy.jpg (beach again) before notes.txt.
+        assert_eq!(pics.hashes, ["beach", "dunes", "hill", "v1"].map(hash_of));
+        assert_eq!((pics.paths, pics.bytes), (5, 5 + 5 + 4 + 2));
+        // Both of beach's paths are in it; v2 is only an earlier version.
+        assert_eq!(others(&pics), &Elsewhere::default());
+
+        let device = picked(&conn, &all, &[mark("phone", "", true)], &[]);
+        assert_eq!(device.hashes, vec![hash_of("phone-a")]);
+        assert!(picked(&conn, &all, &[], &[]).hashes.is_empty());
+    }
+
+    #[test]
+    fn the_nearest_mark_decides_and_content_elsewhere_is_counted() {
+        let conn = fixture();
+        let all = Filter::default();
+        let marks = [
+            mark("laptop", "/home/sam/pics/", true),
+            mark("laptop", "/home/sam/pics/2023/", false),
+        ];
+        let s = picked(&conn, &all, &marks, &[]);
+        let mut got = s.hashes.clone();
+        got.sort();
+        let mut want = vec![hash_of("hill"), hash_of("v1"), hash_of("beach")];
+        want.sort();
+        assert_eq!((got, s.paths), (want, 3));
+        // copy.jpg is in, 2023/beach.jpg is not.
+        let e = others(&s);
+        assert_eq!(e.hashes, vec![hash_of("beach")]);
+        assert_eq!(e.devices, vec!["laptop".to_string()]);
+        assert_eq!(
+            e.other_paths,
+            vec![OtherPath {
+                device: "laptop".into(),
+                path: "/home/sam/pics/2023/beach.jpg".into(),
+                path_hex: None,
+            }]
+        );
+        assert_eq!(e.other_path_count, 1);
+
+        // A file ticked again inside a folder unticked; a file unticked.
+        let marks = [
+            mark("laptop", "", true),
+            mark("laptop", "/home/sam/pics/2023/", false),
+            mark("laptop", "/home/sam/pics/2023/dunes.jpg", true),
+            mark("laptop", "/home/sam/pics/copy.jpg", false),
+        ];
+        let s = picked(&conn, &all, &marks, &[]);
+        let mut got = s.hashes.clone();
+        got.sort();
+        let mut want = ["dunes", "hill", "v1", "x"].map(hash_of).to_vec();
+        want.sort();
+        assert_eq!(got, want);
+        assert!(others(&s).hashes.is_empty());
+        // A file ticked by itself, under nothing ticked.
+        let one = picked(
+            &conn,
+            &all,
+            &[mark("laptop", "/home/sam/pics/copy.jpg", true)],
+            &[],
+        );
+        assert_eq!((one.hashes.len(), others(&one).hashes.len()), (1, 1));
+        assert_eq!(
+            others(&one).other_paths[0].path,
+            "/home/sam/pics/2023/beach.jpg"
+        );
+    }
+
+    #[test]
+    fn content_elsewhere_is_looked_up_only_for_selections_small_enough() {
+        let conn = fixture();
+        let pics = [mark("laptop", "/home/sam/pics/", true)];
+        // Too many: counted only, the hashes not kept.
+        let s = select(&conn, &Filter::default(), &pics, &[], Some(3)).unwrap();
+        assert_eq!(
+            (s.files, s.hashes.len(), s.paths, s.elsewhere),
+            (4, 0, 5, None)
+        );
+        let s = select(&conn, &Filter::default(), &pics, &[], Some(4)).unwrap();
+        assert_eq!(s.hashes.len(), 4);
+        assert!(s.elsewhere.is_some());
+    }
+
+    #[test]
+    fn earlier_versions_are_selected_one_by_one_and_filters_apply() {
+        let conn = fixture();
+        let all = Filter::default();
+        let v2 = VersionPick {
+            device: "laptop".into(),
+            path: b"/home/sam/pics/notes.txt".to_vec(),
+            hash: hash_of("v2"),
+        };
+        let gone = VersionPick {
+            hash: hash_of("nothing"),
+            ..v2.clone()
+        };
+        let s = picked(&conn, &all, &[], &[v2.clone(), gone]);
+        assert_eq!((s.hashes, s.paths, s.bytes), (vec![hash_of("v2")], 1, 2));
+        // The file and its earlier version: one path, two contents.
+        let s = picked(
+            &conn,
+            &all,
+            &[mark("laptop", "/home/sam/pics/notes.txt", true)],
+            &[v2],
+        );
+        assert_eq!((s.hashes, s.paths), (vec![hash_of("v1"), hash_of("v2")], 1));
+
+        let images = Filter {
+            blobs: Some(HashSet::from([
+                hash_of("beach"),
+                hash_of("dunes"),
+                hash_of("hill"),
+            ])),
+            path: None,
+        };
+        let s = picked(&conn, &images, &[mark("laptop", "", true)], &[]);
+        assert_eq!((s.hashes.len(), s.paths), (3, 4));
+
+        // A version counts as the tree shows it: under a file whose current
+        // content matches. notes.txt's (v1) is no image.
+        let v2 = VersionPick {
+            device: "laptop".into(),
+            path: b"/home/sam/pics/notes.txt".to_vec(),
+            hash: hash_of("v2"),
+        };
+        let s = picked(&conn, &images, &[], std::slice::from_ref(&v2));
+        assert_eq!((s.files, s.paths), (0, 0));
+        let in_pics = Filter {
+            blobs: None,
+            path: Some("/pics/".into()),
+        };
+        assert_eq!(
+            picked(&conn, &in_pics, &[], std::slice::from_ref(&v2)).files,
+            1
+        );
+        let elsewhere_only = Filter {
+            blobs: None,
+            path: Some("/pics-old/".into()),
+        };
+        assert_eq!(picked(&conn, &elsewhere_only, &[], &[v2]).files, 0);
+    }
+
+    #[test]
+    fn marks_that_select_or_leave_out_nothing_are_reported() {
+        let conn = fixture();
+        let images = Filter {
+            blobs: Some(HashSet::from([
+                hash_of("beach"),
+                hash_of("dunes"),
+                hash_of("hill"),
+            ])),
+            path: None,
+        };
+        let marks = [
+            // 0: pics-old holds no image any more (as after an edit).
+            mark("laptop", "/home/sam/pics-old/", true),
+            // 1, 2: the same row twice: the later one counts.
+            mark("laptop", "/home/sam/pics/", true),
+            mark("laptop", "/home/sam/pics/", true),
+            // 3: leaves out what it holds.
+            mark("laptop", "/home/sam/pics/2023/", false),
+            // 4: ticked again inside it.
+            mark("laptop", "/home/sam/pics/2023/beach.jpg", true),
+            // 5: leaves out what nothing above selects.
+            mark("laptop", "/elsewhere/", false),
+            // 6: a file that is not there.
+            mark("laptop", "/home/sam/gone.jpg", true),
+            // 7: a device with nothing.
+            mark("tablet", "", true),
+        ];
+        let s = picked(&conn, &images, &marks, &[]);
+        assert_eq!(s.unused_marks, vec![0, 1, 5, 6, 7]);
+        // Dropping them changes nothing selected.
+        let kept: Vec<_> = marks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !s.unused_marks.contains(i))
+            .map(|(_, m)| m.clone())
+            .collect();
+        let again = picked(&conn, &images, &kept, &[]);
+        assert_eq!((again.hashes, again.paths), (s.hashes, s.paths));
+        assert!(again.unused_marks.is_empty());
+
+        // A folder whose files all left the search, with a folder left out
+        // below it: once it goes, that one leaves out what is not selected.
+        let in_2023 = Filter {
+            blobs: None,
+            path: Some("/2023/".into()),
+        };
+        let marks = [
+            mark("laptop", "/home/sam/pics/", true),
+            mark("laptop", "/home/sam/pics/2023/", false),
+        ];
+        let s = picked(&conn, &in_2023, &marks, &[]);
+        assert_eq!((s.files, s.unused_marks), (0, vec![0, 1]));
+
+        // Versions: one of a file the search does not show, one gone.
+        let v2 = VersionPick {
+            device: "laptop".into(),
+            path: b"/home/sam/pics/notes.txt".to_vec(),
+            hash: hash_of("v2"),
+        };
+        let gone = VersionPick {
+            hash: hash_of("nothing"),
+            ..v2.clone()
+        };
+        let all = Filter::default();
+        let s = picked(&conn, &all, &[], &[gone.clone(), v2.clone()]);
+        assert_eq!(s.unused_versions, vec![0]);
+        let s = picked(&conn, &images, &[], &[v2, gone]);
+        assert_eq!(s.unused_versions, vec![0, 1]);
+    }
+
+    #[test]
+    fn a_path_elsewhere_is_named_once_whatever_it_held() {
+        // `/a/` holds two contents that `/b/doc.txt` had, one after the other.
+        let conn = db::memory().unwrap();
+        add(&conn, "d", b"/a/one.txt", "first", "text/plain", 1);
+        add(&conn, "d", b"/a/two.txt", "second", "text/plain", 2);
+        add(&conn, "d", b"/b/doc.txt", "first", "text/plain", 3);
+        add(&conn, "d", b"/b/doc.txt", "second", "text/plain", 4);
+        let s = picked(&conn, &Filter::default(), &[mark("d", "/a/", true)], &[]);
+        let e = others(&s);
+        assert_eq!(e.hashes.len(), 2);
+        assert_eq!(e.other_path_count, 1);
+        assert_eq!(e.other_paths.len(), 1);
+        assert_eq!(e.other_paths[0].path, "/b/doc.txt");
+    }
+
+    #[test]
+    fn marks_under_an_including_folder_are_read_with_it() {
+        let marks: std::collections::HashMap<&[u8], bool> = [
+            (&b"/a/"[..], true),
+            (&b"/a/b/"[..], false),
+            (&b"/c/"[..], false),
+        ]
+        .into();
+        assert!(!under_include(&marks, b"/a/"));
+        assert!(under_include(&marks, b"/a/b/"));
+        assert!(under_include(&marks, b"/a/b/c/x.txt"));
+        // `/ab/` is not in `/a/`; nor is anything under a folder left out.
+        assert!(!under_include(&marks, b"/ab/"));
+        assert!(!under_include(&marks, b"/c/d/"));
+        let device: std::collections::HashMap<&[u8], bool> = [(&b""[..], true)].into();
+        assert!(!under_include(&device, b""));
+        assert!(under_include(&device, b"/x/"));
     }
 
     #[test]

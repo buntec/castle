@@ -181,6 +181,7 @@ export type OcrOutcome = {reply: OcrReply; files: number};
 /** OCR the selected files: scans, and photos if asked for. */
 export function OcrForm({
   selected,
+  elsewhere,
   isSaving,
   onSavingChange,
   onClose,
@@ -188,6 +189,8 @@ export function OcrForm({
   onSignedOut,
 }: {
   selected: Hit[];
+  /** Those (hashes) also ingested from paths outside the selection. */
+  elsewhere?: ReadonlySet<string>;
   isSaving: boolean;
   onSavingChange: (isSaving: boolean) => void;
   onClose: () => void;
@@ -203,6 +206,10 @@ export function OcrForm({
   const photos = selected.filter(h => isOcrPhoto(h.mime)).length;
   const languages = ocr?.languages ?? null;
   const asked = pdfs + (images ? photos : 0);
+  // Only the files OCR is asked for: the others stay as they are.
+  const isAsked = (h: Hit) => h.mime === 'application/pdf' || (images && isOcrPhoto(h.mime));
+  const askedElsewhere =
+    elsewhere == null ? 0 : selected.filter(h => isAsked(h) && elsewhere.has(h.hash)).length;
 
   const save = () => {
     if (ocr == null || isSaving || asked === 0 || langs.length === 0) return;
@@ -227,11 +234,19 @@ export function OcrForm({
       header={
         <DialogHeader
           title="OCR"
-          subtitle={files(n)}
+          subtitle={
+            askedElsewhere > 0
+              ? `${files(n)} · ${count(askedElsewhere)} to OCR also elsewhere`
+              : files(n)
+          }
           endContent={
             <InfoTip
               label="About OCR"
-              content="Reads the text of scanned PDFs, and of photos of documents if included, and makes it searchable. Only files never OCRed are: PDFs with a text layer and files OCRed before are skipped. Runs in the background, a file or two at a time."
+              content={`Reads the text of scanned PDFs, and of photos of documents if included, and makes it searchable. Only files never OCRed are: PDFs with a text layer and files OCRed before are skipped. Runs in the background, a file or two at a time.${
+                askedElsewhere > 0
+                  ? ' The text belongs to the content, not to a path: files to OCR that were also ingested from paths outside the selection become searchable there too.'
+                  : ''
+              }`}
             />
           }
           onOpenChange={isSaving ? undefined : onClose}

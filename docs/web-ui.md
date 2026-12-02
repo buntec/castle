@@ -199,7 +199,46 @@ original hierarchy.
   differ from folder path counts when duplicates exist across paths.
 - Non-UTF-8 bytes display as `\xNN`, while Castle still distinguishes them from
   literal `\xNN` characters.
-- Bulk selection is not yet available in Folders view.
+- Devices, folders, files, and earlier versions can be ticked for
+  [bulk actions](#changing-many-files-at-once) ([below](#selecting-folders)).
+
+### Selecting folders
+
+Ticking a device or folder selects every file under it, at any depth: each
+path's current content, of the paths the active filters match (what the
+folder's count says). Earlier versions are not included; tick an *Earlier
+version* row to select one (counted while its file is shown, i.e. its current
+content matches the filters).
+
+- Unticking a folder or file inside a ticked folder leaves it out; ticking
+  something inside that again puts it back. The nearest tick above a path
+  decides.
+- A folder with something below it that differs (left out, or ticked inside an
+  unticked folder) shows a dash. Clicking it selects all of it.
+- Unticking a folder also drops earlier versions ticked below it.
+- The selection bar counts different files, since actions change content: the
+  same photo at 3 paths is 1 file. When paths differ, it says how many:
+  *1,234 files selected (1,240 paths)*.
+- The server works out the files when an action is clicked (each action sends
+  exactly those files, as from List). At most 10,000 at once: above that, the
+  actions stay disabled. While the selection is counted again (files changed),
+  they wait for the count.
+- Content is *also elsewhere* when it has a path outside the selection (another
+  folder, another device, or an earlier version elsewhere). Tags and
+  corrections belong to the content, so they change it there too; each dialog
+  says how many: *2 files · 1 also elsewhere*. OCR counts only the files it
+  will read: *21 files · 1 to OCR also elsewhere*.
+- [Deleting](#deleting-files) also lists what was ticked, warns about files also
+  elsewhere with up to 10 of their other paths, and offers *Keep files also
+  elsewhere* to delete only files found nowhere else.
+- A new search, leaving Folders view, or deleting files (from the selection
+  bar or a file's details) clears the selection. Tags, corrections, and OCR
+  finishing keep it, counted again.
+- Each count drops ticks that no longer select or leave out anything: a file
+  an edit took out of the search, a folder whose files are gone, an earlier
+  version whose file is no longer shown. What is selected stays the same; *Undo*
+  of a tag change brings a file back unticked.
+- It is separate from the List and Grid selection.
 
 ### Download as zip
 
@@ -245,17 +284,20 @@ Extracts searchable text from scanned PDFs and photos of documents, as
 
 ## Changing many files at once
 
-Bulk actions work on files selected in List, Grid, or Map-cluster results:
+Bulk actions work on files selected in List, Grid, Map-cluster, or
+[Folders](#selecting-folders) results:
 
-| Selection | List | Grid |
-|-----------|------|------|
-| Single file | Checkbox | Checkbox, or `Ctrl`/`⌘`/`Shift`-click |
-| Range | `Shift`-click checkbox | `Shift`-click checkbox or tile |
-| All visible | Header checkbox | *Select all* |
+| Selection | List | Grid | Folders |
+|-----------|------|------|---------|
+| Single file | Checkbox | Checkbox, or `Ctrl`/`⌘`/`Shift`-click | Checkbox (also an earlier version) |
+| Range | `Shift`-click checkbox | `Shift`-click checkbox or tile | - |
+| All visible | Header checkbox | *Select all* | - |
+| Folder or device | - | - | Checkbox: every file under it |
 
 - Actions: **Add tags**, **Remove tags**, **Correct** (taken time, location, or
   undo corrections), **[OCR](#ocr)**, and **[Delete](#deleting-files)**.
-- A new search clears the selection; only visible files stay selected.
+- A new search clears the selection; only visible files stay selected (in
+  Folders, [files under ticked folders](#selecting-folders) count too).
 - Tags and corrections run as one request under one store lock with one log
   sync. OCR queues one request, writing each file's result as its job finishes.
 - Reports how many files changed, already matched, or could not be found (e.g.
@@ -274,12 +316,18 @@ does ([what that means](store.md#remove)).
 
 - **Single file:** *Delete from the store* at the bottom of the details panel
   (in any view, including Folders and Duplicates).
-- **Bulk selection:** *Delete* in the selection bar (up to 10,000 files).
+- **Bulk selection:** *Delete* in the selection bar (up to 10,000 files),
+  including [folders ticked](#selecting-folders) in Folders view.
 - The dialog names the file and every path it was ingested from (or the first
   10 files and their total size), and warns that deleting cannot be undone,
   forgets tags, corrections, and source paths on every device, blocks
   re-ingesting unless `ingest --allow-removed`, and reaches replicas on the
   next `replicate` but not earlier backups.
+- From Folders view, it also lists the devices, folders and files ticked (up
+  to 10) and how many were left out under them. Files also ingested from paths
+  outside the selection get a warning with up to 10 of those paths, since
+  deleting removes them there too. *Keep files also elsewhere* leaves those
+  files out, and the number to type changes with it.
 
 | Deleting | Type to confirm |
 |----------|-----------------|

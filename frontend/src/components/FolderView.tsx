@@ -1,7 +1,9 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import type {Dispatch, SetStateAction} from 'react';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
+import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
 import {HStack, StackItem} from '@astryxdesign/core/Layout';
@@ -31,11 +33,14 @@ import {
   moreLabel,
   onlyFolder,
   parseKey,
+  pickTarget,
   toLoad,
   versionsLabel,
   zipTarget,
 } from '../folderTree';
 import type {FolderStatus, Loaded, Row, ZipTarget} from '../folderTree';
+import {isVersionPicked, pathHex, pickState, setPicked, setVersionPicked} from '../folderSelection';
+import type {FolderPicks} from '../folderSelection';
 import {KindIcon} from './KindIcon';
 import {ZipDownload} from './ZipDownload';
 
@@ -51,6 +56,9 @@ type Props = {
   onFilterFolder: (path: string) => void;
   /** What the search found, as far as known (`FolderStatus`). */
   onStatus: (status: FolderStatus) => void;
+  /** The rows ticked for a change to many files at once. */
+  picks: FolderPicks;
+  onPicksChange: Dispatch<SetStateAction<FolderPicks>>;
   onSignedOut: () => void;
 };
 
@@ -68,6 +76,8 @@ export function FolderView({
   onSelect,
   onFilterFolder,
   onStatus,
+  picks,
+  onPicksChange,
   onSignedOut,
 }: Props) {
   // The tree shown: its devices, and the search they and every folder
@@ -246,6 +256,8 @@ export function FolderView({
   }, [shown, visibleData, expanded, listings, onSignedOut]);
   const tree = useTableTreeData<Row>({
     ...treeConfig,
+    // Not the checkboxes' column.
+    treeColumnKey: 'name',
     getRowLabel: row => {
       switch (row.type) {
         case 'device':
@@ -262,8 +274,54 @@ export function FolderView({
     },
   });
 
+  // The tree shown is an earlier search's until this one's arrives: ticks
+  // would go to rows the new search may not have.
+  const isPickable = shown?.filters === filters;
   const columns = useMemo<TableColumn<Row>[]>(
     () => [
+      {
+        key: 'pick',
+        header: '',
+        width: pixel(48),
+        renderCell: row => {
+          if (row.type === 'version') {
+            // The current version is the file's row.
+            if (row.isCurrent) return null;
+            const v = {
+              device: row.device,
+              path: pathHex(row.file),
+              hash: row.version.hash,
+              label: `${row.device}:${row.file.path}`,
+            };
+            return (
+              <CheckboxInput
+                label={`Select the earlier version of ${row.file.name}`}
+                isLabelHidden
+                size="sm"
+                value={isVersionPicked(picks, v)}
+                onChange={on => onPicksChange(p => setVersionPicked(p, v, on))}
+                isDisabled={!isPickable}
+              />
+            );
+          }
+          const target = pickTarget(row);
+          if (target == null) return null;
+          const state = pickState(picks, target.node);
+          return (
+            <CheckboxInput
+              label={`Select ${target.label}`}
+              isLabelHidden
+              size="sm"
+              value={state}
+              // Indeterminate: all of it.
+              onChange={() =>
+                onPicksChange(p => setPicked(p, target.node, target.label, state !== true))
+              }
+              isDisabled={!isPickable}
+            />
+          );
+        },
+      },
       {
         key: 'name',
         header: 'Name',
@@ -415,7 +473,7 @@ export function FolderView({
         },
       },
     ],
-    [onSelect, onFilterFolder, loadMore, retryListing],
+    [onSelect, onFilterFolder, loadMore, retryListing, picks, onPicksChange, isPickable],
   );
 
   // The dialog belongs to the tree: when the tree goes (an error, no

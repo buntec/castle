@@ -1,7 +1,9 @@
-import {useMemo, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {InfoTip} from '@astryxdesign/core/InfoTip';
+import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, Layout, LayoutContent, LayoutFooter, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Text} from '@astryxdesign/core/Text';
@@ -9,8 +11,10 @@ import {TextInput} from '@astryxdesign/core/TextInput';
 import {Tokenizer} from '@astryxdesign/core/Tokenizer';
 import {Toolbar} from '@astryxdesign/core/Toolbar';
 import type {SearchSource} from '@astryxdesign/core/Typeahead';
+import {CircleAlert} from 'lucide-react';
 import {ApiError, batch, SignedOut} from '../api';
 import type {BatchChange, BatchReply, Hit, RemoveReply} from '../api';
+import type {SelectionContext} from '../folderSelection';
 import {bytes, count} from '../format';
 import {useOcr} from '../ocr';
 import {removeAllowed} from '../remove';
@@ -24,6 +28,9 @@ import type {TagItem} from '../tagSource';
 /** From this many files on, a change asks once more before it is made. */
 const CONFIRM_AT = 50;
 
+/** The most files one change takes: the server's limit. */
+export const MAX_FILES = 10_000;
+
 type Action = 'add' | 'remove' | 'correct' | 'ocr' | 'delete';
 
 const ACTIONS: Action[] = ['add', 'remove', 'correct', 'ocr', 'delete'];
@@ -31,9 +38,26 @@ const ACTIONS: Action[] = ['add', 'remove', 'correct', 'ocr', 'delete'];
 /** The actions that change files' tags or corrections, in one batch. */
 type BatchAction = Exclude<Action, 'ocr' | 'delete'>;
 
+/** A selection the server works out (the Folders view's): counted while
+ *  it is made, its files fetched when an action is picked. */
+export type ResolvedSelection = {
+  /** Different files; null while they are counted. */
+  files: number | null;
+  /** Different paths they were selected at, once counted. */
+  paths: number | null;
+  /** Why they could not be counted. */
+  error: string | null;
+  /** Rows are ticked, even if they hold no file (any more). */
+  hasTicks: boolean;
+  /** The files and what to say about them. Replaced when the selection changes. */
+  resolve: (signal: AbortSignal) => Promise<{hits: Hit[]; context: SelectionContext}>;
+};
+
 type Props = {
   /** The selected files, in the order they are shown. */
   selected: Hit[];
+  /** Instead of `selected`: a selection the server resolves. */
+  resolved?: ResolvedSelection | null;
   /** Results are shown: the toolbar stays, so that picking moves nothing. */
   hasResults: boolean;
   onClearSelection: () => void;
@@ -169,6 +193,7 @@ function outcomeOf({action, tags, isReset, reply}: Done): Outcome {
  */
 export function BulkActions({
   selected,
+  resolved,
   hasResults,
   onClearSelection,
   onChanged,
@@ -176,9 +201,24 @@ export function BulkActions({
   onSignedOut,
 }: Props) {
   const [action, setAction] = useState<Action | null>(null);
-  // The files to delete, as selected when asked: a search again (after an
-  // OCR job, say) must not change what the open dialog deletes.
-  const [deleting, setDeleting] = useState<Hit[]>([]);
+  // The files an action changes, as selected when it was picked: a search
+  // again (after an OCR job, say) must not change what its open dialog does.
+  const [target, setTarget] = useState<Hit[]>([]);
+  const [context, setContext] = useState<SelectionContext | null>(null);
+  // The action whose files the server is working out, and why it could not.
+  const [resolving, setResolving] = useState<Action | null>(null);
+  const [resolveError, setResolveError] = useState<string | null>(null);
+  // The files being worked out: given up when the selection changes (or the
+  // view), so that a reply for an earlier one opens no dialog.
+  const inflight = useRef<AbortController | null>(null);
+  useEffect(() => {
+    setResolveError(null);
+    return () => {
+      inflight.current?.abort();
+      inflight.current = null;
+      setResolving(null);
+    };
+  }, [resolved?.resolve]);
   const [isSaving, setIsSaving] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [undoError, setUndoError] = useState<string | null>(null);
@@ -221,6 +261,65 @@ export function BulkActions({
 
   const status = undoError != null ? 'error' : outcome?.errors.length || outcome?.isWarning ? 'warning' : 'success';
 
+  const n = resolved != null ? resolved.files : selected.length;
+  const paths = resolved?.paths ?? null;
+  const isTooMany = n != null && n > MAX_FILES;
+  const canAct = n != null && n > 0 && !isTooMany && resolved?.error == null;
+  let selectionText: string;
+  if (resolved?.error != null) selectionText = resolved.error;
+  else if (n == null) selectionText = 'Counting…';
+  else if (n === 0)
+    selectionText =
+      resolved == null
+        ? 'Pick files to change many at once'
+        : resolved.hasTicks
+          ? `${files(0)} selected`
+          : 'Tick folders or files to change many at once';
+  else if (isTooMany)
+    selectionText = `${files(n)} selected: at most ${count(MAX_FILES)} at once. Select fewer folders.`;
+  else
+    selectionText = `${files(n)} selected${paths != null && paths !== n ? ` (${count(paths)} paths)` : ''}`;
+
+  const start = (a: Action) => {
+    setResolveError(null);
+    if (resolved == null) {
+      setTarget(selected);
+      setContext(null);
+      setAction(a);
+      return;
+    }
+    inflight.current?.abort();
+    const controller = new AbortController();
+    inflight.current = controller;
+    setResolving(a);
+    resolved
+      .resolve(controller.signal)
+      .then(({hits, context: c}) => {
+        if (controller.signal.aborted) return;
+        // Counted before files changed: none of them is left.
+        if (hits.length === 0) {
+          setResolveError(
+            'None of the selected files is left: deleted, or no longer matching the search.',
+          );
+          return;
+        }
+        setTarget(hits);
+        setContext(c);
+        setAction(a);
+      })
+      .catch((e: unknown) => {
+        if (controller.signal.aborted) return;
+        if (e instanceof SignedOut) onSignedOut();
+        else setResolveError(messageOf(e));
+      })
+      .finally(() => {
+        // Only its own: a later request may be running.
+        if (inflight.current !== controller) return;
+        inflight.current = null;
+        setResolving(null);
+      });
+  };
+
   return (
     <VStack gap={2}>
       {/* Shown while there are results, so that picking the first file
@@ -241,31 +340,39 @@ export function BulkActions({
                   size="sm"
                   variant={a === 'delete' ? 'destructive' : undefined}
                   // Not while an undo runs: its outcome would replace this one's.
-                  isDisabled={selected.length === 0 || isUndoing}
-                  onClick={() => {
-                    if (a === 'delete') setDeleting(selected);
-                    setAction(a);
-                  }}
+                  isDisabled={!canAct || isUndoing || (resolving != null && resolving !== a)}
+                  isLoading={resolving === a}
+                  onClick={() => start(a)}
                 />
               ))}
             </HStack>
           }
           endContent={
             <HStack gap={1} vAlign="center">
+              {(resolved?.error != null || isTooMany) && (
+                <Icon icon={CircleAlert} size="sm" color="error" />
+              )}
               <Text type="supporting" color="secondary">
-                {selected.length === 0
-                  ? 'Pick files to change many at once'
-                  : `${files(selected.length)} selected`}
+                {selectionText}
               </Text>
               <Button
                 label="Unselect all"
                 size="sm"
                 variant="ghost"
-                isDisabled={selected.length === 0}
+                isDisabled={resolved != null ? !resolved.hasTicks : n === 0}
                 onClick={onClearSelection}
               />
             </HStack>
           }
+        />
+      )}
+      {resolveError != null && (
+        <Banner
+          status="error"
+          title="Could not get the selected files"
+          description={resolveError}
+          isDismissable
+          onDismiss={() => setResolveError(null)}
         />
       )}
       {outcome != null && (
@@ -311,7 +418,8 @@ export function BulkActions({
         purpose="form">
         {action === 'ocr' && (
           <OcrForm
-            selected={selected}
+            selected={target}
+            elsewhere={context?.elsewhere}
             isSaving={isSaving}
             onSavingChange={setIsSaving}
             onClose={() => setAction(null)}
@@ -325,7 +433,8 @@ export function BulkActions({
         )}
         {action === 'delete' && (
           <RemoveForm
-            files={deleting}
+            files={target}
+            selection={context ?? undefined}
             isSaving={isSaving}
             onSavingChange={setIsSaving}
             onClose={() => setAction(null)}
@@ -342,7 +451,8 @@ export function BulkActions({
         {action != null && action !== 'ocr' && action !== 'delete' && (
           <BulkForm
             action={action}
-            selected={selected}
+            selected={target}
+            elsewhere={context?.elsewhere.size ?? 0}
             isSaving={isSaving}
             onSavingChange={setIsSaving}
             onClose={() => setAction(null)}
@@ -363,6 +473,8 @@ export function BulkActions({
 type FormProps = {
   action: BatchAction;
   selected: Hit[];
+  /** How many of them were also ingested from paths outside the selection. */
+  elsewhere: number;
   isSaving: boolean;
   onSavingChange: (isSaving: boolean) => void;
   onClose: () => void;
@@ -399,6 +511,7 @@ function selectionTags(selected: Hit[]): SearchSource<TagItem> {
 function BulkForm({
   action,
   selected,
+  elsewhere,
   isSaving,
   onSavingChange,
   onClose,
@@ -533,7 +646,19 @@ function BulkForm({
       header={
         <DialogHeader
           title={TITLES[action]}
-          subtitle={files(n)}
+          subtitle={elsewhere > 0 ? `${files(n)} · ${count(elsewhere)} also elsewhere` : files(n)}
+          endContent={
+            elsewhere > 0 ? (
+              <InfoTip
+                label="About files also elsewhere"
+                content={
+                  action === 'correct'
+                    ? 'A correction belongs to the content, not to a path: files also ingested from paths outside the selection, on this device or another, are corrected there too.'
+                    : 'Tags belong to the content, not to a path: files also ingested from paths outside the selection, on this device or another, change there too.'
+                }
+              />
+            ) : undefined
+          }
           onOpenChange={isSaving ? undefined : onClose}
         />
       }

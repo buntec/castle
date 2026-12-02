@@ -12,6 +12,7 @@ import {
   moreLabel,
   onlyFolder,
   parseKey,
+  pickTarget,
   toLoad,
   versionsLabel,
   zipSummaryLabel,
@@ -238,4 +239,31 @@ test('device and folder rows download as zip, other rows do not', () => {
 test('zip summaries', () => {
   expect(zipSummaryLabel(1, 512)).toBe('1 file, 512 B');
   expect(zipSummaryLabel(1234, 1536)).toBe(`${(1234).toLocaleString()} files, 1.5 KiB`);
+});
+
+test('what ticking a row selects: a device, a folder or a file, by its bytes', () => {
+  const rows = buildRows(
+    [{name: 'laptop', files: 3, bytes: 3}],
+    new Map<string, Loaded>([
+      [listingKey('laptop', ''), done(top)],
+      [listingKey('laptop', top.folders[0].dir), done(sam)],
+    ]),
+  );
+  const device = rows[0];
+  expect(pickTarget(device)).toEqual({node: {device: 'laptop', path: ''}, label: 'laptop'});
+  const folder = device.type === 'device' ? device.children[0] : device;
+  expect(pickTarget(folder)).toEqual({
+    node: {device: 'laptop', path: '2f686f6d652f73616d2f'},
+    label: 'laptop:/home/sam/',
+  });
+  const file = folder.type === 'folder' ? folder.children[0] : folder;
+  expect(pickTarget(file)).toEqual({
+    node: {device: 'laptop', path: '2f686f6d652f73616d2f6e6f7465732e747874'},
+    label: 'laptop:/home/sam/notes.txt',
+  });
+  // Versions are ticked by themselves; rows that load, not at all.
+  const version = file.type === 'file' ? file.children[1] : file;
+  expect(version.type).toBe('version');
+  expect(pickTarget(version)).toBeNull();
+  expect(pickTarget({type: 'loading', id: 'x'})).toBeNull();
 });
