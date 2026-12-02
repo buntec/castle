@@ -54,6 +54,8 @@ ffmpeg = "/opt/ffmpeg/bin/ffmpeg"
   commands except `config` fail. Tools run directly, never through a shell.
 - `ocr.languages` sets the default for `castle ocr --lang` and web UI OCR,
   validated against `tesseract --list-langs` when OCR runs.
+- `ocr.on_ingest` also ticks *OCR new scans* in the web UI's
+  [Add files](web-ui.md#adding-files) dialog by default.
 - `ocr.jobs` sets web UI OCR concurrency; each job uses one core (Tesseract runs
   single-threaded).
 - `serve.theme` is only the initial default; a theme chosen in the web UI header

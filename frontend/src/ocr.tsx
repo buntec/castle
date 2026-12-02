@@ -39,7 +39,8 @@ type Ocr = {
   cancel: (id: number) => Promise<void>;
   /** Cancel every job waiting. */
   cancelWaiting: () => Promise<void>;
-  /** Ask about the jobs again now (files were removed: theirs are gone). */
+  /** Ask about the jobs again now: some were queued elsewhere (by *Add
+   *  files*), or files were removed (theirs are gone). */
   refresh: () => void;
   /** Call `listener` with the files whose OCR finished and kept text (or found none). */
   onFinished: (listener: (hashes: string[]) => void) => () => void;
@@ -131,11 +132,11 @@ export function OcrProvider({children, onSignedOut}: {children: ReactNode; onSig
         await cancelOcr(id);
         setPoll(p => p + 1);
       },
-      refresh: () => setPoll(p => p + 1),
       cancelWaiting: async () => {
         await cancelWaitingOcr();
         setPoll(p => p + 1);
       },
+      refresh: () => setPoll(p => p + 1),
       onFinished: listener => {
         listeners.current.add(listener);
         return () => listeners.current.delete(listener);

@@ -725,3 +725,94 @@ export function thumbnailUrl(hash: string): string {
 export function contentUrl(hash: string, download = false): string {
   return `/api/blobs/${hash}/content${download ? '?download=1' : ''}`;
 }
+
+/** What *Add files* starts with. */
+export type IngestInfo = {
+  /** `ocr.on_ingest`: OCR of new scans starts ticked. */
+  ocr_on_ingest: boolean;
+  /** Bytes free on the store's filesystem, if known. */
+  free_bytes: number | null;
+};
+
+export function ingestInfo(signal?: AbortSignal): Promise<IngestInfo> {
+  return get<IngestInfo>('/api/ingest', signal);
+}
+
+/** For each file: it need not be sent, as unchanged since it was last added. */
+export async function ingestCheck(
+  device: string,
+  files: {path: string; size: number; modified: number}[],
+  signal?: AbortSignal,
+): Promise<boolean[]> {
+  const reply = await send<{unchanged: boolean[]}>(
+    'POST',
+    '/api/ingest/check',
+    {device, files},
+    signal,
+  );
+  return reply.unchanged;
+}
+
+export type UploadStatus = 'stored' | 'known' | 'removed' | 'excluded' | 'interrupted' | 'failed';
+
+export type UploadReply = {
+  /** For each file sent, in its order. */
+  files: {status: UploadStatus; hash?: string; error?: string}[];
+  /** OCR jobs queued for new scans. */
+  ocr_queued: number;
+  ocr_error?: string;
+};
+
+/**
+ * Send files to add (`uploadBody`), telling `onProgress` how many bytes are
+ * sent. XMLHttpRequest, since fetch says nothing of an upload's progress.
+ * A broken connection, or a file the browser cannot read, is an ApiError
+ * with status 0.
+ */
+export function upload(
+  body: globalThis.Blob,
+  onProgress: (sent: number) => void,
+  signal: AbortSignal,
+): Promise<UploadReply> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/ingest');
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.responseType = 'text';
+    xhr.upload.onprogress = e => onProgress(e.loaded);
+    const abort = () => xhr.abort();
+    signal.addEventListener('abort', abort);
+    const done = () => signal.removeEventListener('abort', abort);
+    xhr.onload = () => {
+      done();
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(xhr.responseText);
+      } catch {
+        // Not JSON: the status says it.
+      }
+      if (xhr.status === 401) reject(new SignedOut());
+      else if (xhr.status < 200 || xhr.status >= 300) {
+        const message = (parsed as {error?: string} | null)?.error ?? xhr.statusText;
+        reject(new ApiError(xhr.status, message));
+      } else resolve(parsed as UploadReply);
+    };
+    xhr.onerror = () => {
+      done();
+      reject(
+        new ApiError(0, 'Could not be sent: the connection broke, or the file could not be read'),
+      );
+    };
+    xhr.onabort = () => {
+      done();
+      reject(new DOMException('Cancelled', 'AbortError'));
+    };
+    if (signal.aborted) {
+      done();
+      reject(new DOMException('Cancelled', 'AbortError'));
+      return;
+    }
+    xhr.send(body);
+  });
+}
