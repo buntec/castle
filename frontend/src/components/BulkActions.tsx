@@ -1,7 +1,6 @@
 import {useMemo, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {HStack, Layout, LayoutContent, LayoutFooter, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
@@ -15,6 +14,7 @@ import type {BatchChange, BatchReply, Hit} from '../api';
 import {count} from '../format';
 import {useOcr} from '../ocr';
 import {tagItem, tagSource} from '../tagSource';
+import {InfoCheckbox} from './InfoCheckbox';
 import {OcrForm} from './Ocr';
 import type {OcrOutcome} from './Ocr';
 import type {TagItem} from '../tagSource';
@@ -434,7 +434,7 @@ function BulkForm({
         <TextInput
           label="Taken"
           size="sm"
-          description="2019-06-14 12:30, 2019-06-14, 2019-06 or 2019. Local time. Empty: left as it is."
+          labelTooltip="2019-06-14 12:30, 2019-06-14, 2019-06 or 2019. Local time. Empty: left as it is."
           value={taken}
           onChange={setTaken}
           onEnter={save}
@@ -445,16 +445,16 @@ function BulkForm({
         <TextInput
           label="Location"
           size="sm"
-          description="A city or town (Lisbon, or Paris, Texas) or latitude,longitude. Empty: left as it is."
+          labelTooltip="A city or town (Lisbon, or Paris, Texas) or latitude,longitude. Empty: left as it is."
           value={location}
           onChange={setLocation}
           onEnter={save}
           isDisabled={isReset || isConfirming || isSaving}
           hasClear
         />
-        <CheckboxInput
+        <InfoCheckbox
           label="Undo corrections instead"
-          description="Back to the capture time and location each file itself says"
+          info="Back to the capture time and location each file itself says"
           value={isReset}
           onChange={setIsReset}
           isDisabled={isConfirming || isSaving}

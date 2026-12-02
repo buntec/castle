@@ -1,8 +1,8 @@
 import {useEffect, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {InfoTip} from '@astryxdesign/core/InfoTip';
 import {HStack, Layout, LayoutContent, LayoutFooter, VStack} from '@astryxdesign/core/Layout';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Text} from '@astryxdesign/core/Text';
@@ -11,6 +11,7 @@ import type {Filters, ZipSummary} from '../api';
 import {count} from '../format';
 import {zipSummaryLabel} from '../folderTree';
 import type {ZipTarget} from '../folderTree';
+import {InfoCheckbox} from './InfoCheckbox';
 
 type Props = {
   /** The folder to download; `null`: the dialog is closed. */
@@ -89,7 +90,17 @@ function ZipForm({
   return (
     <Layout
       header={
-        <DialogHeader title="Download as zip" subtitle={target.title} onOpenChange={onClose} />
+        <DialogHeader
+          title="Download as zip"
+          subtitle={target.title}
+          endContent={
+            <InfoTip
+              label="About the zip"
+              content="The zip is made as it downloads: if the download is cut off, it starts over."
+            />
+          }
+          onOpenChange={onClose}
+        />
       }
       content={
         <LayoutContent>
@@ -126,9 +137,9 @@ function ZipForm({
                 description={summary.error.message}
               />
             )}
-            <CheckboxInput
+            <InfoCheckbox
               label="Include earlier versions"
-              description="As notes-v1.txt, notes-v2.txt, …: oldest first. Current files keep their names."
+              info="As notes-v1.txt, notes-v2.txt, …: oldest first. Current files keep their names."
               value={hasVersions}
               onChange={setHasVersions}
             />
@@ -144,9 +155,6 @@ function ZipForm({
                   : `${count(summary.summary.skipped)} paths with a “.” or “..” part are left out.`}
               </Text>
             )}
-            <Text type="supporting" color="secondary">
-              The zip is made as it downloads: if the download is cut off, it starts over.
-            </Text>
           </VStack>
         </LayoutContent>
       }

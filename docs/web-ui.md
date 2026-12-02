@@ -29,6 +29,8 @@ running at login, see [In the background](#in-the-background).
 - Mutates the store in three ways only (single file or bulk): tags, corrections,
   and [OCR](#ocr) of un-OCRed files. Never modifies or deletes stored files.
 - Logs tags and corrections under the hostname of the machine running `serve`.
+- Explanations of fields and options (date formats, what a checkbox does) are
+  in info tips: hover, focus, or tap the ⓘ next to a label.
 - If another Castle command holds the write lock, the UI reports that the store
   is busy instead of waiting; previews continue serving.
 
