@@ -170,18 +170,19 @@ fn for_each_path(
     let mut stmt;
     let mut rows = match scope {
         Scope::All => {
-            stmt = conn.prepare(&format!("{cols} ORDER BY device, raw, hash"))?;
+            stmt = conn.prepare_cached(&format!("{cols} ORDER BY device, raw, hash"))?;
             stmt.query([])?
         }
         Scope::Exact(d, raw) => {
-            stmt = conn.prepare(&format!(
+            stmt = conn.prepare_cached(&format!(
                 "{cols} WHERE device = ?1 AND raw = ?2 ORDER BY raw, hash"
             ))?;
             stmt.query(params![d, raw])?
         }
         Scope::Under(d, prefix) => match prefix.split_last() {
             None => {
-                stmt = conn.prepare(&format!("{cols} WHERE device = ?1 ORDER BY raw, hash"))?;
+                stmt =
+                    conn.prepare_cached(&format!("{cols} WHERE device = ?1 ORDER BY raw, hash"))?;
                 stmt.query([d])?
             }
             Some((last, head)) => {
@@ -189,7 +190,7 @@ fn for_each_path(
                 // prefix with its last byte (`/`) one higher.
                 let mut end = head.to_vec();
                 end.push(last + 1);
-                stmt = conn.prepare(&format!(
+                stmt = conn.prepare_cached(&format!(
                     "{cols} WHERE device = ?1 AND raw >= ?2 AND raw < ?3 ORDER BY raw, hash"
                 ))?;
                 stmt.query(params![d, prefix, end])?

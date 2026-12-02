@@ -82,6 +82,8 @@ const NO_FOLDER_STATUS: FolderStatus = {
 const MAP_LIMIT = 10_000;
 /** Typing pauses this long before a search runs. */
 const DEBOUNCE_MS = 250;
+/** The store was busy: the Folders selection is counted again after this. */
+const BUSY_RECOUNT_MS = 2_000;
 
 type Props = {
   filters: Filters;
@@ -208,7 +210,7 @@ export function SearchPage({
   useEffect(() => {
     if (!isFolders || isEmpty(folderPicks)) return;
     const abort = new AbortController();
-    const timer = window.setTimeout(() => {
+    const recount = () => {
       folderSelection(filters, selectionRequest(folderPicks), true, abort.signal)
         .then(r => {
           // Ticks of rows no longer shown (an edit took them out of the
@@ -219,20 +221,25 @@ export function SearchPage({
         })
         .catch((e: unknown) => {
           if (abort.signal.aborted) return;
-          if (e instanceof SignedOut) onSignedOut();
-          else
-            setFolderCount({
-              picks: folderPicks,
-              retry,
-              files: null,
-              paths: null,
-              error:
-                e instanceof ApiError && e.status === 503
-                  ? 'The store is busy: the selected files could not be counted'
-                  : `Could not count the selected files: ${e instanceof Error ? e.message : String(e)}`,
-            });
+          if (e instanceof SignedOut) {
+            onSignedOut();
+            return;
+          }
+          const isBusy = e instanceof ApiError && e.status === 503;
+          setFolderCount({
+            picks: folderPicks,
+            retry,
+            files: null,
+            paths: null,
+            error: isBusy
+              ? 'The store is busy: the selected files could not be counted'
+              : `Could not count the selected files: ${e instanceof Error ? e.message : String(e)}`,
+          });
+          // Busy goes away by itself: counted again, the actions held until then.
+          if (isBusy) timer = window.setTimeout(recount, BUSY_RECOUNT_MS);
         });
-    }, DEBOUNCE_MS);
+    };
+    let timer = window.setTimeout(recount, DEBOUNCE_MS);
     return () => {
       window.clearTimeout(timer);
       abort.abort();
@@ -457,8 +464,9 @@ export function SearchPage({
   const removed = (hashes: string[]) => {
     // Whatever deleted them (the selection bar, a file's details), the
     // Folders selection goes: a tick on a path may now select an earlier
-    // version that became current.
-    if (hashes.length > 0) setFolderPicks(NO_PICKS);
+    // version that became current. Also with none known (`[]`): a delete
+    // that failed part way may have removed some.
+    setFolderPicks(NO_PICKS);
     const gone = new Set(hashes);
     if (selected != null && gone.has(selected)) onSelect(null);
     setPicked(p => new Set([...p].filter(h => !gone.has(h))));

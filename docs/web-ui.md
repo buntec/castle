@@ -226,7 +226,8 @@ content matches the filters).
 - Content is *also elsewhere* when it has a path outside the selection (another
   folder, another device, or an earlier version elsewhere). Tags and
   corrections belong to the content, so they change it there too; each dialog
-  says how many: *2 files · 1 also elsewhere*.
+  says how many: *2 files · 1 also elsewhere*. OCR counts only the files it
+  will read: *21 files · 1 to OCR also elsewhere*.
 - [Deleting](#deleting-files) also lists what was ticked, warns about files also
   elsewhere with up to 10 of their other paths, and offers *Keep files also
   elsewhere* to delete only files found nowhere else.

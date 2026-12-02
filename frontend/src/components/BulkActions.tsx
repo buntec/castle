@@ -419,7 +419,7 @@ export function BulkActions({
         {action === 'ocr' && (
           <OcrForm
             selected={target}
-            elsewhere={context?.elsewhere.size ?? 0}
+            elsewhere={context?.elsewhere}
             isSaving={isSaving}
             onSavingChange={setIsSaving}
             onClose={() => setAction(null)}
