@@ -30,6 +30,8 @@ export default defineConfig({
 	// Keep `--flag` as written: smart punctuation would make it an en dash,
 	// and heading anchors would no longer match GitHub's.
 	markdown: { processor: satteri({ features: { smartPunctuation: false } }) },
+	// The logo is in the repo's assets/, outside the site: let `astro dev` serve it.
+	vite: { server: { fs: { allow: ['.', '../assets'] } } },
 	integrations: [
 		starlight({
 			title: 'castle',
