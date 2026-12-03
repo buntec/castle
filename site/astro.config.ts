@@ -33,6 +33,8 @@ export default defineConfig({
 	integrations: [
 		starlight({
 			title: 'castle',
+			logo: { light: '../assets/castle.svg', dark: '../assets/castle-dark.svg', alt: '' },
+			customCss: ['./src/styles/castle.css'],
 			description: 'A self-hosted, content-addressed archive for immutable personal files.',
 			social: [{ icon: 'github', label: 'GitHub', href: REPO_URL }],
 			sidebar: sidebar(),
