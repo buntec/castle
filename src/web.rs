@@ -2599,6 +2599,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(THEME_META), "{body}");
         assert!(body.contains("/theme-init.js"), "{body}");
+        assert!(body.contains("/favicon.svg"), "{body}");
         for theme in [Theme::Light, Theme::Dark] {
             let (_, _, body) = call(&app(theme), get("/stats", None)).await;
             let tag = format!(
@@ -2622,6 +2623,11 @@ mod tests {
                 .unwrap()
                 .contains("javascript")
         );
+        // The favicon the page links is served as SVG.
+        let (status, headers, body) = call(&app(Theme::Dark), get("/favicon.svg", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<svg"), "{body}");
+        assert_eq!(headers[header::CONTENT_TYPE], "image/svg+xml");
     }
 
     /// The local and the tailnet router of one server.

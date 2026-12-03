@@ -1,0 +1,13 @@
+/* castle's colour: deep space blue (#003153), as in the logo (assets/).
+   It is too dark to read on the dark theme, which uses a pale tint of it. */
+:root {
+	--sl-color-accent-low: #0b2a40;
+	--sl-color-accent: #3f7fae;
+	--sl-color-accent-high: #9cc3e0;
+}
+
+:root[data-theme='light'] {
+	--sl-color-accent-high: #001f36;
+	--sl-color-accent: #003153;
+	--sl-color-accent-low: #cfe0ee;
+}
