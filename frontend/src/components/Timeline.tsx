@@ -312,7 +312,7 @@ export function Timeline({filters, located, onRangeChange, onSignedOut, revision
           height={PLOT_HEIGHT + AXIS_HEIGHT}
           tabIndex={0}
           role="slider"
-          aria-label={`Files taken, by ${shownUnit}. Arrow keys pick a ${shownUnit}, Shift and arrows several, Enter searches them, minus widens.`}
+          aria-label={`Date, by ${shownUnit}. Arrow keys pick a ${shownUnit}, Shift and arrows several, Enter searches them, minus widens.`}
           aria-valuemin={0}
           aria-valuemax={bars.length - 1}
           aria-valuenow={focus}
