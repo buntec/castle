@@ -931,14 +931,20 @@ mod tests {
     #[test]
     fn versions_show_their_date_corrected_if_it_was() {
         let conn = fixture();
-        // v1's file says a date; v2's says one too, but a correction overrides it.
+        // v1 has a date and a location-only correction (its file's date stays);
+        // v2's file says a date, overridden by a correction;
+        // dunes has no media row at all, only a hand-set date.
         conn.execute_batch(&format!(
             "INSERT INTO media (hash, taken_at, taken_source) VALUES
                  ('{v1}', '2021-03-04T10:00:00', 'filename'),
                  ('{v2}', '2022-05-06T11:00:00', 'metadata');
-             INSERT INTO corrections (hash, taken_at) VALUES ('{v2}', '2019-06');",
+             INSERT INTO corrections (hash, taken_at, lat, lon) VALUES
+                 ('{v1}', NULL, 38.7, -9.1),
+                 ('{v2}', '2019-06', NULL, NULL),
+                 ('{dunes}', '2020-01-02', NULL, NULL);",
             v1 = hash_of("v1"),
             v2 = hash_of("v2"),
+            dunes = hash_of("dunes"),
         ))
         .unwrap();
         let pics = dir(&conn, "laptop", "/home/sam/pics/", &Filter::default());
@@ -958,6 +964,13 @@ mod tests {
         );
         // A content without a date has none.
         assert_eq!(pics.files[0].versions[0].taken_at, None);
+        // A correction sets a date even when the file itself had none.
+        let y2023 = dir(&conn, "laptop", "/home/sam/pics/2023/", &Filter::default());
+        assert_eq!(y2023.files[1].name, "dunes.jpg");
+        assert_eq!(
+            y2023.files[1].versions[0].taken_at.as_deref(),
+            Some("2020-01-02")
+        );
     }
 
     #[test]
