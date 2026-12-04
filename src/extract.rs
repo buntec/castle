@@ -326,12 +326,20 @@ fn pdf_created(path: &Path) -> Option<Media> {
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("-rawdates").arg(path);
     let out = tools::capture(cmd, "pdfinfo", path, 64 * 1024, tools::TIMEOUT)?;
+    if out.timed_out {
+        return None;
+    }
+    // If output hit the byte cap, the last line may be cut mid-date: drop it.
+    let stdout = if out.truncated {
+        out.stdout.rsplit_once('\n')?.0
+    } else {
+        out.stdout.as_str()
+    };
     // Line breaks in Info strings are printed as `?`: one line per entry.
-    let raw = out
-        .stdout
+    let raw = stdout
         .lines()
         .find_map(|l| l.strip_prefix("CreationDate:"))?;
-    let taken_at = pdf_date(raw.trim())?;
+    let taken_at = pdf_date(raw)?;
     Some(Media {
         taken_at: Some(taken_at),
         taken_source: Some("metadata"),
@@ -346,6 +354,7 @@ fn pdf_created(path: &Path) -> Option<Media> {
 /// years before PDF existed (1993: often a zero timestamp, 1970 or 1904) or
 /// after 2100.
 pub fn pdf_date(raw: &str) -> Option<String> {
+    let raw = raw.trim();
     let s = raw.strip_prefix("D:").unwrap_or(raw).as_bytes();
     let digits = |at: usize, n: usize| -> Option<u32> {
         let d = s.get(at..at + n)?;
@@ -373,8 +382,8 @@ pub fn pdf_date(raw: &str) -> Option<String> {
     }
     let rest = &s[at..];
     if at == 8 {
-        // A date alone; anything after it but whitespace is not a PDF date.
-        return rest.iter().all(u8::is_ascii_whitespace).then_some(date);
+        // A date alone; anything after it is not a PDF date.
+        return rest.is_empty().then_some(date);
     }
     let [h, mi, sec] = time;
     if h > 23 || mi > 59 || sec > 59 {
@@ -383,8 +392,12 @@ pub fn pdf_date(raw: &str) -> Option<String> {
     let mut out = format!("{date}T{h:02}:{mi:02}:{sec:02}");
     match rest.first() {
         None => {}
-        // `Z`, sometimes followed by `00'00'`.
-        Some(b'Z') => out.push('Z'),
+        // `Z`, sometimes followed by `00'00'`; any other trailer is malformed.
+        Some(b'Z') => {
+            if rest.len() == 1 || pdf_offset(b'+', &rest[1..]).as_deref() == Some("+00:00") {
+                out.push('Z');
+            }
+        }
         Some(&sign @ (b'+' | b'-')) => {
             if let Some(offset) = pdf_offset(sign, &rest[1..]) {
                 out.push_str(&offset);
@@ -395,14 +408,21 @@ pub fn pdf_date(raw: &str) -> Option<String> {
     Some(out)
 }
 
-/// The offset after the sign of a PDF date (`HH'mm'`, `HH'mm`, `HHmm` or
-/// `HH`) as `+HH:MM`, if well-formed.
+/// The offset after the sign of a PDF date (`HH'mm'`, `HH'mm`, `HH'`,
+/// `HH:mm`, `HHmm` or `HH`) as `+HH:MM`, if well-formed.
 fn pdf_offset(sign: u8, rest: &[u8]) -> Option<String> {
     let rest = std::str::from_utf8(rest).ok()?;
     let hh = rest.get(..2)?;
-    let mm = rest[2..].trim_start_matches('\'');
-    let mm = mm.strip_suffix('\'').unwrap_or(mm);
-    let mm = if mm.is_empty() { "00" } else { mm };
+    let tail = &rest[2..];
+    let mm = if tail.is_empty() || tail == "'" {
+        "00"
+    } else if let Some(m) = tail.strip_prefix('\'') {
+        m.strip_suffix('\'').unwrap_or(m)
+    } else if let Some(m) = tail.strip_prefix(':') {
+        m
+    } else {
+        tail
+    };
     let offset = format!("{}{hh}:{mm}", sign as char);
     is_utc_offset(&offset).then_some(offset)
 }
@@ -831,7 +851,7 @@ mod tests {
             (Some("image/vnd.djvu"), "document")
         );
         assert!(x.text.unwrap().contains("Pachtvertrag"));
-        assert!(x.media.is_none(), "no EXIF or filename date for documents");
+        assert!(x.media.is_none(), "DjVu has no metadata date");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -921,12 +941,24 @@ mod tests {
             Some("2019-06-14T12:30:45+02:00")
         );
         assert_eq!(
+            d("D:20190614123045+02'").as_deref(),
+            Some("2019-06-14T12:30:45+02:00")
+        );
+        assert_eq!(
+            d("D:20190614123045+02:00").as_deref(),
+            Some("2019-06-14T12:30:45+02:00")
+        );
+        assert_eq!(
             d("D:20190614123045Z").as_deref(),
             Some("2019-06-14T12:30:45Z")
         );
         assert_eq!(
             d("D:20190614123045Z00'00'").as_deref(),
             Some("2019-06-14T12:30:45Z")
+        );
+        assert_eq!(
+            d("  D:20190614123045+02'00'  ").as_deref(),
+            Some("2019-06-14T12:30:45+02:00")
         );
         // No offset: local time, as EXIF without one.
         assert_eq!(
@@ -945,6 +977,18 @@ mod tests {
         );
         assert_eq!(
             d("D:20190614123045+x").as_deref(),
+            Some("2019-06-14T12:30:45")
+        );
+        assert_eq!(
+            d("D:20190614123045+02''00'").as_deref(),
+            Some("2019-06-14T12:30:45")
+        );
+        assert_eq!(
+            d("D:20190614123045Z02'00'").as_deref(),
+            Some("2019-06-14T12:30:45")
+        );
+        assert_eq!(
+            d("D:20190614123045Zjunk").as_deref(),
             Some("2019-06-14T12:30:45")
         );
         assert_eq!(d("D:20000229").as_deref(), Some("2000-02-29"));
