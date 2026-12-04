@@ -85,7 +85,7 @@ in the binary).
 
 - Tests needing `pdftotext`, `djvutxt`, `tesseract`, `ffmpeg`, `ffprobe`, or
   `restic` are skipped locally when the tool is missing. Other backup and
-  restore tests use a fake `restic`.
+  restore tests use a fake `restic`. The real round trip needs restic 0.17+.
 - On Linux with `CI` set, OCR, FFmpeg and restic tests fail instead because CI
   installs those tools. CI installs a restic release binary: Ubuntu's restic
   is too old for `castle restore`.

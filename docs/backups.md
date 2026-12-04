@@ -79,8 +79,8 @@ castle restore --snapshot 4f2a9c1e /mnt/data/castle
   Castle refuses symbolic links and special files in the restored tree.
 - Restores into a private temporary directory beside the target. Castle moves
   the verified store into place only after reindex and verification succeed
-  and the destination is still empty or missing. A failure removes the
-  temporary copy and exits non-zero.
+  and the destination is still empty or missing. The parent directory must
+  be writable. A failure removes the temporary copy and exits non-zero.
 - New ingests on the new machine go to a log named after its hostname.
 
 ## Testing restores

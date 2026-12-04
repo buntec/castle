@@ -17,6 +17,14 @@ mod test_script;
 
 const CASTLE: &str = env!("CARGO_BIN_EXE_castle");
 
+fn clear_restic_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("RESTIC_") {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 /// A temporary directory, removed when dropped.
 struct Dir(PathBuf);
 
@@ -55,11 +63,7 @@ impl Dir {
         cmd.args(args)
             .env("CASTLE_CONFIG", config.unwrap_or(Path::new("/dev/null")))
             .env_remove("CASTLE_STORE");
-        for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().starts_with("RESTIC_") {
-                cmd.env_remove(k);
-            }
-        }
+        clear_restic_env(&mut cmd);
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -461,26 +465,50 @@ fn wait_for_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
 
 /// Whether restic is installed, and new enough; in CI on Linux it must be.
 fn has_restic() -> bool {
-    let found = Command::new("restic")
-        .arg("version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !found && std::env::var_os("CI").is_some() && cfg!(target_os = "linux") {
-        panic!("restic must be installed in CI");
+    let version = Command::new("restic").arg("version").output().ok();
+    let supported = version.as_ref().is_some_and(|out| {
+        if !out.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut parts = stdout.split_whitespace().nth(1).unwrap_or("").split('.');
+        match (parts.next(), parts.next()) {
+            (Some(major), Some(minor)) => {
+                major.parse::<u64>().unwrap_or(0) > 0 || minor.parse::<u64>().unwrap_or(0) >= 17
+            }
+            _ => false,
+        }
+    });
+    if !supported && std::env::var_os("CI").is_some() && cfg!(target_os = "linux") {
+        panic!("restic 0.17 or newer must be installed in CI");
     }
-    found
+    supported
 }
 
 #[test]
 fn backup_and_restore_with_restic() {
     if !has_restic() {
-        eprintln!("restic not installed; skipping");
+        eprintln!("restic 0.17 or newer unavailable; skipping");
         return;
     }
     let d = Dir::new("restic");
     // Glob characters and a space in the store's path.
     let store = d.path("my [old]* store");
     d.ok(&store, &["ingest", d.path("src").to_str().unwrap()], &[]);
+    let first_blobs = blobs(&store);
+    let hash = &first_blobs[0];
+    let ocr = format!("ocr/{}/{}/{hash}", &hash[..2], &hash[2..4]);
+    fs::create_dir_all(store.join(&ocr).parent().unwrap()).unwrap();
+    fs::write(store.join(&ocr), "made-up OCR text").unwrap();
+    let transient = [
+        "tmp/partial",
+        "index.sqlite.new",
+        "index.rebuilding",
+        ".castle-write-test-sample",
+    ];
+    for path in transient {
+        fs::write(store.join(path), "sample").unwrap();
+    }
     let (repo, cache) = (d.path("repo"), d.path("cache"));
     let password = d.path("password");
     fs::write(&password, "made-up password\n").unwrap();
@@ -492,6 +520,7 @@ fn backup_and_restore_with_restic() {
     let restic = |args: &[&str]| -> String {
         let mut cmd = Command::new("restic");
         cmd.arg("--no-cache").args(args);
+        clear_restic_env(&mut cmd);
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -505,7 +534,6 @@ fn backup_and_restore_with_restic() {
         &["backup", "--", "--quiet", "--host", "old-laptop"],
         &env,
     );
-    let first_blobs = blobs(&store);
     let snapshots: serde_json::Value =
         serde_json::from_str(&restic(&["snapshots", "--json", "--tag", "castle"])).unwrap();
     let first = snapshots[0]["id"].as_str().unwrap().to_string();
@@ -513,20 +541,23 @@ fn backup_and_restore_with_restic() {
     // Derived and transient files are left out; the rest is in.
     let listed = restic(&["ls", "latest"]);
     let s = store.to_str().unwrap();
-    for out in ["index.sqlite", "tmp"] {
+    for out in ["index.sqlite", "tmp"].into_iter().chain(transient) {
         assert!(!listed.contains(&format!("{s}/{out}")), "{listed}");
     }
-    for kept in ["castle-store.json", "log", "blobs"] {
+    for kept in ["castle-store.json", "log", "blobs", &ocr] {
         assert!(listed.contains(&format!("{s}/{kept}")), "{listed}");
     }
 
     // A later backup has more; restore takes the newest.
+    for path in transient {
+        fs::remove_file(store.join(path)).unwrap();
+    }
     fs::create_dir(d.path("more")).unwrap();
     fs::write(d.path("more/new.txt"), "a made-up invoice").unwrap();
     d.ok(&store, &["ingest", d.path("more").to_str().unwrap()], &[]);
     d.ok(
         &store,
-        &["backup", "--", "--quiet", "--host", "old-laptop"],
+        &["backup", "--", "--quiet", "--host", "old-desktop"],
         &env,
     );
 
@@ -535,6 +566,10 @@ fn backup_and_restore_with_restic() {
     let new = d.path("restored/store");
     d.ok(&new, &["restore"], &restore_env);
     assert_eq!(blobs(&new), blobs(&store));
+    assert_eq!(
+        fs::read_to_string(new.join(&ocr)).unwrap(),
+        "made-up OCR text"
+    );
     d.ok(&new, &["verify", "--full"], &[]);
     assert_eq!(
         d.ok(&new, &["find", "invoice", "--hashes"], &[])
