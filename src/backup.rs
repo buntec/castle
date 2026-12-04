@@ -850,7 +850,15 @@ exit 3"#,
         drop(store.try_lock_shared().unwrap());
         fs::write(dir.join("go"), "").unwrap();
         assert_eq!(running.join().unwrap().unwrap(), 3);
-        drop(store.try_lock_exclusive().unwrap());
+        // Released. A process another test thread forked while backup held
+        // the lock keeps a copy of it until it execs, so allow a moment.
+        let mut waited = 0;
+        while let Err(e) = store.try_lock_exclusive() {
+            assert!(e.is::<store::Busy>(), "{e:#}");
+            assert!(waited < 100, "backup did not release the lock");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            waited += 1;
+        }
 
         let args = fs::read_to_string(dir.join("args")).unwrap();
         let root = store.root().display().to_string();
