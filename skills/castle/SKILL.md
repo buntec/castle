@@ -32,13 +32,13 @@ of the installed version.
 - `remove` deletes content for good and scrubs it from the log. It cannot be
   undone, and `replicate` carries the removal to other stores. You have no
   terminal, so it needs `--yes`: pass it only after that confirmation.
-- Do not run `reindex`, `serve`, `service`, `locked` or `config init` unless
-  asked. Never touch files inside the store directory: export copies instead.
+- Do not run `reindex`, `serve`, `service`, `locked`, `backup`, `restore` or
+  `config init` unless asked. Never touch files inside the store directory: export copies instead.
 - Never send file contents, names or paths to outside services (web search,
   APIs, issue trackers). `--near` resolves places offline.
 - Every command, `find` too, waits while another changes the store (an
   ingest, a removal); one that changes the store also waits for a backup
-  under `castle locked`. That is not a hang: say what it is waiting for.
+  (`castle backup`, `castle locked`). That is not a hang: say what it is waiting for.
   `castle serve` may run meanwhile; it does not block commands.
 
 ## Questions and commands

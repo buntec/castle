@@ -83,10 +83,12 @@ in the binary).
 
 ## Optional tools in tests
 
-- Tests needing `pdftotext`, `djvutxt`, `tesseract`, `ffmpeg`, or `ffprobe` are
-  skipped locally when the tool is missing.
-- On Linux with `CI` set, OCR and FFmpeg tests fail instead because CI installs
-  those tools.
+- Tests needing `pdftotext`, `djvutxt`, `tesseract`, `ffmpeg`, `ffprobe`, or
+  `restic` are skipped locally when the tool is missing. Other backup and
+  restore tests use a fake `restic`.
+- On Linux with `CI` set, OCR, FFmpeg and restic tests fail instead because CI
+  installs those tools. CI installs a restic release binary: Ubuntu's restic
+  is too old for `castle restore`.
 - The HEIC preview test requires `ffmpeg` 8.1+ (7.1 for untiled HEIC); older
   versions check only that no preview is returned. macOS CI installs Homebrew's
   `ffmpeg` so the full test runs. Fixtures in `testdata/` are synthetic

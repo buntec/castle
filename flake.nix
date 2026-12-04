@@ -46,6 +46,7 @@
             djvulibre
             tesseract
             ffmpeg
+            restic
           ];
         };
       });

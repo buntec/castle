@@ -23,8 +23,8 @@ metadata index.
   hierarchy (optionally with filters and earlier versions) to a directory,
   `.zip`, or `.tar.gz`.
 - **Replication and backups.** Copy what another store lacks (locally or over
-  SSH) with `castle replicate`, or take consistent snapshots with
-  `castle locked`.
+  SSH) with `castle replicate`, or back up with restic (`castle backup`,
+  `castle restore`).
 
 ## Quick tour
 
@@ -56,7 +56,7 @@ castle replicate user@nas:castle
 | [Web UI](web-ui.md) | `castle serve`, map, timeline, folders, bulk edits, background service, Tailscale |
 | [Metadata and OCR](metadata.md) | Indexed formats, camera RAW EXIF, perceptual hashing, OCR |
 | [Config file](config.md) | `~/.config/castle/config.toml` and `castle config` |
-| [Backups](backups.md) | `castle locked`, restic, replicas, log recovery |
+| [Backups](backups.md) | `castle backup` and `restore` with restic, other tools, replicas, log recovery |
 | [Store](store.md) | On-disk layout, crash safety, log replay, `verify`, `remove`, replication |
 | [Store format 1](store-format.md) | Formal specification of the on-disk format |
 | [Agent skill](agent-skill.md) | Using Castle from coding agents (`npx skills add buntec/castle`) |
