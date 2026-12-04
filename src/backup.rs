@@ -350,13 +350,23 @@ pub fn restore(restic: &Restic, target: &Path, id: Option<&str>) -> Result<()> {
             .context("missing restore directory name")?,
     );
     check_empty(&target)?;
-    restore_staged(restic, &snapshot, from, &parent, |staged| {
+    let checked = restore_staged(restic, &snapshot, from, &parent, |staged| {
         // On Unix a directory rename can only replace an empty directory.
         // If the target filled up while restic or verify ran, leave it alone.
         check_empty(&target)?;
         fs::rename(staged, &target)
             .with_context(|| format!("installing the restored store at {}", target.display()))?;
         store::sync_dir(&parent)
+    })?;
+    // A store with problems is still the snapshot's, and may be repaired
+    // (a damaged log, a blob missing since a purge): keep it, and say so.
+    checked.with_context(|| {
+        format!(
+            "restored {} into {}, but it has problems: see above, and `castle verify` there \
+             (docs/backups.md, \"A damaged log\")",
+            snapshot.short(),
+            target.display()
+        )
     })?;
     say!(
         "restored {} into {}; reindexed and verified",
@@ -366,15 +376,17 @@ pub fn restore(restic: &Restic, target: &Path, id: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Restore and verify in a private workspace on the destination filesystem.
-/// The callback can publish the verified store before the workspace is deleted.
+/// Restore and check in a private workspace on the destination filesystem.
+/// `checked` can move the checked store out before the workspace is deleted.
+/// Fails if restic does, on an interrupt, or if the restored tree holds what
+/// no store does; else returns what reindex and verify found (`check_restored`).
 fn restore_staged(
     restic: &Restic,
     snapshot: &Snapshot,
     from: &str,
     parent: &Path,
-    verified: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
+    checked: impl FnOnce(&Path) -> Result<()>,
+) -> Result<Result<()>> {
     let rt = process_runtime()?;
     let result = rt.block_on(async {
         let mut stop = Stop::listen()?;
@@ -385,7 +397,7 @@ fn restore_staged(
         restore_into(restic, snapshot, from, &root, &mut stop).await?;
         let restored = root.clone();
         let mut check = tokio::task::spawn_blocking(move || check_restored(&restored));
-        tokio::select! {
+        let found = tokio::select! {
             biased;
             _ = stop.next() => {
                 // reindex and verify --full can take hours, and cannot be
@@ -398,9 +410,10 @@ fn restore_staged(
                 return Err(Interrupted.into());
             }
             result = &mut check => result.context("checking the restored store")??,
-        }
-        verified(&root)?;
-        dir.close()
+        };
+        checked(&root)?;
+        dir.close()?;
+        Ok(found)
     });
     // Dropped, the runtime would wait for an interrupted check to finish.
     rt.shutdown_background();
@@ -440,8 +453,9 @@ async fn restore_into(
 
 /// Make the restored store at `root` private, then rebuild its index and
 /// verify it, as `castle reindex` and `castle verify --full` do. Fails if
-/// either finds a problem.
-fn check_restored(root: &Path) -> Result<()> {
+/// the tree cannot be a store; else returns an error if reindex or verify
+/// found a problem.
+fn check_restored(root: &Path) -> Result<Result<()>> {
     store::make_tree_private(root)?;
     let store = Store::open_writable(root)?;
     let reindexed = {
@@ -456,14 +470,14 @@ fn check_restored(root: &Path) -> Result<()> {
         let conn = crate::read_index(&store)?;
         Ok(maintenance::verify(&store, &conn, true)?.problems())
     })();
-    match (reindexed, verified) {
+    Ok(match (reindexed, verified) {
         (Ok(()), Ok(0)) => Ok(()),
-        (Ok(()), Ok(n)) => bail!("verify found {n} problems in the restored store"),
-        (Err(_), Ok(n)) => bail!(
+        (Ok(()), Ok(n)) => Err(anyhow!("verify found {n} problems in the restored store")),
+        (Err(_), Ok(n)) => Err(anyhow!(
             "the restored store could not be reindexed (see above); verify found {n} problems"
-        ),
+        )),
         (_, Err(e)) => Err(e.context("verifying the restored store")),
-    }
+    })
 }
 
 /// `castle restore --check`: `restore` into a new temporary directory in
@@ -482,7 +496,7 @@ fn check_in(restic: &Restic, id: Option<&str>, parent: &Path, live_store: &Path)
     restic.check_version()?;
     let snapshot = restic.snapshot(id)?;
     let from = snapshot.store_path()?;
-    restore_staged(restic, &snapshot, from, &parent, |_| Ok(()))?;
+    restore_staged(restic, &snapshot, from, &parent, |_| Ok(()))??;
     say!(
         "snapshot {} ({}:{from}) restores, and its store verifies; deleted the restored copy",
         snapshot.short(),
@@ -1015,9 +1029,21 @@ esac"#,
         let e = check_in(&restic(&exe), None, &parent, store.root()).unwrap_err();
         assert!(e.to_string().contains("problems"), "{e:#}");
         assert!(empty());
-        let target = parent.join("unverified");
-        assert!(restore(&restic(&exe), &target, None).is_err());
-        assert!(empty());
+        // A restore keeps it, but fails: it may be repaired.
+        let target = dir.join("unverified");
+        let e = restore(&restic(&exe), &target, None).unwrap_err();
+        assert!(format!("{e:#}").contains("but it has problems"), "{e:#}");
+        assert_eq!(
+            Store::open(&target).unwrap().list_blobs().unwrap().blobs,
+            store.list_blobs().unwrap().blobs
+        );
+        assert!(!fs::read_dir(&dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".castle-restore-")
+        }));
 
         let symlink = dir.join("symlink");
         fs::create_dir(&symlink).unwrap();

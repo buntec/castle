@@ -80,10 +80,14 @@ castle restore --snapshot 4f2a9c1e /mnt/data/castle
 - Makes the restored store owner-only (directories `0700`, files `0600`,
   blobs `0400`), then runs `castle reindex` and `castle verify --full` on it.
   Castle refuses symbolic links and special files in the restored tree.
-- Restores into a private temporary directory beside the target. Castle moves
-  the verified store into place only after reindex and verification succeed
-  and the destination is still empty or missing. The parent directory must
-  be writable. A failure removes the temporary copy and exits non-zero.
+- Restores into a private temporary directory beside the target (so the
+  parent directory must be writable), checks it there, then moves it into
+  place if the target is still missing or empty.
+- If restic fails, on Ctrl-C, or if the snapshot holds symbolic links or
+  special files, the temporary copy is deleted and nothing is moved.
+- If reindex or verify find problems, the store is moved into place all the
+  same, as it may be repaired (see [A damaged log](#a-damaged-log)), and
+  Castle exits non-zero.
 - New ingests on the new machine go to a log named after its hostname.
 
 ## Testing restores
@@ -160,8 +164,8 @@ restic prune
 ```
 
 - Snapshots taken before the removal report that blob as missing on restore,
-  because their log predates the tombstone (`castle restore` then exits
-  non-zero). Later snapshots are consistent.
+  because their log predates the tombstone (`castle restore` restores them,
+  but exits non-zero). Later snapshots are consistent.
 - The live log forgets the removed file's source paths, but pre-removal
   snapshots still keep those log lines until you expire them with
   `restic forget` (rewriting them without their log would make them
