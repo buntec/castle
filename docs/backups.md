@@ -26,6 +26,9 @@ password_command = "pass show restic"    # restic's --password-command
 restic = "/opt/restic/bin/restic"        # if restic is not on PATH
 ```
 
+Castle invokes restic with `--no-cache` to avoid leaving repository metadata
+in a local cache.
+
 ## castle backup
 
 ```sh

@@ -78,6 +78,7 @@ impl Dir {
                 r#"#!/bin/sh
 here=$(dirname "$0")/..
 for a in "$@"; do printf '%s\n' "$a"; done >> "$here/args"
+if [ "$1" = --no-cache ]; then shift; fi
 while case "$1" in --repo|--password-command) true ;; *) false ;; esac; do shift 2; done
 {body}
 "#
@@ -143,6 +144,7 @@ fn backup_runs_restic_with_the_config_and_passes_args_on() {
     // restic's exit status.
     assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
     let mut want = vec![
+        "--no-cache",
         "--repo",
         "sftp:nas:/srv/restic",
         "--password-command",
@@ -337,7 +339,7 @@ fn backup_and_restore_with_restic() {
     ];
     let restic = |args: &[&str]| -> String {
         let mut cmd = Command::new("restic");
-        cmd.args(args);
+        cmd.arg("--no-cache").args(args);
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -346,7 +348,11 @@ fn backup_and_restore_with_restic() {
         String::from_utf8(out.stdout).unwrap()
     };
     restic(&["init"]);
-    d.ok(&store, &["backup", "--", "--quiet"], &env);
+    d.ok(
+        &store,
+        &["backup", "--", "--quiet", "--host", "old-laptop"],
+        &env,
+    );
     let first_blobs = blobs(&store);
     let snapshots: serde_json::Value =
         serde_json::from_str(&restic(&["snapshots", "--json", "--tag", "castle"])).unwrap();
@@ -366,10 +372,16 @@ fn backup_and_restore_with_restic() {
     fs::create_dir(d.path("more")).unwrap();
     fs::write(d.path("more/new.txt"), "a made-up invoice").unwrap();
     d.ok(&store, &["ingest", d.path("more").to_str().unwrap()], &[]);
-    d.ok(&store, &["backup", "--", "--quiet"], &env);
+    d.ok(
+        &store,
+        &["backup", "--", "--quiet", "--host", "old-laptop"],
+        &env,
+    );
 
+    let mut restore_env = env.to_vec();
+    restore_env.push(("RESTIC_HOST", Path::new("new-laptop")));
     let new = d.path("restored/store");
-    d.ok(&new, &["restore"], &env);
+    d.ok(&new, &["restore"], &restore_env);
     assert_eq!(blobs(&new), blobs(&store));
     d.ok(&new, &["verify", "--full"], &[]);
     assert_eq!(
@@ -387,8 +399,8 @@ fn backup_and_restore_with_restic() {
     // --check leaves nothing behind.
     let tmp = d.path("tmpdir");
     fs::create_dir(&tmp).unwrap();
-    let mut check_env = env.to_vec();
-    check_env.push(("TMPDIR", tmp.as_path()));
-    d.ok(&store, &["restore", "--check"], &check_env);
+    restore_env.push(("TMPDIR", tmp.as_path()));
+    d.ok(&store, &["restore", "--check"], &restore_env);
     assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+    assert!(!cache.exists(), "restic left a cache outside the store");
 }

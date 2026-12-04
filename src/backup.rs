@@ -75,6 +75,7 @@ impl Restic {
     /// `restic` with `--repo` and `--password-command`, if configured.
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.exe);
+        cmd.arg("--no-cache");
         if let Some(repo) = &self.repository {
             cmd.arg("--repo").arg(repo);
         }
@@ -110,7 +111,9 @@ impl Restic {
     /// The snapshot to restore: `id`, else the newest tagged `castle`.
     fn snapshot(&self, id: Option<&str>) -> Result<Snapshot> {
         let mut cmd = self.command();
-        cmd.args(["snapshots", "--json"]);
+        // Select from all hosts, including when RESTIC_HOST sets the hostname
+        // to use for new backups on this machine.
+        cmd.env_remove("RESTIC_HOST").args(["snapshots", "--json"]);
         match id {
             Some(id) => cmd.arg("--").arg(id),
             None => cmd.args(["--tag", TAG]),
@@ -123,12 +126,11 @@ impl Restic {
 }
 
 /// A snapshot as `restic snapshots --json` lists it.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct Snapshot {
     id: String,
     #[serde(default)]
     short_id: String,
-    time: String,
     #[serde(default)]
     paths: Vec<String>,
     #[serde(default)]
@@ -138,7 +140,7 @@ struct Snapshot {
 impl Snapshot {
     fn short(&self) -> &str {
         if self.short_id.is_empty() {
-            &self.id[..self.id.len().min(8)]
+            self.id.get(..8).unwrap_or(&self.id)
         } else {
             &self.short_id
         }
@@ -167,7 +169,7 @@ impl Snapshot {
 
 /// The snapshot `id` names, else the newest of `snapshots` (all tagged
 /// `castle`). Notes when they are of more than one store.
-fn pick(snapshots: Vec<Snapshot>, id: Option<&str>) -> Result<Snapshot> {
+fn pick(mut snapshots: Vec<Snapshot>, id: Option<&str>) -> Result<Snapshot> {
     if let Some(id) = id {
         return match <[Snapshot; 1]>::try_from(snapshots) {
             Ok([s]) => Ok(s),
@@ -175,28 +177,18 @@ fn pick(snapshots: Vec<Snapshot>, id: Option<&str>) -> Result<Snapshot> {
             Err(v) => bail!("{id} names {} snapshots; give a longer ID", v.len()),
         };
     }
-    let mut dated = Vec::new();
-    for s in snapshots {
-        let at = unix_nanos(&s.time)
-            .ok_or_else(|| anyhow!("snapshot {}: cannot read its time {:?}", s.short(), s.time))?;
-        dated.push((at, s));
-    }
-    let mut stores: Vec<(&str, &[String])> = dated
-        .iter()
-        .map(|(_, s)| (s.hostname.as_str(), s.paths.as_slice()))
-        .collect();
-    stores.sort();
-    stores.dedup();
-    let newest = dated
-        .iter()
-        .max_by_key(|(at, _)| *at)
-        .map(|(_, s)| s.clone())
-        .ok_or_else(|| {
-            anyhow!(
-                "the repository has no snapshot tagged `{TAG}`: make one with `castle backup`, \
+    // Since 0.17, restic lists ungrouped JSON snapshots in ascending order, using
+    // the timestamps' actual instants even when they have different offsets.
+    let newest = snapshots.pop().ok_or_else(|| {
+        anyhow!(
+            "the repository has no snapshot tagged `{TAG}`: make one with `castle backup`, \
                  or pick another with --snapshot"
-            )
-        })?;
+        )
+    })?;
+    let stores: std::collections::BTreeSet<_> = std::iter::once(&newest)
+        .chain(&snapshots)
+        .map(|s| (s.hostname.as_str(), s.paths.as_slice()))
+        .collect();
     if stores.len() > 1 {
         say!(
             "note: the repository has `{TAG}` snapshots of {} stores ({}); taking the newest, \
@@ -241,51 +233,6 @@ fn check_version(output: &str) -> Result<()> {
             output.trim()
         ),
     }
-}
-
-/// An RFC 3339 time (`2024-05-01T12:34:56.123456789+02:00`) as nanoseconds
-/// since 1970, to order snapshots taken in different time zones.
-fn unix_nanos(time: &str) -> Option<i128> {
-    let num = |s: &str| -> Option<i64> {
-        s.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| s.parse().ok())
-            .flatten()
-    };
-    let (date, rest) = time.split_once(['T', 't', ' '])?;
-    let mut d = date.splitn(3, '-');
-    let (y, mo, day) = (num(d.next()?)?, num(d.next()?)?, num(d.next()?)?);
-    let zone_at = rest.find(['Z', 'z', '+', '-'])?;
-    let (clock, zone) = rest.split_at(zone_at);
-    let (hms, frac) = clock.split_once('.').unwrap_or((clock, ""));
-    let mut t = hms.splitn(3, ':');
-    let (h, mi, s) = (num(t.next()?)?, num(t.next()?)?, num(t.next()?)?);
-    let mut nanos = 0i128;
-    if !frac.is_empty() {
-        num(frac)?;
-        let digits: String = frac.chars().chain(std::iter::repeat('0')).take(9).collect();
-        nanos = digits.parse().ok()?;
-    }
-    let offset = match zone {
-        "Z" | "z" => 0,
-        _ => {
-            let sign = if zone.starts_with('-') { -1 } else { 1 };
-            let (oh, om) = zone[1..].split_once(':')?;
-            sign * (num(oh)? * 3600 + num(om)? * 60)
-        }
-    };
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&day) {
-        return None;
-    }
-    // Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant).
-    let y = if mo <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + h * 3600 + mi * 60 + s - offset;
-    Some(i128::from(secs) * 1_000_000_000 + nanos)
 }
 
 /// `path` as a restic pattern matching just that path: glob characters
@@ -637,37 +584,12 @@ mod tests {
         }
     }
 
-    fn snapshot(id: &str, time: &str, host: &str, paths: &[&str]) -> Snapshot {
+    fn snapshot(id: &str, host: &str, paths: &[&str]) -> Snapshot {
         Snapshot {
             id: id.to_string(),
             short_id: id[..4].to_string(),
-            time: time.to_string(),
             paths: paths.iter().map(|p| p.to_string()).collect(),
             hostname: host.to_string(),
-        }
-    }
-
-    #[test]
-    fn times_order_across_time_zones() {
-        let a = unix_nanos("2024-05-01T12:00:00.5+02:00").unwrap();
-        let b = unix_nanos("2024-05-01T10:00:00.4Z").unwrap();
-        assert_eq!(a - b, 100_000_000);
-        assert_eq!(unix_nanos("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(
-            unix_nanos("2000-03-01T00:00:01-00:30"),
-            Some((951_868_800 + 1 + 1800) * 1_000_000_000)
-        );
-        assert_eq!(
-            unix_nanos("2024-12-04T08:43:32.399139123+01:00").unwrap() % 1_000_000_000,
-            399_139_123
-        );
-        for bad in [
-            "",
-            "2024-05-01",
-            "2024-13-01T00:00:00Z",
-            "2024-05-01T00:00:00",
-        ] {
-            assert_eq!(unix_nanos(bad), None, "{bad}");
         }
     }
 
@@ -676,37 +598,39 @@ mod tests {
         let json = r#"[
             {"id":"aaaa1111","short_id":"aaaa","time":"2024-05-01T12:00:00+02:00",
              "paths":["/home/sam/store"],"hostname":"laptop","tags":["castle"]},
-            {"id":"bbbb2222","short_id":"bbbb","time":"2024-05-01T11:30:00Z",
-             "paths":["/home/sam/store"],"hostname":"laptop","tags":["castle"]},
             {"id":"cccc3333","short_id":"cccc","time":"2024-05-01T11:00:00Z",
-             "paths":["/srv/castle"],"hostname":"nas","tags":["castle"],"program_version":"x"}
+             "paths":["/srv/castle"],"hostname":"nas","tags":["castle"],"program_version":"x"},
+            {"id":"bbbb2222","short_id":"bbbb","time":"2024-05-01T11:30:00Z",
+             "paths":["/home/sam/store"],"hostname":"laptop","tags":["castle"]}
         ]"#;
         let snapshots: Vec<Snapshot> = serde_json::from_str(json).unwrap();
-        let s = pick(snapshots.clone(), None).unwrap();
+        let s = pick(snapshots, None).unwrap();
         assert_eq!(s.id, "bbbb2222");
         assert_eq!(s.store_path().unwrap(), "/home/sam/store");
         // An ID asked for is taken as restic found it.
-        let s = pick(vec![snapshots[2].clone()], Some("cccc")).unwrap();
+        let s = pick(
+            vec![snapshot("cccc3333", "nas", &["/srv/castle"])],
+            Some("cccc"),
+        )
+        .unwrap();
         assert_eq!(s.store_path().unwrap(), "/srv/castle");
         let e = pick(Vec::new(), Some("dddd")).unwrap_err().to_string();
         assert!(e.contains("no snapshot dddd"), "{e}");
         let e = pick(Vec::new(), None).unwrap_err().to_string();
         assert!(e.contains("no snapshot tagged `castle`"), "{e}");
-        let bad = snapshot("eeee5555", "yesterday", "laptop", &["/s"]);
-        assert!(pick(vec![bad], None).is_err());
     }
 
     #[test]
     fn the_store_path_must_be_unambiguous() {
-        let two = snapshot("aaaa1111", "2024-05-01T12:00:00Z", "h", &["/a", "/b"]);
+        let two = snapshot("aaaa1111", "h", &["/a", "/b"]);
         let e = two.store_path().unwrap_err().to_string();
         assert!(
             e.contains("2 paths (/a, /b)") && e.contains("--snapshot"),
             "{e}"
         );
-        let none = snapshot("aaaa1111", "2024-05-01T12:00:00Z", "h", &[]);
+        let none = snapshot("aaaa1111", "h", &[]);
         assert!(none.store_path().is_err());
-        let relative = snapshot("aaaa1111", "2024-05-01T12:00:00Z", "h", &["store"]);
+        let relative = snapshot("aaaa1111", "h", &["store"]);
         assert!(relative.store_path().is_err());
     }
 
@@ -762,7 +686,7 @@ mod tests {
             &exe,
             &format!(
                 "#!/bin/sh\nhere=$(dirname \"$0\")\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done \
-                 >> \"$here/args\"\n{body}\n"
+                 >> \"$here/args\"\nif [ \"$1\" = --no-cache ]; then shift; fi\n{body}\n"
             ),
         );
         exe
@@ -803,6 +727,7 @@ exit 3"#,
         let args = fs::read_to_string(dir.join("args")).unwrap();
         let root = store.root().display().to_string();
         let mut want = vec![
+            "--no-cache",
             "--repo",
             "sftp:nas:/srv/restic",
             "--password-command",
