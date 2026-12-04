@@ -20,11 +20,8 @@ use crate::ingest::unix_secs;
 use crate::log::{self, LogWriter, Record};
 use crate::progress::Progress;
 use crate::query::human_bytes;
-use crate::store::{self, Store};
+use crate::store::{self, INDEX_REBUILDING as REBUILDING, Store};
 use crate::{ocr, tools};
-
-/// Present while an index is being swapped in; an index next to it is not trusted.
-const REBUILDING: &str = "index.rebuilding";
 
 /// A rebuilt index before it is swapped in.
 const NEW_INDEX: &str = "index.sqlite.new";

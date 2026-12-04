@@ -11,6 +11,8 @@
 //! <store>/index.sqlite           derived from blobs + log; `castle reindex` rebuilds it
 //! ```
 //!
+//! `not_backed_up` lists what of this a backup leaves out.
+//!
 //! Everything under the store is private to its owner (directories 0700, files
 //! 0600, blobs 0400): the index and log hold file names and text of private files.
 //! Store files are created with these modes. The one exception is a copy in
@@ -27,6 +29,27 @@ use anyhow::{Context, Result, bail};
 
 const MARKER: &str = "castle-store.json";
 const LOCK: &str = "lock";
+const TMP: &str = "tmp";
+/// The index; SQLite keeps working files next to it (`-wal`, `-journal`, ...).
+const INDEX: &str = "index.sqlite";
+/// Present while an index is being swapped in; an index next to it is not trusted.
+pub const INDEX_REBUILDING: &str = "index.rebuilding";
+/// Files `Store::can_write` creates and removes again at once.
+const WRITE_PROBE: &str = ".castle-write-test-";
+
+/// What a backup of the store leaves out, as glob patterns relative to the
+/// store (restic's `--exclude` syntax): the index and its working files,
+/// which are derived (`reindex` rebuilds them), and what is transient: copies
+/// in progress in `tmp/` and write probes. `ocr/` is kept, because OCR is slow
+/// to redo; the lock file is kept, so a restored store has one.
+pub fn not_backed_up() -> Vec<String> {
+    vec![
+        TMP.to_string(),
+        format!("{INDEX}*"),
+        INDEX_REBUILDING.to_string(),
+        format!("{WRITE_PROBE}*"),
+    ]
+}
 /// The store format this castle reads and writes, specified in
 /// `docs/store-format.md`. A store of a newer format is refused, not misread.
 pub const FORMAT: u64 = 1;
@@ -112,7 +135,7 @@ impl Store {
     pub fn can_write(&self) -> bool {
         static PROBES: AtomicU64 = AtomicU64::new(0);
         let probe = self.root.join(format!(
-            ".castle-write-test-{}-{}",
+            "{WRITE_PROBE}{}-{}",
             std::process::id(),
             PROBES.fetch_add(1, Ordering::Relaxed)
         ));
@@ -134,7 +157,7 @@ impl Store {
         check_creatable(root)?;
         create_dirs_synced(root)?;
         make_private(root, 0o700)?;
-        for dir in ["blobs", "log", "tmp"] {
+        for dir in ["blobs", "log", TMP] {
             create_dirs_synced(&root.join(dir))?;
         }
         write_private(&root.join(MARKER), marker_text().as_bytes())?;
@@ -221,7 +244,7 @@ impl Store {
     }
 
     pub fn index_path(&self) -> PathBuf {
-        self.root.join("index.sqlite")
+        self.root.join(INDEX)
     }
 
     pub fn log_dir(&self) -> PathBuf {
@@ -289,19 +312,19 @@ impl Store {
     /// A new, unused path in `tmp/`, which only the owner can enter. Files
     /// left there by a crash are deleted by the next ingest.
     pub fn tmp_path(&self) -> PathBuf {
-        self.root.join("tmp").join(tmp_name())
+        self.root.join(TMP).join(tmp_name())
     }
 
     /// Make sure `tmp/` exists (a store restored from a backup may lack it),
     /// keeping what is in it.
     pub fn ensure_tmp(&self) -> Result<()> {
-        create_dirs_synced(&self.root.join("tmp"))
+        create_dirs_synced(&self.root.join(TMP))
     }
 
     /// Delete leftovers of interrupted copies. Call only under the exclusive
     /// lock. Deletes uploads `castle serve` is staging too (see `stage`).
     pub fn clean_tmp(&self) -> Result<()> {
-        let tmp = self.root.join("tmp");
+        let tmp = self.root.join(TMP);
         create_dirs_synced(&tmp)?;
         for entry in fs::read_dir(&tmp)? {
             let path = entry?.path();
@@ -408,7 +431,7 @@ impl Store {
     /// its path: deleted meanwhile, it is still written, synced and hashed,
     /// and `publish` finds out.
     pub fn stage(&self, src: &mut dyn io::Read, size: u64) -> Result<Staged> {
-        create_dirs_synced(&self.root.join("tmp"))?;
+        create_dirs_synced(&self.root.join(TMP))?;
         // A name left by a crashed process that had this pid is taken: try
         // the next.
         let mut tries = 0;
@@ -822,6 +845,29 @@ pub fn make_private(path: &Path, mode: u32) -> Result<()> {
     }
     #[cfg(not(unix))]
     let _ = (path, mode);
+    Ok(())
+}
+
+/// Take group and other permissions from `root` and everything under it,
+/// keeping the owner's: a store restored by a backup tool may have looser
+/// modes than castle gives (directories 0700, files 0600, blobs 0400).
+/// Symbolic links are left alone, and not followed.
+pub fn make_tree_private(root: &Path) -> Result<()> {
+    #[cfg(unix)]
+    for entry in walkdir::WalkDir::new(root) {
+        use std::os::unix::fs::PermissionsExt;
+        let entry = entry?;
+        if entry.file_type().is_symlink() {
+            continue;
+        }
+        let mode = entry.metadata()?.permissions().mode() & 0o7777;
+        if mode & 0o7077 != 0 {
+            fs::set_permissions(entry.path(), fs::Permissions::from_mode(mode & 0o700))
+                .with_context(|| format!("setting permissions of {}", entry.path().display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = root;
     Ok(())
 }
 
