@@ -7,7 +7,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use wait_timeout::ChildExt;
 
 #[path = "../src/test_script.rs"]
 mod test_script;
@@ -42,7 +45,12 @@ impl Dir {
 
     /// castle with `env` and no config file but `config`, nor any of the
     /// user's restic settings.
-    fn castle(&self, config: Option<&Path>, args: &[&str], env: &[(&str, &Path)]) -> Output {
+    fn castle_command(
+        &self,
+        config: Option<&Path>,
+        args: &[&str],
+        env: &[(&str, &Path)],
+    ) -> Command {
         let mut cmd = Command::new(CASTLE);
         cmd.args(args)
             .env("CASTLE_CONFIG", config.unwrap_or(Path::new("/dev/null")))
@@ -55,7 +63,11 @@ impl Dir {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        cmd.output().unwrap()
+        cmd
+    }
+
+    fn castle(&self, config: Option<&Path>, args: &[&str], env: &[(&str, &Path)]) -> Output {
+        self.castle_command(config, args, env).output().unwrap()
     }
 
     /// castle on `store`, which must succeed.
@@ -291,6 +303,16 @@ fn restore_onto_a_new_machine() {
             .any(|w| w == ["snapshots", "--json", "--", "0123456789abcdef"]),
         "{args:?}"
     );
+    let out = d.castle(
+        None,
+        &["--store", new.to_str().unwrap(), "restore", "--check"],
+        &[("PATH", path), ("TMPDIR", &new.join("tmp"))],
+    );
+    assert!(
+        !out.status.success() && stderr(&out).contains("TMPDIR is inside the configured store"),
+        "{}",
+        stderr(&out)
+    );
 
     // Too old a restic for `restore ID:PATH`.
     restorer(&d, &old, "0.16.4");
@@ -305,6 +327,78 @@ fn restore_onto_a_new_machine() {
         "{err}"
     );
     assert!(!d.path("newer").exists());
+}
+
+#[test]
+fn interrupted_check_stops_restic_and_cleans_up() {
+    let d = Dir::new("interrupt");
+    let tmp = d.path("tmpdir");
+    fs::create_dir(&tmp).unwrap();
+    fs::write(
+        d.path("snapshots.json"),
+        r#"[{"id":"0123456789abcdef","paths":["/old/store"]}]"#,
+    )
+    .unwrap();
+    d.fake_restic(
+        r#"case "$1" in
+version) echo "restic 0.17.0" ;;
+snapshots) cat "$here/snapshots.json" ;;
+restore)
+    echo "partially restored" > "$4/note"
+    chmod a-w "$4"
+    trap '' INT
+    echo "$$" > "$here/restic.pid"
+    exec sleep 30 ;;
+*) exit 1 ;;
+esac"#,
+    );
+    let path = format!(
+        "{}:{}",
+        d.path("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = d
+        .castle_command(
+            None,
+            &[
+                "--store",
+                d.path("unused").to_str().unwrap(),
+                "restore",
+                "--check",
+            ],
+            &[("PATH", Path::new(&path)), ("TMPDIR", &tmp)],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid_file = d.path("restic.pid");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !pid_file.exists() {
+        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("fake restic did not start");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // SAFETY: signal the castle child just started by this test.
+    let sent = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+    assert_eq!(sent, 0);
+    let status = child.wait_timeout(Duration::from_secs(10)).unwrap();
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert_eq!(status.and_then(|s| s.code()), Some(130));
+    let pid = fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 only checks whether the fake restic process still exists.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
 }
 
 /// Whether restic is installed, and new enough; in CI on Linux it must be.

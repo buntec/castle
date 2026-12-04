@@ -574,8 +574,8 @@ fn main() -> Result<()> {
     } = &cli.cmd
     {
         let restic = backup::Restic::new(&config)?;
-        return if *check {
-            backup::check(&restic, snapshot.as_deref())
+        let result = if *check {
+            backup::check(&restic, snapshot.as_deref(), &root)
         } else {
             backup::restore(
                 &restic,
@@ -583,6 +583,13 @@ fn main() -> Result<()> {
                 snapshot.as_deref(),
             )
         };
+        if let Err(e) = &result
+            && e.is::<backup::Interrupted>()
+        {
+            say!("{e}");
+            std::process::exit(130);
+        }
+        return result;
     }
 
     if let Cmd::Replicate {

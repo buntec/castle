@@ -29,6 +29,7 @@ use anyhow::{Context, Result, bail};
 
 const MARKER: &str = "castle-store.json";
 const LOCK: &str = "lock";
+const BLOBS: &str = "blobs";
 const TMP: &str = "tmp";
 /// The index; SQLite keeps working files next to it (`-wal`, `-journal`, ...).
 const INDEX: &str = "index.sqlite";
@@ -157,7 +158,7 @@ impl Store {
         check_creatable(root)?;
         create_dirs_synced(root)?;
         make_private(root, 0o700)?;
-        for dir in ["blobs", "log", TMP] {
+        for dir in [BLOBS, "log", TMP] {
             create_dirs_synced(&root.join(dir))?;
         }
         write_private(&root.join(MARKER), marker_text().as_bytes())?;
@@ -254,7 +255,7 @@ impl Store {
     pub fn blob_path(&self, hash: &str) -> PathBuf {
         assert!(is_hash(hash), "not a blob hash: {hash:?}");
         self.root
-            .join("blobs")
+            .join(BLOBS)
             .join(&hash[0..2])
             .join(&hash[2..4])
             .join(hash)
@@ -519,7 +520,7 @@ impl Store {
     /// Every file under `blobs/`, split into canonical blobs and misplaced files.
     pub fn list_blobs(&self) -> Result<Listing> {
         let mut listing = Listing::default();
-        let blobs = self.root.join("blobs");
+        let blobs = self.root.join(BLOBS);
         for entry in walkdir::WalkDir::new(&blobs) {
             let entry = entry?;
             if entry.file_type().is_dir() {
@@ -546,7 +547,7 @@ impl Store {
         }
         let shard = self
             .root
-            .join("blobs")
+            .join(BLOBS)
             .join(&prefix[0..2])
             .join(&prefix[2..4]);
         let entries = match fs::read_dir(&shard) {
@@ -848,26 +849,38 @@ pub fn make_private(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Take group and other permissions from `root` and everything under it,
-/// keeping the owner's: a store restored by a backup tool may have looser
-/// modes than castle gives (directories 0700, files 0600, blobs 0400).
-/// Symbolic links are left alone, and not followed.
+/// Restore Castle's modes and refuse special files or symlinks before any
+/// store operation follows a path in the restored tree.
 pub fn make_tree_private(root: &Path) -> Result<()> {
     #[cfg(unix)]
-    for entry in walkdir::WalkDir::new(root) {
+    let blobs = root.join(BLOBS);
+    for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let entry = entry?;
-        if entry.file_type().is_symlink() {
-            continue;
+        let kind = entry.file_type();
+        if !kind.is_dir() && !kind.is_file() {
+            bail!(
+                "unexpected file type in the restored store: {}",
+                entry.path().display()
+            );
         }
-        let mode = entry.metadata()?.permissions().mode() & 0o7777;
-        if mode & 0o7077 != 0 {
-            fs::set_permissions(entry.path(), fs::Permissions::from_mode(mode & 0o700))
-                .with_context(|| format!("setting permissions of {}", entry.path().display()))?;
+        #[cfg(unix)]
+        {
+            let mode = if kind.is_dir() {
+                0o700
+            } else if entry.path().starts_with(&blobs) {
+                0o400
+            } else {
+                0o600
+            };
+            if entry.metadata()?.permissions().mode() & 0o7777 != mode {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(mode)).with_context(
+                    || format!("setting permissions of {}", entry.path().display()),
+                )?;
+            }
         }
     }
-    #[cfg(not(unix))]
-    let _ = root;
     Ok(())
 }
 

@@ -67,16 +67,19 @@ castle restore --snapshot 4f2a9c1e /mnt/data/castle
   restores over, or merges into, an existing store.
 - Takes the newest snapshot tagged `castle`, or the one `--snapshot` names.
   If the repository holds snapshots of several stores (two machines), it says
-  so; `restic snapshots --tag castle` lists them.
+  so. Run `restic snapshots --tag castle` with `RESTIC_HOST` unset to list all
+  hosts, as Castle does.
 - The store lands directly in the target, wherever it was on the old machine
   (the snapshot's path, e.g. `/home/sam/.local/share/castle/store`). A
   snapshot of more than one path is refused, as Castle cannot tell which is
   the store.
 - Makes the restored store owner-only (directories `0700`, files `0600`,
   blobs `0400`), then runs `castle reindex` and `castle verify --full` on it.
-  Exits non-zero if either finds a problem.
-- If restic fails midway, the target holds part of the snapshot: delete it
-  before trying again.
+  Castle refuses symbolic links and special files in the restored tree.
+- Restores into a private temporary directory beside the target. Castle moves
+  the verified store into place only after reindex and verification succeed
+  and the destination is still empty or missing. A failure removes the
+  temporary copy and exits non-zero.
 - New ingests on the new machine go to a log named after its hostname.
 
 ## Testing restores
@@ -92,7 +95,8 @@ TMPDIR=/mnt/scratch castle restore --check     # somewhere with more space
   there, and deletes it: also on failure, and (best effort) on Ctrl-C. The
   live store is not touched.
 - Needs as much free space there as the store takes. On Linux, `/tmp` is
-  often in memory (tmpfs): set `TMPDIR` for a large store.
+  often in memory (tmpfs). Set `TMPDIR` outside the configured store,
+  on a filesystem with enough space.
 - Run it periodically: a backup is only as good as its restore.
 
 ## Other backup tools
