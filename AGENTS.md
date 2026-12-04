@@ -42,6 +42,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/folders.rs`    | the web UI's Folders view: paths as a tree, selections  |
 | `src/replicate.rs`  | `replicate`: copy what a second store lacks             |
 | `src/remote.rs`     | `replicate HOST:PATH`: over SSH, stdio protocol         |
+| `src/backup.rs`     | `backup`, `restore` with restic; `locked`               |
 | `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |
 | `src/raw.rs`        | camera RAW types and where their EXIF is                |
 | `src/phash.rs`      | perceptual hashes of photos, grouping similar ones      |
