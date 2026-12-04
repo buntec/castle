@@ -293,13 +293,16 @@ fn write_results(
                     // error, not the run's, and must not leave a log record the
                     // index lacks. Only the worker that stored a blob OCRs it,
                     // never this thread, which would stall every worker meanwhile:
-                    // its analysis replaces one made here for the same content.
+                    // if a racing Known worker already indexed the blob, update
+                    // only its text so we do not wipe a filename date set by that
+                    // earlier source.
                     let indexed = db::has_blob(&tx, &hash)?;
-                    let new = match analysis {
-                        Some(a) => Some(a),
-                        None if indexed => None,
-                        None => match extract::analyze(store, &hash, None) {
-                            Ok(a) => Some(a),
+                    let (new, ocr_update) = match (indexed, analysis) {
+                        (false, Some(a)) => (Some(a), None),
+                        (true, Some(a)) => (None, Some(a)),
+                        (true, None) => (None, None),
+                        (false, None) => match extract::analyze(store, &hash, None) {
+                            Ok(a) => (Some(a), None),
                             Err(e) => {
                                 say!(
                                     "error: {}: reading stored blob {}: {e:#}",
@@ -326,7 +329,10 @@ fn write_results(
                             at: now,
                         },
                     )?;
-                    if let Some(a) = &new {
+                    if let Some(text) = ocr_update.as_ref().and_then(|a| a.text.as_deref()) {
+                        db::set_text(&tx, &hash, Some(text))?;
+                    }
+                    if let Some(a) = new.as_ref().or(ocr_update.as_ref()) {
                         if extract::is_pdf_without_text(a) {
                             without_text.insert(hash.clone());
                         } else {
@@ -1022,5 +1028,72 @@ pub mod tests {
         assert_eq!(logged.len(), 2, "no log record without an index entry");
         assert!(logged.iter().all(|r| r.hash() != hash));
         store::make_private(&store.blob_path(&hash), 0o400).unwrap();
+    }
+
+    /// A racing `Known` worker can index a blob before the `Stored` worker
+    /// reports back (e.g. while the `Stored` worker is OCRing a PDF). The
+    /// `Stored` result must add its OCR text without wiping the filename date
+    /// the earlier source already gave the blob.
+    #[test]
+    fn stored_arriving_after_known_keeps_earlier_filename_date() {
+        let (dir, store, mut conn) = setup("ingest-race-date");
+        let pdf = dir.join("src/2018-03-01 lease.pdf");
+        let bytes = crate::tools::tests::dated_pdf("", "D:20190614123045+02'00'");
+        fs::write(&pdf, &bytes).unwrap();
+        let hash = store::hash_file(&pdf).unwrap();
+        store.put(&pdf, &hash).unwrap();
+
+        let stat = Stat {
+            size: bytes.len() as u64,
+            mtime_ns: None,
+        };
+        let mut stored_analysis = extract::analyze(&store, &hash, None).unwrap();
+        stored_analysis.text = Some("recognised ocr text".into());
+
+        let (tx, rx) = mpsc::sync_channel(4);
+        tx.send((
+            Candidate { path: pdf },
+            Ok((Outcome::Known(hash.clone()), stat, false)),
+        ))
+        .unwrap();
+        tx.send((
+            Candidate {
+                path: dir.join("src/scan.pdf"),
+            },
+            Ok((Outcome::Stored(hash.clone(), stored_analysis), stat, false)),
+        ))
+        .unwrap();
+        drop(tx);
+
+        let o = opts();
+        let bar = Progress::bar(2, "ingesting");
+        let mut summary = Summary::default();
+        let mut log = Some(LogWriter::open(&store, &o.device).unwrap());
+        write_results(
+            &store,
+            &mut conn,
+            rx,
+            &o,
+            1,
+            2,
+            &bar,
+            &mut summary,
+            &mut log,
+        )
+        .unwrap();
+        drop(bar);
+
+        let (taken_at, taken_source): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT taken_at, taken_source FROM media WHERE hash = ?1",
+                [&hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(taken_at.as_deref(), Some("2018-03-01"));
+        assert_eq!(taken_source.as_deref(), Some("filename"));
+        assert!(db::has_text(&conn, &hash).unwrap());
+        assert_eq!(summary.pdfs_without_text, 0);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

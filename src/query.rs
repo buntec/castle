@@ -832,8 +832,8 @@ pub struct BlobInfo {
     /// Unix seconds of the first ingest.
     pub first_seen: i64,
     pub taken_at: Option<String>,
-    /// Where `taken_at` came from: `exif`, `metadata` (videos), `filename` or
-    /// `corrected` (set by hand).
+    /// Where `taken_at` came from: `exif`, `metadata` (videos, PDFs), `filename`
+    /// or `corrected` (set by hand).
     pub taken_source: Option<String>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
@@ -1012,8 +1012,15 @@ pub fn show(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
             Some(s) => format!(" (from {s})"),
             None => String::new(),
         };
+        // A document's own date, as the web UI calls it; a photo's or
+        // video's capture time.
+        let label = if b.kind == "document" {
+            "date"
+        } else {
+            "taken at"
+        };
         println!(
-            "taken at    {}{source}",
+            "{label:<12}{}{source}",
             b.taken_at.as_deref().unwrap_or("-")
         );
         if let (Some(lat), Some(lon)) = (b.lat, b.lon) {
@@ -1063,6 +1070,9 @@ pub struct Stats {
     pub videos: Coverage,
     pub documents: i64,
     pub documents_with_text: i64,
+    /// Documents with a date, and how many of them got it from the file name.
+    pub documents_with_date: i64,
+    pub documents_date_from_name: i64,
     pub texts: i64,
     pub texts_indexed: i64,
     /// The 12 largest MIME types by total size; `unknown` for none.
@@ -1120,6 +1130,7 @@ pub fn stats_of(conn: &Connection) -> Result<Stats> {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     };
+    let documents = coverage("document")?;
     Ok(Stats {
         sources: one("SELECT count(*) FROM provenance")?,
         source_bytes: one("SELECT coalesce(sum(size), 0) FROM provenance")?,
@@ -1128,8 +1139,10 @@ pub fn stats_of(conn: &Connection) -> Result<Stats> {
         by_kind: groups("SELECT kind, count(*), sum(size) FROM blobs GROUP BY 1 ORDER BY 3 DESC")?,
         images: coverage("image")?,
         videos: coverage("video")?,
-        documents: one("SELECT count(*) FROM blobs WHERE kind = 'document'")?,
+        documents: documents.count,
         documents_with_text: with_text("document")?,
+        documents_with_date: documents.with_time,
+        documents_date_from_name: documents.time_from_name,
         texts: one("SELECT count(*) FROM blobs WHERE kind = 'text'")?,
         texts_indexed: with_text("text")?,
         top_types: groups(
@@ -1176,6 +1189,10 @@ pub fn stats(conn: &Connection) -> Result<()> {
     }
     println!("documents       {:>10}", s.documents);
     println!("  with text     {:>10}", s.documents_with_text);
+    println!(
+        "  with date     {:>10}  ({} from filename)",
+        s.documents_with_date, s.documents_date_from_name
+    );
     println!("text files      {:>10}", s.texts);
     println!("  indexed       {:>10}", s.texts_indexed);
 

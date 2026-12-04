@@ -165,7 +165,7 @@ fn configured_tools_and_ocr_on_ingest() {
     fs::create_dir_all(fake.parent().unwrap()).unwrap();
     test_script::write_script(&fake, "#!/bin/sh\necho zebracorn\n");
     fs::create_dir_all(dir.join("in")).unwrap();
-    fs::write(dir.join("in/scan.pdf"), "%PDF-1.4\n%%EOF\n").unwrap();
+    fs::write(dir.join("in/2019-06-14 scan.pdf"), "%PDF-1.4\n%%EOF\n").unwrap();
     let config = dir.join("config.toml");
     fs::write(
         &config,
@@ -203,8 +203,19 @@ fn configured_tools_and_ocr_on_ingest() {
     assert!(!ok && err.contains("--ocr-lang"), "{err}");
     let (ok, _, err) = run(&["ingest", "--no-ocr", input], &env);
     assert!(ok, "{err}");
+    // pdfinfo is missing on empty PATH: reported, while filename dates still apply.
+    assert!(
+        err.contains("without their date from the PDF: `pdfinfo` not found"),
+        "{err}"
+    );
     let (ok, out, err) = run(&["find", "zebracorn", "--hashes"], &env);
     assert!(ok && out.lines().count() == 1, "{out}{err}");
+    let hash = out.trim();
+    let (ok, shown, err) = run(&["show", hash, "--json"], &env);
+    assert!(ok, "{err}");
+    let blob: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(blob["taken_at"], "2019-06-14");
+    assert_eq!(blob["taken_source"], "filename");
     fs::remove_dir_all(&dir).unwrap();
 }
 

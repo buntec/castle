@@ -17,9 +17,12 @@ running at login, see [In the background](#in-the-background).
 
 - Searches with all `find` filters plus a map bounding box, across four views:
   list, thumbnail grid, [map](#map), and [folders](#folders).
-- The list shows name, *Taken* (capture time), *Added*, type, and size, with
+- The list shows name, *Taken* (capture time, or a document's
+  [date](metadata.md#documents)), *Added*, type, and size, with
   clickable column headers to sort. A *Thumbnails* toggle adds row previews (off
   by default to keep rows compact and skip preview loads).
+- A file's details show its *Taken* time, or for a document its *Date*, and
+  where it came from when that is the file name or a correction.
 - *Added* is when the content was first ingested (since its last `remove`) in
   browser local time, matching `find --sort added`. (In [Folders](#folders),
   *Added* is per source path.)
@@ -135,8 +138,8 @@ live). Arrow keys move between them.
 ## Timeline
 
 Bars above the results show how many matching files were taken in each year,
-month, or day (counting all matches, not just the visible page; on the map, only
-located files).
+month, or day (documents by their [date](metadata.md#documents); counting all
+matches, not just the visible page; on the map, only located files).
 
 - The *Timeline* switch in the results toolbar shows or hides it (shown by
   default; the choice is [kept in this browser](#theme)). Hidden, it is not

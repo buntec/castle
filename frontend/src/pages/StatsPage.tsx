@@ -136,6 +136,10 @@ export function StatsPage({onSignedOut, onShowKind, onShowMime, onShowWithoutTex
                   </>
                 )}
               </MetadataListItem>
+              <MetadataListItem label="Documents with a date">
+                {count(s.documents_with_date)} of {count(s.documents)} (
+                {count(s.documents_date_from_name)} from the file name)
+              </MetadataListItem>
               <MetadataListItem label="Text files indexed">
                 {count(s.texts_indexed)} of {count(s.texts)}
               </MetadataListItem>

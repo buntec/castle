@@ -1453,6 +1453,175 @@ pub mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn documents_get_dates_from_pdf_metadata_and_names() {
+        use crate::tools::tests::dated_pdf;
+        let (dir, store, mut conn) = setup("document-dates");
+        let src = dir.join("src/docs");
+        fs::create_dir_all(&src).unwrap();
+        let pdfinfo = crate::tools::PDFINFO.path().is_some();
+        // A name with a date beats the PDF's own.
+        fs::write(
+            src.join("2018-03-01 lease.pdf"),
+            dated_pdf("lease", "D:20190614123045+02'00'"),
+        )
+        .unwrap();
+        fs::write(
+            src.join("statement.pdf"),
+            dated_pdf("statement", "D:20190614123045Z"),
+        )
+        .unwrap();
+        // Not a PDF: dated by its name only.
+        fs::write(src.join("notes 20170102.rtf"), "{\\rtf1 notes}").unwrap();
+        ingest(&store, &mut conn, std::slice::from_ref(&src), &opts()).unwrap();
+
+        let media = |conn: &Connection, suffix: &str| -> (Option<String>, Option<String>) {
+            conn.query_row(
+                "SELECT taken_at, taken_source FROM media WHERE hash = ?1",
+                [hash_of(conn, suffix)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap()
+            .unwrap_or_default()
+        };
+        let some = |at: &str, source: &str| (Some(at.to_string()), Some(source.to_string()));
+        assert_eq!(media(&conn, "lease.pdf"), some("2018-03-01", "filename"));
+        assert_eq!(
+            media(&conn, "notes 20170102.rtf"),
+            some("2017-01-02", "filename")
+        );
+        let statement = if pdfinfo {
+            some("2019-06-14T12:30:45Z", "metadata")
+        } else {
+            (None, None)
+        };
+        assert_eq!(media(&conn, "statement.pdf"), statement);
+
+        // Found by date, as photos are.
+        let in_june_2019 = |conn: &Connection| {
+            crate::query::search(
+                conn,
+                &crate::query::FindArgs::from(crate::query::FilterArgs {
+                    kind: Some("document".into()),
+                    after: Some("2019-06".into()),
+                    before: Some("2019-07".into()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+            .0
+            .len()
+        };
+        assert_eq!(in_june_2019(&conn), usize::from(pdfinfo));
+        let s = crate::query::stats_of(&conn).unwrap();
+        assert_eq!(
+            (
+                s.documents,
+                s.documents_with_date,
+                s.documents_date_from_name
+            ),
+            (3, 2 + i64::from(pdfinfo), 2)
+        );
+
+        // A dated name ingested later still beats the PDF's date; a dated
+        // name after that does not replace the first.
+        let more = dir.join("src/more");
+        fs::create_dir_all(&more).unwrap();
+        fs::copy(
+            src.join("statement.pdf"),
+            more.join("2016-05-05 statement.pdf"),
+        )
+        .unwrap();
+        ingest(&store, &mut conn, &[more], &opts()).unwrap();
+        let later = dir.join("src/later");
+        fs::create_dir_all(&later).unwrap();
+        fs::copy(
+            src.join("statement.pdf"),
+            later.join("2015-01-01 statement.pdf"),
+        )
+        .unwrap();
+        ingest(&store, &mut conn, &[later], &opts()).unwrap();
+        assert_eq!(
+            media(&conn, "/statement.pdf"),
+            some("2016-05-05", "filename")
+        );
+        assert_eq!(in_june_2019(&conn), 0);
+
+        // Timeline and `--sort taken` include documents by their dates.
+        let tl = crate::query::timeline(
+            &conn,
+            &crate::query::FilterArgs {
+                kind: Some("document".into()),
+                ..Default::default()
+            },
+            crate::query::Unit::Year,
+        )
+        .unwrap();
+        let periods: Vec<(&str, u64)> = tl
+            .buckets
+            .iter()
+            .map(|b| (b.period.as_str(), b.count))
+            .collect();
+        assert_eq!(periods, [("2016", 1), ("2017", 1), ("2018", 1)]);
+        assert_eq!(tl.undated, 0);
+        let (sorted, _) = crate::query::search(
+            &conn,
+            &crate::query::FindArgs {
+                filter: crate::query::FilterArgs {
+                    kind: Some("document".into()),
+                    ..Default::default()
+                },
+                sort: crate::query::SortKey::Taken,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dates: Vec<Option<&str>> = sorted.iter().map(|h| h.taken_at.as_deref()).collect();
+        assert_eq!(
+            dates,
+            [Some("2016-05-05"), Some("2017-01-02"), Some("2018-03-01")]
+        );
+
+        // `correct --taken` overrides a document's date while `show` keeps the
+        // original in `found`, and resetting restores it.
+        let lease_hash = hash_of(&conn, "lease.pdf");
+        crate::annotate::correct_cmd(
+            &store,
+            &mut conn,
+            "test",
+            &lease_hash,
+            &[crate::log::Correction::TakenAt(Some("2020-02-02".into()))],
+        )
+        .unwrap();
+        let info = crate::query::blob_info(&conn, &lease_hash, 100).unwrap();
+        assert_eq!(info.taken_at.as_deref(), Some("2020-02-02"));
+        assert_eq!(info.taken_source.as_deref(), Some("corrected"));
+        let found = info.found.unwrap();
+        assert_eq!(found.taken_at.as_deref(), Some("2018-03-01"));
+        assert_eq!(found.taken_source.as_deref(), Some("filename"));
+
+        // A rebuild reproduces all of it, corrections included.
+        let before = snapshot(&conn);
+        let (mut conn, _) = rebuild(&store, conn);
+        assert_eq!(snapshot(&conn), before);
+
+        // Resetting the correction restores the filename date.
+        crate::annotate::correct_cmd(
+            &store,
+            &mut conn,
+            "test",
+            &lease_hash,
+            &[crate::log::Correction::TakenAt(None)],
+        )
+        .unwrap();
+        let info = crate::query::blob_info(&conn, &lease_hash, 100).unwrap();
+        assert_eq!(info.taken_at.as_deref(), Some("2018-03-01"));
+        assert_eq!(info.taken_source.as_deref(), Some("filename"));
+        assert!(info.found.is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// An index from before video metadata: current tables, analysis
     /// version 0. Readable as it is in a read-only store; upgraded, with the
     /// videos' metadata, where the store can be written.

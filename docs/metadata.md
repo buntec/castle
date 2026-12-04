@@ -65,11 +65,40 @@ new metadata (`castle reindex --ocr` for scanned PDFs).
   container's `creation_time` is used as UTC (shown with `Z`), though some
   cameras write local time there.
 
+## Documents
+
+Documents get a date, so they work with `find --after`/`--before`,
+`--sort taken`, the web UI's [timeline](web-ui.md#timeline) and its *Taken*
+column, like photos and videos. Sources, first match wins:
+
+| Source | Documents | `taken_source` |
+|--------|-----------|----------------|
+| A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, … | `filename` |
+| `CreationDate` in the PDF's Info dictionary, via `pdfinfo` (poppler) | PDFs | `metadata` |
+
+- A date someone put in a file name (`2019-06-14 lease.pdf`) is usually the
+  document's own date; a PDF's `CreationDate` is often when it was scanned or
+  exported, so the name wins. (For photos and videos, their metadata wins.)
+- Without `pdfinfo`, PDFs get no metadata date; `ingest` and `reindex` report
+  how many files went without, and filename dates still apply.
+- The PDF date keeps its offset from UTC when it gives one (`Z`, `+02:00`);
+  without one it is local time, as in EXIF. A date without a time is a day
+  (`2019-06-14`).
+- Ignored rather than guessed: unparseable dates, a year or month without a
+  day, dates before 1993 (when PDF appeared; often zero timestamps such as
+  1970-01-01) and after 2100.
+- Not read: XMP metadata, other document types' own metadata, dates in the
+  text.
+- [`correct --taken`](commands.md#correct) overrides any of them; `show` still
+  shows what the file says.
+
 ## Dates from filenames
 
-Photos and videos without a capture time in their metadata fall back to dates
-parsed from source filenames such as `IMG_20150614_123045.jpg` or
-`VID_20150614_123045.mp4`.
+Photos and videos without a capture time in their metadata, and all
+[documents](#documents), get dates parsed from source filenames such as
+`IMG_20150614_123045.jpg`, `VID_20150614_123045.mp4` or
+`2019-06-14 lease.pdf`. If several names of the same content have dates, the
+first one ingested wins.
 
 ## OCR
 
