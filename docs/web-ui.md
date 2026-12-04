@@ -28,7 +28,7 @@ running at login, see [In the background](#in-the-background).
 - *Added* is when the content was first ingested (since its last `remove`) in
   browser local time, matching `find --sort added`. (In [Folders](#folders),
   *Added* is per source path.)
-- A [timeline](#timeline) charts capture dates across matching files; clicking
+- A [timeline](#timeline) charts dates across matching files; clicking
   or dragging narrows the date range.
 - Displays photos, videos, audio, and PDFs inline, downloads individual files
   under their original names, and exports [folders as zips](#download-as-zip).
@@ -139,9 +139,10 @@ live). Arrow keys move between them.
 
 ## Timeline
 
-Bars above the results show how many matching files were taken in each year,
-month, or day (documents by their [date](metadata.md#documents); counting all
-matches, not just the visible page; on the map, only located files).
+Bars above the results show how many matching files have a date in each year,
+month, or day (photos and videos when taken, documents by their
+[date](metadata.md#documents); counting all matches, not just the visible
+page; on the map, only located files).
 
 - The *Timeline* switch in the results toolbar shows or hides it (shown by
   default; the choice is [kept in this browser](#theme)). Hidden, it is not

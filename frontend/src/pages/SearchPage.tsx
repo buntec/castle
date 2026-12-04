@@ -656,7 +656,7 @@ export function SearchPage({
               <TextInput
                 label="Date from"
                 size="sm"
-                labelTooltip="On or after this day: 2019, 2019-06 or 2019-06-01. When a photo or video was taken, or a document's date."
+                labelTooltip="On or after this date: 2019, 2019-06 or 2019-06-01. When a photo or video was taken, or a document's date."
                 value={filters.after}
                 onChange={v => set('after', v)}
                 hasClear
@@ -665,7 +665,7 @@ export function SearchPage({
               <TextInput
                 label="Date before"
                 size="sm"
-                labelTooltip="Before this day: 2019, 2019-07 or 2019-07-01. When a photo or video was taken, or a document's date."
+                labelTooltip="Before this date: 2019, 2019-07 or 2019-07-01. When a photo or video was taken, or a document's date."
                 value={filters.before}
                 onChange={v => set('before', v)}
                 hasClear
