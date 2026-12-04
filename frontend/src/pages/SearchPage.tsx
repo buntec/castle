@@ -49,6 +49,7 @@ import type {ResolvedSelection} from '../components/BulkActions';
 import {DetailFrame} from '../components/DetailFrame';
 import {FolderView} from '../components/FolderView';
 import {InfoCheckbox} from '../components/InfoCheckbox';
+import {DATE_INFO, headerTips} from '../components/headerTips';
 import type {FolderStatus} from '../folderTree';
 import {
   isEmpty,
@@ -128,6 +129,8 @@ function useShiftHeld(): React.RefObject<boolean> {
   }, []);
   return held;
 }
+
+const LIST_TIPS = headerTips<Hit>({taken: ['About Date', DATE_INFO]});
 
 export function SearchPage({
   filters,
@@ -539,7 +542,7 @@ export function SearchPage({
       },
       {
         key: 'taken',
-        header: 'Taken',
+        header: 'Date',
         sortable: true,
         width: pixel(180),
         renderCell: hit => <Text hasTabularNumbers>{takenAt(hit.taken_at)}</Text>,
@@ -651,18 +654,18 @@ export function SearchPage({
                 width={220}
               />
               <TextInput
-                label="Taken from"
+                label="Date from"
                 size="sm"
-                labelTooltip="Capture time on or after this date: 2019, 2019-06 or 2019-06-01"
+                labelTooltip="On or after this day: 2019, 2019-06 or 2019-06-01. When a photo or video was taken, or a document's date."
                 value={filters.after}
                 onChange={v => set('after', v)}
                 hasClear
                 width={130}
               />
               <TextInput
-                label="Taken before"
+                label="Date before"
                 size="sm"
-                labelTooltip="Capture time before this date: 2019, 2019-07 or 2019-07-01"
+                labelTooltip="Before this day: 2019, 2019-07 or 2019-07-01. When a photo or video was taken, or a document's date."
                 value={filters.before}
                 onChange={v => set('before', v)}
                 hasClear
@@ -690,7 +693,7 @@ export function SearchPage({
               <TextInput
                 label="Within"
                 size="sm"
-                labelTooltip="Taken within this box: south,west,north,east in degrees, e.g. 36,-10,44,4. Draw one on the map."
+                labelTooltip="Located within this box: south,west,north,east in degrees, e.g. 36,-10,44,4. Draw one on the map."
                 value={filters.within}
                 onChange={v => set('within', v)}
                 hasClear
@@ -934,7 +937,7 @@ export function SearchPage({
               data={hits}
               columns={columns}
               idKey="hash"
-              plugins={{sort: sortPlugin, selection: selectionPlugin}}
+              plugins={{sort: sortPlugin, selection: selectionPlugin, tips: LIST_TIPS}}
               density={hasThumbnails ? 'balanced' : 'compact'}
               dividers="rows"
               hasHover

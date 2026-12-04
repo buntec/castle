@@ -19,6 +19,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use crate::db;
+use crate::query;
 use crate::source_path;
 
 /// Files listed per request, at most.
@@ -37,12 +38,12 @@ impl Filter {
     /// The filters of a search: `path` on the path itself, the others on
     /// its content (see [`Filter`]). Errors are nearly always the query's,
     /// such as FTS5 syntax.
-    pub fn of(conn: &Connection, mut args: crate::query::FilterArgs) -> Result<Filter> {
+    pub fn of(conn: &Connection, mut args: query::FilterArgs) -> Result<Filter> {
         Ok(Filter {
             // Not the search's `path`, which matches any path of the content.
             path: args.path.take().map(|p| p.to_lowercase()),
             blobs: if args.filters_content() {
-                Some(crate::query::matching_hashes(conn, &args)?)
+                Some(query::matching_hashes(conn, &args)?)
             } else {
                 None
             },
@@ -103,6 +104,9 @@ pub struct Version {
     pub last_at: i64,
     pub kind: String,
     pub mime: Option<String>,
+    /// When the content was taken (a document: its date), corrected by hand
+    /// if it was.
+    pub taken_at: Option<String>,
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -715,7 +719,11 @@ fn versions(conn: &Connection, device: &str, raw: &[u8]) -> Result<Vec<Version>>
         "SELECT hash, size, mtime, first_at, last_at FROM provenance
          WHERE device = ?1 AND raw = ?2 ORDER BY last_seq DESC, last_at DESC, hash DESC",
     )?;
-    let mut kind = conn.prepare_cached("SELECT kind, mime FROM blobs WHERE hash = ?1")?;
+    let mut content = conn.prepare_cached(&format!(
+        "SELECT b.kind, b.mime, {} FROM blobs b {} WHERE b.hash = ?1",
+        query::TAKEN,
+        query::MEDIA_JOIN
+    ))?;
     let rows = stmt.query_map(params![device, raw], |r| {
         Ok(Version {
             hash: r.get(0)?,
@@ -725,16 +733,17 @@ fn versions(conn: &Connection, device: &str, raw: &[u8]) -> Result<Vec<Version>>
             last_at: r.get(4)?,
             kind: String::new(),
             mime: None,
+            taken_at: None,
         })
     })?;
     let mut out = Vec::new();
     for v in rows {
         let mut v = v?;
-        if let Some((k, m)) = kind
-            .query_row([&v.hash], |r| Ok((r.get(0)?, r.get(1)?)))
+        if let Some((k, m, t)) = content
+            .query_row([&v.hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?
         {
-            (v.kind, v.mime) = (k, m);
+            (v.kind, v.mime, v.taken_at) = (k, m, t);
         } else {
             v.kind = "other".into();
         }
@@ -917,6 +926,38 @@ mod tests {
         assert_eq!(pics.files[0].versions[0].hash, hash_of("beach"));
         let y2023 = dir(&conn, "laptop", "/home/sam/pics/2023/", &Filter::default());
         assert_eq!(y2023.files[0].versions[0].hash, hash_of("beach"));
+    }
+
+    #[test]
+    fn versions_show_their_date_corrected_if_it_was() {
+        let conn = fixture();
+        // v1's file says a date; v2's says one too, but a correction overrides it.
+        conn.execute_batch(&format!(
+            "INSERT INTO media (hash, taken_at, taken_source) VALUES
+                 ('{v1}', '2021-03-04T10:00:00', 'filename'),
+                 ('{v2}', '2022-05-06T11:00:00', 'metadata');
+             INSERT INTO corrections (hash, taken_at) VALUES ('{v2}', '2019-06');",
+            v1 = hash_of("v1"),
+            v2 = hash_of("v2"),
+        ))
+        .unwrap();
+        let pics = dir(&conn, "laptop", "/home/sam/pics/", &Filter::default());
+        let notes = &pics.files[1];
+        assert_eq!(notes.path, "/home/sam/pics/notes.txt");
+        let taken: Vec<_> = notes
+            .versions
+            .iter()
+            .map(|v| (v.hash.clone(), v.taken_at.as_deref()))
+            .collect();
+        assert_eq!(
+            taken,
+            vec![
+                (hash_of("v1"), Some("2021-03-04T10:00:00")),
+                (hash_of("v2"), Some("2019-06")),
+            ]
+        );
+        // A content without a date has none.
+        assert_eq!(pics.files[0].versions[0].taken_at, None);
     }
 
     #[test]

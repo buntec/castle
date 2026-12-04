@@ -28,6 +28,7 @@ const version = (hash: string, first_at = 1): FileVersion => ({
   last_at: first_at,
   kind: 'text',
   mime: 'text/plain',
+  taken_at: null,
 });
 
 const done = (listing: FolderListing): Loaded => ({

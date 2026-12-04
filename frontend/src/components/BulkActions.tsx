@@ -582,9 +582,9 @@ function BulkForm({
   const confirmText =
     action === 'correct'
       ? isReset
-        ? `The capture time and location of ${files(n)} go back to what each file says.`
+        ? `The date and location of ${files(n)} go back to what each file says.`
         : `This replaces the ${[
-            change.taken_at !== undefined ? 'capture time' : null,
+            change.taken_at !== undefined ? 'date' : null,
             change.location !== undefined ? 'location' : null,
           ]
             .filter(s => s != null)
@@ -595,9 +595,9 @@ function BulkForm({
     action === 'correct' ? (
       <VStack gap={3}>
         <TextInput
-          label="Taken"
+          label="Date"
           size="sm"
-          labelTooltip="2019-06-14 12:30, 2019-06-14, 2019-06 or 2019. Local time. Empty: left as it is."
+          labelTooltip="When a photo or video was taken, or a document's date: 2019-06-14 12:30, 2019-06-14, 2019-06 or 2019. Local time. Empty: left as it is."
           value={taken}
           onChange={setTaken}
           onEnter={save}
@@ -617,7 +617,7 @@ function BulkForm({
         />
         <InfoCheckbox
           label="Undo corrections instead"
-          info="Back to the capture time and location each file itself says"
+          info="Back to the date and location each file itself says"
           value={isReset}
           onChange={setIsReset}
           isDisabled={isConfirming || isSaving}

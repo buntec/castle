@@ -279,9 +279,9 @@ export function Timeline({filters, located, onRangeChange, onSignedOut, revision
               ? 'The timeline did not load.'
               : (readout ??
                 (bars.length > 0
-                  ? `Taken, by ${shownUnit}. Click a bar or drag across several to search them.`
+                  ? `Date, by ${shownUnit}. Click a bar or drag across several to search them.`
                   : undated > 0 && imprecise === 0
-                    ? 'No file found has a capture time.'
+                    ? 'No file found has a date.'
                     : null))}
           </Text>
         </StackItem>

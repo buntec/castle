@@ -110,9 +110,9 @@ pub fn parse_radius(s: &str) -> Result<f64, String> {
 
 /// The metadata of blob `b` as search and display use it: what the file says
 /// (`media mf`), unless corrected by hand (`corrections c`).
-const MEDIA_JOIN: &str =
+pub(crate) const MEDIA_JOIN: &str =
     "LEFT JOIN media mf ON mf.hash = b.hash LEFT JOIN corrections c ON c.hash = b.hash";
-const TAKEN: &str = "coalesce(c.taken_at, mf.taken_at)";
+pub(crate) const TAKEN: &str = "coalesce(c.taken_at, mf.taken_at)";
 const LAT: &str = "iif(c.lat IS NULL, mf.lat, c.lat)";
 const LON: &str = "iif(c.lat IS NULL, mf.lon, c.lon)";
 

@@ -21,7 +21,7 @@ import {Text} from '@astryxdesign/core/Text';
 import {CircleAlert, Download, Folder as FolderIcon, HardDrive, ListFilter} from 'lucide-react';
 import {ApiError, SignedOut, folderDevices, folderListing} from '../api';
 import type {Filters, FolderDevice, FolderListing} from '../api';
-import {bytes, count, unixDate} from '../format';
+import {bytes, count, takenAt, unixDate} from '../format';
 import {
   appendPage,
   buildRows,
@@ -41,6 +41,7 @@ import {
 import type {FolderStatus, Loaded, Row, ZipTarget} from '../folderTree';
 import {isVersionPicked, pathHex, pickState, setPicked, setVersionPicked} from '../folderSelection';
 import type {FolderPicks} from '../folderSelection';
+import {DATE_INFO, headerTips} from './headerTips';
 import {KindIcon} from './KindIcon';
 import {ZipDownload} from './ZipDownload';
 
@@ -61,6 +62,8 @@ type Props = {
   onPicksChange: Dispatch<SetStateAction<FolderPicks>>;
   onSignedOut: () => void;
 };
+
+const FOLDER_TIPS = headerTips<Row>({date: ['About Date', DATE_INFO]});
 
 function asApiError(e: unknown): ApiError {
   return e instanceof ApiError ? e : new ApiError(0, String(e));
@@ -425,6 +428,15 @@ export function FolderView({
         },
       },
       {
+        key: 'date',
+        header: 'Date',
+        width: pixel(180),
+        renderCell: row => {
+          const v = versionOf(row);
+          return v == null ? null : <Text hasTabularNumbers>{takenAt(v.taken_at)}</Text>;
+        },
+      },
+      {
         key: 'added',
         header: 'Added',
         width: pixel(180),
@@ -504,7 +516,7 @@ export function FolderView({
         data={visibleData}
         columns={columns}
         idKey="id"
-        plugins={{tree}}
+        plugins={{tree, tips: FOLDER_TIPS}}
         density="compact"
         dividers="rows"
         hasHover

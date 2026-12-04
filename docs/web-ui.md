@@ -17,9 +17,11 @@ running at login, see [In the background](#in-the-background).
 
 - Searches with all `find` filters plus a map bounding box, across four views:
   list, thumbnail grid, [map](#map), and [folders](#folders).
-- The list shows name, *Taken* (capture time, or a document's
-  [date](metadata.md#documents)), *Added*, type, and size, with
-  clickable column headers to sort. A *Thumbnails* toggle adds row previews (off
+- The list shows name, *Date* (when a photo or video was taken, or a
+  document's [date](metadata.md#documents)), *Added*, type, and size, with
+  clickable column headers to sort.
+- Where files of mixed kinds are shown (list, filters, timeline, bulk
+  *Correct*), a file's date is called *Date*. A *Thumbnails* toggle adds row previews (off
   by default to keep rows compact and skip preview loads).
 - A file's details show its *Taken* time, or for a document its *Date*, and
   where it came from when that is the file name or a correction.
@@ -146,7 +148,7 @@ matches, not just the visible page; on the map, only located files).
   loaded at all.
 - Years by default; switches to months for ranges of 3 years or less, and days
   for 2 months or less.
-- Click a bar or drag across several to set *Taken from* and *Taken before*
+- Click a bar or drag across several to set *Date from* and *Date before*
   (as `find --after`/`--before`). Click *Show 2019* or *All time* to widen.
 - Keyboard: `Tab` to focus bars, `←`/`→` (`Home`/`End`) to pick one,
   `Shift+←`/`→` for a range, `Enter`/`Space` to apply, `Esc` to clear, `-` to
@@ -186,9 +188,10 @@ original hierarchy.
   collapse into one row (`/home/sam/Pictures`).
 - Folders load lazily when opened, showing recursive file counts and total size.
   Files load alphabetically, 500 at a time (*Show 500 more*).
-- Each file shows its current content (last ingested at that path). Paths that
-  had other contents show *N versions*, expandable newest first with *Added*,
-  *Modified*, and size.
+- Each file shows its current content (last ingested at that path): its
+  *Date* (as in the list), *Added*, *Modified* (the source file's mtime), type
+  and size. Paths that had other contents show *N versions*, expandable newest
+  first with the same columns: each version has its own *Date*.
 - Content ingested from several paths appears at each path.
 - [Removed](commands.md#remove) content disappears from the tree, making any
   prior version current (or dropping the path if none remain).
@@ -297,7 +300,7 @@ Bulk actions work on files selected in List, Grid, Map-cluster, or
 | All visible | Header checkbox | *Select all* | - |
 | Folder or device | - | - | Checkbox: every file under it |
 
-- Actions: **Add tags**, **Remove tags**, **Correct** (taken time, location, or
+- Actions: **Add tags**, **Remove tags**, **Correct** (date, location, or
   undo corrections), **[OCR](#ocr)**, and **[Delete](#deleting-files)**.
 - A new search clears the selection; only visible files stay selected (in
   Folders, [files under ticked folders](#selecting-folders) count too).
