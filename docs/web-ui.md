@@ -19,10 +19,10 @@ running at login, see [In the background](#in-the-background).
   list, thumbnail grid, [map](#map), and [folders](#folders).
 - The list shows name, *Date* (when a photo or video was taken, or a
   document's [date](metadata.md#documents)), *Added*, type, and size, with
-  clickable column headers to sort.
-- Where files of mixed kinds are shown (list, filters, timeline, bulk
-  *Correct*), a file's date is called *Date*. A *Thumbnails* toggle adds row previews (off
+  clickable column headers to sort. A *Thumbnails* toggle adds row previews (off
   by default to keep rows compact and skip preview loads).
+- Where files of mixed kinds are shown (list, folders, filters, timeline, bulk
+  *Correct*), a file's date is called *Date*.
 - A file's details show its *Taken* time, or for a document its *Date*, and
   where it came from when that is the file name or a correction.
 - *Added* is when the content was first ingested (since its last `remove`) in
@@ -153,9 +153,9 @@ matches, not just the visible page; on the map, only located files).
 - Keyboard: `Tab` to focus bars, `←`/`→` (`Home`/`End`) to pick one,
   `Shift+←`/`→` for a range, `Enter`/`Space` to apply, `Esc` to clear, `-` to
   widen.
-- Capture times bucket by their local digits regardless of UTC offset
+- Dates bucket by their local digits regardless of UTC offset
   (`2019-12-31T23:30-05:00` counts in 2019).
-- Files without a capture time, or with coarser precision than the active scale
+- Files without a date, or with coarser precision than the active scale
   (e.g. a year-only correction in month view), are counted separately.
 - Computed in SQLite per request; only aggregate counts reach the browser.
 
