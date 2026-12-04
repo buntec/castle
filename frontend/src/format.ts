@@ -24,6 +24,14 @@ export function takenAt(iso: string | null): string {
   return iso == null ? '–' : iso.replace('T', ' ');
 }
 
+/**
+ * What a file's `taken_at` is called on its own: a document's date, a
+ * photo's or video's capture time. Lists of mixed kinds say Taken.
+ */
+export function takenLabel(kind: string): string {
+  return kind === 'document' ? 'Date' : 'Taken';
+}
+
 const pad = (n: number) => String(n).padStart(2, '0');
 
 /**

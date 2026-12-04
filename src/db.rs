@@ -35,7 +35,8 @@ use crate::store;
 /// 13: NEF, ARW, DNG, PEF and SRW typed as RAW, and EXIF read from RAW files.
 /// 14: `provenance.raw`, the exact bytes of source paths that are not UTF-8.
 /// 15: `phash`, perceptual hashes of photos.
-const SCHEMA_VERSION: i64 = 15;
+/// 16: dates of documents, from PDF metadata and filenames.
+const SCHEMA_VERSION: i64 = 16;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -52,7 +53,8 @@ const SCHEMA_VERSION: i64 = 15;
 ///     view stands in).
 /// 14: the same tables, before `phash` (all of these lack it; an empty one
 ///     stands in).
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14];
+/// 15: the same tables, before documents had dates.
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -101,7 +103,7 @@ CREATE TABLE IF NOT EXISTS removed (
 CREATE TABLE IF NOT EXISTS media (
     hash          TEXT PRIMARY KEY,
     taken_at      TEXT,                -- ISO-8601, local time, offset appended if known (Z: UTC)
-    taken_source  TEXT,                -- 'exif' | 'metadata' (videos) | 'filename'
+    taken_source  TEXT,                -- 'exif' | 'metadata' (videos, PDFs) | 'filename'
     lat           REAL,
     lon           REAL,
     make          TEXT,
@@ -517,33 +519,47 @@ pub fn add_provenance(conn: &Connection, s: &Source) -> Result<()> {
     Ok(())
 }
 
-/// Give a photo or video without a capture time the date found in a source
-/// filename. Taken from the path's exact bytes, not its text, whose `\xNN`
-/// escapes could run into a date; split on both separators, so a log from
-/// one platform gives the same dates on another.
+/// Give a photo or video without a capture time, or a document, the date
+/// found in a source filename. For a document, a date in a name someone
+/// chose beats the PDF's own `CreationDate` (often when it was scanned or
+/// exported); for photos and videos the file's metadata wins. Either way the
+/// first dated name (in log order) wins over later ones. Taken from the
+/// path's exact bytes, not its text, whose `\xNN` escapes could run into a
+/// date; split on both separators, so a log from one platform gives the
+/// same dates on another.
 pub fn fill_date_from_name(conn: &Connection, hash: &str, raw: &[u8]) -> Result<()> {
     let kind: Option<String> = conn
         .prepare_cached("SELECT kind FROM blobs WHERE hash = ?1")?
         .query_row([hash], |r| r.get(0))
         .optional()?;
-    if !matches!(kind.as_deref(), Some("image" | "video")) {
-        return Ok(());
-    }
+    let document = match kind.as_deref() {
+        Some("image" | "video") => false,
+        Some("document") => true,
+        _ => return Ok(()),
+    };
     let mut media: Media = conn
-        .prepare_cached("SELECT taken_at, lat, lon, make, model FROM media WHERE hash = ?1")?
+        .prepare_cached(
+            "SELECT taken_at, taken_source, lat, lon, make, model FROM media WHERE hash = ?1",
+        )?
         .query_row([hash], |r| {
+            let source: Option<String> = r.get(1)?;
             Ok(Media {
                 taken_at: r.get(0)?,
-                lat: r.get(1)?,
-                lon: r.get(2)?,
-                make: r.get(3)?,
-                model: r.get(4)?,
-                taken_source: None,
+                // Only whether it came from a name matters here.
+                taken_source: (source.as_deref() == Some("filename")).then_some("filename"),
+                lat: r.get(2)?,
+                lon: r.get(3)?,
+                make: r.get(4)?,
+                model: r.get(5)?,
             })
         })
         .optional()?
         .unwrap_or_default();
-    if media.taken_at.is_some() {
+    let keep = match media.taken_source {
+        Some("filename") => true,
+        _ => media.taken_at.is_some() && !document,
+    };
+    if keep {
         return Ok(());
     }
     let name = raw

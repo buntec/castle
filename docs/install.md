@@ -200,6 +200,7 @@ for OCR).
 | Tool | Enables |
 |------|---------|
 | `pdftotext` (poppler) | PDF text extraction |
+| `pdfinfo` (poppler) | [Document dates](metadata.md#documents) from PDF metadata |
 | `djvutxt` (djvulibre) | DjVu text extraction |
 | `ffprobe` (ffmpeg) | Video capture time, GPS, and camera metadata |
 | `ffmpeg` (8.1+ for HEIC) | Video and HEIC previews, similar HEIC detection, HEIC OCR |

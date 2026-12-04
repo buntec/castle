@@ -62,7 +62,7 @@ Filters combine with logical AND:
 | `--kind K` | `image`, `video`, `audio`, `document`, `text`, `archive`, `other` |
 | `--mime P` | MIME type prefix: `image/`, `application/pdf` |
 | `--no-text` | Files with no indexed text (e.g. scans) |
-| `--after` / `--before` | Capture time as an ISO prefix: `2019`, `2019-06`, `2019-06-01` |
+| `--after` / `--before` | Capture time (a document's [date](metadata.md#documents)) as an ISO prefix: `2019`, `2019-06`, `2019-06-01` |
 | `--tag T` | Files with tag `T` (repeatable; must match all) |
 | `--near P` / `--radius KM` | Files within `KM` (default 5) of a place name or `LAT,LON` |
 
@@ -148,7 +148,8 @@ castle ocr --lang deu+eng 6d941b40
   excerpt for one blob (a hash prefix is enough; `--json` also includes similar
   photos and OCR state).
 - `stats`: summarizes sources, unique blobs, deduplication, and metadata
-  coverage.
+  coverage (photos and videos with a capture time or location, documents with
+  text or a date).
 - `dups`: lists content ingested from multiple paths, largest first (`--limit`,
   default 20).
 - `dups --similar`: groups visually similar photos (resized, re-encoded, or
@@ -199,7 +200,8 @@ castle show 6d941b40 --json | jq .stored_at
   `sources`.
 - `show`:
   - `hash`, `size`, `kind`, `mime`, `first_seen`, `camera`, `tags`
-  - `taken_at`, `taken_source` (`exif`, `metadata`, `filename`, or `corrected`)
+  - `taken_at`, `taken_source`: `exif` (photos), `metadata` (videos' container,
+    PDFs' Info dictionary), `filename`, or `corrected`
   - `lat`, `lon`, `location_corrected`, `found` (original metadata when
     corrected)
   - `sources`, `similar` (up to 12 photos)

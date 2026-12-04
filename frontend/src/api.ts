@@ -59,7 +59,7 @@ export type Blob = {
   mime: string | null;
   first_seen: number;
   taken_at: string | null;
-  /** exif, metadata (videos), filename or corrected (set by hand). */
+  /** exif, metadata (videos, PDFs), filename or corrected (set by hand). */
   taken_source: string | null;
   lat: number | null;
   lon: number | null;
@@ -135,6 +135,9 @@ export type Stats = {
   videos: Coverage;
   documents: number;
   documents_with_text: number;
+  /** Documents with a date, and how many of them got it from the file name. */
+  documents_with_date: number;
+  documents_date_from_name: number;
   texts: number;
   texts_indexed: number;
   top_types: Group[];

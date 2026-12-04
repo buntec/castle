@@ -6,7 +6,7 @@ import {TextInput} from '@astryxdesign/core/TextInput';
 import {Tokenizer} from '@astryxdesign/core/Tokenizer';
 import {ApiError, correct, setTags, SignedOut} from '../api';
 import type {Blob, CorrectionChange} from '../api';
-import {takenAt} from '../format';
+import {takenAt, takenLabel} from '../format';
 import {tagItem, tagSource} from '../tagSource';
 
 type Props = {
@@ -117,7 +117,7 @@ export function CorrectionForm({blob, onBlobChange, onSignedOut, onDone}: Correc
   return (
     <VStack gap={3}>
       <TextInput
-        label="Taken"
+        label={takenLabel(blob.kind)}
         size="sm"
         labelTooltip={`2019-06-14 12:30, 2019-06-14, 2019-06 or 2019. Local time.${isTakenCorrected ? CLEAR : ''}`}
         placeholder={isTakenCorrected ? 'Empty: as the file says' : 'Unknown'}

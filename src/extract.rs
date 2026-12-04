@@ -35,7 +35,8 @@ pub struct Media {
     pub lon: Option<f64>,
     pub make: Option<String>,
     pub model: Option<String>,
-    /// Where `taken_at` came from: "exif" or "filename".
+    /// Where `taken_at` came from: "exif", "metadata" (a video's container,
+    /// a PDF's Info dictionary) or "filename".
     pub taken_source: Option<&'static str>,
 }
 
@@ -125,6 +126,7 @@ fn analyze_file(path: &Path, scanned: impl FnOnce(&str) -> Option<String>) -> Re
     let media = match kind {
         "image" => read_exif(path, mime.as_deref()),
         "video" => video::read(path),
+        _ if mime.as_deref() == Some("application/pdf") => pdf_created(path),
         _ => None,
     };
 
@@ -308,6 +310,101 @@ fn mpeg_frame_len(h: &[u8]) -> Option<usize> {
         _ => (BITRATE_V2[bitrate_idx], base_rate / 4, 72),
     };
     Some((coeff * bitrate * 1000 / rate + padding) as usize)
+}
+
+/// The date a PDF was created, from the `CreationDate` of its Info
+/// dictionary as `pdfinfo -rawdates` prints it (`-isodates` would print a
+/// date without a time zone as UTC). None without `pdfinfo`, or for a date
+/// `pdf_date` does not take.
+fn pdf_created(path: &Path) -> Option<Media> {
+    let Some(exe) = tools::PDFINFO.path() else {
+        tools::PDFINFO
+            .skipped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("-rawdates").arg(path);
+    let out = tools::capture(cmd, "pdfinfo", path, 64 * 1024, tools::TIMEOUT)?;
+    // Line breaks in Info strings are printed as `?`: one line per entry.
+    let raw = out
+        .stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("CreationDate:"))?;
+    let taken_at = pdf_date(raw.trim())?;
+    Some(Media {
+        taken_at: Some(taken_at),
+        taken_source: Some("metadata"),
+        ..Media::default()
+    })
+}
+
+/// A PDF date (`D:YYYYMMDDHHmmSSOHH'mm'`, everything after the day optional,
+/// `D:` too) as ISO-8601: `2019-06-14`, `2019-06-14T12:30:45`, with `Z` or
+/// `+02:00` if it says its offset from UTC (a malformed offset is left out).
+/// None for anything else, a year or month without a day included, and for
+/// years before PDF existed (1993: often a zero timestamp, 1970 or 1904) or
+/// after 2100.
+pub fn pdf_date(raw: &str) -> Option<String> {
+    let s = raw.strip_prefix("D:").unwrap_or(raw).as_bytes();
+    let digits = |at: usize, n: usize| -> Option<u32> {
+        let d = s.get(at..at + n)?;
+        d.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| std::str::from_utf8(d).ok()?.parse().ok())?
+    };
+    let (y, mo, d) = (digits(0, 4)?, digits(4, 2)?, digits(6, 2)?);
+    if !(1993..=2100).contains(&y) || !(1..=12).contains(&mo) || d == 0 || d > days_in_month(y, mo)
+    {
+        return None;
+    }
+    let date = format!("{y:04}-{mo:02}-{d:02}");
+    // Hour, minute and second, each optional once the one before is there.
+    let mut time = [0u32; 3];
+    let mut at = 8;
+    for t in &mut time {
+        match digits(at, 2) {
+            Some(v) => {
+                *t = v;
+                at += 2;
+            }
+            None => break,
+        }
+    }
+    let rest = &s[at..];
+    if at == 8 {
+        // A date alone; anything after it but whitespace is not a PDF date.
+        return rest.iter().all(u8::is_ascii_whitespace).then_some(date);
+    }
+    let [h, mi, sec] = time;
+    if h > 23 || mi > 59 || sec > 59 {
+        return None;
+    }
+    let mut out = format!("{date}T{h:02}:{mi:02}:{sec:02}");
+    match rest.first() {
+        None => {}
+        // `Z`, sometimes followed by `00'00'`.
+        Some(b'Z') => out.push('Z'),
+        Some(&sign @ (b'+' | b'-')) => {
+            if let Some(offset) = pdf_offset(sign, &rest[1..]) {
+                out.push_str(&offset);
+            }
+        }
+        Some(_) => return None,
+    }
+    Some(out)
+}
+
+/// The offset after the sign of a PDF date (`HH'mm'`, `HH'mm`, `HHmm` or
+/// `HH`) as `+HH:MM`, if well-formed.
+fn pdf_offset(sign: u8, rest: &[u8]) -> Option<String> {
+    let rest = std::str::from_utf8(rest).ok()?;
+    let hh = rest.get(..2)?;
+    let mm = rest[2..].trim_start_matches('\'');
+    let mm = mm.strip_suffix('\'').unwrap_or(mm);
+    let mm = if mm.is_empty() { "00" } else { mm };
+    let offset = format!("{}{hh}:{mm}", sign as char);
+    is_utc_offset(&offset).then_some(offset)
 }
 
 /// Capture date from names like `2005-06-14 12.30.45.jpg`, `20050614123045_001.jpg`,
@@ -802,5 +899,108 @@ mod tests {
         // Non-ASCII digits are not dates, and must not crash ingest.
         assert_eq!(d("IMG_20٢٤0101.jpg"), None);
         assert_eq!(d("２０１５-06-14.jpg"), None);
+    }
+
+    #[test]
+    fn pdf_dates() {
+        let d = pdf_date;
+        assert_eq!(
+            d("D:20190614123045+02'00'").as_deref(),
+            Some("2019-06-14T12:30:45+02:00")
+        );
+        assert_eq!(
+            d("D:20190614123045-05'30").as_deref(),
+            Some("2019-06-14T12:30:45-05:30")
+        );
+        assert_eq!(
+            d("D:20190614123045+0200").as_deref(),
+            Some("2019-06-14T12:30:45+02:00")
+        );
+        assert_eq!(
+            d("D:20190614123045+02").as_deref(),
+            Some("2019-06-14T12:30:45+02:00")
+        );
+        assert_eq!(
+            d("D:20190614123045Z").as_deref(),
+            Some("2019-06-14T12:30:45Z")
+        );
+        assert_eq!(
+            d("D:20190614123045Z00'00'").as_deref(),
+            Some("2019-06-14T12:30:45Z")
+        );
+        // No offset: local time, as EXIF without one.
+        assert_eq!(
+            d("D:20190614123045").as_deref(),
+            Some("2019-06-14T12:30:45")
+        );
+        assert_eq!(d("20190614123045").as_deref(), Some("2019-06-14T12:30:45"));
+        // Parts left out after the day count as zero.
+        assert_eq!(d("D:201906141230").as_deref(), Some("2019-06-14T12:30:00"));
+        assert_eq!(d("D:2019061412").as_deref(), Some("2019-06-14T12:00:00"));
+        assert_eq!(d("D:20190614").as_deref(), Some("2019-06-14"));
+        // A malformed offset is left out, the time kept.
+        assert_eq!(
+            d("D:20190614123045+25'00'").as_deref(),
+            Some("2019-06-14T12:30:45")
+        );
+        assert_eq!(
+            d("D:20190614123045+x").as_deref(),
+            Some("2019-06-14T12:30:45")
+        );
+        assert_eq!(d("D:20000229").as_deref(), Some("2000-02-29"));
+
+        // Too little to go by.
+        assert_eq!(d("D:2019"), None);
+        assert_eq!(d("D:201906"), None);
+        assert_eq!(d(""), None);
+        // Not dates.
+        assert_eq!(d("garbage"), None);
+        assert_eq!(d("Fri Jun 14 12:30:45 2019"), None);
+        assert_eq!(d("D:20190614 lease"), None);
+        assert_eq!(d("D:20190614123045 x"), None);
+        assert_eq!(d("D:2019-06-14"), None);
+        assert_eq!(d("D:20190230"), None);
+        assert_eq!(d("D:20190014"), None);
+        assert_eq!(d("D:20190614250000"), None);
+        assert_eq!(d("D:20190614126000"), None);
+        assert_eq!(d("D:٢٠١٩0614"), None);
+        // Implausible: before PDF existed (zero timestamps), far ahead, and
+        // the two-digit year bug (`19` + 100 for 2000).
+        assert_eq!(d("D:19700101000000Z"), None);
+        assert_eq!(d("D:19040101000000"), None);
+        assert_eq!(d("D:19921231"), None);
+        assert_eq!(d("D:19930101").as_deref(), Some("1993-01-01"));
+        assert_eq!(d("D:21000101").as_deref(), Some("2100-01-01"));
+        assert_eq!(d("D:21010101"), None);
+        assert_eq!(d("D:191000614123045"), None);
+    }
+
+    #[test]
+    fn pdfs_are_dated_by_their_creation_date() {
+        if tools::PDFINFO.path().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("castle-extract-date-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("p.pdf");
+        let date_of = |created: Option<&str>| {
+            let bytes = match created {
+                Some(c) => tools::tests::dated_pdf("Mietvertrag", c),
+                None => tools::tests::minimal_pdf("Mietvertrag"),
+            };
+            std::fs::write(&pdf, bytes).unwrap();
+            analyze_file(&pdf, |_| None).unwrap().media
+        };
+        let m = date_of(Some("D:20190614123045+02'00'")).unwrap();
+        assert_eq!(m.taken_at.as_deref(), Some("2019-06-14T12:30:45+02:00"));
+        assert_eq!(m.taken_source, Some("metadata"));
+        assert_eq!((m.lat, m.make), (None, None));
+        let m = date_of(Some("D:20190614")).unwrap();
+        assert_eq!(m.taken_at.as_deref(), Some("2019-06-14"));
+        // No Info dictionary, an unreadable or implausible date: no date.
+        assert_eq!(date_of(None), None);
+        assert_eq!(date_of(Some("yesterday")), None);
+        assert_eq!(date_of(Some("D:19700101000000Z")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

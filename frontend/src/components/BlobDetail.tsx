@@ -20,7 +20,7 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {Download, ExternalLink, Trash2, X as CloseIcon} from 'lucide-react';
 import {blob as fetchBlob, contentUrl, hasThumbnail, SignedOut, thumbnailUrl} from '../api';
 import type {Blob} from '../api';
-import {bytes, splitPath, takenAt, unixDate} from '../format';
+import {bytes, splitPath, takenAt, takenLabel, unixDate} from '../format';
 import {removeAllowed} from '../remove';
 import {CorrectionForm, TagEditor} from './Annotations';
 import {OcrSection} from './Ocr';
@@ -271,7 +271,7 @@ export function BlobDetail({
             </MetadataListItem>
             <MetadataListItem label="Type">{blob.mime ?? blob.kind}</MetadataListItem>
             {blob.taken_at != null && (
-              <MetadataListItem label="Taken">
+              <MetadataListItem label={takenLabel(blob.kind)}>
                 {takenAt(blob.taken_at)}
                 {blob.taken_source === 'filename' ? ' (from the file name)' : ''}
                 {blob.taken_source === 'corrected'

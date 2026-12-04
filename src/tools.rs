@@ -1,5 +1,5 @@
-//! External command-line tools: pdftotext and djvutxt for text (pdfinfo,
-//! pdftoppm and tesseract for OCR), ffprobe for video metadata, ffmpeg for
+//! External command-line tools: pdftotext and djvutxt for text, pdfinfo for
+//! PDF dates (and with pdftoppm and tesseract, OCR), ffprobe for video metadata, ffmpeg for
 //! previews of videos and HEIC photos in the web UI and for perceptual hashes
 //! of HEIC and AVIF photos.
 //!
@@ -75,12 +75,13 @@ pub static FFMPEG: Tool = Tool::new(
     "perceptual hashes (for `dups --similar`)",
     &[],
 );
+// Counted only by PDF dates; OCR (`--ocr`) checks for it up front.
+pub static PDFINFO: Tool = Tool::new("pdfinfo", "poppler", "their date from the PDF", &[]);
 // For OCR (`--ocr`), which checks for them up front instead of counting.
-pub static PDFINFO: Tool = Tool::new("pdfinfo", "poppler", TEXT, &[]);
 pub static PDFTOPPM: Tool = Tool::new("pdftoppm", "poppler", TEXT, &[]);
 pub static TESSERACT: Tool = Tool::new("tesseract", "tesseract", TEXT, &[]);
 
-pub const ALL: [&Tool; 4] = [&PDFTOTEXT, &DJVUTXT, &FFPROBE, &FFMPEG];
+pub const ALL: [&Tool; 5] = [&PDFTOTEXT, &PDFINFO, &DJVUTXT, &FFPROBE, &FFMPEG];
 
 /// Run `tool <args> <file> [-]` and return at most `limit` bytes of its output
 /// as text. Returns None when the tool is missing, fails without output, times
@@ -469,9 +470,19 @@ pub mod tests {
         text_pdf(text, 12)
     }
 
+    /// `minimal_pdf`, with `created` as the `CreationDate` of its Info
+    /// dictionary (written as is, so it can be any PDF date or none).
+    pub fn dated_pdf(text: &str, created: &str) -> Vec<u8> {
+        text_pdf_with(text, 12, Some(created))
+    }
+
     fn text_pdf(text: &str, size: u32) -> Vec<u8> {
+        text_pdf_with(text, size, None)
+    }
+
+    fn text_pdf_with(text: &str, size: u32, created: Option<&str>) -> Vec<u8> {
         let stream = format!("BT /F1 {size} Tf 72 720 Td ({text}) Tj ET");
-        pdf_of(vec![
+        let mut objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
@@ -483,7 +494,13 @@ pub mod tests {
             )
             .into_bytes(),
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
-        ])
+        ];
+        let Some(created) = created else {
+            return pdf_of(objects);
+        };
+        objects
+            .push(format!("<< /Producer (castle tests) /CreationDate ({created}) >>").into_bytes());
+        pdf_with(objects, " /Info 6 0 R")
     }
 
     /// A PNG of `text` typed on a page, as a photo of a document is: None if
@@ -560,6 +577,11 @@ pub mod tests {
 
     /// A PDF of numbered objects (1 is the catalog), with a correct xref table.
     fn pdf_of(objects: Vec<Vec<u8>>) -> Vec<u8> {
+        pdf_with(objects, "")
+    }
+
+    /// `pdf_of`, with `trailer` added to the trailer dictionary.
+    fn pdf_with(objects: Vec<Vec<u8>>, trailer: &str) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::new();
         for (i, obj) in objects.iter().enumerate() {
@@ -575,7 +597,7 @@ pub mod tests {
         }
         out.extend(
             format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                "trailer\n<< /Size {} /Root 1 0 R{trailer} >>\nstartxref\n{xref}\n%%EOF\n",
                 objects.len() + 1
             )
             .bytes(),
