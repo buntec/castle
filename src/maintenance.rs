@@ -1548,10 +1548,77 @@ pub mod tests {
         );
         assert_eq!(in_june_2019(&conn), 0);
 
-        // A rebuild reproduces all of it.
+        // Timeline and `--sort taken` include documents by their dates.
+        let tl = crate::query::timeline(
+            &conn,
+            &crate::query::FilterArgs {
+                kind: Some("document".into()),
+                ..Default::default()
+            },
+            crate::query::Unit::Year,
+        )
+        .unwrap();
+        let periods: Vec<(&str, u64)> = tl
+            .buckets
+            .iter()
+            .map(|b| (b.period.as_str(), b.count))
+            .collect();
+        assert_eq!(periods, [("2016", 1), ("2017", 1), ("2018", 1)]);
+        assert_eq!(tl.undated, 0);
+        let (sorted, _) = crate::query::search(
+            &conn,
+            &crate::query::FindArgs {
+                filter: crate::query::FilterArgs {
+                    kind: Some("document".into()),
+                    ..Default::default()
+                },
+                sort: crate::query::SortKey::Taken,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dates: Vec<Option<&str>> = sorted.iter().map(|h| h.taken_at.as_deref()).collect();
+        assert_eq!(
+            dates,
+            [Some("2016-05-05"), Some("2017-01-02"), Some("2018-03-01")]
+        );
+
+        // `correct --taken` overrides a document's date while `show` keeps the
+        // original in `found`, and resetting restores it.
+        let lease_hash = hash_of(&conn, "lease.pdf");
+        crate::annotate::correct_cmd(
+            &store,
+            &mut conn,
+            "test",
+            &lease_hash,
+            &[crate::log::Correction::TakenAt(Some("2020-02-02".into()))],
+        )
+        .unwrap();
+        let info = crate::query::blob_info(&conn, &lease_hash, 100).unwrap();
+        assert_eq!(info.taken_at.as_deref(), Some("2020-02-02"));
+        assert_eq!(info.taken_source.as_deref(), Some("corrected"));
+        let found = info.found.unwrap();
+        assert_eq!(found.taken_at.as_deref(), Some("2018-03-01"));
+        assert_eq!(found.taken_source.as_deref(), Some("filename"));
+
+        // A rebuild reproduces all of it, corrections included.
         let before = snapshot(&conn);
-        let (conn, _) = rebuild(&store, conn);
+        let (mut conn, _) = rebuild(&store, conn);
         assert_eq!(snapshot(&conn), before);
+
+        // Resetting the correction restores the filename date.
+        crate::annotate::correct_cmd(
+            &store,
+            &mut conn,
+            "test",
+            &lease_hash,
+            &[crate::log::Correction::TakenAt(None)],
+        )
+        .unwrap();
+        let info = crate::query::blob_info(&conn, &lease_hash, 100).unwrap();
+        assert_eq!(info.taken_at.as_deref(), Some("2018-03-01"));
+        assert_eq!(info.taken_source.as_deref(), Some("filename"));
+        assert!(info.found.is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 

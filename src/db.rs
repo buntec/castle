@@ -98,8 +98,9 @@ CREATE TABLE IF NOT EXISTS removed (
     removed_at  INTEGER NOT NULL
 );
 
--- Capture metadata of photos (EXIF) and videos (container tags, via ffprobe):
--- what the files say. Corrections, where there are any, take precedence.
+-- Capture metadata of photos (EXIF), videos (container tags, via ffprobe) and
+-- documents (PDF CreationDate via pdfinfo, or filename dates): what the files
+-- say. Corrections, where there are any, take precedence.
 CREATE TABLE IF NOT EXISTS media (
     hash          TEXT PRIMARY KEY,
     taken_at      TEXT,                -- ISO-8601, local time, offset appended if known (Z: UTC)

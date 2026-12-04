@@ -832,8 +832,8 @@ pub struct BlobInfo {
     /// Unix seconds of the first ingest.
     pub first_seen: i64,
     pub taken_at: Option<String>,
-    /// Where `taken_at` came from: `exif`, `metadata` (videos), `filename` or
-    /// `corrected` (set by hand).
+    /// Where `taken_at` came from: `exif`, `metadata` (videos, PDFs), `filename`
+    /// or `corrected` (set by hand).
     pub taken_source: Option<String>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
@@ -1132,7 +1132,7 @@ pub fn stats_of(conn: &Connection) -> Result<Stats> {
         by_kind: groups("SELECT kind, count(*), sum(size) FROM blobs GROUP BY 1 ORDER BY 3 DESC")?,
         images: coverage("image")?,
         videos: coverage("video")?,
-        documents: one("SELECT count(*) FROM blobs WHERE kind = 'document'")?,
+        documents: documents.count,
         documents_with_text: with_text("document")?,
         documents_with_date: documents.with_time,
         documents_date_from_name: documents.time_from_name,
