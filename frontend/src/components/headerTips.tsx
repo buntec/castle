@@ -14,9 +14,13 @@ export function headerTips<T extends Record<string, unknown>>(
 ): TablePlugin<T> {
   return {
     transformHeaderCell(props, column) {
-      const tip = tips[column.key];
+      const tip = Object.hasOwn(tips, column.key) ? tips[column.key] : undefined;
       if (tip == null) return props;
-      return {...props, after: <InfoTip label={tip[0]} content={tip[1]} size="xsm" />};
+      const info = <InfoTip label={tip[0]} content={tip[1]} size="xsm" />;
+      return {
+        ...props,
+        after: props.after == null ? info : <>{props.after}{info}</>,
+      };
     },
   };
 }
