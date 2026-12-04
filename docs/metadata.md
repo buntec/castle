@@ -68,7 +68,7 @@ new metadata (`castle reindex --ocr` for scanned PDFs).
 ## Documents
 
 Documents get a date, so they work with `find --after`/`--before`,
-`--sort taken`, the web UI's [timeline](web-ui.md#timeline) and its *Taken*
+`--sort taken`, the web UI's [timeline](web-ui.md#timeline) and its *Date*
 column, like photos and videos. Sources, first match wins:
 
 | Source | Documents | `taken_source` |

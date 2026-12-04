@@ -17,16 +17,18 @@ running at login, see [In the background](#in-the-background).
 
 - Searches with all `find` filters plus a map bounding box, across four views:
   list, thumbnail grid, [map](#map), and [folders](#folders).
-- The list shows name, *Taken* (capture time, or a document's
-  [date](metadata.md#documents)), *Added*, type, and size, with
+- The list shows name, *Date* (when a photo or video was taken, or a
+  document's [date](metadata.md#documents)), *Added*, type, and size, with
   clickable column headers to sort. A *Thumbnails* toggle adds row previews (off
   by default to keep rows compact and skip preview loads).
+- Where files of mixed kinds are shown (list, folders, filters, timeline, bulk
+  *Correct*), a file's date is called *Date*.
 - A file's details show its *Taken* time, or for a document its *Date*, and
   where it came from when that is the file name or a correction.
 - *Added* is when the content was first ingested (since its last `remove`) in
   browser local time, matching `find --sort added`. (In [Folders](#folders),
   *Added* is per source path.)
-- A [timeline](#timeline) charts capture dates across matching files; clicking
+- A [timeline](#timeline) charts dates across matching files; clicking
   or dragging narrows the date range.
 - Displays photos, videos, audio, and PDFs inline, downloads individual files
   under their original names, and exports [folders as zips](#download-as-zip).
@@ -137,23 +139,24 @@ live). Arrow keys move between them.
 
 ## Timeline
 
-Bars above the results show how many matching files were taken in each year,
-month, or day (documents by their [date](metadata.md#documents); counting all
-matches, not just the visible page; on the map, only located files).
+Bars above the results show how many matching files have a date in each year,
+month, or day (photos and videos when taken, documents by their
+[date](metadata.md#documents); counting all matches, not just the visible
+page; on the map, only located files).
 
 - The *Timeline* switch in the results toolbar shows or hides it (shown by
   default; the choice is [kept in this browser](#theme)). Hidden, it is not
   loaded at all.
 - Years by default; switches to months for ranges of 3 years or less, and days
   for 2 months or less.
-- Click a bar or drag across several to set *Taken from* and *Taken before*
+- Click a bar or drag across several to set *Date from* and *Date before*
   (as `find --after`/`--before`). Click *Show 2019* or *All time* to widen.
 - Keyboard: `Tab` to focus bars, `←`/`→` (`Home`/`End`) to pick one,
   `Shift+←`/`→` for a range, `Enter`/`Space` to apply, `Esc` to clear, `-` to
   widen.
-- Capture times bucket by their local digits regardless of UTC offset
+- Dates bucket by their local digits regardless of UTC offset
   (`2019-12-31T23:30-05:00` counts in 2019).
-- Files without a capture time, or with coarser precision than the active scale
+- Files without a date, or with coarser precision than the active scale
   (e.g. a year-only correction in month view), are counted separately.
 - Computed in SQLite per request; only aggregate counts reach the browser.
 
@@ -186,9 +189,10 @@ original hierarchy.
   collapse into one row (`/home/sam/Pictures`).
 - Folders load lazily when opened, showing recursive file counts and total size.
   Files load alphabetically, 500 at a time (*Show 500 more*).
-- Each file shows its current content (last ingested at that path). Paths that
-  had other contents show *N versions*, expandable newest first with *Added*,
-  *Modified*, and size.
+- Each file shows its current content (last ingested at that path): its
+  *Date* (as in the list), *Added*, *Modified* (the source file's mtime), type
+  and size. Paths that had other contents show *N versions*, expandable newest
+  first with the same columns: each version has its own *Date*.
 - Content ingested from several paths appears at each path.
 - [Removed](commands.md#remove) content disappears from the tree, making any
   prior version current (or dropping the path if none remain).
@@ -297,7 +301,7 @@ Bulk actions work on files selected in List, Grid, Map-cluster, or
 | All visible | Header checkbox | *Select all* | - |
 | Folder or device | - | - | Checkbox: every file under it |
 
-- Actions: **Add tags**, **Remove tags**, **Correct** (taken time, location, or
+- Actions: **Add tags**, **Remove tags**, **Correct** (date, location, or
   undo corrections), **[OCR](#ocr)**, and **[Delete](#deleting-files)**.
 - A new search clears the selection; only visible files stay selected (in
   Folders, [files under ticked folders](#selecting-folders) count too).

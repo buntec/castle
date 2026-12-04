@@ -279,9 +279,9 @@ export function Timeline({filters, located, onRangeChange, onSignedOut, revision
               ? 'The timeline did not load.'
               : (readout ??
                 (bars.length > 0
-                  ? `Taken, by ${shownUnit}. Click a bar or drag across several to search them.`
+                  ? `Date, by ${shownUnit}. Click a bar or drag across several to search them.`
                   : undated > 0 && imprecise === 0
-                    ? 'No file found has a capture time.'
+                    ? 'No file found has a date.'
                     : null))}
           </Text>
         </StackItem>
@@ -312,7 +312,7 @@ export function Timeline({filters, located, onRangeChange, onSignedOut, revision
           height={PLOT_HEIGHT + AXIS_HEIGHT}
           tabIndex={0}
           role="slider"
-          aria-label={`Files taken, by ${shownUnit}. Arrow keys pick a ${shownUnit}, Shift and arrows several, Enter searches them, minus widens.`}
+          aria-label={`Date, by ${shownUnit}. Arrow keys pick a ${shownUnit}, Shift and arrows several, Enter searches them, minus widens.`}
           aria-valuemin={0}
           aria-valuemax={bars.length - 1}
           aria-valuenow={focus}

@@ -200,7 +200,7 @@ export function hasAnyFilter(f: Filters): boolean {
 export type SortKey = 'taken' | 'name' | 'size' | 'type' | 'added';
 
 export const SORT_KEYS: {value: SortKey; label: string}[] = [
-  {value: 'taken', label: 'Date taken'},
+  {value: 'taken', label: 'Date'},
   {value: 'name', label: 'Name'},
   {value: 'size', label: 'Size'},
   {value: 'type', label: 'MIME type'},
@@ -369,6 +369,8 @@ export type FileVersion = {
   last_at: number;
   kind: Kind;
   mime: string | null;
+  /** When the content was taken (a document: its date), as corrected, else as the file says. */
+  taken_at: string | null;
 };
 
 export type FolderFile = {

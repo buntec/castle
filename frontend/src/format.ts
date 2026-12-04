@@ -26,7 +26,8 @@ export function takenAt(iso: string | null): string {
 
 /**
  * What a file's `taken_at` is called on its own: a document's date, a
- * photo's or video's capture time. Lists of mixed kinds say Taken.
+ * photo's or video's capture time. Lists of mixed kinds say Date, with
+ * `DATE_INFO` (`components/headerTips.tsx`) to explain it.
  */
 export function takenLabel(kind: string): string {
   return kind === 'document' ? 'Date' : 'Taken';
