@@ -41,8 +41,8 @@ pub fn run_locked(root: &Path, command: impl FnOnce(&Store) -> Command) -> Resul
     let store = Store::open_writable(root)?;
     let _lock = store.lock_shared()?;
     let status = process_runtime()?.block_on(async {
-        let stop = stop_signal()?;
-        let (status, _) = run_child(command(&store), stop).await?;
+        let mut stop = Stop::listen()?;
+        let (status, _) = run_child(command(&store), &mut stop).await?;
         Ok::<_, anyhow::Error>(status)
     })?;
     #[cfg(unix)]
@@ -375,28 +375,36 @@ fn restore_staged(
     parent: &Path,
     verified: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    process_runtime()?.block_on(async {
-        let stop = stop_signal()?;
-        tokio::pin!(stop);
+    let rt = process_runtime()?;
+    let result = rt.block_on(async {
+        let mut stop = Stop::listen()?;
         let dir = RestoreDir::create(parent)?;
         let root = dir.0.join("store");
         store::create_dirs_synced(&root)?;
         store::make_private(&root, 0o700)?;
-        restore_into(restic, snapshot, from, &root, stop.as_mut()).await?;
+        restore_into(restic, snapshot, from, &root, &mut stop).await?;
         let restored = root.clone();
         let mut check = tokio::task::spawn_blocking(move || check_restored(&restored));
         tokio::select! {
             biased;
-            _ = &mut stop => {
-                // Let reindex/verify finish using the directory before deleting it.
-                let _ = check.await;
+            _ = stop.next() => {
+                // reindex and verify --full can take hours, and cannot be
+                // stopped: delete the copy under them (they may still write
+                // a file meanwhile, hence the retries), and leave them to
+                // the process's exit.
+                say!("interrupted; deleting the restored copy");
+                crate::progress::only_this_thread();
+                dir.delete_now();
                 return Err(Interrupted.into());
             }
             result = &mut check => result.context("checking the restored store")??,
         }
         verified(&root)?;
         dir.close()
-    })
+    });
+    // Dropped, the runtime would wait for an interrupted check to finish.
+    rt.shutdown_background();
+    result
 }
 
 /// Run `restic restore ID:FROM --target TARGET`.
@@ -405,7 +413,7 @@ async fn restore_into(
     snapshot: &Snapshot,
     from: &str,
     target: &Path,
-    stop: impl Future<Output = StopSignal>,
+    stop: &mut Stop,
 ) -> Result<()> {
     // restic says which snapshot it restores, from where, to where.
     let mut cmd = restic.command();
@@ -509,6 +517,17 @@ impl RestoreDir {
     fn close(self) -> Result<()> {
         remove_all(&self.0).with_context(|| format!("deleting {}", self.0.display()))
     }
+
+    /// Delete it while something may still write into it: try again for a
+    /// few seconds. Dropping it then says if that failed.
+    fn delete_now(&self) {
+        for _ in 0..50 {
+            if remove_all(&self.0).is_ok() && !self.0.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
 }
 
 impl Drop for RestoreDir {
@@ -572,34 +591,57 @@ fn process_runtime() -> Result<tokio::runtime::Runtime> {
         .context("starting the command runtime")
 }
 
-#[cfg(unix)]
-fn stop_signal() -> Result<impl Future<Output = StopSignal>> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut int = signal(SignalKind::interrupt())?;
-    let mut term = signal(SignalKind::terminate())?;
-    let mut hup = signal(SignalKind::hangup())?;
-    Ok(async move {
-        tokio::select! {
-            _ = int.recv() => libc::SIGINT,
-            _ = term.recv() => libc::SIGTERM,
-            _ = hup.recv() => libc::SIGHUP,
+/// Signals to stop: Ctrl-C, SIGTERM, SIGHUP. Listening, castle no longer
+/// dies of them, so it can stop what it runs and clean up first.
+struct Stop {
+    #[cfg(unix)]
+    signals: [tokio::signal::unix::Signal; 3],
+}
+
+impl Stop {
+    fn listen() -> Result<Stop> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Stop {
+                signals: [
+                    signal(SignalKind::interrupt())?,
+                    signal(SignalKind::terminate())?,
+                    signal(SignalKind::hangup())?,
+                ],
+            })
         }
-    })
+        #[cfg(not(unix))]
+        Ok(Stop {})
+    }
+
+    /// The next signal to stop.
+    async fn next(&mut self) -> StopSignal {
+        #[cfg(unix)]
+        {
+            let [int, term, hup] = &mut self.signals;
+            tokio::select! {
+                _ = int.recv() => libc::SIGINT,
+                _ = term.recv() => libc::SIGTERM,
+                _ = hup.recv() => libc::SIGHUP,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
 }
 
-#[cfg(not(unix))]
-fn stop_signal() -> Result<impl Future<Output = StopSignal>> {
-    Ok(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-}
+/// How long a command told to stop gets before it is killed, unless a
+/// second signal comes first. restic uses it to remove its repository lock,
+/// which over a slow connection takes a while.
+const GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Wait for the child to exit even when Castle receives a stop signal, so
-/// our caller can safely release the store lock or delete a restored copy.
-async fn run_child(
-    cmd: Command,
-    stop: impl Future<Output = StopSignal>,
-) -> Result<(ExitStatus, bool)> {
+/// Run `cmd`, and wait for it to exit even when castle is told to stop, so
+/// the caller can safely release the store lock or delete what it wrote.
+/// Returns its status, and whether castle was told to stop.
+async fn run_child(cmd: Command, stop: &mut Stop) -> Result<(ExitStatus, bool)> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let mut child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)
@@ -607,7 +649,7 @@ async fn run_child(
         .with_context(|| format!("running {program}"))?;
     let (status, stopped) = tokio::select! {
         biased;
-        signal = stop => (stop_child(&mut child, signal).await, true),
+        signal = stop.next() => (stop_child(&mut child, signal, stop, &program).await, true),
         result = child.wait() => (result, false),
     };
     Ok((
@@ -616,24 +658,28 @@ async fn run_child(
     ))
 }
 
+/// Pass `signal` on to `child` (which a Ctrl-C at the terminal reached
+/// already), and wait for it to exit: at most `GRACE`, or until the next
+/// signal; then kill it.
 async fn stop_child(
     child: &mut tokio::process::Child,
     signal: StopSignal,
+    stop: &mut Stop,
+    program: &str,
 ) -> std::io::Result<ExitStatus> {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
-        // Give restic time to release its repository lock before forcing it
-        // to stop. Wait for the child before deleting the files it writes.
         // SAFETY: pid is the ID of the child we have not yet reaped.
         unsafe { libc::kill(pid as libc::pid_t, signal) };
-        if let Ok(status) =
-            tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await
-        {
-            return status;
+        say!("waiting for {program} to stop; Ctrl-C again to kill it");
+        tokio::select! {
+            status = child.wait() => return status,
+            _ = stop.next() => {}
+            _ = tokio::time::sleep(GRACE) => {}
         }
     }
     #[cfg(not(unix))]
-    let _ = signal;
+    let _ = (signal, stop, program);
     child.start_kill()?;
     child.wait().await
 }

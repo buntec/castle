@@ -22,6 +22,8 @@ static ACTIVE: Mutex<Vec<(u64, ProgressBar)>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// Set by [`forward`].
 static FORWARD: AtomicBool = AtomicBool::new(false);
+/// Set by [`only_this_thread`].
+static ONLY: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
 
 /// Starts the stderr lines that stand for bars when they are forwarded.
 const FORWARDED: &str = "\u{1}castle-progress ";
@@ -33,8 +35,19 @@ macro_rules! say {
     };
 }
 
+/// From now on, `say!` prints only on this thread; the others' lines are
+/// dropped. For work left running after an interrupt, which would only
+/// report the files deleted under it.
+pub fn only_this_thread() {
+    *ONLY.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
+}
+
 #[doc(hidden)]
 pub fn print(args: fmt::Arguments) {
+    let only = *ONLY.lock().unwrap_or_else(|e| e.into_inner());
+    if only.is_some_and(|id| id != std::thread::current().id()) {
+        return;
+    }
     // Suspend outside the lock: a bar finished meanwhile just runs the closure.
     let active = active().last().map(|(_, bar)| bar.clone());
     match active {

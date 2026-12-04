@@ -398,9 +398,10 @@ snapshots) cat "$here/snapshots.json" ;;
 restore)
     echo "partially restored" > "$4/note"
     chmod a-w "$4"
-    trap '' INT
+    # Told to stop, it does not.
+    trap 'touch "$here/told"' INT
     echo "$$" > "$here/restic.pid"
-    exec sleep 30 ;;
+    while :; do sleep 0.05; done ;;
 *) exit 1 ;;
 esac"#,
     );
@@ -426,9 +427,13 @@ esac"#,
         .unwrap();
     let pid_file = d.path("restic.pid");
     wait_for_file(&mut child, &pid_file);
-    // SAFETY: signal the castle child just started by this test.
-    let sent = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
-    assert_eq!(sent, 0);
+    // castle passes Ctrl-C on to restic; a second one kills it.
+    for told in [d.path("told"), d.path("restic.pid")] {
+        // SAFETY: signal the castle child just started by this test.
+        let sent = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        assert_eq!(sent, 0);
+        wait_for_file(&mut child, &told);
+    }
     assert_eq!(wait_for_exit(&mut child).code(), Some(130));
     let pid = fs::read_to_string(pid_file)
         .unwrap()

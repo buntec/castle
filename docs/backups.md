@@ -40,7 +40,9 @@ castle backup -- --one-file-system --verbose   # anything after -- goes to resti
 - Runs `restic backup` on the store's absolute path, under the same lock as
   `castle locked`: ingests and removals wait until it is done; searches go on,
   and the web UI stays up (its changes report busy). Castle holds the lock
-  until restic has stopped, including when interrupted. The lock keeps a
+  until restic has stopped, also when interrupted: it waits up to 30 seconds
+  for restic to remove its repository lock; a second Ctrl-C kills restic at
+  once. The lock keeps a
   backup from capturing log records for blobs copied after it read `blobs/`.
 - Leaves out what is derived or transient: `tmp/`, `index.sqlite*`,
   `index.rebuilding`, `.castle-write-test-*`. Keeps `ocr/`, since OCR is slow
@@ -94,7 +96,8 @@ TMPDIR=/mnt/scratch castle restore --check     # somewhere with more space
 
 - Restores into a new owner-only directory in `$TMPDIR` (else `/tmp`; on
   macOS, `$TMPDIR` is a per-user folder), runs `reindex` and `verify --full`
-  there, and deletes it: also on failure, and (best effort) on Ctrl-C. The
+  there, and deletes it: also on failure, and on Ctrl-C (at once, even
+  during a long `verify --full`). The
   live store is not touched.
 - Needs as much free space there as the store takes. On Linux, `/tmp` is
   often in memory (tmpfs). Set `TMPDIR` outside the configured store,
