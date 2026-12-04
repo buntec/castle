@@ -94,7 +94,6 @@ impl Dir {
                 r#"#!/bin/sh
 here=$(dirname "$0")/..
 for a in "$@"; do printf '%s\n' "$a"; done >> "$here/args"
-if [ "$1" = --no-cache ]; then shift; fi
 while case "$1" in --repo|--password-command) true ;; *) false ;; esac; do shift 2; done
 {body}
 "#
@@ -160,7 +159,6 @@ fn backup_runs_restic_with_the_config_and_passes_args_on() {
     // restic's exit status.
     assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
     let mut want = vec![
-        "--no-cache",
         "--repo",
         "sftp:nas:/srv/restic",
         "--password-command",
@@ -519,7 +517,7 @@ fn backup_and_restore_with_restic() {
     ];
     let restic = |args: &[&str]| -> String {
         let mut cmd = Command::new("restic");
-        cmd.arg("--no-cache").args(args);
+        cmd.args(args);
         clear_restic_env(&mut cmd);
         for (k, v) in env {
             cmd.env(k, v);
@@ -589,5 +587,19 @@ fn backup_and_restore_with_restic() {
     restore_env.push(("TMPDIR", tmp.as_path()));
     d.ok(&store, &["restore", "--check"], &restore_env);
     assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
-    assert!(!cache.exists(), "restic left a cache outside the store");
+    // restic's cache holds the repository's files as they are there:
+    // encrypted, nothing of the store readable.
+    for entry in walkdir::WalkDir::new(&cache) {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() {
+            let bytes = fs::read(entry.path()).unwrap();
+            for plain in [&b"castle-store.json"[..], b"made-up"] {
+                assert!(
+                    !bytes.windows(plain.len()).any(|w| w == plain),
+                    "{} holds plain text",
+                    entry.path().display()
+                );
+            }
+        }
+    }
 }

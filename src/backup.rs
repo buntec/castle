@@ -83,7 +83,6 @@ impl Restic {
     /// `restic` with `--repo` and `--password-command`, if configured.
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.exe);
-        cmd.arg("--no-cache");
         if let Some(repo) = &self.repository {
             cmd.arg("--repo").arg(repo);
         }
@@ -755,7 +754,7 @@ mod tests {
             &exe,
             &format!(
                 "#!/bin/sh\nhere=$(dirname \"$0\")\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done \
-                 >> \"$here/args\"\nif [ \"$1\" = --no-cache ]; then shift; fi\n{body}\n"
+                 >> \"$here/args\"\n{body}\n"
             ),
         );
         exe
@@ -796,7 +795,6 @@ exit 3"#,
         let args = fs::read_to_string(dir.join("args")).unwrap();
         let root = store.root().display().to_string();
         let mut want = vec![
-            "--no-cache",
             "--repo",
             "sftp:nas:/srv/restic",
             "--password-command",

@@ -26,8 +26,9 @@ password_command = "pass show restic"    # restic's --password-command
 restic = "/opt/restic/bin/restic"        # if restic is not on PATH
 ```
 
-Castle invokes restic with `--no-cache` to avoid leaving repository metadata
-in a local cache.
+restic keeps a local cache of repository files (`~/.cache/restic`, or
+`RESTIC_CACHE_DIR`). They are encrypted, as in the repository, so it holds
+nothing readable of the store; it saves restic downloading them again.
 
 ## castle backup
 
