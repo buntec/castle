@@ -38,8 +38,9 @@ castle backup -- --one-file-system --verbose   # anything after -- goes to resti
 
 - Runs `restic backup` on the store's absolute path, under the same lock as
   `castle locked`: ingests and removals wait until it is done; searches go on,
-  and the web UI stays up (its changes report busy). Without the lock, a backup taken mid-ingest could
-  capture log records for blobs copied after it had read `blobs/`.
+  and the web UI stays up (its changes report busy). Castle holds the lock
+  until restic has stopped, including when interrupted. The lock keeps a
+  backup from capturing log records for blobs copied after it read `blobs/`.
 - Leaves out what is derived or transient: `tmp/`, `index.sqlite*`,
   `index.rebuilding`, `.castle-write-test-*`. Keeps `ocr/`, since OCR is slow
   to redo.

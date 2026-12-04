@@ -185,6 +185,56 @@ fn backup_runs_restic_with_the_config_and_passes_args_on() {
             && shown.contains("tools.restic"),
         "{shown}"
     );
+
+    d.fake_restic("kill -TERM $$");
+    let out = d.castle(Some(&config), &["--store", s, "backup"], &[]);
+    assert_eq!(out.status.code(), Some(143), "{}", stderr(&out));
+}
+
+#[test]
+fn backup_holds_the_store_lock_until_interrupted_restic_exits() {
+    let d = Dir::new("interrupt-backup");
+    let store = d.path("store");
+    d.ok(&store, &["ingest", d.path("src").to_str().unwrap()], &[]);
+    let exe = d.fake_restic(
+        r#"trap 'touch "$here/stopping"; until [ -e "$here/proceed" ]; do sleep 0.05; done; exit 7' TERM
+touch "$here/started"
+while :; do sleep 0.05; done"#,
+    );
+    let config = d.path("config.toml");
+    fs::write(
+        &config,
+        format!("[tools]\nrestic = {:?}\n", exe.to_str().unwrap()),
+    )
+    .unwrap();
+    let mut child = d
+        .castle_command(
+            Some(&config),
+            &["--store", store.to_str().unwrap(), "backup"],
+            &[],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_file(&mut child, &d.path("started"));
+    // SAFETY: signal the castle child just started by this test.
+    let sent = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(sent, 0);
+    wait_for_file(&mut child, &d.path("stopping"));
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(store.join("lock"))
+        .unwrap();
+    let while_stopping = lock.try_lock();
+    fs::write(d.path("proceed"), "").unwrap();
+    let status = wait_for_exit(&mut child);
+    assert!(matches!(
+        while_stopping,
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    assert_eq!(status.code(), Some(7));
+    lock.try_lock().unwrap();
 }
 
 #[test]
@@ -373,24 +423,11 @@ esac"#,
         .spawn()
         .unwrap();
     let pid_file = d.path("restic.pid");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !pid_file.exists() {
-        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("fake restic did not start");
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    wait_for_file(&mut child, &pid_file);
     // SAFETY: signal the castle child just started by this test.
     let sent = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
     assert_eq!(sent, 0);
-    let status = child.wait_timeout(Duration::from_secs(10)).unwrap();
-    if status.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    assert_eq!(status.and_then(|s| s.code()), Some(130));
+    assert_eq!(wait_for_exit(&mut child).code(), Some(130));
     let pid = fs::read_to_string(pid_file)
         .unwrap()
         .trim()
@@ -399,6 +436,27 @@ esac"#,
     // SAFETY: signal 0 only checks whether the fake restic process still exists.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
+fn wait_for_file(child: &mut std::process::Child, path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("fake restic did not create {}", path.display());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
+    if let Some(status) = child.wait_timeout(Duration::from_secs(10)).unwrap() {
+        return status;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("castle did not exit after being interrupted");
 }
 
 /// Whether restic is installed, and new enough; in CI on Linux it must be.
