@@ -8,6 +8,8 @@ in [Store](store.md#reindex).
 
 - `ingest`, `reindex`, `replicate`, `ocr`, and `verify --full` draw a progress
   bar on stderr when attached to a terminal.
+- `backup` and `restore` show restic's own progress, then `restore` shows the
+  bars of `reindex` and `verify --full`.
 - When stderr is piped or redirected, no bar is drawn: `ingest` prints a count
   every 500 files, `reindex` prints start and summary lines, and `verify` prints
   only its report.
@@ -279,6 +281,21 @@ one rule:
 - Write `./a:b` for a local path with a colon before any slash, and bracket IPv6
   hosts (`user@[2001:db8::1]:castle`).
 
+## backup, restore
+
+- `castle backup [-- RESTIC_ARGS...]` snapshots the store with restic, under
+  the lock `locked` takes, leaving out the index and other derived files, and
+  tagged `castle`. Arguments after `--` go to `restic backup`; it exits with
+  restic's status.
+- `castle restore [DIR]` restores the newest snapshot tagged `castle` (or
+  `--snapshot ID`) into `DIR`, or else into the store (`--store`, ...), which
+  must be missing or an empty directory. Then it runs `reindex` and
+  `verify --full` there, and exits non-zero if either finds a problem.
+- `castle restore --check` does that in a temporary directory in `$TMPDIR`,
+  then deletes it.
+- The repository and password come from restic's environment or `[backup]` in
+  the [config file](config.md). See [Backups](backups.md).
+
 ## service
 
 `castle service install|uninstall|restart|status|open` runs `castle serve` at
@@ -381,7 +398,8 @@ Into an archive (`-o` ending in `.zip`, `.tar.gz`, or `.tgz`, not `/`):
   nothing, so they work on a read-only copy.
 - Another Castle process waits until the lock is free.
 - `castle locked -- <cmd>` holds a shared lock while `<cmd>` runs, blocking
-  writes during [backups](backups.md). Requires a writable store.
+  writes during [backups](backups.md). `castle backup` holds it while restic
+  runs. Both require a writable store.
 - `castle serve` waits for the lock at startup; once running, requests return a
   busy error if another command holds the write lock. Folder zip downloads hold
   the lock only while listing files, not while streaming. Saving tags,

@@ -60,6 +60,7 @@ castle service install                      # run the web UI at login (launchd, 
 
 castle replicate /Volumes/Backup/castle     # copy what a second store lacks
 castle replicate user@nas:castle            # the same over SSH
+castle backup                               # snapshot with restic (castle restore)
 castle remove 6d941b40                      # permanently delete (asks first)
 castle verify --full                        # verify log, index, and blob hashes
 ```

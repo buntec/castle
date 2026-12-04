@@ -45,13 +45,24 @@ allow_remove = false         # let the web UI delete files [default: true]
 [find]
 limit = 100                  # --limit for plain `find` [default: 50]
 
+[backup]                     # for `castle backup` and `castle restore`
+repository = "sftp:nas:/srv/restic"     # restic's --repo [default: restic's environment]
+password_command = "pass show restic"   # restic's --password-command [default: restic's environment]
+
 [tools]                      # absolute executable paths, overriding PATH lookup
 ffmpeg = "/opt/ffmpeg/bin/ffmpeg"
 ```
 
 - `[tools]` accepts `pdftotext`, `pdfinfo`, `djvutxt`, `ffprobe`, `ffmpeg`,
-  `pdftoppm`, and `tesseract`. Each must point to an executable file, or all
-  commands except `config` fail. Tools run directly, never through a shell.
+  `pdftoppm`, `tesseract`, and `restic`. Each must point to an executable
+  file, or all commands except `config` fail. Tools run directly, never
+  through a shell.
+- `backup.repository` and `backup.password_command` are passed to restic as
+  `--repo` and `--password-command`, overriding `RESTIC_REPOSITORY` and
+  `RESTIC_PASSWORD_COMMAND` respectively. Unset, restic's own environment
+  decides. A local repository path may start with `~/`. Restic refuses
+  `--repo` with `RESTIC_REPOSITORY_FILE`, and `--password-command` with
+  `RESTIC_PASSWORD_FILE`. See [Backups](backups.md).
 - `ocr.languages` sets the default for `castle ocr --lang` and web UI OCR,
   validated against `tesseract --list-langs` when OCR runs.
 - `ocr.on_ingest` also ticks *OCR new scans* in the web UI's

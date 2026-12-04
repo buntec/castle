@@ -133,13 +133,18 @@ pub struct Config {
     /// Whether the web UI may remove files from the store (`castle remove`).
     pub serve_allow_remove: Setting<bool>,
     pub find_limit: Setting<usize>,
+    /// restic's `--repo` for `castle backup` and `restore`; None leaves it
+    /// to restic's environment (`RESTIC_REPOSITORY`, ...).
+    pub backup_repository: Setting<Option<String>>,
+    /// restic's `--password-command`; None leaves it to restic's environment.
+    pub backup_password_command: Setting<Option<String>>,
     /// Explicit paths for external tools, in the order of `TOOLS`; None
     /// means looked up on PATH.
     pub tools: Vec<Setting<Option<PathBuf>>>,
 }
 
 /// The tools whose paths `[tools]` can set.
-pub const TOOLS: [&Tool; 7] = [
+pub const TOOLS: [&Tool; 8] = [
     &tools::PDFTOTEXT,
     &tools::PDFINFO,
     &tools::DJVUTXT,
@@ -147,6 +152,7 @@ pub const TOOLS: [&Tool; 7] = [
     &tools::FFMPEG,
     &tools::PDFTOPPM,
     &tools::TESSERACT,
+    &tools::RESTIC,
 ];
 
 /// What the environment says, read once so tests can supply their own.
@@ -239,6 +245,8 @@ impl Config {
             serve_tailscale: Setting::default(false),
             serve_allow_remove: Setting::default(true),
             find_limit: Setting::default(DEFAULT_FIND_LIMIT),
+            backup_repository: Setting::default(None),
+            backup_password_command: Setting::default(None),
             tools: TOOLS.iter().map(|_| Setting::default(None)).collect(),
         }
     }
@@ -323,7 +331,7 @@ impl Config {
                         };
                     }
                 }
-                "ocr" | "serve" | "find" | "tools" => {
+                "ocr" | "serve" | "find" | "backup" | "tools" => {
                     let DeValue::Table(table) = value.get_ref() else {
                         return Err(err(
                             value.span(),
@@ -432,6 +440,36 @@ impl Config {
                                     source: at,
                                 };
                             }
+                            ("backup", "repository") => {
+                                let s = string(v, full, &err)?;
+                                if s.is_empty() {
+                                    return Err(err(v.span(), full, "must not be empty"));
+                                }
+                                // A path or a URL (`sftp:host:/srv/restic`);
+                                // only a path can start with ~.
+                                let repo = if s.starts_with('~') {
+                                    expand_path(s, env)
+                                        .map_err(|m| err(v.span(), full, &m))?
+                                        .to_string_lossy()
+                                        .into_owned()
+                                } else {
+                                    s.to_string()
+                                };
+                                self.backup_repository = Setting {
+                                    value: Some(repo),
+                                    source: at,
+                                };
+                            }
+                            ("backup", "password_command") => {
+                                let s = string(v, full, &err)?;
+                                if s.trim().is_empty() {
+                                    return Err(err(v.span(), full, "must not be empty"));
+                                }
+                                self.backup_password_command = Setting {
+                                    value: Some(s.to_string()),
+                                    source: at,
+                                };
+                            }
                             ("tools", _) if let Some(i) = tool => {
                                 let s = string(v, full, &err)?;
                                 let p = expand_path(s, env).map_err(|m| err(v.span(), full, &m))?;
@@ -451,6 +489,7 @@ impl Config {
                                         "allow_remove",
                                     ],
                                     "find" => &["limit"],
+                                    "backup" => &["repository", "password_command"],
                                     _ => &TOOLS.map(|t| t.name),
                                 };
                                 return Err(err(
@@ -466,7 +505,7 @@ impl Config {
                     return Err(err(
                         key.span(),
                         name,
-                        "unknown key; known are store, [ocr], [serve], [find], [tools] \
+                        "unknown key; known are store, [ocr], [serve], [find], [backup], [tools] \
                          (an older castle refuses settings that newer ones added)",
                     ));
                 }
@@ -593,6 +632,23 @@ impl Config {
             self.find_limit.value.to_string(),
             &self.find_limit.source,
         );
+        let restic = |s: &Setting<Option<String>>, unset: &str| match &s.value {
+            Some(v) => quoted(v),
+            None => format!("# unset: restic's environment ({unset})"),
+        };
+        row(
+            "backup.repository",
+            restic(&self.backup_repository, "RESTIC_REPOSITORY, ..."),
+            &self.backup_repository.source,
+        );
+        row(
+            "backup.password_command",
+            restic(
+                &self.backup_password_command,
+                "RESTIC_PASSWORD_FILE, RESTIC_PASSWORD_COMMAND, ...",
+            ),
+            &self.backup_password_command.source,
+        );
         for (tool, s) in TOOLS.iter().zip(&self.tools) {
             let value = match &s.value {
                 Some(p) => quoted(&p.display().to_string()),
@@ -676,6 +732,15 @@ pub const EXAMPLE: &str = r#"# castle config file. Every setting is optional; th
 # Results `castle find` shows without `--limit`.
 # limit = 50
 
+[backup]
+# The restic repository for `castle backup` and `castle restore` (restic's
+# --repo): a path or a URL like "sftp:nas:/srv/restic". Unset, restic's own
+# environment says (RESTIC_REPOSITORY, ...).
+# repository = "/mnt/backup/restic"
+# A command printing the repository's password (restic's --password-command).
+# Unset, restic's own environment says (RESTIC_PASSWORD_FILE, ...).
+# password_command = "pass show restic"
+
 [tools]
 # Absolute paths of external tools, used instead of looking them up on PATH.
 # pdftotext = "/usr/bin/pdftotext"
@@ -685,6 +750,7 @@ pub const EXAMPLE: &str = r#"# castle config file. Every setting is optional; th
 # ffmpeg = "/usr/bin/ffmpeg"
 # pdftoppm = "/usr/bin/pdftoppm"
 # tesseract = "/usr/bin/tesseract"
+# restic = "/usr/bin/restic"
 "#;
 
 type ErrFn<'a> = dyn Fn(std::ops::Range<usize>, &str, &str) -> anyhow::Error + 'a;
@@ -820,6 +886,8 @@ mod tests {
         assert!(c.serve_allow_remove.value);
         assert_eq!(c.find_limit.value, 50);
         assert!(c.tools.iter().all(|t| t.value.is_none()));
+        assert_eq!(c.backup_repository.value, None);
+        assert_eq!(c.backup_password_command.value, None);
         // An empty file, or the example (all commented out), changes nothing.
         assert_eq!(parse("").unwrap(), c);
         assert_eq!(parse(EXAMPLE).unwrap(), c);
@@ -833,7 +901,8 @@ mod tests {
              [serve]\nport = 9000\nopen_browser = false\ntheme = \"dark\"\ntailscale = true\n\
              allow_remove = false\n\
              [find]\nlimit = 10\n\
-             [tools]\nffmpeg = \"/opt/bin/ffmpeg\"\ntesseract = \"~/bin/tesseract\"\n",
+             [tools]\nffmpeg = \"/opt/bin/ffmpeg\"\ntesseract = \"~/bin/tesseract\"\n\
+             [backup]\nrepository = \"sftp:nas:/srv/restic\"\npassword_command = \"pass restic\"\n",
         )
         .unwrap();
         assert_eq!(c.store.value, Path::new("/home/u/archive"));
@@ -861,6 +930,18 @@ mod tests {
             Some(PathBuf::from("/home/u/bin/tesseract"))
         );
         assert_eq!(tool("ffprobe"), None);
+        assert_eq!(
+            c.backup_repository.value.as_deref(),
+            Some("sftp:nas:/srv/restic")
+        );
+        assert_eq!(c.backup_repository.source, Source::File(18));
+        assert_eq!(
+            c.backup_password_command.value.as_deref(),
+            Some("pass restic")
+        );
+        // A repository at a path may start with ~/.
+        let c = parse("[backup]\nrepository = \"~/restic\"\n").unwrap();
+        assert_eq!(c.backup_repository.value.as_deref(), Some("/home/u/restic"));
         // Inline tables are tables too.
         let c = parse("serve = { port = 8080 }").unwrap();
         assert_eq!(c.serve_port.value, Some(8080));
@@ -955,6 +1036,22 @@ mod tests {
             (
                 "[tools]\nffmpeg = \"ffmpeg\"\n",
                 "tools.ffmpeg: \"ffmpeg\" must be an absolute path",
+            ),
+            (
+                "[backup]\nrepo = \"/r\"\n",
+                "/c.toml:2: backup.repo: unknown key; [backup] takes repository, password_command",
+            ),
+            (
+                "[backup]\nrepository = \"\"\n",
+                "/c.toml:2: backup.repository: must not be empty",
+            ),
+            (
+                "[backup]\npassword_command = \" \"\n",
+                "/c.toml:2: backup.password_command: must not be empty",
+            ),
+            (
+                "[backup]\nrepository = 1\n",
+                "backup.repository: expected a string, found integer",
             ),
             (
                 "store = \"rel\"\n",
@@ -1127,16 +1224,25 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("find.limit         = 20  # file, line 2\n"),
+            out.contains("find.limit              = 20  # file, line 2\n"),
             "{out}"
         );
         assert!(
-            out.contains("ocr.on_ingest      = false  # default\n"),
+            out.contains("ocr.on_ingest           = false  # default\n"),
             "{out}"
         );
-        assert!(out.contains("serve.port         = # unset: 8071"), "{out}");
         assert!(
-            out.contains("serve.theme        = \"system\"  # default\n"),
+            out.contains("serve.port              = # unset: 8071"),
+            "{out}"
+        );
+        assert!(
+            out.contains("serve.theme             = \"system\"  # default\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "backup.repository       = # unset: restic's environment (RESTIC_REPOSITORY, ...); default\n"
+            ),
             "{out}"
         );
     }

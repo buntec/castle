@@ -138,7 +138,7 @@ fn config_init_and_show() {
         "{out}"
     );
     assert!(
-        out.contains("find.limit         = 3  # file, line 2"),
+        out.contains("find.limit              = 3  # file, line 2"),
         "{out}"
     );
     let (ok, _, err) = run(

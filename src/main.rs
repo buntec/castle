@@ -2,6 +2,7 @@
 mod progress;
 mod annotate;
 mod archive;
+mod backup;
 mod config;
 mod db;
 mod export;
@@ -281,8 +282,31 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<ConfigCmd>,
     },
+    /// Back up the store with restic: a snapshot tagged `castle`, taken
+    /// while no ingest or removal can change the store, without the index and
+    /// other derived files. Exits with restic's status
+    Backup {
+        /// Further arguments for `restic backup`, after `--`
+        #[arg(last = true, value_name = "RESTIC_ARGS")]
+        restic_args: Vec<std::ffi::OsString>,
+    },
+    /// Restore a store from a snapshot `castle backup` made, into a new or
+    /// empty directory, then reindex it and verify it in full
+    Restore {
+        /// Where to restore the store: a new or empty directory [default: the
+        /// store, as for other commands]
+        #[arg(conflicts_with = "check")]
+        dir: Option<PathBuf>,
+        /// The snapshot to restore [default: the newest tagged `castle`]
+        #[arg(long, value_name = "ID")]
+        snapshot: Option<String>,
+        /// Only check that the snapshot restores and verifies: restore it into
+        /// a temporary directory in $TMPDIR, deleted afterwards
+        #[arg(long)]
+        check: bool,
+    },
     /// Run a command while no ingest or removal can change the store, e.g. a
-    /// backup: `castle locked -- restic backup ...`. Exits with its status.
+    /// backup with another tool. Exits with its status.
     Locked {
         /// The command and its arguments
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -532,15 +556,40 @@ fn main() -> Result<()> {
     }
 
     if let Cmd::Locked { command } = &cli.cmd {
-        // Writable only to make sure the lock file exists; nothing else changes.
-        let store = Store::open_writable(&root)?;
-        let _lock = store.lock_shared()?;
-        let status = std::process::Command::new(&command[0])
-            .args(&command[1..])
-            .status()
-            .with_context(|| format!("running {}", command[0].to_string_lossy()))?;
-        drop(_lock);
-        std::process::exit(status.code().unwrap_or(1));
+        let code = backup::run_locked(&root, |_| {
+            let mut cmd = std::process::Command::new(&command[0]);
+            cmd.args(&command[1..]);
+            cmd
+        })?;
+        std::process::exit(code);
+    }
+    if let Cmd::Backup { restic_args } = &cli.cmd {
+        let restic = backup::Restic::new(&config)?;
+        std::process::exit(backup::backup(&root, &restic, restic_args)?);
+    }
+    if let Cmd::Restore {
+        dir,
+        snapshot,
+        check,
+    } = &cli.cmd
+    {
+        let restic = backup::Restic::new(&config)?;
+        let result = if *check {
+            backup::check(&restic, snapshot.as_deref(), &root)
+        } else {
+            backup::restore(
+                &restic,
+                dir.as_deref().unwrap_or(&root),
+                snapshot.as_deref(),
+            )
+        };
+        if let Err(e) = &result
+            && e.is::<backup::Interrupted>()
+        {
+            say!("{e}");
+            std::process::exit(130);
+        }
+        return result;
     }
 
     if let Cmd::Replicate {
@@ -1000,6 +1049,8 @@ fn run(
         }
         Cmd::Reindex { .. }
         | Cmd::Locked { .. }
+        | Cmd::Backup { .. }
+        | Cmd::Restore { .. }
         | Cmd::Serve { .. }
         | Cmd::Service { .. }
         | Cmd::Ocr { .. }

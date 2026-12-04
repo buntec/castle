@@ -205,6 +205,7 @@ for OCR).
 | `ffprobe` (ffmpeg) | Video capture time, GPS, and camera metadata |
 | `ffmpeg` (8.1+ for HEIC) | Video and HEIC previews, similar HEIC detection, HEIC OCR |
 | poppler + `tesseract` | OCR for scanned PDFs and document photos (`--ocr`, `castle ocr`, web UI) |
+| `restic` (0.17+ to restore) | `castle backup`, `castle restore` (see [Backups](backups.md)) |
 
 ```sh
 brew install poppler djvulibre ffmpeg tesseract                       # macOS
