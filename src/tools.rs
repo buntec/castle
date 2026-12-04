@@ -1,7 +1,7 @@
 //! External command-line tools: pdftotext and djvutxt for text (pdfinfo,
 //! pdftoppm and tesseract for OCR), ffprobe for video metadata, ffmpeg for
 //! previews of videos and HEIC photos in the web UI and for perceptual hashes
-//! of HEIC and AVIF photos.
+//! of HEIC and AVIF photos. restic for `castle backup` and `castle restore`.
 //!
 //! Tools are optional: when one is missing, the file is still indexed, just
 //! without what the tool would have found, and `castle ingest` / `castle reindex` report how many files
@@ -79,6 +79,8 @@ pub static FFMPEG: Tool = Tool::new(
 pub static PDFINFO: Tool = Tool::new("pdfinfo", "poppler", TEXT, &[]);
 pub static PDFTOPPM: Tool = Tool::new("pdftoppm", "poppler", TEXT, &[]);
 pub static TESSERACT: Tool = Tool::new("tesseract", "tesseract", TEXT, &[]);
+// For `castle backup` and `castle restore`, which fail without it.
+pub static RESTIC: Tool = Tool::new("restic", "restic", "backups", &[]);
 
 pub const ALL: [&Tool; 4] = [&PDFTOTEXT, &DJVUTXT, &FFPROBE, &FFMPEG];
 
