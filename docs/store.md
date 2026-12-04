@@ -234,7 +234,7 @@ How `castle replicate TO` copies what `TO` lacks (see
 | `blobs` | One row per live blob: hash, size, sniffed MIME type, kind |
 | `provenance` | Every `(device, path)` source: size, mtime, ingest timestamp |
 | `removed` | Tombstones for removed hashes |
-| `media` | Capture time, GPS, and camera from EXIF (photos) and `ffprobe` (videos) |
+| `media` | Capture time, GPS, and camera from EXIF (photos) and `ffprobe` (videos); documents' dates from `pdfinfo` (PDFs) and filenames |
 | `phash` | 64-bit perceptual hashes of photos for `dups --similar` |
 | `tags` | Active tags per blob, replayed from the log |
 | `corrections` | Manual capture time and location overrides from the log |

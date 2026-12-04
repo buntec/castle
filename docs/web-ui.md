@@ -138,8 +138,8 @@ live). Arrow keys move between them.
 ## Timeline
 
 Bars above the results show how many matching files were taken in each year,
-month, or day (counting all matches, not just the visible page; on the map, only
-located files).
+month, or day (documents by their [date](metadata.md#documents); counting all
+matches, not just the visible page; on the map, only located files).
 
 - The *Timeline* switch in the results toolbar shows or hides it (shown by
   default; the choice is [kept in this browser](#theme)). Hidden, it is not

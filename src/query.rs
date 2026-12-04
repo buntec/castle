@@ -1012,8 +1012,15 @@ pub fn show(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
             Some(s) => format!(" (from {s})"),
             None => String::new(),
         };
+        // A document's own date, as the web UI calls it; a photo's or
+        // video's capture time.
+        let label = if b.kind == "document" {
+            "date"
+        } else {
+            "taken at"
+        };
         println!(
-            "taken at    {}{source}",
+            "{label:<12}{}{source}",
             b.taken_at.as_deref().unwrap_or("-")
         );
         if let (Some(lat), Some(lon)) = (b.lat, b.lon) {
