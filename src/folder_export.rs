@@ -159,6 +159,7 @@ pub fn plan(
     let mut add = |raw: Vec<u8>, text: String, versions: Vec<Version>, plan: &mut Plan| {
         add_path(
             &mut tree,
+            &raw,
             &raw[prefix.len()..],
             &text,
             versions,
@@ -200,11 +201,12 @@ pub fn plan(
     Ok(plan)
 }
 
-/// Add a path (`rel`, below the prefix) with its versions to `tree`, if its
-/// current content matches.
+/// Add a path (its bytes `raw`, `rel` below the prefix) with its versions to
+/// `tree`, if it and its current content match.
 #[allow(clippy::too_many_arguments)]
 fn add_path(
     tree: &mut Node,
+    raw: &[u8],
     rel: &[u8],
     text: &str,
     mut versions: Vec<Version>,
@@ -220,7 +222,7 @@ fn add_path(
             key(&versions[a]).cmp(&key(&versions[b]))
         })
         .expect("a path has a version");
-    if !filter.accepts(&versions[current].hash, text) {
+    if !filter.accepts(&versions[current].hash, text, raw) {
         return;
     }
     let parts: Vec<&[u8]> = rel
@@ -681,8 +683,18 @@ pub fn run(store: &Store, conn: &Connection, args: Args) -> Result<()> {
 pub struct FolderFilters(pub FilterArgs);
 
 /// The ids of the filters' arguments.
-const FILTER_IDS: [&str; 10] = [
-    "text", "path", "mime", "no_text", "kind", "after", "before", "tags", "near", "radius",
+const FILTER_IDS: [&str; 11] = [
+    "text",
+    "path",
+    "path_glob",
+    "mime",
+    "no_text",
+    "kind",
+    "after",
+    "before",
+    "tags",
+    "near",
+    "radius",
 ];
 
 impl clap::FromArgMatches for FolderFilters {
@@ -933,6 +945,7 @@ mod tests {
         let filter = Filter {
             blobs: Some(HashSet::from([hash])),
             path: None,
+            path_glob: None,
         };
         let plan = make_plan(&conn, "d", b"/f/", b"f", &filter, true, false).unwrap();
         // The path whose current content matches, with all its versions.
@@ -948,12 +961,25 @@ mod tests {
         let by_path = Filter {
             blobs: None,
             path: Some("old".into()),
+            path_glob: None,
         };
         let p = make_plan(&conn, "d", b"/f/", b"f", &by_path, false, false).unwrap();
         assert_eq!(
             names(&p),
             [("f/".into(), None), ("f/old-match.txt".into(), None)]
         );
+        // So does `path_glob`: the whole path, not only below the folder.
+        let by_glob = |g: &str| Filter {
+            path_glob: Some(crate::query::PathGlob::new(g).unwrap()),
+            ..Default::default()
+        };
+        let p = make_plan(&conn, "d", b"/f/", b"f", &by_glob("/F/NOW-*"), false, false).unwrap();
+        assert_eq!(
+            names(&p),
+            [("f/".into(), None), ("f/now-match.txt".into(), None)]
+        );
+        let p = make_plan(&conn, "d", b"/f/", b"f", &by_glob("now-*"), false, false).unwrap();
+        assert_eq!(p.files, 0);
     }
 
     #[test]

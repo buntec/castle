@@ -21,6 +21,9 @@ running at login, see [In the background](#in-the-background).
   document's [date](metadata.md#documents)), *Added*, type, and size, with
   clickable column headers to sort. A *Thumbnails* toggle adds row previews (off
   by default to keep rows compact and skip preview loads).
+- The *Glob* switch next to *Path contains* makes it *Path matches*: a glob
+  the whole path must match, as [`find --path-glob`](commands.md#--path-glob)
+  (`*.jpg`, `*/2019/*.pdf`). An invalid pattern shows an error under the field.
 - Where files of mixed kinds are shown (list, folders, filters, timeline, bulk
   *Correct*), a file's date is called *Date*.
 - A file's details show its *Taken* time, or for a document its *Date*, and
@@ -199,9 +202,10 @@ original hierarchy.
 - After tags, corrections, or OCR finish, open folders and version lists refresh
   in place.
 - Active search filters test each path's current content, hiding empty folders;
-  *Path contains* tests each path directly.
+  *Path contains* (or *Path matches*) tests each path directly.
 - Each folder has a *Show only this folder* filter button (sets *Path contains*
-  to `<path>/`) and a *Download as zip* button ([below](#download-as-zip)).
+  to `<path>/`, turning *Glob* off) and a *Download as zip* button
+  ([below](#download-as-zip)).
 - The [timeline](#timeline) counts unique content hashes, so its counts can
   differ from folder path counts when duplicates exist across paths.
 - Non-UTF-8 bytes display as `\xNN`, while Castle still distinguishes them from

@@ -161,7 +161,10 @@ export type Dup = {
 
 export type Filters = {
   text: string;
+  /** Part of a path, or with `pathGlob` a glob the whole path matches. */
   path: string;
+  /** Whether `path` is a glob (`path_glob`), not a literal (`path`). */
+  pathGlob: boolean;
   mime: string;
   kind: Kind | null;
   /** Only files without indexed text, such as scanned PDFs. */
@@ -179,6 +182,7 @@ export type Filters = {
 export const NO_FILTERS: Filters = {
   text: '',
   path: '',
+  pathGlob: false,
   mime: '',
   kind: null,
   noText: false,
@@ -190,8 +194,11 @@ export const NO_FILTERS: Filters = {
   tags: [],
 };
 
+/** Whether any filter narrows the search. `pathGlob` alone does not: it
+ *  only says how `path` is read. */
 export function hasAnyFilter(f: Filters): boolean {
-  return Object.values(f).some(v =>
+  const {pathGlob: _, ...filters} = f;
+  return Object.values(filters).some(v =>
     Array.isArray(v) ? v.length > 0 : v != null && v !== '' && v !== false,
   );
 }
@@ -318,12 +325,15 @@ export async function pair(code: string): Promise<void> {
 
 /** The query string of a search's filters, as /api/find, /api/timeline and
  *  /api/folders take them. */
-function filterParams(filters: Filters, located: boolean): URLSearchParams {
-  const {noText, tags, ...rest} = filters;
+export function filterParams(filters: Filters, located: boolean): URLSearchParams {
+  const {noText, tags, path, pathGlob, ...rest} = filters;
   const params = new URLSearchParams();
   if (tags.length > 0) {
     // Tags cannot contain commas.
     params.set('tags', tags.join(','));
+  }
+  if (path.trim() !== '') {
+    params.set(pathGlob ? 'path_glob' : 'path', path.trim());
   }
   for (const [key, value] of Object.entries(rest)) {
     if (value != null && value.trim() !== '') {
@@ -337,6 +347,12 @@ function filterParams(filters: Filters, located: boolean): URLSearchParams {
     params.set('located', 'true');
   }
   return params;
+}
+
+/** Whether a search failed for its path glob (`path_glob`), which the
+ *  server refuses with globset's message. */
+export function isGlobError(e: ApiError | null): boolean {
+  return e != null && e.status === 400 && e.message.startsWith('error parsing glob');
 }
 
 /** A device in the Folders view: its paths whose current content matches. */

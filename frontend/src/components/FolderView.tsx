@@ -19,7 +19,7 @@ import {
 import type {TableColumn} from '@astryxdesign/core/Table';
 import {Text} from '@astryxdesign/core/Text';
 import {CircleAlert, Download, Folder as FolderIcon, HardDrive, ListFilter} from 'lucide-react';
-import {ApiError, SignedOut, folderDevices, folderListing} from '../api';
+import {ApiError, SignedOut, folderDevices, folderListing, isGlobError} from '../api';
 import type {Filters, FolderDevice, FolderListing} from '../api';
 import {bytes, count, takenAt, unixDate} from '../format';
 import {
@@ -130,6 +130,7 @@ export function FolderView({
             files: found.reduce((n, d) => n + d.files, 0),
             isLoading: false,
             nearPlace: near_place,
+            error: null,
             filters,
           });
         })
@@ -137,8 +138,9 @@ export function FolderView({
           if (controller.signal.aborted) return;
           if (e instanceof SignedOut) onSignedOut();
           else {
-            setError(asApiError(e));
-            report({files: null, isLoading: false, nearPlace: null, filters});
+            const error = asApiError(e);
+            setError(error);
+            report({files: null, isLoading: false, nearPlace: null, error, filters});
           }
         });
     }, DEBOUNCE_MS);
@@ -495,6 +497,8 @@ export function FolderView({
     if (!isTreeShown) setZip(null);
   }, [isTreeShown]);
 
+  // An invalid path glob shows under its field, on the search page.
+  if (isGlobError(error)) return null;
   if (error != null) {
     return (
       <Banner

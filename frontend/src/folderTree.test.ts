@@ -190,7 +190,13 @@ test('pages of files add up; a folder alone in its folder opens', () => {
 
 test('files changed: the status keeps its numbers while the same search loads again', () => {
   const filters: Filters = {...NO_FILTERS, text: 'invoice', near: 'Springfield'};
-  const found: FolderStatus = {files: 0, isLoading: false, nearPlace: 'Springfield, US', filters};
+  const found: FolderStatus = {
+    files: 0,
+    isLoading: false,
+    nearPlace: 'Springfield, US',
+    error: null,
+    filters,
+  };
   // The same filters: "No files match" and the place stay, loading.
   expect(loadingStatus(found, filters)).toEqual({...found, isLoading: true});
   expect(loadingStatus({...found, files: 12}, filters).files).toBe(12);
@@ -200,14 +206,19 @@ test('files changed: the status keeps its numbers while the same search loads ag
     files: null,
     isLoading: true,
     nearPlace: null,
+    error: null,
     filters: other,
   });
   expect(loadingStatus(null, filters).files).toBeNull();
   // Filters alike but set anew (another search) are not the same filters.
   expect(loadingStatus(found, {...filters}).files).toBeNull();
-  // Loading again after a failure: still nothing known.
-  const failed: FolderStatus = {files: null, isLoading: false, nearPlace: null, filters};
+  // Loading again after a failure: still nothing known, the error kept
+  // (an invalid path glob stays shown under its field).
+  const error = new ApiError(400, "error parsing glob '*.{jpg': unclosed alternate group");
+  const failed: FolderStatus = {files: null, isLoading: false, nearPlace: null, error, filters};
   expect(loadingStatus(failed, filters).files).toBeNull();
+  expect(loadingStatus(failed, filters).error).toBe(error);
+  expect(loadingStatus(failed, other).error).toBeNull();
 });
 
 test('device and folder rows download as zip, other rows do not', () => {

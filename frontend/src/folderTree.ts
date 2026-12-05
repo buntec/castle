@@ -227,6 +227,8 @@ export type FolderStatus = {
   files: number | null;
   isLoading: boolean;
   nearPlace: string | null;
+  /** Why the search failed, if it did. */
+  error: ApiError | null;
   /** The filters this status is for: until the view has seen others, a
    *  status kept from before speaks of an earlier search. */
   filters: Filters | null;
@@ -240,7 +242,7 @@ export type FolderStatus = {
 export function loadingStatus(last: FolderStatus | null, filters: Filters): FolderStatus {
   return last != null && last.filters === filters
     ? {...last, isLoading: true}
-    : {files: null, isLoading: true, nearPlace: null, filters};
+    : {files: null, isLoading: true, nearPlace: null, error: null, filters};
 }
 
 /** What a device or folder row downloads as a zip: the folder (`dir` in
