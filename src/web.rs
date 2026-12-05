@@ -907,6 +907,8 @@ fn not_found(e: impl std::fmt::Display) -> ApiError {
 struct FindQuery {
     text: Option<String>,
     path: Option<String>,
+    /// A glob a path must match as a whole (`--path-glob`).
+    path_glob: Option<String>,
     mime: Option<String>,
     kind: Option<String>,
     /// Only blobs without indexed text.
@@ -964,6 +966,10 @@ impl FindQuery {
             .map(|s| query::parse_area(&s))
             .transpose()
             .map_err(bad_request)?;
+        let path_glob = given(self.path_glob)
+            .map(|g| query::PathGlob::new(&g))
+            .transpose()
+            .map_err(bad_request)?;
         let text = given(self.text);
         if self.no_text && text.is_some() {
             return Err(bad_request("text and no_text exclude each other"));
@@ -987,6 +993,7 @@ impl FindQuery {
                 text,
                 no_text: self.no_text,
                 path: given(self.path),
+                path_glob,
                 mime: given(self.mime),
                 kind,
                 after: given(self.after),
@@ -2919,6 +2926,9 @@ mod tests {
         assert!(old["files"].as_array().unwrap().is_empty(), "{old}");
         let in_a = ok("/api/folders?path=/SRC/A/").await;
         assert_eq!(in_a["devices"][0]["files"], 1, "{in_a}");
+        // So does a glob: copy.txt has note.txt's content, but not its path.
+        let notes = ok("/api/folders?path_glob=*/NOTE.txt").await;
+        assert_eq!(notes["devices"][0]["files"], 1, "{notes}");
         assert!(in_a["near_place"].is_null(), "{in_a}");
         let paris = ok("/api/folders?near=Paris,%20Texas").await;
         let place = paris["near_place"].as_str().unwrap();
@@ -2929,6 +2939,7 @@ mod tests {
             "/api/folders?device=test&dir=2f61",
             "/api/folders?dir=2f",
             "/api/folders?device=test&text=AND",
+            "/api/folders?path_glob=[a",
         ] {
             assert_eq!(
                 call(&app, get(bad, c)).await.0,
@@ -3363,6 +3374,24 @@ mod tests {
             sizes.len() > 1 && sizes.is_sorted_by(|a, b| a >= b),
             "{sizes:?}"
         );
+        // A glob matches a whole path: any of a file's paths.
+        let (status, _, body) = call(&app, get("/api/find?path_glob=*/B/*.TXT", c)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["hits"].as_array().unwrap().len(), 2, "{body}");
+        let (_, _, body) = call(&app, get("/api/find?path_glob=*/b/*&path=note", c)).await;
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["hits"].as_array().unwrap().len(), 1, "{body}");
+        let (_, _, body) = call(&app, get("/api/find?path_glob=other.txt", c)).await;
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(reply["hits"].as_array().unwrap().is_empty(), "{body}");
+        let (status, _, body) = call(&app, get("/api/find?path_glob=*.%7Btxt", c)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // The web UI tells it by this start (`isGlobError`).
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let message = reply["error"].as_str().unwrap();
+        assert!(message.starts_with("error parsing glob '*.{txt'"), "{body}");
+        assert!(message.contains("unclosed alternate group"), "{body}");
         // A place name says which place it was taken to be; coordinates don't.
         let (status, _, body) = call(&app, get("/api/find?near=Paris,%20Texas", c)).await;
         assert_eq!(status, StatusCode::OK, "{body}");

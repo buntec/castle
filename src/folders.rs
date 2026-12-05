@@ -32,16 +32,20 @@ pub struct Filter {
     pub blobs: Option<HashSet<String>>,
     /// Lowercase text the path itself must contain.
     pub path: Option<String>,
+    /// A glob the path itself must match.
+    pub path_glob: Option<query::PathGlob>,
 }
 
 impl Filter {
-    /// The filters of a search: `path` on the path itself, the others on
-    /// its content (see [`Filter`]). Errors are nearly always the query's,
+    /// The filters of a search: `path` and `path_glob` on the path itself,
+    /// the others on its content (see [`Filter`]). Errors are nearly always the query's,
     /// such as FTS5 syntax.
     pub fn of(conn: &Connection, mut args: query::FilterArgs) -> Result<Filter> {
         Ok(Filter {
-            // Not the search's `path`, which matches any path of the content.
+            // Not the search's `path` and `path_glob`, which match any path
+            // of the content.
             path: args.path.take().map(|p| p.to_lowercase()),
+            path_glob: args.path_glob.take(),
             blobs: if args.filters_content() {
                 Some(query::matching_hashes(conn, &args)?)
             } else {
@@ -51,16 +55,18 @@ impl Filter {
     }
 
     fn matches(&self, current: &PathRow) -> bool {
-        self.accepts(&current.hash, &current.path)
+        self.accepts(&current.hash, &current.path, &current.raw)
     }
 
-    /// Whether a path (as text) whose current content is `hash` matches.
-    pub fn accepts(&self, hash: &str, path: &str) -> bool {
+    /// Whether a path (as text, and its bytes) whose current content is
+    /// `hash` matches.
+    pub fn accepts(&self, hash: &str, path: &str, raw: &[u8]) -> bool {
         self.blobs.as_ref().is_none_or(|b| b.contains(hash))
             && self
                 .path
                 .as_ref()
                 .is_none_or(|p| path.to_lowercase().contains(p.as_str()))
+            && self.path_glob.as_ref().is_none_or(|g| g.is_match(raw))
     }
 }
 
@@ -863,6 +869,7 @@ mod tests {
         let text = Filter {
             blobs: Some(HashSet::from([hash_of("v2"), hash_of("x")])),
             path: None,
+            path_glob: None,
         };
         // notes.txt is v1 again: only x matches; the phone has nothing.
         let found = devices(&conn, &text).unwrap();
@@ -983,6 +990,7 @@ mod tests {
                 hash_of("hill"),
             ])),
             path: None,
+            path_glob: None,
         };
         let sam = dir(&conn, "laptop", "/home/sam/", &images);
         // pics-old has no image; pics collapses no further (files and folders).
@@ -996,6 +1004,7 @@ mod tests {
         let v2 = Filter {
             blobs: Some(HashSet::from([hash_of("v2")])),
             path: None,
+            path_glob: None,
         };
         assert_eq!(dir(&conn, "laptop", "", &v2).folders, vec![]);
 
@@ -1003,10 +1012,43 @@ mod tests {
         let in_2023 = Filter {
             blobs: None,
             path: Some("/pics/2023/".into()),
+            path_glob: None,
         };
         let top = dir(&conn, "laptop", "", &in_2023);
         assert_eq!(names(&top), (vec![("/home/sam/pics/2023", 2)], vec![]));
         assert_eq!(top.folders[0].bytes, 10);
+    }
+
+    #[test]
+    fn a_path_glob_tests_each_path_itself() {
+        let conn = fixture();
+        let of = |g: &str, kind: Option<&str>| {
+            Filter::of(
+                &conn,
+                query::FilterArgs {
+                    path_glob: Some(query::PathGlob::new(g).unwrap()),
+                    kind: kind.map(String::from),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        // copy.jpg has beach.jpg's content, but not a path in 2023.
+        let in_2023 = of("*/2023/*", None);
+        let top = dir(&conn, "laptop", "", &in_2023);
+        assert_eq!(names(&top), (vec![("/home/sam/pics/2023", 2)], vec![]));
+        // `*` crosses `/`; the whole path must match; case is ignored.
+        let jpgs = of("/HOME/*.JPG", None);
+        let pics = dir(&conn, "laptop", "/home/sam/pics/", &jpgs);
+        assert_eq!(
+            names(&pics),
+            (vec![("2023", 2), ("2024/trip", 1)], vec!["copy.jpg"])
+        );
+        assert_eq!(devices(&conn, &jpgs).unwrap().len(), 1);
+        // With a filter on the content.
+        let texts = of("*/pics*/*", Some("text"));
+        let sam = dir(&conn, "laptop", "/home/sam/", &texts);
+        assert_eq!(names(&sam), (vec![("pics", 1), ("pics-old", 1)], vec![]));
     }
 
     fn mark(device: &str, path: &str, include: bool) -> Mark {
@@ -1165,6 +1207,7 @@ mod tests {
                 hash_of("hill"),
             ])),
             path: None,
+            path_glob: None,
         };
         let s = picked(&conn, &images, &[mark("laptop", "", true)], &[]);
         assert_eq!((s.hashes.len(), s.paths), (3, 4));
@@ -1181,6 +1224,7 @@ mod tests {
         let in_pics = Filter {
             blobs: None,
             path: Some("/pics/".into()),
+            path_glob: None,
         };
         assert_eq!(
             picked(&conn, &in_pics, &[], std::slice::from_ref(&v2)).files,
@@ -1189,6 +1233,7 @@ mod tests {
         let elsewhere_only = Filter {
             blobs: None,
             path: Some("/pics-old/".into()),
+            path_glob: None,
         };
         assert_eq!(picked(&conn, &elsewhere_only, &[], &[v2]).files, 0);
     }
@@ -1203,6 +1248,7 @@ mod tests {
                 hash_of("hill"),
             ])),
             path: None,
+            path_glob: None,
         };
         let marks = [
             // 0: pics-old holds no image any more (as after an edit).
@@ -1239,6 +1285,7 @@ mod tests {
         let in_2023 = Filter {
             blobs: None,
             path: Some("/2023/".into()),
+            path_glob: None,
         };
         let marks = [
             mark("laptop", "/home/sam/pics/", true),
@@ -1340,6 +1387,7 @@ mod tests {
         let only_newer = Filter {
             blobs: Some(HashSet::from([newer.clone()])),
             path: None,
+            path_glob: None,
         };
         assert_eq!(devices(&conn, &only_newer).unwrap()[0].bytes, 5);
         assert_eq!(devices(&conn, &Filter::default()).unwrap()[0].bytes, 5);
@@ -1354,6 +1402,7 @@ mod tests {
         let counted = Filter {
             blobs: Some(HashSet::from([current.hash.clone()])),
             path: None,
+            path_glob: None,
         };
         assert_eq!(devices(&conn, &counted).unwrap().len(), 1);
     }

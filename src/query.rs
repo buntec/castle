@@ -36,6 +36,56 @@ impl std::fmt::Display for LatLon {
     }
 }
 
+/// A `--path-glob` pattern (globset syntax), compiled. It matches a source
+/// path's exact bytes, the whole path, ignoring case; `*` crosses `/`.
+///
+/// globset folds only ASCII letters (it matches bytes), so the pattern and
+/// paths beyond ASCII are lowercased first, as `--path` does: `Ü` matches `ü`.
+#[derive(Clone, Debug)]
+pub struct PathGlob {
+    pattern: String,
+    matcher: globset::GlobMatcher,
+}
+
+impl PathGlob {
+    pub fn new(pattern: &str) -> Result<PathGlob, globset::Error> {
+        let build = |p: &str| globset::GlobBuilder::new(p).case_insensitive(true).build();
+        // Errors as given, not lowercased.
+        build(pattern)?;
+        let matcher = build(&pattern.to_lowercase())?.compile_matcher();
+        Ok(PathGlob {
+            pattern: pattern.to_string(),
+            matcher,
+        })
+    }
+
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    /// Whether a path with these bytes matches.
+    pub fn is_match(&self, raw: &[u8]) -> bool {
+        let is = |b: &[u8]| {
+            self.matcher
+                .is_match_candidate(&globset::Candidate::from_bytes(b))
+        };
+        if raw.is_ascii() {
+            return is(raw);
+        }
+        // Valid UTF-8 lowercased, other bytes as they are.
+        let mut lower = Vec::with_capacity(raw.len());
+        for chunk in raw.utf8_chunks() {
+            lower.extend_from_slice(chunk.valid().to_lowercase().as_bytes());
+            lower.extend_from_slice(chunk.invalid());
+        }
+        is(&lower)
+    }
+}
+
+pub fn parse_path_glob(s: &str) -> Result<PathGlob, String> {
+    PathGlob::new(s).map_err(|e| e.to_string())
+}
+
 /// `LAT,LON` in decimal degrees, or a place name (see `places::lookup`).
 pub fn parse_near(s: &str) -> Result<LatLon, String> {
     // A value that starts with a number is coordinates, so a typo in them
@@ -167,6 +217,10 @@ pub struct FilterArgs {
     /// Substring of a path the content was ingested from (literal, case-insensitive)
     #[arg(long)]
     pub path: Option<String>,
+    /// Glob a path the content was ingested from matches as a whole, ignoring
+    /// case: `*.jpg`, `*/2019/*.{pdf,txt}` (`*` crosses `/`)
+    #[arg(long, value_name = "PATTERN", value_parser = parse_path_glob)]
+    pub path_glob: Option<PathGlob>,
     /// MIME type prefix, e.g. `image/`, `application/pdf`
     #[arg(long)]
     pub mime: Option<String>,
@@ -341,6 +395,14 @@ fn filter_sql(a: &FilterArgs) -> (String, Vec<Value>) {
             " AND EXISTS (SELECT 1 FROM provenance p WHERE p.hash = b.hash \
              AND instr(unicode_lower(p.path), ?) > 0)",
             p.to_lowercase(),
+        );
+    }
+    if let Some(g) = &a.path_glob {
+        // Against the exact bytes (`raw`), so paths that are not UTF-8 match.
+        push(
+            " AND EXISTS (SELECT 1 FROM provenance p WHERE p.hash = b.hash \
+             AND path_glob(?, p.raw))",
+            g.pattern().to_string(),
         );
     }
     if let Some(m) = &a.mime {
@@ -518,7 +580,7 @@ pub fn hits_of(conn: &Connection, hashes: &[String]) -> Result<Vec<Hit>> {
 }
 
 impl FilterArgs {
-    /// Whether any filter other than `path` narrows the blobs.
+    /// Whether any filter other than `path` and `path_glob` narrows the blobs.
     pub fn filters_content(&self) -> bool {
         self.text.is_some()
             || self.no_text
@@ -1638,6 +1700,167 @@ mod tests {
         };
         assert_eq!(by_mime("text/").len(), 4);
         assert!(by_mime("text/%").is_empty());
+    }
+
+    fn glob(g: &str) -> Option<PathGlob> {
+        Some(PathGlob::new(g).unwrap())
+    }
+
+    #[test]
+    fn path_glob_matches_whole_paths_ignoring_case() {
+        let conn = index_with(&[
+            ("/home/sam/Pics/2019/Beach.JPG", "image/jpeg", None),
+            (
+                "/home/sam/pics/2019/notes/plan.pdf",
+                "application/pdf",
+                None,
+            ),
+            ("/home/sam/docs/2019-invoice.pdf", "application/pdf", None),
+            ("/home/sam/docs/photo.jpg.txt", "text/plain", None),
+            ("/home/sam/docs/Ümlaut.png", "image/png", None),
+            ("/home/sam/docs/a*b.txt", "text/plain", None),
+        ]);
+        let (beach, plan, invoice, umlaut, star) = (
+            "/home/sam/Pics/2019/Beach.JPG",
+            "/home/sam/pics/2019/notes/plan.pdf",
+            "/home/sam/docs/2019-invoice.pdf",
+            "/home/sam/docs/Ümlaut.png",
+            "/home/sam/docs/a*b.txt",
+        );
+        let by_glob = |g: &str| {
+            found(
+                &conn,
+                FindArgs::from(FilterArgs {
+                    path_glob: glob(g),
+                    ..Default::default()
+                }),
+            )
+        };
+        // `*` crosses `/`, and the whole path must match: not `photo.jpg.txt`.
+        assert_eq!(by_glob("*.jpg"), [beach]);
+        assert!(by_glob("beach.jpg").is_empty());
+        assert!(by_glob("/home/sam/docs").is_empty());
+        assert_eq!(by_glob("/home/sam/docs/**").len(), 4);
+        assert_eq!(by_glob("*.{jpg,png}"), [beach, umlaut]);
+        assert_eq!(by_glob("*/2019/*.pdf"), [plan]);
+        assert_eq!(by_glob("*invoice*"), [invoice]);
+        assert_eq!(by_glob("*/b?ach.jpg"), [beach]);
+        assert_eq!(
+            by_glob("/home/sam/docs/[!a-o]*.txt"),
+            ["/home/sam/docs/photo.jpg.txt"]
+        );
+        assert_eq!(by_glob("*/a\\*b.txt"), [star]);
+        // Case, also beyond ASCII, in the pattern and the path.
+        assert_eq!(by_glob("/HOME/SAM/PICS/2019/*"), [beach, plan]);
+        assert_eq!(by_glob("*/ümlaut.PNG"), [umlaut]);
+        assert_eq!(by_glob("*/ÜMLAUT.png"), [umlaut]);
+    }
+
+    #[test]
+    fn path_glob_combines_with_the_other_filters() {
+        let conn = index_with(&[
+            ("/a/2019/x.pdf", "application/pdf", None),
+            ("/a/2020/y.pdf", "application/pdf", None),
+            ("/b/2019/z.jpg", "image/jpeg", None),
+        ]);
+        let find = |f: FilterArgs| found(&conn, FindArgs::from(f));
+        let pdf = || glob("*.pdf");
+        assert_eq!(
+            find(FilterArgs {
+                path_glob: pdf(),
+                path: Some("2019".into()),
+                ..Default::default()
+            }),
+            ["/a/2019/x.pdf"]
+        );
+        assert!(
+            find(FilterArgs {
+                path_glob: pdf(),
+                mime: Some("image/".into()),
+                ..Default::default()
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            find(FilterArgs {
+                path_glob: glob("*/2019/*"),
+                kind: Some("image".into()),
+                ..Default::default()
+            }),
+            ["/b/2019/z.jpg"]
+        );
+        // As the Folders view counts content.
+        let a = FindArgs::from(FilterArgs {
+            path_glob: pdf(),
+            ..Default::default()
+        });
+        assert_eq!(matching_hashes(&conn, &a).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn path_glob_matches_the_bytes_of_paths_that_are_not_utf8() {
+        let conn = index_with(&[]);
+        let raw: &[u8] = b"/x/caf\xe9.JPG";
+        let hash = format!("{:064x}", 9);
+        let a = Analysis {
+            mime: Some("image/jpeg".into()),
+            kind: crate::extract::kind_of(Some("image/jpeg")),
+            media: None,
+            text: None,
+            phash: None,
+        };
+        db::put_blob(&conn, &hash, 1, &a, 1).unwrap();
+        db::add_provenance(
+            &conn,
+            &db::Source {
+                device: "d",
+                path: &crate::source_path::text(raw),
+                raw,
+                hash: &hash,
+                size: 1,
+                mtime: None,
+                mtime_ns: None,
+                at: 1,
+                seq: 1,
+            },
+        )
+        .unwrap();
+        let by_glob = |g: &str| {
+            found(
+                &conn,
+                FindArgs::from(FilterArgs {
+                    path_glob: glob(g),
+                    ..Default::default()
+                }),
+            )
+        };
+        // One byte, not its text `\xE9`.
+        assert_eq!(by_glob("/x/caf?.jpg"), ["/x/caf\\xE9.JPG"]);
+        assert_eq!(by_glob("*.jpg").len(), 1);
+        assert!(by_glob("*xE9*").is_empty());
+    }
+
+    #[test]
+    fn an_invalid_path_glob_is_an_error_with_globset_s_message() {
+        let e = PathGlob::new("*.{jpg").unwrap_err().to_string();
+        assert!(e.contains("*.{jpg") && e.contains("unclosed"), "{e}");
+        // As a flag: refused before anything runs.
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            filter: FilterArgs,
+        }
+        let e = Cli::try_parse_from(["castle", "--path-glob", "[a"])
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(
+            e.contains("--path-glob") && e.contains("unclosed character class"),
+            "{e}"
+        );
+        let ok = Cli::try_parse_from(["castle", "--path-glob", "*.JPG"]).unwrap();
+        assert_eq!(ok.filter.path_glob.unwrap().pattern(), "*.JPG");
     }
 
     #[test]

@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::functions::FunctionFlags;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use serde::Serialize;
@@ -346,6 +347,23 @@ fn prepare(conn: &Connection) -> Result<()> {
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| name_key(&s))),
+    )?;
+    // path_glob(PATTERN, RAW): whether a path's bytes match a `--path-glob`
+    // pattern. The pattern is compiled once per statement (auxiliary data,
+    // kept while the argument is a constant or bound parameter).
+    conn.create_scalar_function(
+        "path_glob",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let glob = ctx.get_or_create_aux(0, |v| -> anyhow::Result<_> {
+                Ok(crate::query::PathGlob::new(v.as_str()?)?)
+            })?;
+            Ok(match ctx.get_raw(1) {
+                ValueRef::Blob(b) | ValueRef::Text(b) => glob.is_match(b),
+                _ => false,
+            })
+        },
     )?;
     conn.create_scalar_function(
         "distance_km",
