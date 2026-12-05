@@ -89,6 +89,9 @@ castle find --mime application/pdf --no-text --hashes | castle ocr -
 - Run the same `find` with `--json` first to see what you will act on. If it
   matches nothing, the piped command fails with `no hashes given`.
 - Tags ignore case, take no commas, at most 100 characters.
+- To tag a folder you ingest, prefer `castle ingest --tag T DIR` (repeatable):
+  it tags exactly the files it handles, including those already stored or
+  unchanged since an earlier ingest, where `find --path` may match more.
 - Exports never overwrite: clashing names get a number. They keep the
   original name and mtime. Add `--json` to see what was written where.
 - `export --folder DEVICE:PATH` writes a folder's whole tree (current
