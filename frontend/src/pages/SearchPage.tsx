@@ -655,7 +655,6 @@ export function SearchPage({
                     label={filters.pathGlob ? 'Path matches' : 'Path contains'}
                     isLabelHidden
                     size="sm"
-                    placeholder={filters.pathGlob ? '*.jpg' : undefined}
                     value={filters.path}
                     onChange={v => set('path', v)}
                     status={globError != null ? {type: 'error'} : undefined}
