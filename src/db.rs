@@ -781,6 +781,13 @@ pub fn tags_of(conn: &Connection, hash: &str) -> Result<Vec<String>> {
     Ok(tags)
 }
 
+/// Whether `hash` has the tag with this key.
+pub fn has_tag(conn: &Connection, hash: &str, key: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM tags WHERE hash = ?1 AND tag_key = ?2")?
+        .exists([hash, key])?)
+}
+
 /// How the store writes the tag with this key, if any blob has it.
 pub fn tag_spelling(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn

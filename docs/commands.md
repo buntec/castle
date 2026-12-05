@@ -51,7 +51,8 @@ XDG specification).
   again with a new `--tag` tags a folder ingested before. Content skipped as
   previously removed is not tagged. Tags follow the rules of
   [`castle tag`](#tag-untag-tags); a bad tag stops the run before it starts.
-  `--dry-run` reports how many files it would tag.
+  The summary counts the blobs that gained a tag and those that had them
+  already; `--dry-run` reports what it would tag.
 - `--device NAME` records provenance under `NAME` instead of the hostname (must
   be non-empty). Other commands always log under the hostname.
 - Non-UTF-8 source paths are kept byte for byte (see
