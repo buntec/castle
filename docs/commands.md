@@ -112,7 +112,8 @@ be given.
 
 - The pattern must match the whole path: `notes.txt` matches nothing, as
   paths are absolute; write `*/notes.txt`.
-- Case is ignored, also beyond ASCII (`*/ümlaut.txt` matches `/a/Ümlaut.txt`).
+- Case is ignored, also beyond ASCII (Unicode case folding): `*/ümlaut.txt`
+  matches `/a/Ümlaut.txt`, and `*strasse*` matches `Straße`.
 - Paths are matched by their exact bytes ([Source paths](store.md#source-paths)):
   `?` and `[...]` match one byte, so a letter beyond ASCII (`é`) takes `??` or `*`.
 - An invalid pattern (an unclosed `{` or `[`) is an error.

@@ -40,8 +40,8 @@ impl std::fmt::Display for LatLon {
 /// path's exact bytes, the whole path, ignoring case; `*` crosses `/`.
 ///
 /// globset folds only ASCII letters (it matches bytes), so letters beyond
-/// ASCII are lowercased first, in the pattern and paths, as `--path` does:
-/// `Ü` matches `ü`.
+/// ASCII are case folded first, in the pattern and paths: `Ü` matches `ü`,
+/// and `Σ` both `σ` and a final `ς`.
 #[derive(Clone, Debug)]
 pub struct PathGlob {
     pattern: String,
@@ -51,12 +51,12 @@ pub struct PathGlob {
 impl PathGlob {
     pub fn new(pattern: &str) -> Result<PathGlob, globset::Error> {
         let build = |p: &str| globset::GlobBuilder::new(p).case_insensitive(true).build();
-        let lower = lower_beyond_ascii(pattern);
-        if lower != pattern {
-            // Errors as given, not lowercased.
+        let folded = fold_beyond_ascii(pattern);
+        if folded != pattern {
+            // Errors as given, not folded.
             build(pattern)?;
         }
-        let matcher = build(&lower)?.compile_matcher();
+        let matcher = build(&folded)?.compile_matcher();
         Ok(PathGlob {
             pattern: pattern.to_string(),
             matcher,
@@ -76,31 +76,39 @@ impl PathGlob {
         if raw.is_ascii() {
             return is(raw);
         }
-        // Valid UTF-8 lowercased, other bytes as they are.
-        let mut lower = Vec::with_capacity(raw.len());
+        // Valid UTF-8 folded as the pattern is, character by character (not
+        // `to_lowercase`, whose final `ς` the pattern's `Σ` would not match);
+        // other bytes as they are.
+        let mut folded = Vec::with_capacity(raw.len());
         for chunk in raw.utf8_chunks() {
-            lower.extend_from_slice(chunk.valid().to_lowercase().as_bytes());
-            lower.extend_from_slice(chunk.invalid());
+            folded.extend_from_slice(fold(chunk.valid()).as_bytes());
+            folded.extend_from_slice(chunk.invalid());
         }
-        is(&lower)
+        is(&folded)
     }
 }
 
-/// A glob with its letters beyond ASCII lowercased, except in `[...]`
-/// classes: globset folds ASCII by itself, and its classes match one byte
-/// each, never a letter beyond ASCII, while lowercasing a range could turn it
-/// around (`[À-ß]` is `[à-ß]`). A lowercase letter is never a special
+/// Unicode default case folding, character by character, without context.
+fn fold(s: &str) -> String {
+    use caseless::Caseless;
+    s.chars().default_case_fold().collect()
+}
+
+/// A glob with its letters beyond ASCII case folded (see [`fold`]), except
+/// in `[...]` classes: globset folds ASCII by itself, and its classes match
+/// one byte each, never a letter beyond ASCII, while folding a range could
+/// turn it around (`[À-ß]` is `[à-ß]`). A folded letter is never a special
 /// character, so this changes only what literals match.
-fn lower_beyond_ascii(pattern: &str) -> String {
+fn fold_beyond_ascii(pattern: &str) -> String {
     if pattern.is_ascii() {
         return pattern.to_string();
     }
     let mut out = String::with_capacity(pattern.len());
-    let push_lower = |out: &mut String, c: char| {
+    let push_folded = |out: &mut String, c: char| {
         if c.is_ascii() {
             out.push(c);
         } else {
-            out.extend(c.to_lowercase());
+            out.push_str(&fold(c.encode_utf8(&mut [0; 4])));
         }
     };
     let mut chars = pattern.chars().peekable();
@@ -109,7 +117,7 @@ fn lower_beyond_ascii(pattern: &str) -> String {
             '\\' => {
                 out.push(c);
                 if let Some(escaped) = chars.next() {
-                    push_lower(&mut out, escaped);
+                    push_folded(&mut out, escaped);
                 }
             }
             '[' => {
@@ -142,7 +150,7 @@ fn lower_beyond_ascii(pattern: &str) -> String {
                     first = false;
                 }
             }
-            c => push_lower(&mut out, c),
+            c => push_folded(&mut out, c),
         }
     }
     out
@@ -1825,7 +1833,7 @@ mod tests {
     #[test]
     fn path_glob_classes_keep_their_ranges() {
         let m = |g: &str, p: &str| PathGlob::new(g).unwrap().is_match(p.as_bytes());
-        // Valid as given, so valid: lowercased, these ranges would turn around.
+        // Valid as given, so valid: folded, these ranges would turn around.
         assert!(m("*/[A-_].txt", "/x/_.txt"));
         assert!(m("*/[A-_].txt", "/x/b.txt"));
         assert!(m("*/[Z-a].txt", "/x/^.txt"));
@@ -1839,9 +1847,15 @@ mod tests {
         assert!(m("*/Ü[!x]*", "/x/über"));
         assert!(m("*/\\Übung", "/x/übung"));
         assert!(m("*/[[:digit:]]Ä", "/x/1ä"));
-        assert_eq!(lower_beyond_ascii("[[:alpha:]É]É"), "[[:alpha:]É]é");
-        assert_eq!(lower_beyond_ascii("[]Ä]Ä[!]Ö]Ö"), "[]Ä]ä[!]Ö]ö");
-        assert_eq!(lower_beyond_ascii("A[Z-a]"), "A[Z-a]");
+        assert_eq!(fold_beyond_ascii("[[:alpha:]É]É"), "[[:alpha:]É]é");
+        assert_eq!(fold_beyond_ascii("[]Ä]Ä[!]Ö]Ö"), "[]Ä]ä[!]Ö]ö");
+        assert_eq!(fold_beyond_ascii("A[Z-a]"), "A[Z-a]");
+        // Folded alike, wherever a letter is: `to_lowercase` makes a final
+        // `Σ` a `ς`, where a pattern's `Σ` would be a `σ`.
+        assert!(m("*/ΟΔΟΣ", "/x/ΟΔΟΣ"));
+        assert!(m("*/οδος", "/x/ΟΔΟΣ"));
+        assert!(m("*/ΟΔΟΣ/*", "/x/οδος/a"));
+        assert!(m("*/STRASSE.txt", "/x/Straße.txt"));
         // Errors speak of the pattern as given.
         let e = PathGlob::new("Ü{").unwrap_err().to_string();
         assert!(e.contains("'Ü{'"), "{e}");
