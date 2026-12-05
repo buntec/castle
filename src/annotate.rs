@@ -44,6 +44,25 @@ pub fn normalize_tag(raw: &str) -> Result<String> {
     Ok(tag)
 }
 
+/// `normalize_tag` for clap.
+pub fn normalize_tag_arg(raw: &str) -> Result<String, String> {
+    normalize_tag(raw).map_err(|e| e.to_string())
+}
+
+/// Tags given together (`castle ingest --tag`), normalized, each once:
+/// `A` and `a` would otherwise both be given. Fails on any that cannot be one.
+pub fn normalize_tags(raw: &[String]) -> Result<Vec<String>> {
+    let mut keys = std::collections::HashSet::new();
+    let mut tags = Vec::new();
+    for r in raw {
+        let tag = normalize_tag(r)?;
+        if keys.insert(tag_key(&tag)) {
+            tags.push(tag);
+        }
+    }
+    Ok(tags)
+}
+
 /// What a tag read from the log must be, whatever castle wrote it: not empty
 /// or padded, without commas or control characters, and of a sane length.
 /// Weaker than `normalize_tag`, which a later castle may do differently.
@@ -299,14 +318,8 @@ pub fn tag_records(
 /// it loses those it has that are not among them and gains the others. Tags
 /// in `wanted` that differ only in case count once.
 pub fn set_tags_records(conn: &Connection, hash: &str, wanted: &[String]) -> Result<Vec<Record>> {
-    let mut keys = std::collections::HashSet::new();
-    let mut tags = Vec::new();
-    for raw in wanted {
-        let tag = normalize_tag(raw)?;
-        if keys.insert(tag_key(&tag)) {
-            tags.push(tag);
-        }
-    }
+    let tags = normalize_tags(wanted)?;
+    let keys: std::collections::HashSet<String> = tags.iter().map(|t| tag_key(t)).collect();
     let hash = [hash.to_string()];
     let mut records = Vec::new();
     for current in db::tags_of(conn, &hash[0])? {

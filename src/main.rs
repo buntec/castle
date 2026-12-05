@@ -84,6 +84,10 @@ enum Cmd {
         /// Ingest content that was removed from the store before
         #[arg(long)]
         allow_removed: bool,
+        /// Tag the content of every file ingested, already stored or unchanged
+        /// (repeatable)
+        #[arg(long = "tag", value_name = "TAG", value_parser = annotate::normalize_tag_arg)]
+        tags: Vec<String>,
         #[command(flatten)]
         ocr: OcrArgs,
         /// Do not OCR, although `ocr.on_ingest` in the config file says to
@@ -935,6 +939,7 @@ fn run(
             rehash,
             exclude,
             allow_removed,
+            tags,
             ocr,
             no_ocr,
         } => {
@@ -945,6 +950,7 @@ fn run(
                 dry_run,
                 allow_removed,
                 ocr: ingest_ocr(&ocr, no_ocr, dry_run, config)?,
+                tags,
             };
             ingest::run(store, conn, &paths, &opts)
         }

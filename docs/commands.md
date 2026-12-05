@@ -46,6 +46,13 @@ XDG specification).
   Enable by default with `ocr.on_ingest` in the [config file](config.md), or
   disable for one run with `--no-ocr`.
 - Previously removed content is refused unless `--allow-removed` is passed.
+- `--tag T` (repeatable) tags the content of every file the run handles: new,
+  already in the store from elsewhere, or skipped as unchanged, so running
+  again with a new `--tag` tags a folder ingested before. Content skipped as
+  previously removed is not tagged. Tags follow the rules of
+  [`castle tag`](#tag-untag-tags); a bad tag stops the run before it starts.
+  The summary counts the blobs that gained a tag and those that had them
+  already; `--dry-run` reports what it would tag.
 - `--device NAME` records provenance under `NAME` instead of the hostname (must
   be non-empty). Other commands always log under the hostname.
 - Non-UTF-8 source paths are kept byte for byte (see
@@ -105,6 +112,8 @@ Accepts `LAT,LON` coordinates or a city or town name.
 - Case-insensitive under Unicode case folding (`Straße` = `STRASSE`). Adding an
   existing tag keeps its stored spelling.
 - `-` reads hashes from stdin.
+- `castle ingest --tag T` tags files as they are ingested (see
+  [ingest](#ingest)).
 
 ## correct
 

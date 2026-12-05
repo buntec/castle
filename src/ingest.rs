@@ -5,6 +5,8 @@
 //! log record without its blob: blob (copied, synced, verified, renamed, with
 //! every new directory entry synced) → log record (synced) → index. A crash can
 //! at worst leave a blob without a log record, which `castle verify` reports.
+//! Tags (`--tag`) are log records too, written after the blob's ingest record,
+//! in the same log sync and index transaction.
 
 use std::collections::HashSet;
 use std::fs;
@@ -22,7 +24,7 @@ use crate::extract::{self, Analysis};
 use crate::log::{LogWriter, Record};
 use crate::progress::Progress;
 use crate::store::{self, Put, Store};
-use crate::{db, ocr, source_path, tools};
+use crate::{annotate, db, ocr, source_path, tools};
 
 /// Skipped by default: Syncthing internals and OS litter.
 const DEFAULT_EXCLUDES: &[&str] = &[".stfolder", ".stversions", ".stignore", ".DS_Store"];
@@ -42,6 +44,9 @@ pub struct Options {
     pub allow_removed: bool,
     /// OCR new PDFs that have no text layer.
     pub ocr: Option<ocr::Options>,
+    /// Tags to give the content of every file this ingest stores, finds
+    /// already stored or skips as unchanged (`annotate::normalize_tag`).
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -62,6 +67,14 @@ pub struct Summary {
     pub errors: u64,
     /// New PDFs indexed without text (see `extract::is_pdf_without_text`).
     pub pdfs_without_text: usize,
+    /// Blobs that gained at least one tag of `Options::tags` (or would, in a
+    /// dry run).
+    pub tagged: u64,
+    /// Blobs handled that had all of them already.
+    pub already_tagged: u64,
+    /// The tags of `Options::tags` as they are written: in the store's
+    /// spelling if it had the tag (`Family` for `--tag FAMILY`).
+    pub tags: Vec<String>,
 }
 
 /// What a worker reports for one source: the outcome, the size and mtime that
@@ -70,6 +83,13 @@ type Processed = (Outcome, Stat, bool);
 
 struct Candidate {
     path: PathBuf,
+}
+
+/// What `walk` found: files to hash, and the content of those skipped as
+/// unchanged (one hash per file), if collected: only tags need it.
+struct Walked {
+    candidates: Vec<Candidate>,
+    unchanged: Option<Vec<String>>,
 }
 
 /// The running tally shown next to the progress bar.
@@ -135,6 +155,20 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
         s.removed,
         s.errors
     );
+    if !s.tags.is_empty() {
+        let tags: Vec<String> = s.tags.iter().map(|t| format!("{t:?}")).collect();
+        let mut msg = format!(
+            "{} {} blob(s) {}",
+            if opts.dry_run { "would tag" } else { "tagged" },
+            s.tagged,
+            tags.join(", ")
+        );
+        if s.already_tagged > 0 {
+            let them = if tags.len() == 1 { "it" } else { "them" };
+            msg.push_str(&format!("; {} already had {them}", s.already_tagged));
+        }
+        say!("{msg}");
+    }
     if s.removed > 0 && !opts.allow_removed {
         say!("note: pass --allow-removed to ingest previously removed content again");
     }
@@ -157,12 +191,17 @@ pub fn ingest(
     roots: &[PathBuf],
     opts: &Options,
 ) -> Result<Summary> {
+    // Bad tags fail the run before it touches anything.
+    let tags = annotate::normalize_tags(&opts.tags)?;
     let now = unix_secs(SystemTime::now()).unwrap_or(0);
     let mut summary = Summary::default();
     if !opts.dry_run {
         store.clean_tmp()?;
     }
-    let candidates = walk(store, conn, roots, opts, &mut summary)?;
+    let Walked {
+        candidates,
+        unchanged,
+    } = walk(store, conn, roots, opts, !tags.is_empty(), &mut summary)?;
     let total = candidates.len();
     say!("{total} files to process, {} unchanged", summary.unchanged);
 
@@ -210,6 +249,11 @@ pub fn ingest(
             store,
             conn,
             receiver,
+            Tagging {
+                tags: &tags,
+                unchanged: unchanged.as_deref().unwrap_or_default(),
+                removed,
+            },
             opts,
             now,
             total,
@@ -227,11 +271,92 @@ pub fn ingest(
     Ok(summary)
 }
 
+/// What `write_results` tags: the content of every file it logs, and of
+/// `unchanged`, unless that content was removed.
+struct Tagging<'a> {
+    /// Normalized, each once.
+    tags: &'a [String],
+    unchanged: &'a [String],
+    removed: &'a HashSet<String>,
+}
+
+/// Gives blobs the tags of `--tag`, each blob once per run. Each tag's
+/// spelling is looked up once (under the store's lock, which keeps it), so a
+/// large batch costs one index lookup per blob and tag.
+struct Tagger {
+    /// Each tag's key and how it is written: as the store already writes
+    /// it, else as given (as `annotate::tag_records` does).
+    tags: Vec<(String, String)>,
+    at: i64,
+    /// Blobs handled in this run.
+    done: HashSet<String>,
+}
+
+impl Tagger {
+    fn new(conn: &Connection, tags: &[String], at: i64) -> Result<Tagger> {
+        let mut keyed = Vec::with_capacity(tags.len());
+        for tag in tags {
+            let key = annotate::tag_key(tag);
+            let spelling = db::tag_spelling(conn, &key)?.unwrap_or_else(|| tag.clone());
+            keyed.push((key, spelling));
+        }
+        Ok(Tagger {
+            tags: keyed,
+            at,
+            done: HashSet::new(),
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tags.is_empty()
+    }
+
+    /// Give `hash` (an indexed blob, maybe only in `tx` so far, or a new one
+    /// in a dry run) the tags it lacks: log each record (synced before `tx`
+    /// is committed), then index it. Without a log (a dry run) only count.
+    fn tag(
+        &mut self,
+        tx: &Connection,
+        mut log: Option<&mut LogWriter>,
+        hash: &str,
+        summary: &mut Summary,
+    ) -> Result<()> {
+        if self.tags.is_empty() || !self.done.insert(hash.to_string()) {
+            return Ok(());
+        }
+        let mut gained = false;
+        for (key, spelling) in &self.tags {
+            // Reads the index through `tx`: it sees what this run indexed.
+            if db::has_tag(tx, hash, key)? {
+                continue;
+            }
+            gained = true;
+            if let Some(log) = log.as_mut() {
+                let r = Record::Tag {
+                    seq: 0,
+                    hash: hash.to_string(),
+                    tag: spelling.clone(),
+                    at: self.at,
+                };
+                log.append(r.clone())?;
+                db::apply_annotation(tx, &r)?;
+            }
+        }
+        if gained {
+            summary.tagged += 1;
+        } else {
+            summary.already_tagged += 1;
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_results(
     store: &Store,
     conn: &mut Connection,
     receiver: mpsc::Receiver<(Candidate, Result<Processed>)>,
+    tagging: Tagging,
     opts: &Options,
     now: i64,
     total: usize,
@@ -244,6 +369,16 @@ fn write_results(
         let mut seen_this_run = HashSet::new();
         let mut without_text = HashSet::new();
         let mut tx = conn.transaction()?;
+        let mut tagger = Tagger::new(&tx, tagging.tags, now)?;
+        summary.tags = tagger.tags.iter().map(|(_, t)| t.clone()).collect();
+        if !tagger.is_empty() {
+            for hash in tagging.unchanged {
+                // Skipped as unchanged, but removed meanwhile: as when hashed.
+                if !tagging.removed.contains(hash) {
+                    tagger.tag(&tx, log.as_mut(), hash, summary)?;
+                }
+            }
+        }
         for (c, result) in receiver {
             summary.processed += 1;
             let raw = source_path::raw(&c.path);
@@ -272,6 +407,7 @@ fn write_results(
                     summary.removed += 1;
                 }
                 Ok(Outcome::WouldStore(hash)) => {
+                    tagger.tag(&tx, None, &hash, summary)?;
                     if seen_this_run.insert(hash) {
                         summary.new_blobs += 1;
                         summary.new_bytes += stat.size;
@@ -279,7 +415,10 @@ fn write_results(
                         summary.known += 1;
                     }
                 }
-                Ok(Outcome::Known(_)) if dry_run => summary.known += 1,
+                Ok(Outcome::Known(hash)) if dry_run => {
+                    tagger.tag(&tx, None, &hash, summary)?;
+                    summary.known += 1;
+                }
                 Ok(outcome @ (Outcome::Stored(..) | Outcome::Known(_))) => 'file: {
                     let (hash, analysis) = match outcome {
                         Outcome::Stored(h, a) => (h, Some(a)),
@@ -329,6 +468,7 @@ fn write_results(
                             at: now,
                         },
                     )?;
+                    tagger.tag(&tx, Some(&mut *log), &hash, summary)?;
                     if let Some(text) = ocr_update.as_ref().and_then(|a| a.text.as_deref()) {
                         db::set_text(&tx, &hash, Some(text))?;
                     }
@@ -508,14 +648,16 @@ fn changed_meanwhile(
 }
 
 /// Collect source files, skipping excluded names, the store itself, and paths
-/// ingested before with the same size and mtime whose content is still stored.
+/// ingested before with the same size and mtime whose content is still stored
+/// (whose hashes it collects if `keep_unchanged`).
 fn walk(
     store: &Store,
     conn: &Connection,
     roots: &[PathBuf],
     opts: &Options,
+    keep_unchanged: bool,
     summary: &mut Summary,
-) -> Result<Vec<Candidate>> {
+) -> Result<Walked> {
     let store_root = store.root().to_path_buf();
     let excluded = |e: &DirEntry| {
         let name = e.file_name().to_string_lossy();
@@ -524,7 +666,10 @@ fn walk(
             || e.path().starts_with(&store_root)
     };
 
-    let mut candidates = Vec::new();
+    let mut walked = Walked {
+        candidates: Vec::new(),
+        unchanged: keep_unchanged.then(Vec::new),
+    };
     // Overlapping roots (`~/Photos ~/Photos/2020`) reach the same files twice.
     let mut seen = HashSet::new();
     let scan = Progress::spinner("scanning");
@@ -568,26 +713,27 @@ fn walk(
             scan.inc(1);
             chunk.push(path);
             if chunk.len() == SCAN_CHUNK {
-                check(store, conn, opts, &mut chunk, &mut candidates, summary)?;
-                scan.set_message(|| format!(" ({} to process)", candidates.len()));
+                check(store, conn, opts, &mut chunk, &mut walked, summary)?;
+                scan.set_message(|| format!(" ({} to process)", walked.candidates.len()));
             }
         }
     }
-    check(store, conn, opts, &mut chunk, &mut candidates, summary)?;
-    Ok(candidates)
+    check(store, conn, opts, &mut chunk, &mut walked, summary)?;
+    Ok(walked)
 }
 
 /// Files whose metadata and blobs `walk` checks at once.
 const SCAN_CHUNK: usize = 4096;
 
-/// Move the files of `chunk` that need hashing to `candidates`, in order:
-/// all of them with `--rehash`, else those not `unchanged`.
+/// Move the files of `chunk` that need hashing to `walked.candidates`, in
+/// order: all of them with `--rehash`, else those not unchanged, whose hashes
+/// go to `walked.unchanged` if it collects them.
 fn check(
     store: &Store,
     conn: &Connection,
     opts: &Options,
     chunk: &mut Vec<PathBuf>,
-    candidates: &mut Vec<Candidate>,
+    walked: &mut Walked,
     summary: &mut Summary,
 ) -> Result<()> {
     // As walkdir reads it: not following a symbolic link.
@@ -626,8 +772,13 @@ fn check(
     for ((path, k), stored) in chunk.drain(..).zip(known).zip(stored) {
         match k {
             Err(()) => {}
-            Ok(_) if stored => summary.unchanged += 1,
-            Ok(_) => candidates.push(Candidate { path }),
+            Ok(Some(hash)) if stored => {
+                summary.unchanged += 1;
+                if let Some(unchanged) = walked.unchanged.as_mut() {
+                    unchanged.push(hash);
+                }
+            }
+            Ok(_) => walked.candidates.push(Candidate { path }),
         }
     }
     Ok(())
@@ -689,6 +840,7 @@ pub mod tests {
             dry_run: false,
             allow_removed: false,
             ocr: None,
+            tags: vec![],
         }
     }
 
@@ -1073,6 +1225,11 @@ pub mod tests {
             &store,
             &mut conn,
             rx,
+            Tagging {
+                tags: &[],
+                unchanged: &[],
+                removed: &HashSet::new(),
+            },
             &o,
             1,
             2,
@@ -1094,6 +1251,219 @@ pub mod tests {
         assert_eq!(taken_source.as_deref(), Some("filename"));
         assert!(db::has_text(&conn, &hash).unwrap());
         assert_eq!(summary.pdfs_without_text, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn tagged(tags: &[&str]) -> Options {
+        Options {
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            ..opts()
+        }
+    }
+
+    /// The tag records in the log, as (hash, tag), in order.
+    fn logged_tags(store: &Store) -> Vec<(String, String)> {
+        crate::log::read_all(store)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Tag { hash, tag, .. } => Some((hash, tag)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every (hash, tag) in the index, sorted.
+    fn indexed_tags(conn: &Connection) -> Vec<(String, String)> {
+        conn.prepare("SELECT hash, tag FROM tags ORDER BY hash, tag")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn sorted(mut v: Vec<(String, String)>) -> Vec<(String, String)> {
+        v.sort();
+        v
+    }
+
+    fn pairs(hashes: &[&String], tags: &[&str]) -> Vec<(String, String)> {
+        let mut v = Vec::new();
+        for h in hashes {
+            for t in tags {
+                v.push((h.to_string(), t.to_string()));
+            }
+        }
+        sorted(v)
+    }
+
+    #[test]
+    fn tags_new_and_duplicate_files_once_per_blob() {
+        let (dir, store, mut conn) = setup("ingest-tag");
+        let fox = store::hash_file(&dir.join("src/a/note.txt")).unwrap();
+        let other = store::hash_file(&dir.join("src/b/other.txt")).unwrap();
+        // `family` and `FAMILY` are one tag.
+        let o = tagged(&["  Lisbon   trip ", "family", "FAMILY"]);
+        let s = ingest(&store, &mut conn, &[dir.join("src")], &o).unwrap();
+        assert_eq!((s.processed, s.new_blobs, s.known), (3, 2, 1));
+        assert_eq!((s.tagged, s.already_tagged), (2, 0));
+        // Two files have the fox's content: its blob is tagged once.
+        let want = pairs(&[&fox, &other], &["Lisbon trip", "family"]);
+        assert_eq!(sorted(logged_tags(&store)), want);
+        assert_eq!(indexed_tags(&conn), want);
+        // The tags follow their blob's ingest record in the log.
+        let log = crate::log::read_all(&store).unwrap();
+        for (i, r) in log.iter().enumerate() {
+            if let Record::Tag { hash, .. } = r {
+                assert!(
+                    log[..i]
+                        .iter()
+                        .any(|e| matches!(e, Record::Ingest { hash: h, .. } if h == hash))
+                );
+            }
+        }
+
+        // Content already in the store, from another path: its blob gets the
+        // new tag, the tag it has is not given again.
+        let more = dir.join("more");
+        fs::create_dir_all(&more).unwrap();
+        fs::write(more.join("fox.txt"), "the quick brown fox").unwrap();
+        let s = ingest(&store, &mut conn, &[more], &tagged(&["family", "beach"])).unwrap();
+        assert_eq!((s.processed, s.known), (1, 1));
+        assert_eq!((s.tagged, s.already_tagged), (1, 0), "it gains beach");
+        let mut want = want;
+        want.push((fox.clone(), "beach".into()));
+        let want = sorted(want);
+        assert_eq!(sorted(logged_tags(&store)), want);
+        assert_eq!(indexed_tags(&conn), want);
+
+        drop(conn);
+        crate::maintenance::reindex(&store, None).unwrap();
+        let conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(indexed_tags(&conn), want, "reindex reproduces the tags");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unchanged_files_are_tagged_too() {
+        let (dir, store, mut conn) = setup("ingest-tag-unchanged");
+        let fox = store::hash_file(&dir.join("src/a/note.txt")).unwrap();
+        let other = store::hash_file(&dir.join("src/b/other.txt")).unwrap();
+        let src = [dir.join("src")];
+        ingest(&store, &mut conn, &src, &opts()).unwrap();
+        let s = ingest(&store, &mut conn, &src, &tagged(&["Lisbon trip"])).unwrap();
+        assert_eq!((s.processed, s.unchanged), (0, 3));
+        assert_eq!((s.tagged, s.already_tagged), (2, 0));
+        let want = pairs(&[&fox, &other], &["Lisbon trip"]);
+        assert_eq!(sorted(logged_tags(&store)), want);
+        assert_eq!(indexed_tags(&conn), want);
+        // Again: nothing new to log.
+        let s = ingest(&store, &mut conn, &src, &tagged(&["lisbon TRIP"])).unwrap();
+        assert_eq!(s.unchanged, 3);
+        assert_eq!((s.tagged, s.already_tagged), (0, 2));
+        assert_eq!(sorted(logged_tags(&store)), want);
+
+        drop(conn);
+        crate::maintenance::reindex(&store, None).unwrap();
+        let conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(indexed_tags(&conn), want);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_tag_already_given_keeps_its_spelling_and_is_not_logged_again() {
+        let (dir, store, mut conn) = setup("ingest-tag-present");
+        let fox = store::hash_file(&dir.join("src/a/note.txt")).unwrap();
+        let other = store::hash_file(&dir.join("src/b/other.txt")).unwrap();
+        ingest(&store, &mut conn, &[dir.join("src/a")], &opts()).unwrap();
+        let records =
+            annotate::tag_records(&conn, "Family", std::slice::from_ref(&fox), true).unwrap();
+        annotate::record(&store, &mut conn, "test", &records).unwrap();
+
+        let s = ingest(&store, &mut conn, &[dir.join("src")], &tagged(&["family"])).unwrap();
+        assert_eq!((s.unchanged, s.known, s.new_blobs), (1, 1, 1));
+        assert_eq!((s.tagged, s.already_tagged), (1, 1));
+        assert_eq!(s.tags, ["Family"], "reported as the store writes it");
+        let want = pairs(&[&fox, &other], &["Family"]);
+        assert_eq!(sorted(logged_tags(&store)), want, "one record per blob");
+        assert_eq!(indexed_tags(&conn), want);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn removed_content_is_not_tagged() {
+        let (dir, store, mut conn) = setup("ingest-tag-removed");
+        let fox = store::hash_file(&dir.join("src/a/note.txt")).unwrap();
+        let other = store::hash_file(&dir.join("src/b/other.txt")).unwrap();
+        let src = [dir.join("src")];
+        ingest(&store, &mut conn, &src, &opts()).unwrap();
+        crate::maintenance::remove(&store, &mut conn, &[other[..12].to_string()], "test", true)
+            .unwrap();
+
+        let s = ingest(&store, &mut conn, &src, &tagged(&["family"])).unwrap();
+        assert_eq!((s.unchanged, s.removed), (2, 1));
+        assert_eq!((s.tagged, s.already_tagged), (1, 0));
+        let want = pairs(&[&fox], &["family"]);
+        assert_eq!(sorted(logged_tags(&store)), want);
+        assert_eq!(indexed_tags(&conn), want);
+
+        // Allowed back in, it is tagged.
+        let o = Options {
+            allow_removed: true,
+            ..tagged(&["family"])
+        };
+        let s = ingest(&store, &mut conn, &src, &o).unwrap();
+        assert_eq!(s.new_blobs, 1);
+        assert_eq!((s.tagged, s.already_tagged), (1, 1));
+        let want = pairs(&[&fox, &other], &["family"]);
+        assert_eq!(sorted(logged_tags(&store)), want);
+        assert_eq!(indexed_tags(&conn), want);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bad_tag_fails_before_anything_is_written() {
+        let (dir, store, mut conn) = setup("ingest-tag-bad");
+        let long = "x".repeat(101);
+        for bad in ["a,b", "   ", long.as_str()] {
+            let o = tagged(&["fine", bad]);
+            assert!(ingest(&store, &mut conn, &[dir.join("src")], &o).is_err());
+            assert!(store.list_blobs().unwrap().blobs.is_empty());
+            assert!(crate::log::read_all(&store).unwrap().is_empty());
+            assert_eq!(count(&conn, "SELECT count(*) FROM blobs"), 0);
+            assert_eq!(count(&conn, "SELECT count(*) FROM tags"), 0);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dry_run_writes_no_tags() {
+        let (dir, store, mut conn) = setup("ingest-tag-dry");
+        let src = [dir.join("src")];
+        let dry = Options {
+            dry_run: true,
+            ..tagged(&["family"])
+        };
+        let s = ingest(&store, &mut conn, &src, &dry).unwrap();
+        assert_eq!(s.processed, 3);
+        assert_eq!((s.tagged, s.already_tagged), (2, 0));
+        assert!(crate::log::read_all(&store).unwrap().is_empty());
+
+        // Stored and unchanged files would be tagged; nothing is written.
+        ingest(&store, &mut conn, &[dir.join("src/a")], &opts()).unwrap();
+        let s = ingest(&store, &mut conn, &src, &dry).unwrap();
+        assert_eq!((s.unchanged, s.known, s.new_blobs), (1, 1, 1));
+        assert_eq!((s.tagged, s.already_tagged), (2, 0));
+        assert!(logged_tags(&store).is_empty());
+        assert_eq!(count(&conn, "SELECT count(*) FROM tags"), 0);
+
+        // Content that has the tag would not gain it.
+        ingest(&store, &mut conn, &src, &tagged(&["Family"])).unwrap();
+        let before = crate::log::read_all(&store).unwrap().len();
+        let s = ingest(&store, &mut conn, &src, &dry).unwrap();
+        assert_eq!((s.tagged, s.already_tagged), (0, 2));
+        assert_eq!(crate::log::read_all(&store).unwrap().len(), before);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
