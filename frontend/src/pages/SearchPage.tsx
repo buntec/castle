@@ -38,6 +38,7 @@ import {
   find,
   folderSelection,
   hasAnyFilter,
+  isGlobError,
   KINDS,
   NO_FILTERS,
   SignedOut,
@@ -72,11 +73,19 @@ import {useIngest} from '../ingest';
 import {useOcr} from '../ocr';
 import {tagItem, tagSource} from '../tagSource';
 
+const PATH_INFO = 'Part of a path a file was ingested from, e.g. taxes/2021. Not case-sensitive.';
+const GLOB_INFO =
+  'A pattern the whole path a file was ingested from must match, not case-sensitive. ' +
+  '* is any text, also across /; ? any one character; ** any folders; ' +
+  '[abc] or [a-z] one of these, [!abc] none of them; {jpg,png} either. ' +
+  'E.g. *.jpg, */2019/*.pdf, *invoice*.';
+
 const PAGE = 100;
 const NO_FOLDER_STATUS: FolderStatus = {
   files: null,
   isLoading: false,
   nearPlace: null,
+  error: null,
   filters: null,
 };
 /** The most points the map shows: the server's limit. */
@@ -169,7 +178,7 @@ export function SearchPage({
   const folderStatus: FolderStatus =
     reportedFolderStatus.filters === filters
       ? reportedFolderStatus
-      : {files: null, isLoading: true, nearPlace: null, filters};
+      : {files: null, isLoading: true, nearPlace: null, error: null, filters};
   // Left behind by the Folders view, it would show for a moment on return.
   useEffect(() => {
     if (!isFolders) setFolderStatus(NO_FOLDER_STATUS);
@@ -289,7 +298,7 @@ export function SearchPage({
   const filterFolder = useCallback(
     (path: string) => {
       setLimit(PAGE);
-      onFiltersChange({...filters, path});
+      onFiltersChange({...filters, path, pathGlob: false});
     },
     [filters, onFiltersChange],
   );
@@ -429,6 +438,9 @@ export function SearchPage({
   // earlier search's "No files match" would stay, beside the error.
   const isEmptyStale = error != null && shown != null && shown.filters !== filters;
   const hits = useMemo(() => reply?.hits ?? [], [reply]);
+  // An invalid path glob: shown under its field, not as a failed search.
+  const searchError = isFolders ? folderStatus.error : error;
+  const globError = isGlobError(searchError) ? searchError : null;
 
   // A Shift-click range runs through the files of the list clicked in: all
   // results, or the files at one spot of the map, never files not shown.
@@ -619,13 +631,22 @@ export function SearchPage({
             </HStack>
             <HStack gap={3} wrap="wrap" vAlign="end">
               <TextInput
-                label="Path contains"
+                label={filters.pathGlob ? 'Path matches' : 'Path contains'}
                 size="sm"
-                labelTooltip="Part of a path a file was ingested from, e.g. taxes/2021. Not case-sensitive."
+                labelTooltip={filters.pathGlob ? GLOB_INFO : PATH_INFO}
+                placeholder={filters.pathGlob ? '*.jpg' : undefined}
                 value={filters.path}
                 onChange={v => set('path', v)}
+                status={globError != null ? {type: 'error', message: globError.message} : undefined}
                 hasClear
                 width={200}
+              />
+              <Switch
+                label="Glob"
+                size="sm"
+                labelTooltip="Match the path against a pattern such as *.jpg, instead of looking for a part of it"
+                value={filters.pathGlob}
+                onChange={v => set('pathGlob', v)}
               />
               <TextInput
                 label="Type starts with"
@@ -732,7 +753,7 @@ export function SearchPage({
         />
         <AddFilesBanner />
         <OcrJobList onSelect={onSelect} onSignedOut={onSignedOut} />
-        {error != null && (
+        {error != null && globError == null && (
           <Banner
             status={error.status === 503 ? 'warning' : 'error'}
             title={error.status === 503 ? 'The store is busy' : 'Search failed'}

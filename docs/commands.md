@@ -68,6 +68,7 @@ Filters combine with logical AND:
 |--------|---------|
 | `TEXT` | Full text using [SQLite FTS5 syntax](https://sqlite.org/fts5.html#full_text_query_syntax): `lease AND 2019`, `"exact phrase"` |
 | `--path S` | Source path containing `S` (literal substring, case-insensitive) |
+| `--path-glob G` | Source path matching the glob `G` as a whole (case-insensitive; see [below](#--path-glob)) |
 | `--kind K` | `image`, `video`, `audio`, `document`, `text`, `archive`, `other` |
 | `--mime P` | MIME type prefix: `image/`, `application/pdf` |
 | `--no-text` | Files with no indexed text (e.g. scans) |
@@ -86,6 +87,35 @@ Output formats: a table (default), `--paths` (stored blob paths), `--hashes`
   span that whole period and match if they overlap the range.
 - `--sort taken|name|size|type|added` (default `taken`); `--desc` reverses it.
   `added` is when the content was first ingested (since its last `remove`).
+
+### --path-glob
+
+Matches a source path against a glob ([globset](https://docs.rs/globset)
+syntax). Like `--path`, it matches if any of a file's paths does, and both can
+be given.
+
+| Syntax | Matches |
+|--------|---------|
+| `*` | Any text, also across `/` |
+| `?` | Any one character |
+| `**` | Any folders: `/home/**/notes.txt` |
+| `[abc]`, `[a-z]` | One of these characters; `[!abc]` none of them |
+| `{a,b}` | Either pattern |
+| `\*` | A literal `*`: `\` escapes any special character |
+
+| Pattern | Matches |
+|---------|---------|
+| `*.jpg` | Every path ending in `.jpg`, in any folder |
+| `*.{jpg,png,heic}` | Any of those extensions |
+| `*/2019/*.pdf` | PDFs anywhere below a folder named `2019` |
+| `*invoice*` | The same as `--path invoice` |
+
+- The pattern must match the whole path: `notes.txt` matches nothing, as
+  paths are absolute; write `*/notes.txt`.
+- Case is ignored, also beyond ASCII (`*/ümlaut.txt` matches `/a/Ümlaut.txt`).
+- Paths are matched by their exact bytes ([Source paths](store.md#source-paths)):
+  `?` and `[...]` match one byte, so a letter beyond ASCII (`é`) takes `??` or `*`.
+- An invalid pattern (an unclosed `{` or `[`) is an error.
 
 ### --near
 
@@ -363,9 +393,10 @@ castle export --folder laptop:/home/sam/Pictures --kind image --after 2019 -o ou
   (`notes-v1.txt` becomes `notes-v1 (1).txt`), or a file colliding with a folder
   (the folder becomes `b (1)`). Names shorten to 255 bytes while keeping
   numbers. Paths with `.` or `..` parts are skipped with a notice.
-- All `find` filters apply (`--text QUERY`, `--path`, `--mime`, `--no-text`,
-  `--kind`, `--after`, `--before`, `--tag`, `--near`, `--radius`). They test
-  each path's current content (`--path` matches the path itself); with
+- All `find` filters apply (`--text QUERY`, `--path`, `--path-glob`, `--mime`,
+  `--no-text`, `--kind`, `--after`, `--before`, `--tag`, `--near`, `--radius`).
+  They test each path's current content (`--path` and `--path-glob` match the
+  path itself); with
   `--all-versions`, a matching path brings all its versions.
 - Matching nothing succeeds without writing anything.
 
