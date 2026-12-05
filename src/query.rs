@@ -39,8 +39,9 @@ impl std::fmt::Display for LatLon {
 /// A `--path-glob` pattern (globset syntax), compiled. It matches a source
 /// path's exact bytes, the whole path, ignoring case; `*` crosses `/`.
 ///
-/// globset folds only ASCII letters (it matches bytes), so the pattern and
-/// paths beyond ASCII are lowercased first, as `--path` does: `Ü` matches `ü`.
+/// globset folds only ASCII letters (it matches bytes), so letters beyond
+/// ASCII are lowercased first, in the pattern and paths, as `--path` does:
+/// `Ü` matches `ü`.
 #[derive(Clone, Debug)]
 pub struct PathGlob {
     pattern: String,
@@ -50,9 +51,12 @@ pub struct PathGlob {
 impl PathGlob {
     pub fn new(pattern: &str) -> Result<PathGlob, globset::Error> {
         let build = |p: &str| globset::GlobBuilder::new(p).case_insensitive(true).build();
-        // Errors as given, not lowercased.
-        build(pattern)?;
-        let matcher = build(&pattern.to_lowercase())?.compile_matcher();
+        let lower = lower_beyond_ascii(pattern);
+        if lower != pattern {
+            // Errors as given, not lowercased.
+            build(pattern)?;
+        }
+        let matcher = build(&lower)?.compile_matcher();
         Ok(PathGlob {
             pattern: pattern.to_string(),
             matcher,
@@ -80,6 +84,68 @@ impl PathGlob {
         }
         is(&lower)
     }
+}
+
+/// A glob with its letters beyond ASCII lowercased, except in `[...]`
+/// classes: globset folds ASCII by itself, and its classes match one byte
+/// each, never a letter beyond ASCII, while lowercasing a range could turn it
+/// around (`[À-ß]` is `[à-ß]`). A lowercase letter is never a special
+/// character, so this changes only what literals match.
+fn lower_beyond_ascii(pattern: &str) -> String {
+    if pattern.is_ascii() {
+        return pattern.to_string();
+    }
+    let mut out = String::with_capacity(pattern.len());
+    let push_lower = |out: &mut String, c: char| {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    };
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                if let Some(escaped) = chars.next() {
+                    push_lower(&mut out, escaped);
+                }
+            }
+            '[' => {
+                // The class as it is, up to its `]`, which is a member when
+                // it comes first (after `!` or `^`), as globset parses it.
+                out.push(c);
+                if let Some(&n @ ('!' | '^')) = chars.peek() {
+                    out.push(n);
+                    chars.next();
+                }
+                let mut first = true;
+                while let Some(c) = chars.next() {
+                    out.push(c);
+                    if c == ']' && !first {
+                        break;
+                    }
+                    // A POSIX class, `[:alpha:]`, has its own `]`.
+                    if c == '[' {
+                        let rest: String = chars.clone().collect();
+                        if let Some(name) = rest
+                            .strip_prefix(':')
+                            .and_then(|r| r.split_once(":]"))
+                            .map(|(name, _)| name)
+                            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase()))
+                        {
+                            let len = name.len() + 3;
+                            out.extend(chars.by_ref().take(len));
+                        }
+                    }
+                    first = false;
+                }
+            }
+            c => push_lower(&mut out, c),
+        }
+    }
+    out
 }
 
 pub fn parse_path_glob(s: &str) -> Result<PathGlob, String> {
@@ -1754,6 +1820,31 @@ mod tests {
         assert_eq!(by_glob("/HOME/SAM/PICS/2019/*"), [beach, plan]);
         assert_eq!(by_glob("*/ümlaut.PNG"), [umlaut]);
         assert_eq!(by_glob("*/ÜMLAUT.png"), [umlaut]);
+    }
+
+    #[test]
+    fn path_glob_classes_keep_their_ranges() {
+        let m = |g: &str, p: &str| PathGlob::new(g).unwrap().is_match(p.as_bytes());
+        // Valid as given, so valid: lowercased, these ranges would turn around.
+        assert!(m("*/[A-_].txt", "/x/_.txt"));
+        assert!(m("*/[A-_].txt", "/x/b.txt"));
+        assert!(m("*/[Z-a].txt", "/x/^.txt"));
+        assert!(PathGlob::new("[À-ß]").is_ok());
+        assert!(PathGlob::new("*/Ü[İ-Ķ]").is_ok());
+        // Nor widened: `[0-Z]` is not `[0-z]`, though it ignores case.
+        assert!(!m("*/[0-Z].txt", "/x/_.txt"));
+        assert!(m("*/[0-Z].txt", "/x/q.txt"));
+        // Letters beyond ASCII still fold outside classes, escaped too,
+        // and a POSIX class ends where its own `]` does.
+        assert!(m("*/Ü[!x]*", "/x/über"));
+        assert!(m("*/\\Übung", "/x/übung"));
+        assert!(m("*/[[:digit:]]Ä", "/x/1ä"));
+        assert_eq!(lower_beyond_ascii("[[:alpha:]É]É"), "[[:alpha:]É]é");
+        assert_eq!(lower_beyond_ascii("[]Ä]Ä[!]Ö]Ö"), "[]Ä]ä[!]Ö]ö");
+        assert_eq!(lower_beyond_ascii("A[Z-a]"), "A[Z-a]");
+        // Errors speak of the pattern as given.
+        let e = PathGlob::new("Ü{").unwrap_err().to_string();
+        assert!(e.contains("'Ü{'"), "{e}");
     }
 
     #[test]
