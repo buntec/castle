@@ -66,8 +66,8 @@ groups, with no sign of more: pass `--limit` with a large number for all.
   also matches `taxes-old/`. Give the full folder path with a trailing `/`,
   and check the hits' `paths` before acting on them.
 - `--path-glob` matches a whole source path against a glob, ignoring case:
-  `*.jpg`, `*.{jpg,png}`, `*/2019/*.pdf`. `*` also crosses `/`, and a pattern
-  without a leading `*` or `/` matches nothing (paths are absolute).
+  `*.jpg`, `*.{jpg,png}`, `*/2019/*.pdf`. `*` also crosses `/`. Paths are
+  absolute: `notes.txt` matches nothing, `*/notes.txt` any file of that name.
 - Filters combine; all must match. Details:
   https://buntec.github.io/castle/commands/#find
 
