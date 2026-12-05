@@ -1,8 +1,9 @@
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useId, useMemo, useRef, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {Field} from '@astryxdesign/core/Field';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, LayoutContent, LayoutHeader, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
@@ -157,6 +158,8 @@ export function SearchPage({
   onSignedOut,
 }: Props) {
   const [limit, setLimit] = useState(PAGE);
+  // The path field's group, which its label names.
+  const pathFieldID = useId();
   // The rows on screen and the sort the server applied to them. Until a
   // request for a new sort succeeds, the headers keep describing these rows.
   // The map asks only for files with a location: its replies are not the list's.
@@ -185,7 +188,11 @@ export function SearchPage({
   }, [isFolders]);
   // Files at one spot of the map, listed by clicking them.
   const [spot, setSpot] = useState<Hit[] | null>(null);
-  const [error, setError] = useState<ApiError | null>(null);
+  // The latest search's failure, with the filters it was for: another
+  // search's error (an invalid path glob under its field) goes as soon as
+  // the filters change, as the Folders view's does.
+  const [failed, setFailed] = useState<{error: ApiError; filters: Filters} | null>(null);
+  const error = failed != null && failed.filters === filters ? failed.error : null;
   const [isLoading, setIsLoading] = useState(false);
   const [retry, setRetry] = useState(0);
   // Files picked for a change to many at once, and the last one picked or
@@ -353,7 +360,7 @@ export function SearchPage({
     if (isFolders) {
       // The Folders view loads, and reports failures, by itself.
       setIsLoading(false);
-      setError(null);
+      setFailed(null);
       return;
     }
     const abort = new AbortController();
@@ -362,7 +369,7 @@ export function SearchPage({
       find(filters, sort, isMap ? MAP_LIMIT : limit, abort.signal, isMap)
         .then(r => {
           setShown({reply: r, sort, isMap, filters});
-          setError(null);
+          setFailed(null);
           // Only files on screen stay picked: a change goes to what is seen.
           const onScreen = new Set(r.hits.map(h => h.hash));
           setPicked(p => (p.size === 0 ? p : new Set([...p].filter(h => onScreen.has(h)))));
@@ -370,7 +377,8 @@ export function SearchPage({
         .catch((e: unknown) => {
           if (abort.signal.aborted) return;
           if (e instanceof SignedOut) onSignedOut();
-          else setError(e instanceof ApiError ? e : new ApiError(0, String(e)));
+          else
+            setFailed({error: e instanceof ApiError ? e : new ApiError(0, String(e)), filters});
         })
         .finally(() => {
           if (!abort.signal.aborted) setIsLoading(false);
@@ -629,25 +637,40 @@ export function SearchPage({
                 width={160}
               />
             </HStack>
-            <HStack gap={3} wrap="wrap" vAlign="end">
-              <TextInput
+            {/* From the top: an error under the path field makes it taller
+                without moving the fields beside it. */}
+            <HStack gap={3} wrap="wrap" vAlign="start">
+              {/* The path and its Glob switch: one label above both, and
+                  any error below both, so they stay together on wrap. */}
+              <Field
                 label={filters.pathGlob ? 'Path matches' : 'Path contains'}
-                size="sm"
+                inputID={pathFieldID}
+                isGroupLabel
                 labelTooltip={filters.pathGlob ? GLOB_INFO : PATH_INFO}
-                placeholder={filters.pathGlob ? '*.jpg' : undefined}
-                value={filters.path}
-                onChange={v => set('path', v)}
                 status={globError != null ? {type: 'error', message: globError.message} : undefined}
-                hasClear
-                width={200}
-              />
-              <Switch
-                label="Glob"
-                size="sm"
-                labelTooltip="Match the path against a pattern such as *.jpg, instead of looking for a part of it"
-                value={filters.pathGlob}
-                onChange={v => set('pathGlob', v)}
-              />
+                width={280}
+              >
+                <HStack gap={2} vAlign="center">
+                  <TextInput
+                    label={filters.pathGlob ? 'Path matches' : 'Path contains'}
+                    isLabelHidden
+                    size="sm"
+                    placeholder={filters.pathGlob ? '*.jpg' : undefined}
+                    value={filters.path}
+                    onChange={v => set('path', v)}
+                    status={globError != null ? {type: 'error'} : undefined}
+                    hasClear
+                    width={200}
+                  />
+                  <Switch
+                    label="Glob"
+                    size="sm"
+                    labelTooltip="Match the path against a pattern such as *.jpg, instead of looking for a part of it"
+                    value={filters.pathGlob}
+                    onChange={v => set('pathGlob', v)}
+                  />
+                </HStack>
+              </Field>
               <TextInput
                 label="Type starts with"
                 size="sm"
@@ -721,12 +744,15 @@ export function SearchPage({
                 width={180}
               />
               {hasFilters && (
-                <Button
-                  label="Clear all"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => onFiltersChange(NO_FILTERS)}
-                />
+                // Level with the fields' boxes, below their labels.
+                <StackItem crossAlignSelf="end">
+                  <Button
+                    label="Clear all"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => onFiltersChange(NO_FILTERS)}
+                  />
+                </StackItem>
               )}
             </HStack>
           </VStack>
