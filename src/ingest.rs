@@ -72,6 +72,9 @@ pub struct Summary {
     pub tagged: u64,
     /// Blobs handled that had all of them already.
     pub already_tagged: u64,
+    /// The tags of `Options::tags` as they are written: in the store's
+    /// spelling if it had the tag (`Family` for `--tag FAMILY`).
+    pub tags: Vec<String>,
 }
 
 /// What a worker reports for one source: the outcome, the size and mtime that
@@ -152,11 +155,8 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
         s.removed,
         s.errors
     );
-    if !opts.tags.is_empty() {
-        let tags: Vec<String> = annotate::normalize_tags(&opts.tags)?
-            .iter()
-            .map(|t| format!("{t:?}"))
-            .collect();
+    if !s.tags.is_empty() {
+        let tags: Vec<String> = s.tags.iter().map(|t| format!("{t:?}")).collect();
         let mut msg = format!(
             "{} {} blob(s) {}",
             if opts.dry_run { "would tag" } else { "tagged" },
@@ -281,8 +281,8 @@ struct Tagging<'a> {
 }
 
 /// Gives blobs the tags of `--tag`, each blob once per run. Each tag's
-/// spelling is looked up once, under the exclusive lock, so a large batch
-/// costs one index lookup per blob and tag.
+/// spelling is looked up once (under the store's lock, which keeps it), so a
+/// large batch costs one index lookup per blob and tag.
 struct Tagger {
     /// Each tag's key and how it is written: as the store already writes
     /// it, else as given (as `annotate::tag_records` does).
@@ -370,6 +370,7 @@ fn write_results(
         let mut without_text = HashSet::new();
         let mut tx = conn.transaction()?;
         let mut tagger = Tagger::new(&tx, tagging.tags, now)?;
+        summary.tags = tagger.tags.iter().map(|(_, t)| t.clone()).collect();
         if !tagger.is_empty() {
             for hash in tagging.unchanged {
                 // Skipped as unchanged, but removed meanwhile: as when hashed.
@@ -1383,6 +1384,7 @@ pub mod tests {
         let s = ingest(&store, &mut conn, &[dir.join("src")], &tagged(&["family"])).unwrap();
         assert_eq!((s.unchanged, s.known, s.new_blobs), (1, 1, 1));
         assert_eq!((s.tagged, s.already_tagged), (1, 1));
+        assert_eq!(s.tags, ["Family"], "reported as the store writes it");
         let want = pairs(&[&fox, &other], &["Family"]);
         assert_eq!(sorted(logged_tags(&store)), want, "one record per blob");
         assert_eq!(indexed_tags(&conn), want);
