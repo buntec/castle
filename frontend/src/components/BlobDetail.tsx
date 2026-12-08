@@ -305,6 +305,11 @@ export function BlobDetail({
                 <Code>{doc.isbn}</Code>
               </MetadataListItem>
             )}
+            {doc?.identifier != null && (
+              <MetadataListItem label="Identifier">
+                <Code>{doc.identifier}</Code>
+              </MetadataListItem>
+            )}
             {doc != null && doc.subjects.length > 0 && (
               <MetadataListItem label="Subjects">{doc.subjects.join(', ')}</MetadataListItem>
             )}

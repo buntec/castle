@@ -74,9 +74,9 @@ column, like photos and videos. Sources, first match wins:
 
 | Source | Documents | `taken_source` |
 |--------|-----------|----------------|
+| The publication day in an EPUB's metadata ([below](#books-epub)) | EPUBs | `metadata` |
 | A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, … | `filename` |
 | `CreationDate` in the PDF's Info dictionary, via `pdfinfo` (poppler) | PDFs | `metadata` |
-| The publication day in an EPUB's metadata ([below](#books-epub)) | EPUBs | `metadata` |
 
 - A date someone put in a file name (`2019-06-14 lease.pdf`) is usually the
   document's own date; a PDF's `CreationDate` is often when it was scanned or
@@ -136,8 +136,9 @@ EPUB 2 and 3 files are read without external tools:
 
 ## Dates from filenames
 
-Photos and videos without a capture time in their metadata, and all
-[documents](#documents), get dates parsed from source filenames such as
+Photos and videos without a capture time in their metadata, and
+[documents](#documents) without a publication day in theirs (all but some
+EPUBs), get dates parsed from source filenames such as
 `IMG_20150614_123045.jpg`, `VID_20150614_123045.mp4` or
 `2019-06-14 lease.pdf`. If several names of the same content have dates, the
 first one ingested wins.
