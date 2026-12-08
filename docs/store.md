@@ -239,5 +239,5 @@ How `castle replicate TO` copies what `TO` lacks (see
 | `docmeta` | What documents say about themselves: title, authors, publisher, publication date, ISBN, creation date, … ([EPUB](metadata.md#books-epub), [Office](metadata.md#office-documents)) |
 | `tags` | Active tags per blob, replayed from the log |
 | `corrections` | Manual capture time and location overrides from the log |
-| `text_fts` | SQLite FTS5 index over text, PDFs, DjVu, EPUBs, Office documents, and OCRed photos (first 1 MiB per blob), plus books' titles and authors |
+| `text_fts` | SQLite FTS5 index over text, PDFs, DjVu, EPUBs, Office documents, and OCRed photos (first 1 MiB per blob), plus books' and Office documents' titles and authors |
 | `log_state` | Highest applied log sequence number (behind log triggers rebuild) |

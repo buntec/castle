@@ -243,28 +243,42 @@ pub struct Office {
 pub fn read(path: &Path, family: Family, max_text: usize) -> Option<Office> {
     let mut zip = Zip::open(path)?;
     let mut buf = TextBuf::new(max_text);
+    // Metadata first: the small parts are read before the body parts can
+    // use up the archive's inflate budget.
     let meta = if family == Family::OpenDocument {
-        if let Some(b) = zip.read("content.xml", zipread::MAX_ENTRY) {
+        let encrypted = odf_encrypted(&mut zip);
+        let meta = if encrypted.iter().any(|e| e == "meta.xml") {
+            DocMeta::default()
+        } else {
+            zip.read("meta.xml", MAX_XML)
+                .map(|b| odf_meta(&xml::decode(&b)))
+                .unwrap_or_default()
+        };
+        if !encrypted.iter().any(|e| e == "content.xml")
+            && let Some(b) = zip.read("content.xml", zipread::MAX_ENTRY)
+        {
             xml_text(&xml::decode(&b), &ODF_TEXT, &mut buf);
         }
-        zip.read("meta.xml", MAX_XML)
-            .map(|b| odf_meta(&xml::decode(&b)))
-            .unwrap_or_default()
+        meta
     } else {
-        let main = main_part(&mut zip);
+        let rels = rels(&mut zip, "");
+        let target = |kind: &str| {
+            rels.iter()
+                .find(|r| r.kind == kind)
+                .map(|r| r.target.clone())
+        };
+        let main = target("officedocument");
+        let core = target("core-properties").unwrap_or_else(|| "docProps/core.xml".to_string());
+        let meta = zip
+            .read(&core, MAX_XML)
+            .map(|b| ooxml_meta(&xml::decode(&b)))
+            .unwrap_or_default();
         match family {
             Family::Word => word_text(&mut zip, main, &mut buf),
             Family::Sheet => sheet_text(&mut zip, main, &mut buf),
             _ => slides_text(&mut zip, main, &mut buf),
         }
-        let core = rels(&mut zip, "")
-            .into_iter()
-            .find(|r| r.kind == "core-properties")
-            .map(|r| r.target)
-            .unwrap_or_else(|| "docProps/core.xml".to_string());
-        zip.read(&core, MAX_XML)
-            .map(|b| ooxml_meta(&xml::decode(&b)))
-            .unwrap_or_default()
+        meta
     };
     let text = buf.into_string();
     Some(Office {
@@ -273,10 +287,35 @@ pub fn read(path: &Path, family: Family, max_text: usize) -> Option<Office> {
     })
 }
 
+/// The entries an OpenDocument's manifest lists as encrypted (a password
+/// protected document): ciphertext, not XML.
+fn odf_encrypted(zip: &mut Zip) -> Vec<String> {
+    let Some(doc) = zip
+        .read("META-INF/manifest.xml", MAX_XML)
+        .and_then(|b| xml::parse(&xml::decode(&b)))
+    else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    doc.descendants("file-entry", &mut entries);
+    entries
+        .iter()
+        .filter(|e| e.child("encryption-data").is_some())
+        .filter_map(|e| {
+            Some(
+                e.attr("full-path")?
+                    .trim()
+                    .trim_start_matches('/')
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
 /// How to read the text of a part.
 struct Rules {
-    /// Only text in elements of this name is read (OOXML's `w:t`, `a:t`);
-    /// None: all text.
+    /// Only text in elements of this name is read (OOXML's `w:t`, `a:t`,
+    /// OpenDocument's `office:body`); None: all text.
     only_in: Option<&'static str>,
     /// Elements whose content is left out.
     skip: &'static [&'static str],
@@ -290,11 +329,12 @@ const OOXML_TEXT: Rules = Rules {
     skip: &["fallback", "rph", "fld"],
 };
 
-/// OpenDocument's `content.xml`: all text but tracked deletions and
-/// comments.
+/// OpenDocument's `content.xml`: the text of its body, but not tracked
+/// deletions, comments or embedded binary data (base64).
 const ODF_TEXT: Rules = Rules {
-    only_in: None,
+    only_in: Some("body"),
     skip: &[
+        "binary-data",
         "tracked-changes",
         "annotation",
         "forms",
@@ -544,8 +584,16 @@ fn shared_strings(doc: &str) -> Vec<String> {
 /// Append the strings of a worksheet's cells to `buf`: shared, inline and
 /// formula results.
 fn cells_text(doc: &str, shared: &[String], buf: &mut TextBuf) {
-    // The open cell's type and value, and where the text is going.
-    let mut kind: Option<String> = None;
+    /// A cell that holds a string: shared (its index in `v`), inline (in
+    /// `is`'s `t`), or a formula's result (in `v`).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Cell {
+        Shared,
+        Inline,
+        Str,
+    }
+    // The open cell's type (None: not a string) and value.
+    let mut kind: Option<Cell> = None;
     let mut value = String::new();
     let (mut in_v, mut in_t, mut skip) = (0usize, 0usize, 0usize);
     xml::walk(doc, |ev| {
@@ -555,7 +603,12 @@ fn cells_text(doc: &str, shared: &[String], buf: &mut TextBuf) {
                 "rph" => skip += 1,
                 "row" => buf.line(),
                 "c" => {
-                    kind = Some(tag.attr("t").unwrap_or_default());
+                    kind = match tag.attr("t").as_deref().map(str::trim) {
+                        Some("s") => Some(Cell::Shared),
+                        Some("inlineStr") => Some(Cell::Inline),
+                        Some("str") => Some(Cell::Str),
+                        _ => None,
+                    };
                     value.clear();
                 }
                 "v" => in_v += 1,
@@ -567,15 +620,15 @@ fn cells_text(doc: &str, shared: &[String], buf: &mut TextBuf) {
                 "v" => in_v = in_v.saturating_sub(1),
                 "t" => in_t = in_t.saturating_sub(1),
                 "c" => {
-                    let s = match kind.take().as_deref().map(str::trim) {
-                        Some("s") => value
+                    let s = match kind.take() {
+                        Some(Cell::Shared) => value
                             .trim()
                             .parse::<usize>()
                             .ok()
                             .and_then(|i| shared.get(i))
                             .map(String::as_str),
-                        Some("inlineStr" | "str") => Some(value.as_str()),
-                        _ => None,
+                        Some(Cell::Inline | Cell::Str) => Some(value.as_str()),
+                        None => None,
                     };
                     if let Some(s) = s.filter(|s| !s.trim().is_empty()) {
                         buf.space();
@@ -585,8 +638,12 @@ fn cells_text(doc: &str, shared: &[String], buf: &mut TextBuf) {
                 _ => {}
             },
             Ev::Text(t) => {
-                let inline = kind.as_deref() == Some("inlineStr");
-                if skip == 0 && ((in_v > 0 && !inline) || (in_t > 0 && inline)) {
+                let wanted = match kind {
+                    Some(Cell::Shared | Cell::Str) => in_v > 0,
+                    Some(Cell::Inline) => in_t > 0,
+                    None => false,
+                };
+                if wanted && skip == 0 {
                     value.push_str(t);
                 }
             }
@@ -677,8 +734,13 @@ fn odf_meta(doc: &str) -> DocMeta {
 /// so those are zero dates of one system or another (Windows' 1601,
 /// OLE's 1899 and 1900, the Mac's 1904, Unix's 1970, DOS's 1980).
 fn date(s: &str) -> Option<String> {
-    let s = s.trim();
-    let d = crate::video::iso_date(s).or_else(|| books::published(s).filter(|d| d.len() == 10))?;
+    // XML Schema allows `t` and `z` in lowercase.
+    let s = s.trim().to_ascii_uppercase();
+    // A day alone, exactly; else a whole date-time, never just its day.
+    let d = match s.len() {
+        10 => books::published(&s).filter(|d| *d == s)?,
+        _ => crate::video::iso_date(&s)?,
+    };
     let year: u32 = d.get(..4)?.parse().ok()?;
     (year >= 1984).then_some(d)
 }
@@ -968,6 +1030,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn encrypted_opendocuments_and_binary_data_give_no_text() {
+        let manifest = r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">
+<manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/>
+<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml" manifest:size="2048">
+<manifest:encryption-data manifest:checksum-type="SHA1/1K" manifest:checksum="AAAA">
+<manifest:algorithm manifest:algorithm-name="Blowfish CFB" manifest:initialisation-vector="AAAA"/>
+</manifest:encryption-data></manifest:file-entry>
+<manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/>
+</manifest:manifest>"#;
+        let cipher: Vec<u8> = (0..2048u32).map(|i| (i * 7919 % 251) as u8).collect();
+        let meta = r#"<office:document-meta><office:meta><dc:title>Locked</dc:title></office:meta></office:document-meta>"#;
+        let bytes = zip_of(&[
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            ("content.xml", &cipher),
+            ("meta.xml", meta.as_bytes()),
+            ("META-INF/manifest.xml", manifest.as_bytes()),
+        ]);
+        let o = read_bytes(
+            "office-odf-encrypted",
+            &bytes,
+            Family::OpenDocument,
+            1 << 20,
+        )
+        .unwrap();
+        assert_eq!(o.text, None);
+        assert_eq!(o.meta.title.as_deref(), Some("Locked"));
+
+        // Embedded base64 and anything outside the body are not text.
+        let content = r#"junk before<office:document-content><office:settings>s</office:settings>
+<office:body><office:text><text:p>Kept<draw:frame><draw:image><office:binary-data>iVBORw0KGgo=</office:binary-data></draw:image></draw:frame></text:p></office:text></office:body>
+</office:document-content>junk after"#;
+        let bytes = zip_of(&[
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            ("content.xml", content.as_bytes()),
+        ]);
+        let o = read_bytes("office-odf-binary", &bytes, Family::OpenDocument, 1 << 20).unwrap();
+        assert_eq!(o.text.as_deref(), Some("Kept"));
+
+        // A cell's type with spaces around it.
+        let mut buf = TextBuf::new(100);
+        cells_text(
+            r#"<row><c t=" inlineStr "><is><t>Padded</t></is></c><c><v>5</v></c></row>"#,
+            &[],
+            &mut buf,
+        );
+        assert_eq!(buf.into_string(), "Padded");
+    }
+
+    #[test]
     fn sniffs_templates_and_variants_from_the_package() {
         let ott = write(
             "office-sniff-1",
@@ -1034,6 +1145,10 @@ pub(crate) mod tests {
             Some("2021-03-04T09:15:00+01:00")
         );
         assert_eq!(date("2021-03-04").as_deref(), Some("2021-03-04"));
+        assert_eq!(
+            date("2021-03-04t09:15:00z").as_deref(),
+            Some("2021-03-04T09:15:00Z")
+        );
         for zero in [
             "1601-01-01T00:00:00Z",
             "1899-12-30T00:00:00",
@@ -1042,6 +1157,11 @@ pub(crate) mod tests {
             "1980-01-01T00:00:00",
             "2021",
             "2021-03",
+            "20210304xx",
+            "2021-03-04T25:00:00Z",
+            "2021-03-04T09:15:00+25:00",
+            "2021-03-04T09:15:00 junk",
+            "2021-03-04 junk",
             "yesterday",
             "",
         ] {

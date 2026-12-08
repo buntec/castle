@@ -176,9 +176,12 @@ binary formats (`.doc`, `.xls`, `.ppt`) get no text or metadata.
   have none and are local time. Dates before 1984 are ignored: no Office
   document is older, so they are zero dates (1601, 1899, 1900, 1904, 1970,
   1980). The modification date is shown but never becomes the date.
-- **Not read:** embedded objects and images, comments, extended properties
-  (`docProps/app.xml`: company, page counts), legacy binary formats, flat XML
-  OpenDocument (`.fodt`). A malformed file just gets what could be read.
+- **Not read:** password-protected OpenDocument files' encrypted parts (as
+  listed in `META-INF/manifest.xml`: such a file has no text, and no
+  metadata if that is encrypted too; password-protected OOXML files are not
+  zips and get neither), embedded objects and images, comments, extended
+  properties (`docProps/app.xml`: company, page counts), legacy binary
+  formats, flat XML OpenDocument (`.fodt`). A malformed file just gets what could be read.
 - **Limits:** as for [EPUB](#books-epub): 16 MiB per zip entry, 64 MiB per
   file, 4 MiB for metadata and relationship parts.
 
