@@ -4,6 +4,7 @@ mod annotate;
 mod archive;
 mod backup;
 mod config;
+mod dataless;
 mod db;
 mod export;
 mod extract;
@@ -442,6 +443,9 @@ fn serve_settings(
 }
 
 fn main() -> Result<()> {
+    // First, while there is one thread: the I/O policy is per process. Every
+    // command, since any may read files in iCloud Drive (sources, a store).
+    dataless::allow_downloads();
     let mut cli = Cli::parse();
     // The other end of `replicate HOST:PATH` is given its store, and reads
     // no config file: a config there must not redirect or break it.
