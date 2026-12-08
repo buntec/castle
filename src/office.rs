@@ -337,10 +337,12 @@ struct Rules {
 
 /// WordprocessingML and DrawingML: text runs are `t` elements. Left out:
 /// the fallback of alternate content (a text box's copy for older
-/// readers), phonetic guides, and fields (slide numbers, dates).
+/// readers), phonetic guides, fields (slide numbers, dates), and text a
+/// tracked move took away (it is read where it went, `w:moveTo`; deleted
+/// text is `w:delText`, never read).
 const OOXML_TEXT: Rules = Rules {
     only_in: Some("t"),
-    skip: &["fallback", "rph", "fld"],
+    skip: &["fallback", "rph", "fld", "movefrom"],
 };
 
 /// OpenDocument's `content.xml`: the text of its body, but not tracked
@@ -1179,6 +1181,15 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(family("application/vnd.ms-excel"), None);
+    }
+
+    #[test]
+    fn moved_text_is_read_once_where_it_went() {
+        let doc = r#"<w:body><w:p><w:moveFromRangeStart w:id="1"/><w:moveFrom><w:r><w:t>Moved</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id="1"/><w:r><w:t>stays</w:t></w:r></w:p>
+<w:p><w:moveTo><w:r><w:t>Moved</w:t></w:r></w:moveTo></w:p></w:body>"#;
+        let mut buf = TextBuf::new(100);
+        xml_text(doc, &OOXML_TEXT, &mut buf);
+        assert_eq!(buf.into_string(), "stays\n\nMoved");
     }
 
     #[test]

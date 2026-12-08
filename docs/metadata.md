@@ -153,7 +153,7 @@ binary formats (`.doc`, `.xls`, `.ppt`) get no text or metadata.
 
 | Format | Text |
 |--------|------|
-| Word | The body's paragraphs and tables, text boxes, then footnotes, endnotes, headers and footers; not deleted text (tracked changes) or field codes |
+| Word | The body's paragraphs and tables, text boxes, then footnotes, endnotes, headers and footers; not text deleted or moved away (tracked changes; moved text is read where it went) or field codes |
 | PowerPoint | Each slide's text in the presentation's order, followed by its speaker notes; not slide numbers and other fields |
 | Excel | Each sheet in the workbook's order: its name, then the text of its cells (shared, inline and formula strings), a row per line; numbers are left out |
 | OpenDocument | `content.xml`: headings, paragraphs, lists, table cells (spreadsheets' cells as shown, numbers included), slides and notes; not comments or tracked deletions |
