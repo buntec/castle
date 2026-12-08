@@ -33,7 +33,7 @@ mod sys {
 
 /// Let reads of dataless files download them, whatever the parent process's
 /// policy. Call it before starting threads. Failing is not fatal: the reads
-/// that need a download then fail, and are reported (`not_downloaded`).
+/// that need a download then fail, and are reported (`message`).
 pub fn allow_downloads() {
     #[cfg(target_os = "macos")]
     // SAFETY: plain system call, no pointers.
@@ -46,23 +46,27 @@ pub fn allow_downloads() {
     }
 }
 
-/// What `ingest` reports for a file that `not_downloaded` describes.
+/// What `ingest` reports for a file that is stored only in iCloud and could
+/// not be downloaded.
 pub const NOT_DOWNLOADED: &str = "stored only in iCloud and could not be downloaded";
 
 /// The plain message for `err`, from reading `path`, if it is because the file
 /// is stored only in iCloud and could not be downloaded; `None` otherwise.
-pub fn message(err: &anyhow::Error, path: &Path) -> Option<&'static str> {
-    not_downloaded(err, path).then_some(NOT_DOWNLOADED)
-}
-
-/// Whether `err`, from reading `path`, is because the file is stored only in
-/// iCloud and could not be downloaded: a read refused with `EDEADLK`, or any
-/// error on a file that is still dataless (offline, for example).
-fn not_downloaded(err: &anyhow::Error, path: &Path) -> bool {
-    err.chain()
+/// That is a read refused with `EDEADLK` (the I/O policy forbids downloads),
+/// or any error on a file that is still dataless (offline, for example): then
+/// the cause follows, since it may not be about the download at all.
+pub fn message(err: &anyhow::Error, path: &Path) -> Option<String> {
+    let refused = err
+        .chain()
         .filter_map(|e| e.downcast_ref::<io::Error>())
-        .any(is_refused_download)
-        || is_dataless(path)
+        .any(is_refused_download);
+    if refused {
+        Some(NOT_DOWNLOADED.to_string())
+    } else if is_dataless(path) {
+        Some(format!("{NOT_DOWNLOADED} ({})", err.root_cause()))
+    } else {
+        None
+    }
 }
 
 /// A read of a dataless file that the I/O policy did not let download it.
@@ -99,14 +103,12 @@ mod tests {
         let err = Err::<(), _>(io::Error::from_raw_os_error(libc::EDEADLK))
             .context("reading /nonexistent/castle-test/a.jpg")
             .unwrap_err();
-        assert_eq!(not_downloaded(&err, path), cfg!(target_os = "macos"));
-        let expected = cfg!(target_os = "macos").then_some(NOT_DOWNLOADED);
+        let expected = cfg!(target_os = "macos").then(|| NOT_DOWNLOADED.to_string());
         assert_eq!(message(&err, path), expected);
 
         let other = Err::<(), _>(io::Error::from_raw_os_error(libc::EIO))
             .context("reading /nonexistent/castle-test/a.jpg")
             .unwrap_err();
-        assert!(!not_downloaded(&other, path));
         assert_eq!(message(&other, path), None);
     }
 
