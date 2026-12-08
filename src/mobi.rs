@@ -31,6 +31,9 @@ const MAX_RAW: usize = 32 * 1024 * 1024;
 const MAX_CDICS: u32 = 64;
 const MAX_DEPTH: u32 = 32;
 const MAX_EXPANDED: usize = 32 * 1024 * 1024;
+/// HUFF/CDIC: bytes of phrases loaded from the dictionaries, counting each
+/// phrase's own overhead (offsets may point many phrases at one long one).
+const MAX_DICT: usize = 16 * 1024 * 1024;
 
 const NO_COMPRESSION: u16 = 1;
 const PALMDOC: u16 = 2;
@@ -95,11 +98,15 @@ impl<R: Read + Seek> PalmDb<R> {
 }
 
 fn be16(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
+    Some(u16::from_be_bytes(
+        b.get(at..at.checked_add(2)?)?.try_into().ok()?,
+    ))
 }
 
 fn be32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    Some(u32::from_be_bytes(
+        b.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
 }
 
 /// What a record 0 (of a MOBI 7 or a KF8 book) says.
@@ -126,8 +133,9 @@ impl Header {
             return None;
         }
         let mobi_len = be32(rec, 20)? as usize;
+        let mobi_end = mobi_len.saturating_add(16);
         // A field of the MOBI header, if the header is long enough for it.
-        let field = |at: usize| be32(rec, at).filter(|_| at + 4 <= 16 + mobi_len);
+        let field = |at: usize| be32(rec, at).filter(|_| at + 4 <= mobi_end);
         let version = field(36).unwrap_or(0);
         let encoding = match field(28) {
             Some(65001) => encoding_rs::UTF_8,
@@ -136,7 +144,9 @@ impl Header {
         let full_name = match (field(84), field(88)) {
             (Some(off), Some(len)) if len > 0 => {
                 let (off, len) = (off as usize, len as usize);
-                (off.checked_add(len)? <= rec.len()).then_some((off, len))
+                off.checked_add(len)
+                    .is_some_and(|end| end <= rec.len())
+                    .then_some((off, len))
             }
             _ => None,
         };
@@ -146,7 +156,7 @@ impl Header {
         };
         let fdst = field(0xC0).filter(|&f| version >= 8 && f != u32::MAX && f != 0);
         let exth = match field(128) {
-            Some(flags) if flags & 0x40 != 0 => exth(rec, 16 + mobi_len),
+            Some(flags) if flags & 0x40 != 0 => exth(rec, mobi_end),
             _ => Vec::new(),
         };
         Some(Header {
@@ -176,15 +186,16 @@ impl Header {
 /// The EXTH records at `at` in record 0: (type, (start, end)) of their data.
 fn exth(rec: &[u8], at: usize) -> Vec<(u32, (usize, usize))> {
     let mut out = Vec::new();
-    if rec.get(at..at + 4) != Some(b"EXTH") {
+    if at.checked_add(4).and_then(|end| rec.get(at..end)) != Some(b"EXTH") {
         return out;
     }
     let Some(count) = be32(rec, at + 8) else {
         return out;
     };
+    // EXTH, its length and the count are in `rec`: this does not overflow.
     let mut p = at + 12;
     for _ in 0..count {
-        let (Some(ty), Some(len)) = (be32(rec, p), be32(rec, p + 4)) else {
+        let (Some(ty), Some(len)) = (be32(rec, p), be32(rec, p.saturating_add(4))) else {
             break;
         };
         let len = len as usize;
@@ -199,14 +210,20 @@ fn exth(rec: &[u8], at: usize) -> Vec<(u32, (usize, usize))> {
 }
 
 fn metadata(rec: &[u8], h: &Header) -> DocMeta {
-    let text =
-        |(start, end): (usize, usize)| h.encoding.decode_without_bom_handling(&rec[start..end]).0;
+    // Some writers end a string with NULs (counted in its length).
+    let text = |(start, end): (usize, usize)| {
+        let b = &rec[start..end];
+        let b = &b[..b.len() - b.iter().rev().take_while(|&&c| c == 0).count()];
+        h.encoding.decode_without_bom_handling(b).0
+    };
     let first = |t: u32| h.exth_all(t).find_map(|r| books::field(&text(r)));
     let mut m = DocMeta {
-        title: h
-            .full_name
-            .and_then(|(off, len)| books::field(&text((off, off + len))))
-            .or_else(|| first(503)),
+        // The updated title (503) supersedes the header's full name, which
+        // may be older, cut short, or made from a file name.
+        title: first(503).or_else(|| {
+            h.full_name
+                .and_then(|(off, len)| books::field(&text((off, off + len))))
+        }),
         language: first(524).or_else(|| locale(h.locale).map(str::to_string)),
         publisher: first(101),
         published: h.exth_all(106).find_map(|r| books::published(&text(r))),
@@ -286,8 +303,9 @@ fn text<R: Read + Seek>(
     }
     let mut raw = raw_text(db, base, h)?;
     if let Some(fdst) = h.fdst
-        && let Some(end) = db
-            .record(base + fdst as usize)
+        && let Some(end) = base
+            .checked_add(fdst as usize)
+            .and_then(|i| db.record(i))
             .and_then(|r| text_flow_end(&r))
     {
         raw.truncate(end);
@@ -306,10 +324,11 @@ fn kf8<R: Read + Seek>(db: &mut PalmDb<R>, rec0: &[u8], h: &Header) -> Option<(u
         return None;
     }
     let (start, end) = h.exth_all(121).next()?;
-    let at = be32(&rec0[start..end], 0)? as usize;
+    // `u32::MAX`: no KF8 part.
+    let at = be32(&rec0[start..end], 0).filter(|&at| at != u32::MAX)? as usize;
     // The boundary names KF8's record 0; some writers name the BOUNDARY
     // record before it.
-    for i in [at, at + 1] {
+    for i in [Some(at), at.checked_add(1)].into_iter().flatten() {
         if let Some(h) = db.record(i).and_then(|r| Header::parse(&r))
             && h.version >= 8
         {
@@ -461,7 +480,7 @@ struct Huff {
 
 impl Huff {
     fn load<R: Read + Seek>(db: &mut PalmDb<R>, base: usize, (at, n): (u32, u32)) -> Option<Huff> {
-        let at = base + at as usize;
+        let at = base.checked_add(at as usize)?;
         let huff = db.record(at)?;
         if huff.get(..8)? != b"HUFF\0\0\0\x18" {
             return None;
@@ -469,7 +488,7 @@ impl Huff {
         let (off1, off2) = (be32(&huff, 8)? as usize, be32(&huff, 12)? as usize);
         let mut dict1 = Vec::with_capacity(256);
         for i in 0..256 {
-            let v = be32(&huff, off1 + 4 * i)?;
+            let v = be32(&huff, off1.checked_add(4 * i)?)?;
             let (len, term, max) = (v & 0x1f, v & 0x80 != 0, u64::from(v >> 8));
             if len == 0 || (len <= 8 && !term) {
                 return None;
@@ -479,14 +498,16 @@ impl Huff {
         let mut mincode = [0u64; 33];
         let mut maxcode = [u32::MAX as u64; 33];
         for len in 1..33 {
-            let min = u64::from(be32(&huff, off2 + 8 * (len - 1))?);
-            let max = u64::from(be32(&huff, off2 + 8 * (len - 1) + 4)?);
+            let at = off2.checked_add(8 * (len - 1))?;
+            let min = u64::from(be32(&huff, at)?);
+            let max = u64::from(be32(&huff, at.checked_add(4)?)?);
             mincode[len] = min << (32 - len);
             maxcode[len] = ((max + 1) << (32 - len)) - 1;
         }
         let mut phrases = Vec::new();
+        let mut loaded = 0usize;
         for i in 1..n.min(MAX_CDICS + 1) {
-            let cdic = db.record(at + i as usize)?;
+            let cdic = db.record(at.checked_add(i as usize)?)?;
             if cdic.get(..8)? != b"CDIC\0\0\0\x10" {
                 return None;
             }
@@ -498,6 +519,10 @@ impl Huff {
                 let data = cdic
                     .get(off + 2..off + 2 + usize::from(len & 0x7fff))?
                     .to_vec();
+                loaded += data.len() + size_of::<Phrase>();
+                if loaded > MAX_DICT {
+                    return None;
+                }
                 phrases.push(if len & 0x8000 != 0 {
                     Phrase::Plain(data)
                 } else {
@@ -752,19 +777,21 @@ pub(crate) mod tests {
             text_len: html.len() as u32,
             text_records: records.len() as u16,
             extra_flags: 0b11,
-            full_name: "The Lighthouse Keeper",
+            // Superseded by the updated title (503).
+            full_name: "Lighthouse_Keep",
             locale: 0x09,
             exth: vec![
                 exth_str(100, "Ann Quill"),
                 exth_str(100, "Bob Writer"),
                 exth_str(101, "Harbour Press"),
                 exth_str(103, "<p>A <b>quiet</b> story.</p>"),
-                exth_str(104, "978-3-16-148410-0"),
+                // Some writers end strings with NULs.
+                exth_str(104, "978-3-16-148410-0\0"),
                 exth_str(105, "Fiction"),
                 exth_str(105, "Sea"),
-                exth_str(106, "2014-03-09T00:00:00+00:00"),
+                exth_str(106, "2014-03-09T00:00:00+00:00\0"),
                 exth_str(113, "B00MADEUP1"),
-                exth_str(503, "Lighthouse Keeper (updated)"),
+                exth_str(503, "The Lighthouse Keeper\0\0"),
                 exth_str(524, "en-GB"),
             ],
             ..Rec0::default()
@@ -841,6 +868,11 @@ pub(crate) mod tests {
     /// A MOBI 7 + KF8 book: different text in each part; KF8's has a style
     /// flow after the HTML.
     pub(crate) fn joint() -> Vec<u8> {
+        joint_at(3)
+    }
+
+    /// `joint()` with EXTH 121 (the KF8 boundary) set to `boundary`.
+    fn joint_at(boundary: u32) -> Vec<u8> {
         let old = b"<p>Old format text.</p>".to_vec();
         let html = b"<?xml version=\"1.0\"?><html><head><title>x</title></head><body aid=\"0\"></body></html>\
             <p aid=\"1\">New format text.</p>";
@@ -858,8 +890,8 @@ pub(crate) mod tests {
                 text_len: old.len() as u32,
                 text_records: 1,
                 full_name: "Joint",
-                // KF8's record 0 is record 3.
-                exth: vec![(121, 3u32.to_be_bytes().to_vec())],
+                // KF8's record 0 is record 3, after BOUNDARY.
+                exth: vec![(121, boundary.to_be_bytes().to_vec())],
                 ..Rec0::default()
             }),
             compress(&old),
@@ -883,37 +915,87 @@ pub(crate) mod tests {
     fn kf8_text_wins_and_stops_at_the_styles() {
         let book = read_bytes(joint()).unwrap();
         assert_eq!(book.text.as_deref(), Some("New format text."));
+        // A boundary naming the BOUNDARY record.
+        let book = read_bytes(joint_at(2)).unwrap();
+        assert_eq!(book.text.as_deref(), Some("New format text."));
+        // No KF8 part (`u32::MAX`), or one that is not there: MOBI 7's text.
+        for b in [u32::MAX, u32::MAX - 1, 1] {
+            let book = read_bytes(joint_at(b)).unwrap();
+            assert_eq!(book.text.as_deref(), Some("Old format text."), "{b}");
+        }
     }
 
     #[test]
-    fn huff_cdic() {
-        // A code where every byte is an 8-bit code for phrase 255 - byte;
-        // phrases are literal bytes, but phrase 254 (code 0x01) is itself
-        // compressed: it stands for "ab".
+    fn kf8_only() {
+        let html = b"<html><body><p>Only KF8.</p></body></html>";
+        let mut raw = html.to_vec();
+        raw.extend_from_slice(b"p { margin: 0 }");
+        let mut fdst = b"FDST".to_vec();
+        put32(&mut fdst, 12);
+        put32(&mut fdst, 2);
+        for v in [0, html.len(), html.len(), raw.len()] {
+            put32(&mut fdst, v as u32);
+        }
+        let b = palmdb(&[
+            rec0(&Rec0 {
+                text_len: raw.len() as u32,
+                text_records: 1,
+                version: 8,
+                fdst: 2,
+                full_name: "Only",
+                ..Rec0::default()
+            }),
+            compress(&raw),
+            fdst,
+        ]);
+        let book = read_bytes(b).unwrap();
+        assert_eq!(book.text.as_deref(), Some("Only KF8."));
+        assert_eq!(book.meta.title.as_deref(), Some("Only"));
+    }
+
+    /// A HUFF record of `dict1` (256 entries) and `dict2` (min and max code
+    /// of each length 1 to 32), and a CDIC record of `phrases` (literal or
+    /// themselves compressed) at `offsets` (by default, one each).
+    fn huff_cdic_records(
+        dict1: &[u32],
+        dict2: &[u32],
+        phrases: &[(bool, Vec<u8>)],
+        bits: u32,
+        offsets: Option<Vec<u16>>,
+    ) -> (Vec<u8>, Vec<u8>) {
         let mut huff = b"HUFF\0\0\0\x18".to_vec();
         put32(&mut huff, 24);
         put32(&mut huff, 24 + 1024);
         huff.resize(24, 0);
-        for _ in 0..256 {
-            put32(&mut huff, (255 << 8) | 0x80 | 8);
+        for v in dict1 {
+            put32(&mut huff, *v);
         }
-        huff.extend_from_slice(&[0; 64 * 4]);
+        for v in dict2 {
+            put32(&mut huff, *v);
+        }
+        let n = offsets.as_ref().map_or(phrases.len(), Vec::len);
         let mut cdic = b"CDIC\0\0\0\x10".to_vec();
-        put32(&mut cdic, 256);
-        put32(&mut cdic, 8);
+        put32(&mut cdic, n as u32);
+        put32(&mut cdic, bits);
         let mut data = Vec::new();
-        for r in 0..256usize {
-            put16(&mut cdic, (512 + data.len()) as u16);
-            let (flag, body) = match r {
-                254 => (0, b"ab".to_vec()),
-                _ => (0x8000, vec![255 - r as u8]),
-            };
-            put16(&mut data, flag | body.len() as u16);
+        let mut at = Vec::new();
+        for (literal, body) in phrases {
+            at.push((2 * n + data.len()) as u16);
+            put16(
+                &mut data,
+                if *literal { 0x8000 } else { 0 } | body.len() as u16,
+            );
             data.extend(body);
         }
+        for off in offsets.unwrap_or(at) {
+            put16(&mut cdic, off);
+        }
         cdic.extend(data);
-        let text = b"<p>xx\x01yy</p>".to_vec();
-        let b = palmdb(&[
+        (huff, cdic)
+    }
+
+    fn huff_book(text: Vec<u8>, (huff, cdic): (Vec<u8>, Vec<u8>)) -> Vec<u8> {
+        palmdb(&[
             rec0(&Rec0 {
                 compression: HUFF_CDIC,
                 text_len: 12,
@@ -924,9 +1006,68 @@ pub(crate) mod tests {
             text,
             huff,
             cdic,
-        ]);
-        let book = read_bytes(b).unwrap();
+        ])
+    }
+
+    #[test]
+    fn huff_cdic() {
+        // A code where every byte is an 8-bit code (terminal: its first
+        // byte says it all) for phrase 255 - byte; phrases are literal
+        // bytes, but phrase 254 (code 0x01) is itself compressed: "ab".
+        let dict1 = [(255 << 8) | 0x80 | 8; 256];
+        let phrases: Vec<(bool, Vec<u8>)> = (0..256usize)
+            .map(|r| match r {
+                254 => (false, b"ab".to_vec()),
+                _ => (true, vec![255 - r as u8]),
+            })
+            .collect();
+        let records = huff_cdic_records(&dict1, &[0; 64], &phrases, 8, None);
+        let book = read_bytes(huff_book(b"<p>xx\x01yy</p>".to_vec(), records)).unwrap();
         assert_eq!(book.text.as_deref(), Some("xxabyy"));
+    }
+
+    #[test]
+    fn huff_cdic_longer_codes() {
+        // Codes whose first byte is 1 to 255 are 8 bits, for phrases 2 to
+        // 256 (byte 257 - phrase); those starting with byte 0 are not
+        // terminal: 9 bits, `000000000` for phrase 1, `000000001` for 0.
+        let mut dict1 = [(257 << 8) | 0x80 | 8; 256];
+        dict1[0] = 9;
+        let mut dict2 = [0u32; 64];
+        // Length 9: min code 0, max code 1.
+        dict2[2 * 8 + 1] = 1;
+        let mut phrases = vec![(true, b"Z".to_vec()), (true, b"Y".to_vec())];
+        phrases.extend((2..257usize).map(|r| (true, vec![(257 - r) as u8])));
+        let records = huff_cdic_records(&dict1, &dict2, &phrases, 9, None);
+        // `<p>`, Y, Z, `</p>`, as bits.
+        let mut bits = String::new();
+        for c in b"<p>" {
+            bits += &format!("{c:08b}");
+        }
+        bits += "000000000000000001";
+        for c in b"</p>" {
+            bits += &format!("{c:08b}");
+        }
+        while !bits.len().is_multiple_of(8) {
+            bits.push('0');
+        }
+        let text: Vec<u8> = (0..bits.len() / 8)
+            .map(|i| u8::from_str_radix(&bits[8 * i..8 * i + 8], 2).unwrap())
+            .collect();
+        let book = read_bytes(huff_book(text, records)).unwrap();
+        assert_eq!(book.text.as_deref(), Some("YZ"));
+    }
+
+    #[test]
+    fn huff_cdic_phrases_sharing_bytes_are_capped() {
+        // Every one of 65536 offsets is 0xffff, which points into the
+        // offset table, at bytes `ff ff`: a literal phrase of 32 KiB. 2 GiB
+        // if each were loaded. The book keeps its metadata, without text.
+        let dict1 = [(255 << 8) | 0x80 | 8; 256];
+        let offsets = Some(vec![0xffff; 65536]);
+        let records = huff_cdic_records(&dict1, &[0; 64], &[], 16, offsets);
+        let book = read_bytes(huff_book(b"xx".to_vec(), records)).unwrap();
+        assert!(book.text.is_none());
     }
 
     #[test]

@@ -148,7 +148,7 @@ are read without external tools too, into the same fields:
 
 | Field | From |
 |-------|------|
-| title | The MOBI header's full name, else EXTH 503 (updated title) |
+| title | EXTH 503 (updated title), else the MOBI header's full name |
 | authors | Every EXTH 100 |
 | published | EXTH 106; a day becomes the book's date, as for EPUB |
 | language | EXTH 524, else the header's locale (`en`, `de`, …) |

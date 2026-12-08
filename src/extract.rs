@@ -211,6 +211,11 @@ pub fn sniff(head: &[u8]) -> Option<String> {
     if let Some(mime) = raw::sniff(head) {
         return Some(mime.to_string());
     }
+    // Before `infer` too, which takes a book whose (Palm database) name
+    // starts with `MZ` or `BC` for a Windows program or LLVM bitcode.
+    if head.get(60..68) == Some(b"BOOKMOBI") {
+        return Some(MOBI.to_string());
+    }
     if let Some(t) = infer::get(head) {
         return Some(t.mime_type().to_string());
     }
@@ -940,6 +945,17 @@ mod tests {
         );
         let text = text_of(&path, x.mime.as_deref(), x.kind, |_| None).unwrap();
         assert!(text.unwrap().ends_with("log said so."));
+
+        // Its Palm database name comes first: one starting with `MZ` or
+        // `BC` must not make it a Windows program or LLVM bitcode.
+        for name in [b"MZ", b"BC"] {
+            let mut bytes = crate::mobi::tests::mobi7();
+            bytes[..2].copy_from_slice(name);
+            assert_eq!(
+                sniff(&bytes).as_deref(),
+                Some("application/x-mobipocket-ebook")
+            );
+        }
 
         // A joint MOBI 7 + KF8 book: KF8's text.
         std::fs::write(&path, crate::mobi::tests::joint()).unwrap();
