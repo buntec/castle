@@ -234,10 +234,10 @@ How `castle replicate TO` copies what `TO` lacks (see
 | `blobs` | One row per live blob: hash, size, sniffed MIME type, kind |
 | `provenance` | Every `(device, path)` source: size, mtime, ingest timestamp |
 | `removed` | Tombstones for removed hashes |
-| `media` | Capture time, GPS, and camera from EXIF (photos) and `ffprobe` (videos); documents' dates from `pdfinfo` (PDFs), EPUB metadata and filenames |
+| `media` | Capture time, GPS, and camera from EXIF (photos) and `ffprobe` (videos); documents' dates from `pdfinfo` (PDFs), EPUB and comic metadata and filenames |
 | `phash` | 64-bit perceptual hashes of photos for `dups --similar` |
-| `docmeta` | What documents say about themselves: title, authors, publisher, publication date, ISBN, … ([EPUB](metadata.md#books-epub)) |
+| `docmeta` | What documents say about themselves: title, authors, publisher, publication date, ISBN, … ([EPUB](metadata.md#books-epub), [comics](metadata.md#comics-cbz-cbr)) |
 | `tags` | Active tags per blob, replayed from the log |
 | `corrections` | Manual capture time and location overrides from the log |
-| `text_fts` | SQLite FTS5 index over text, PDFs, DjVu, EPUBs, and OCRed photos (first 1 MiB per blob), plus books' titles and authors |
+| `text_fts` | SQLite FTS5 index over text, PDFs, DjVu, EPUBs, comics' summaries, and OCRed photos (first 1 MiB per blob), plus books' and comics' titles and authors |
 | `log_state` | Highest applied log sequence number (behind log triggers rebuild) |

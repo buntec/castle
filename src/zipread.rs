@@ -62,6 +62,12 @@ impl Zip {
         })
     }
 
+    /// The names of its file entries (not directories), in no particular
+    /// order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
     /// The inflated content of entry `name`, if it is stored or deflated,
     /// inflates to at most `cap` bytes (and to no more than is left of the
     /// archive's total), and its size and CRC check out.

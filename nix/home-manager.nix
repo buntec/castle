@@ -30,6 +30,9 @@ let
     }
     // lib.optionalAttrs (cfg.tools.tesseract != null) {
       tesseract = lib.getExe' cfg.tools.tesseract "tesseract";
+    }
+    // lib.optionalAttrs (cfg.tools.libarchive != null) {
+      bsdtar = lib.getExe' cfg.tools.libarchive "bsdtar";
     };
 
   # Merged here rather than assigned to `settings.tools`, which would take
@@ -58,6 +61,7 @@ let
     ffprobe = "ffmpeg";
     ffmpeg = "ffmpeg";
     tesseract = "tesseract";
+    bsdtar = "libarchive";
   };
   checkTool =
     name: path:
@@ -207,6 +211,7 @@ in
       djvulibre = toolOption "djvulibre" pkgs.djvulibre "`djvutxt`";
       ffmpeg = toolOption "ffmpeg" pkgs.ffmpeg "`ffprobe` and `ffmpeg`";
       tesseract = toolOption "tesseract" pkgs.tesseract "`tesseract`";
+      libarchive = toolOption "libarchive" pkgs.libarchive "`bsdtar`";
     };
 
     service = {

@@ -46,7 +46,9 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |
 | `src/raw.rs`        | camera RAW types and where their EXIF is                |
 | `src/epub.rs`       | EPUB text (spine order) and Dublin Core metadata        |
-| `src/books.rs`      | `DocMeta`: any document's own metadata; ISBNs, dates    |
+| `src/comic.rs`      | comics (CBZ, CBR): told by `ComicInfo.xml`, its metadata |
+| `src/rar.rs`        | RAR 4/5 entry names from headers, for CBR detection     |
+| `src/books.rs`      | `DocMeta`, `Book`: a document's own metadata; ISBNs, dates |
 | `src/zipread.rs`    | reading zip entries, with inflate caps (zip bombs)      |
 | `src/xml.rs`        | lenient XHTML-to-text, small XML element trees          |
 | `src/phash.rs`      | perceptual hashes of photos, grouping similar ones      |

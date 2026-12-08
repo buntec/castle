@@ -1,7 +1,8 @@
 //! External command-line tools: pdftotext and djvutxt for text, pdfinfo for
 //! PDF dates (and with pdftoppm and tesseract, OCR), ffprobe for video metadata, ffmpeg for
 //! previews of videos and HEIC photos in the web UI and for perceptual hashes
-//! of HEIC and AVIF photos. restic for `castle backup` and `castle restore`.
+//! of HEIC and AVIF photos, bsdtar for the ComicInfo.xml of RAR comics (CBR).
+//! restic for `castle backup` and `castle restore`.
 //!
 //! Tools are optional: when one is missing, the file is still indexed, just
 //! without what the tool would have found, and `castle ingest` / `castle reindex` report how many files
@@ -80,10 +81,12 @@ pub static PDFINFO: Tool = Tool::new("pdfinfo", "poppler", "their date from the 
 // For OCR (`--ocr`), which checks for them up front instead of counting.
 pub static PDFTOPPM: Tool = Tool::new("pdftoppm", "poppler", TEXT, &[]);
 pub static TESSERACT: Tool = Tool::new("tesseract", "tesseract", TEXT, &[]);
+// Unpacks a RAR comic's (CBR's) ComicInfo.xml: libarchive reads RAR 4 and 5.
+pub static BSDTAR: Tool = Tool::new("bsdtar", "libarchive", "comic metadata", &[]);
 // For `castle backup` and `castle restore`, which fail without it.
 pub static RESTIC: Tool = Tool::new("restic", "restic", "backups", &[]);
 
-pub const ALL: [&Tool; 5] = [&PDFTOTEXT, &PDFINFO, &DJVUTXT, &FFPROBE, &FFMPEG];
+pub const ALL: [&Tool; 6] = [&PDFTOTEXT, &PDFINFO, &DJVUTXT, &FFPROBE, &FFMPEG, &BSDTAR];
 
 /// Run `tool <args> <file> [-]` and return at most `limit` bytes of its output
 /// as text. Returns None when the tool is missing, fails without output, times
@@ -100,6 +103,25 @@ pub fn extract_text(tool: &Tool, file: &Path, limit: u64) -> Option<String> {
     }
     let text = capture(cmd, tool.name, file, limit, TIMEOUT)?.stdout;
     (!text.trim().is_empty()).then_some(text)
+}
+
+/// The content of entry `name` of the archive `file`, unpacked by `tool`
+/// (bsdtar), if it is at most `limit` bytes. None when the tool is missing
+/// or fails, or the entry is bigger.
+pub fn archive_entry(tool: &Tool, file: &Path, name: &str, limit: u64) -> Option<Vec<u8>> {
+    let Some(exe) = tool.path() else {
+        tool.skipped.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let mut cmd = Command::new(exe);
+    // Extract to stdout, only the first entry of that name; `--` ends the
+    // options, so a name is never taken for one.
+    cmd.args(["-x", "-O", "-q", "-f"])
+        .arg(file)
+        .arg("--")
+        .arg(name);
+    let out = capture_bytes(cmd, tool.name, file, limit + 1, TIMEOUT)?;
+    (out.success && !out.truncated).then_some(out.stdout)
 }
 
 /// What a command printed, and whether it finished successfully.
