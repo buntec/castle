@@ -157,7 +157,7 @@ used (`windows-1251` is common), else UTF-8.
 |-------|------|
 | title | `title-info/book-title` |
 | authors | `title-info/author`: first, middle and last name, else the nickname (not `document-info`'s authors, who made the file) |
-| published | `title-info/date` (its `value` attribute, else its text), else `publish-info/year` |
+| published | `title-info/date` (its `value` attribute, else its text; a value that pads the text's year with `-01-01`, as tools write it, stays a year), else `publish-info/year` |
 | language | `title-info/lang` |
 | publisher, isbn | `publish-info/publisher`, `publish-info/isbn` (with a valid check digit) |
 | identifier | `document-info/id` |

@@ -340,13 +340,7 @@ fn metadata(description: &Element) -> DocMeta {
             books::push_unique(&mut m.subjects, books::field(&g.text()));
         }
         m.language = text_of(Some(ti), "lang");
-        // When it was written: the `value` attribute is the machine-readable
-        // form of the text.
-        m.published = ti.children_named("date").find_map(|d| {
-            d.attr("value")
-                .and_then(books::published)
-                .or_else(|| books::published(&d.text()))
-        });
+        m.published = ti.children_named("date").find_map(date);
         m.description = ti.child("annotation").and_then(annotation);
     }
     if let Some(pi) = publish_info {
@@ -360,6 +354,26 @@ fn metadata(description: &Element) -> DocMeta {
     }
     m.identifier = text_of(description.child("document-info"), "id");
     m
+}
+
+/// A `title-info` date: its `value` attribute (the machine-readable form
+/// of the text), else its text. A value that only pads the year or month
+/// the text gives with `-01` (`<date value="2006-01-01">2006</date>`, as
+/// tools write it) is taken as precise as the text: it names no day.
+fn date(d: &Element) -> Option<String> {
+    let text = books::published(&d.text());
+    let value = d.attr("value").and_then(books::published);
+    match (value, text) {
+        (Some(v), Some(t))
+            if v.len() > t.len()
+                && v.starts_with(&t)
+                && v[t.len()..].split('-').skip(1).all(|p| p == "01") =>
+        {
+            Some(t)
+        }
+        (Some(v), _) => Some(v),
+        (None, t) => t,
+    }
 }
 
 /// An author's name: first, middle and last name, else the nickname.
@@ -516,6 +530,31 @@ pub(crate) mod tests {
         // A year alone is kept, but is no date.
         assert_eq!(b.meta.published.as_deref(), Some("2001"));
         assert_eq!(b.meta.date(), None);
+    }
+
+    #[test]
+    fn a_padded_date_value_names_no_day() {
+        let meta = |date: &str| {
+            let doc = format!(
+                r#"<FictionBook><description><title-info>{date}</title-info></description></FictionBook>"#
+            );
+            parse(&doc, 100).meta.published
+        };
+        let m = |date| meta(date).unwrap_or_default();
+        assert_eq!(m(r#"<date value="2006-01-01">2006</date>"#), "2006");
+        assert_eq!(m(r#"<date value="2006-05-01">2006-05</date>"#), "2006-05");
+        // A real day in the value, or text that says no date: the value.
+        assert_eq!(m(r#"<date value="2006-05-04">2006</date>"#), "2006-05-04");
+        assert_eq!(
+            m(r#"<date value="2006-01-01">New Year 2006</date>"#),
+            "2006-01-01"
+        );
+        assert_eq!(
+            m(r#"<date value="2006-01-01">2006-01-01</date>"#),
+            "2006-01-01"
+        );
+        assert_eq!(m(r#"<date>2006-07-08</date>"#), "2006-07-08");
+        assert_eq!(meta(r#"<date value="soon">later</date>"#), None);
     }
 
     #[test]
