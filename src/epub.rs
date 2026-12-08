@@ -258,9 +258,12 @@ fn metadata(package: &Element) -> DocMeta {
     m.published = dates.iter().find_map(|(_, e)| books::published(&e.text()));
 
     // Identifiers: the first that is an ISBN, and the package's own
-    // (`unique-identifier`) if that is not one.
+    // (`unique-identifier`) if that is not one. Without a unique identifier
+    // to go by, the first that is not an ISBN is its own.
     let unique = package.attr("unique-identifier").map(str::trim);
-    let mut own = None;
+    // The unique identifier, if found: None inside when it is an ISBN.
+    let mut own: Option<Option<String>> = None;
+    let mut first_other = None;
     for e in named("identifier") {
         let Some(value) = books::field(&e.text()) else {
             continue;
@@ -278,6 +281,10 @@ fn metadata(package: &Element) -> DocMeta {
             || scheme == "15"
             || value.to_ascii_lowercase().contains("isbn");
         let isbn = books::isbn(&value).filter(|i| labelled || i.len() == 13);
+        let is_unique = unique.is_some() && e.attr("id").map(str::trim) == unique;
+        if is_unique && own.is_none() {
+            own = Some(isbn.is_none().then(|| value.clone()));
+        }
         match isbn {
             Some(i) => {
                 if m.isbn.is_none() {
@@ -285,13 +292,13 @@ fn metadata(package: &Element) -> DocMeta {
                 }
             }
             None => {
-                if own.is_none() || (unique.is_some() && e.attr("id").map(str::trim) == unique) {
-                    own = Some(value);
+                if first_other.is_none() {
+                    first_other = Some(value);
                 }
             }
         }
     }
-    m.identifier = own;
+    m.identifier = own.unwrap_or(first_other);
 
     for s in named("subject") {
         books::push_unique(&mut m.subjects, books::field(&s.text()));
@@ -478,8 +485,9 @@ pub(crate) mod tests {
         assert_eq!(m.published.as_deref(), Some("1998"));
         assert_eq!(m.date(), None);
         assert_eq!(m.isbn.as_deref(), Some("0306406152"));
-        // Not an ISBN, though its check digit happens to fit.
-        assert_eq!(m.identifier.as_deref(), Some("1234567890"));
+        // Its own identifier is the ISBN: the tool's number (not an ISBN,
+        // though its check digit happens to fit) is not its own.
+        assert_eq!(m.identifier, None);
         assert_eq!(m.description.as_deref(), Some("Plain text, 1 < 2."));
     }
 
@@ -489,6 +497,30 @@ pub(crate) mod tests {
         let e = read_bytes("epub-drm", &bytes, 1 << 20).unwrap();
         assert_eq!(e.text, None);
         assert_eq!(e.meta.title.as_deref(), Some("The Lighthouse Keeper"));
+    }
+
+    #[test]
+    fn the_own_identifier_and_isbn_in_any_order() {
+        let opf = |unique: &str| {
+            format!(
+                r#"<package unique-identifier="{unique}"><metadata>
+                <dc:identifier id="tool" opf:scheme="calibre">1234567890</dc:identifier>
+                <dc:identifier id="uuid">urn:uuid:a1b2</dc:identifier>
+                <dc:identifier id="isbn">9783161484100</dc:identifier>
+                </metadata></package>"#
+            )
+        };
+        let meta =
+            |unique: &str| metadata(xml::parse(&opf(unique)).unwrap().child("package").unwrap());
+        let m = meta("uuid");
+        assert_eq!(
+            (m.identifier.as_deref(), m.isbn.as_deref()),
+            (Some("urn:uuid:a1b2"), Some("9783161484100"))
+        );
+        // Its unique identifier is the ISBN: it has none besides.
+        assert_eq!(meta("isbn").identifier, None);
+        // Without a unique identifier to go by: the first other one.
+        assert_eq!(meta("none").identifier.as_deref(), Some("1234567890"));
     }
 
     #[test]

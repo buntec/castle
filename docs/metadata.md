@@ -111,7 +111,7 @@ EPUB 2 and 3 files are read without external tools:
 | published | `dc:date`: EPUB 2's `opf:event="publication"`, else one without an event; never a modification date |
 | language, publisher | `dc:language`, `dc:publisher` |
 | isbn | A `dc:identifier` that is an ISBN (labelled as one, or 13 digits starting 978/979) with a valid check digit; stored as digits |
-| identifier | The book's own identifier when it is not an ISBN (a UUID, a URL) |
+| identifier | The book's own identifier (the OPF's `unique-identifier`, else the first) when it is not an ISBN: a UUID, a URL |
 | subjects | Every `dc:subject` |
 | description | `dc:description`, markup removed |
 
