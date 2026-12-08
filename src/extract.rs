@@ -10,8 +10,7 @@ use std::sync::LazyLock;
 
 use anyhow::Result;
 
-use crate::books::Book;
-use crate::books::DocMeta;
+use crate::books::{Book, DocMeta};
 use crate::store::Store;
 use crate::{epub, fb2, ocr, phash, raw, tools, video};
 

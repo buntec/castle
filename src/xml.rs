@@ -191,9 +191,6 @@ fn block(name: &str) -> bool {
     )
 }
 
-/// Builds text from runs and breaks: whitespace within a run collapses to
-/// one space (as in HTML), breaks collapse to the strongest one asked for,
-/// and nothing is written beyond `max` bytes.
 /// Breaks between runs of text: none, a space, a line, a paragraph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Break {
@@ -203,6 +200,9 @@ pub enum Break {
     Paragraph,
 }
 
+/// Builds text from runs and breaks: whitespace within a run collapses to
+/// one space (as in HTML), breaks collapse to the strongest one asked for,
+/// and nothing is written beyond `max` bytes.
 pub struct TextBuf {
     out: String,
     max: usize,
