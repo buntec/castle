@@ -120,6 +120,7 @@ Nix store paths without adding those tools to your `PATH`:
 | `tools.djvulibre` | `pkgs.djvulibre` | `djvutxt` |
 | `tools.ffmpeg` | `pkgs.ffmpeg` | `ffprobe`, `ffmpeg` |
 | `tools.tesseract` | `pkgs.tesseract` (all languages) | `tesseract` |
+| `tools.libarchive` | `pkgs.libarchive` | `bsdtar` |
 
 - Setting a `tools.*` option to `null` drops it from `[tools]`; explicit paths
   in `settings.tools` win.
@@ -205,11 +206,13 @@ for OCR).
 | `ffprobe` (ffmpeg) | Video capture time, GPS, and camera metadata |
 | `ffmpeg` (8.1+ for HEIC) | Video and HEIC previews, similar HEIC detection, HEIC OCR |
 | poppler + `tesseract` | OCR for scanned PDFs and document photos (`--ocr`, `castle ocr`, web UI) |
+| `bsdtar` (libarchive; macOS has it) | [Metadata of RAR comics](metadata.md#comics-cbz-cbr) (CBR) |
 | `restic` (0.17+ to restore) | `castle backup`, `castle restore` (see [Backups](backups.md)) |
 
 ```sh
 brew install poppler djvulibre ffmpeg tesseract                       # macOS
-sudo apt install poppler-utils djvulibre-bin ffmpeg tesseract-ocr     # Debian / Ubuntu
+sudo apt install poppler-utils djvulibre-bin ffmpeg tesseract-ocr \
+  libarchive-tools                                                    # Debian / Ubuntu
 ```
 
 ## Making a release

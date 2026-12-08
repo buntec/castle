@@ -144,7 +144,7 @@ pub struct Config {
 }
 
 /// The tools whose paths `[tools]` can set.
-pub const TOOLS: [&Tool; 8] = [
+pub const TOOLS: [&Tool; 9] = [
     &tools::PDFTOTEXT,
     &tools::PDFINFO,
     &tools::DJVUTXT,
@@ -152,6 +152,7 @@ pub const TOOLS: [&Tool; 8] = [
     &tools::FFMPEG,
     &tools::PDFTOPPM,
     &tools::TESSERACT,
+    &tools::BSDTAR,
     &tools::RESTIC,
 ];
 
@@ -750,6 +751,7 @@ pub const EXAMPLE: &str = r#"# castle config file. Every setting is optional; th
 # ffmpeg = "/usr/bin/ffmpeg"
 # pdftoppm = "/usr/bin/pdftoppm"
 # tesseract = "/usr/bin/tesseract"
+# bsdtar = "/usr/bin/bsdtar"
 # restic = "/usr/bin/restic"
 "#;
 

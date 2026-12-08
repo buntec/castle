@@ -54,7 +54,7 @@ ffmpeg = "/opt/ffmpeg/bin/ffmpeg"
 ```
 
 - `[tools]` accepts `pdftotext`, `pdfinfo`, `djvutxt`, `ffprobe`, `ffmpeg`,
-  `pdftoppm`, `tesseract`, and `restic`. Each must point to an executable
+  `pdftoppm`, `tesseract`, `bsdtar`, and `restic`. Each must point to an executable
   file, or all commands except `config` fail. Tools run directly, never
   through a shell.
 - `backup.repository` and `backup.password_command` are passed to restic as

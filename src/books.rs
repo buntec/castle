@@ -1,6 +1,7 @@
 //! Bibliographic metadata of documents and books (`DocMeta`), whatever the
-//! format: EPUB, MOBI and FB2 fill it now; comics and Office
-//! documents can later. The helpers here (ISBNs, dates, caps) are shared by them.
+//! format: EPUB, MOBI, FB2 and comics (ComicInfo.xml) fill it now; Office
+//! documents can later. The helpers here (ISBNs, dates, caps) are shared by
+//! them.
 
 use serde::Serialize;
 
@@ -66,6 +67,29 @@ pub fn field(s: &str) -> Option<String> {
     let t: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let t: String = t.chars().take(MAX_FIELD).collect();
     (!t.is_empty()).then_some(t)
+}
+
+/// A description as plain text, at most `max` bytes: often HTML (escaped in
+/// an EPUB's OPF or a MOBI's EXTH record, or in a comic's summary), else
+/// whitespace collapsed. None if empty.
+pub fn plain_text(s: &str, max: usize) -> Option<String> {
+    let has_tags = s
+        .match_indices('<')
+        .any(|(i, _)| s[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/'));
+    let text = if has_tags {
+        xml::fragment_text(s, max)
+    } else {
+        let mut buf = TextBuf::new(max);
+        buf.text(s, false);
+        buf.into_string()
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// `plain_text`, capped at `MAX_DESCRIPTION`.
+pub fn description(s: &str) -> Option<String> {
+    plain_text(s, MAX_DESCRIPTION)
 }
 
 /// Add `value` to a list, unless it is there already or the list is full.
@@ -177,23 +201,6 @@ pub fn published(s: &str) -> Option<String> {
         (Some(m), Some(d)) if d == 0 || d > crate::extract::days_in_month(y, m) => None,
         (Some(m), Some(d)) => Some(format!("{y:04}-{m:02}-{d:02}")),
     }
-}
-
-/// A description as plain text: often HTML, escaped in an EPUB's OPF or a
-/// MOBI's EXTH record.
-pub fn description(s: &str) -> Option<String> {
-    let has_tags = s
-        .match_indices('<')
-        .any(|(i, _)| s[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/'));
-    let text = if has_tags {
-        xml::fragment_text(s, MAX_DESCRIPTION)
-    } else {
-        let mut buf = TextBuf::new(MAX_DESCRIPTION);
-        buf.text(s, false);
-        buf.into_string()
-    };
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
 }
 
 #[cfg(test)]

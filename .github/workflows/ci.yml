@@ -67,7 +67,7 @@ jobs:
       # Optional text extractors and OCR; their tests are skipped where missing
       # (macOS). On Linux the OCR tests fail without them, so they really run.
       - if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends poppler-utils djvulibre-bin tesseract-ocr tesseract-ocr-eng ffmpeg
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends poppler-utils djvulibre-bin tesseract-ocr tesseract-ocr-eng ffmpeg libarchive-tools
       # restic for the backup and restore round trip, which fails without it
       # on Linux in CI. Ubuntu's restic (0.16) is too old for `castle
       # restore` (0.17+): a release binary, checked against its checksum.

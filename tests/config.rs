@@ -247,6 +247,7 @@ fn config_does_not_change_what_reindex_derives() {
         "ffmpeg",
         "pdftoppm",
         "tesseract",
+        "bsdtar",
     ] {
         if let Some(p) = find_in_path(tool) {
             text.push_str(&format!("{tool} = {:?}\n", p.to_str().unwrap()));

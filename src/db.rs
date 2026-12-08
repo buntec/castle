@@ -42,7 +42,8 @@ use crate::store;
 /// 18: MOBI, AZW and AZW3 typed as documents, with text and `docmeta`.
 /// 19: FictionBook (FB2, `.fb2.zip`) typed as documents, with text and
 /// metadata.
-const SCHEMA_VERSION: i64 = 19;
+/// 20: comics (CBZ, CBR) typed as such, with their ComicInfo.xml metadata.
+const SCHEMA_VERSION: i64 = 20;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -65,7 +66,8 @@ const SCHEMA_VERSION: i64 = 19;
 ///     title or author finds none).
 /// 17: the same tables, before MOBI, AZW and AZW3 were typed as documents.
 /// 18: the same tables, before FictionBooks were typed as documents.
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+/// 19: the same tables, before comics were told from other archives.
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -130,8 +132,9 @@ CREATE TABLE IF NOT EXISTS phash (
     phash  INTEGER NOT NULL            -- 64 bits, as a signed integer
 );
 
--- What documents and books say about themselves (EPUB, FB2 metadata), for any
--- format that has some. Lists are JSON arrays of strings.
+-- What documents and books say about themselves (EPUB, FB2 metadata, a
+-- comic's ComicInfo.xml), for any format that has some. Lists are JSON arrays
+-- of strings.
 CREATE TABLE IF NOT EXISTS docmeta (
     hash         TEXT PRIMARY KEY,
     title        TEXT,
