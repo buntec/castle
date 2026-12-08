@@ -622,9 +622,11 @@ fn sniff_extension(path: &Path) -> Option<&'static str> {
         .take(8192)
         .read_to_end(&mut head)
         .ok()?;
-    // RAW first, as `extract` does: most look like TIFF to `infer`.
+    // RAW first, as `extract` does: most look like TIFF to `infer`; and
+    // FictionBooks, which it takes for XML or zip.
     crate::raw::sniff(&head)
         .and_then(crate::raw::extension)
+        .or_else(|| crate::fb2::sniff(&head).and_then(crate::fb2::extension))
         .or_else(|| infer::get(&head).map(|t| t.extension()))
 }
 

@@ -40,9 +40,11 @@ use crate::store;
 /// 16: dates of documents, from PDF metadata and filenames.
 /// 17: `docmeta` (EPUB metadata), EPUB text, `text_fts.title` and `.author`.
 /// 18: MOBI, AZW and AZW3 typed as documents, with text and `docmeta`.
-/// 19: Office documents' text and metadata (`docmeta.created`, `.modified`),
+/// 19: FictionBook (FB2, `.fb2.zip`) typed as documents, with text and
+/// metadata.
+/// 20: Office documents' text and metadata (`docmeta.created`, `.modified`),
 ///     and their types told from their entries (templates, macro-enabled).
-const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_VERSION: i64 = 20;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -64,9 +66,10 @@ const SCHEMA_VERSION: i64 = 19;
 ///     `text_fts` (an empty `docmeta` stands in; a search for words in a
 ///     title or author finds none).
 /// 17: the same tables, before MOBI, AZW and AZW3 were typed as documents.
-/// 18: the same tables, before `docmeta.created` and `.modified` (a view
-///     stands in; 17 lacks them too).
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+/// 18: the same tables, before FictionBooks were typed as documents.
+/// 19: the same tables, before `docmeta.created` and `.modified` (a view
+///     stands in; 17 and 18 lack them too).
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -111,12 +114,13 @@ CREATE TABLE IF NOT EXISTS removed (
 );
 
 -- Capture metadata of photos (EXIF), videos (container tags, via ffprobe) and
--- documents (PDF CreationDate via pdfinfo, an EPUB's publication date, an
--- Office document's creation date, or filename dates): what the files say. Corrections, where there are any, take precedence.
+-- documents (PDF CreationDate via pdfinfo, a book's (EPUB, FB2) publication date,
+-- an Office document's creation date, or filename dates): what the files say.
+-- Corrections, where there are any, take precedence.
 CREATE TABLE IF NOT EXISTS media (
     hash          TEXT PRIMARY KEY,
     taken_at      TEXT,                -- ISO-8601, local time, offset appended if known (Z: UTC)
-    taken_source  TEXT,                -- 'exif' | 'metadata' (videos, PDFs, EPUBs, Office) | 'filename'
+    taken_source  TEXT,                -- 'exif' | 'metadata' (videos, PDFs, books, Office) | 'filename'
     lat           REAL,
     lon           REAL,
     make          TEXT,
@@ -131,8 +135,8 @@ CREATE TABLE IF NOT EXISTS phash (
     phash  INTEGER NOT NULL            -- 64 bits, as a signed integer
 );
 
--- What documents and books say about themselves (EPUB and Office metadata),
--- for any format that has some. Lists are JSON arrays of strings.
+-- What documents and books say about themselves (EPUB, FB2 and Office
+-- metadata), for any format that has some. Lists are JSON arrays of strings.
 CREATE TABLE IF NOT EXISTS docmeta (
     hash         TEXT PRIMARY KEY,
     title        TEXT,
@@ -336,7 +340,7 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
              subjects TEXT, description TEXT, created TEXT, modified TEXT);",
         )?;
     } else {
-        // Before version 19, it had no creation and modification dates.
+        // Before version 20, it had no creation and modification dates.
         let has_created: bool = conn.query_row(
             "SELECT count(*) > 0 FROM pragma_table_info('docmeta', 'main') WHERE name = 'created'",
             [],
@@ -1403,13 +1407,13 @@ pub mod tests {
 
     #[test]
     fn an_index_from_before_docmeta_dates_is_read_with_a_stand_in() {
-        let dir = crate::store::tests::temp_dir("db-v18");
+        let dir = crate::store::tests::temp_dir("db-v19");
         let path = dir.join("index.sqlite");
         let conn = create(&path).unwrap();
         put_blob(&conn, H, 3, &epub(Some("2014"), Some("fox")), 1).unwrap();
         conn.execute_batch(
             "ALTER TABLE docmeta DROP COLUMN created; ALTER TABLE docmeta DROP COLUMN modified;
-             PRAGMA user_version = 18;",
+             PRAGMA user_version = 19;",
         )
         .unwrap();
         drop(conn);

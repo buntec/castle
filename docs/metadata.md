@@ -7,9 +7,9 @@ new metadata (`castle reindex --ocr` for scanned PDFs).
 ## Text
 
 - Plain text files, PDFs, DjVu files, [EPUBs and MOBIs](#books-epub-mobi),
-  [Office and OpenDocument files](#office-documents), and [OCRed](#ocr)
-  photos are full-text indexed with SQLite FTS5 (first 1 MiB of
-  text per file).
+  [FictionBooks](#fictionbook-fb2), [Office and OpenDocument
+  files](#office-documents), and [OCRed](#ocr) photos are full-text indexed
+  with SQLite FTS5 (first 1 MiB of text per file).
 - PDF text requires `pdftotext` (poppler); DjVu text requires `djvutxt`
   (djvulibre).
 - Without them, those files are still stored and indexed without extracted text.
@@ -75,8 +75,8 @@ column, like photos and videos. Sources, first match wins:
 
 | Source | Documents | `taken_source` |
 |--------|-----------|----------------|
-| The publication day in an ebook's metadata ([below](#books-epub-mobi)) | EPUB, MOBI | `metadata` |
-| A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, MOBI, … | `filename` |
+| The publication day in an ebook's metadata ([below](#books-epub-mobi)) | EPUB, MOBI, [FB2](#fictionbook-fb2) | `metadata` |
+| A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, MOBI, FB2, … | `filename` |
 | `CreationDate` in the PDF's Info dictionary, via `pdfinfo` (poppler) | PDFs | `metadata` |
 | The creation date in an Office document's metadata ([below](#office-documents)) | DOCX, XLSX, PPTX, ODT, ODS, ODP, … | `metadata` |
 
@@ -94,7 +94,8 @@ column, like photos and videos. Sources, first match wins:
   day, dates before 1993 (when PDF appeared; often zero timestamps such as
   1970-01-01) and after 2100.
 - Not read: XMP metadata, other document types' own metadata (besides
-  [EPUB and MOBI](#books-epub-mobi) and [Office](#office-documents)), dates in the text.
+  [EPUB, MOBI](#books-epub-mobi), [FB2](#fictionbook-fb2) and
+  [Office](#office-documents)), dates in the text.
 - [`correct --taken`](commands.md#correct) overrides any of them; `show` still
   shows what the file says.
 
@@ -170,6 +171,42 @@ are read without external tools too, into the same fields:
 - **Limits:** 1 MiB a record, 32 MiB of HTML a book; HUFF/CDIC
   dictionaries 16 MiB, their expanded phrases 32 MiB.
 
+### FictionBook (FB2)
+
+FictionBook 2 files are read without external tools too, into the same
+fields. They are told from their bytes, not their names:
+
+| MIME type | What |
+|-----------|------|
+| `application/x-fictionbook+xml` | XML whose root element is `FictionBook`, in the namespace `http://www.gribuser.ru/xml/fictionbook/2.0` (or another of `…/fictionbook/`) |
+| `application/x-zip-compressed-fb2` | A zip (`.fb2.zip`) whose first entry is named `*.fb2` and is such a document |
+
+Both are of kind `document` (before, an FB2 file was plain text with its
+tags, a zipped one an archive). The encoding the XML declaration names is
+used (`windows-1251` is common), else UTF-8.
+
+- **Text:** the `<body>` elements (the notes body too), tags dropped,
+  paragraphs, titles and stanzas apart, verse lines on lines of their own;
+  embedded images (`<binary>`) are not read. Capped at 1 MiB like other text.
+- **Metadata** from `<description>`, the same fields as for an EPUB:
+
+| Field | From |
+|-------|------|
+| title | `title-info/book-title` |
+| authors | `title-info/author`: first, middle and last name, else the nickname (not `document-info`'s authors, who made the file) |
+| published | `title-info/date` (its `value` attribute, else its text; a value that pads the text's year with `-01-01`, as tools write it, stays a year), else `publish-info/year` |
+| language | `title-info/lang` |
+| publisher, isbn | `publish-info/publisher`, `publish-info/isbn` (with a valid check digit) |
+| identifier | `document-info/id` |
+| subjects | Every `title-info/genre` (FB2 genre codes, such as `sf_fantasy`) |
+| description | `title-info/annotation`, as plain text |
+
+- **Search, display and date:** as for an EPUB.
+- **Limits:** the first 64 MiB of a book are read (the text and description
+  come before the images), and 4 MiB of its description. A zipped book's
+  entry that inflates to more than 64 MiB is not read at all, as for any zip
+  entry (zip bombs): such a book is a document without text or metadata.
+
 ## Office documents
 
 Office Open XML (Word, Excel, PowerPoint: `.docx`, `.xlsx`, `.pptx`, their
@@ -222,7 +259,7 @@ binary formats (`.doc`, `.xls`, `.ppt`) get no text or metadata.
 
 Photos and videos without a capture time in their metadata, and
 [documents](#documents) without a publication day in theirs (all but some
-EPUBs and MOBIs), get dates parsed from source filenames such as
+EPUBs, MOBIs and FictionBooks), get dates parsed from source filenames such as
 `IMG_20150614_123045.jpg`, `VID_20150614_123045.mp4` or
 `2019-06-14 lease.pdf`. If several names of the same content have dates, the
 first one ingested wins.

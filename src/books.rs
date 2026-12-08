@@ -1,6 +1,6 @@
 //! Bibliographic metadata of documents and books (`DocMeta`), whatever the
-//! format: EPUB, MOBI and Office documents fill it now; FB2 and comics
-//! can later. The helpers here (ISBNs, dates, caps) are shared by them.
+//! format: EPUB, MOBI, FB2 and Office documents fill it now; comics can
+//! later. The helpers here (ISBNs, dates, caps) are shared by them.
 
 use serde::Serialize;
 
