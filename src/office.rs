@@ -160,15 +160,29 @@ pub fn sniff(path: &Path) -> Option<String> {
             .find(|(c, _, _)| c.eq_ignore_ascii_case(ct))
             .map(|(_, m, _)| *m)
     };
-    // The main part's type; without a main part to go by, the first known.
+    // The main part's type: its override, else the default for its
+    // extension (as OPC has it). Without a main part to go by, the first
+    // known override.
     let named = main.as_deref().and_then(|main| {
-        overrides
-            .iter()
-            .find(|o| {
-                o.attr("partname")
-                    .is_some_and(|p| p.trim().trim_start_matches('/').eq_ignore_ascii_case(main))
-            })
-            .and_then(|o| type_of(o))
+        let part = overrides.iter().find(|o| {
+            o.attr("partname")
+                .is_some_and(|p| p.trim().trim_start_matches('/').eq_ignore_ascii_case(main))
+        });
+        match part {
+            Some(o) => type_of(o),
+            None => {
+                let ext = main.rsplit_once('.')?.1;
+                let mut defaults = Vec::new();
+                types.descendants("default", &mut defaults);
+                defaults
+                    .iter()
+                    .find(|d| {
+                        d.attr("extension")
+                            .is_some_and(|e| e.trim().eq_ignore_ascii_case(ext))
+                    })
+                    .and_then(|d| type_of(d))
+            }
+        }
     });
     named
         .or_else(|| overrides.iter().find_map(|o| type_of(o)))
@@ -1129,6 +1143,20 @@ pub(crate) mod tests {
         assert_eq!(
             sniff(&pptx.join("doc")).as_deref(),
             Some("application/vnd.openxmlformats-officedocument.presentationml.presentation")
+        );
+        // The main part's type by its extension's default.
+        let by_default = zip_of(&[
+            (
+                "[Content_Types].xml",
+                br#"<Types><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="XML" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+            ),
+            ("_rels/.rels", pkg_rels("xl/workbook.xml").as_bytes()),
+        ]);
+        let dir = write("office-sniff-5", &by_default);
+        assert_eq!(
+            sniff(&dir.join("doc")).as_deref(),
+            Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         );
         // Not an Office document: a plain zip, an EPUB, an odd `mimetype`.
         for (i, bytes) in [
