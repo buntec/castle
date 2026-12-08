@@ -178,9 +178,12 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
     extract::report_without_text(s.pdfs_without_text, opts.ocr.is_some());
     ocr::report_incomplete("run `castle reindex --ocr`");
     if s.not_downloaded > 0 {
+        let files = match s.not_downloaded {
+            1 => "1 file is".to_string(),
+            n => format!("{n} files are"),
+        };
         say!(
-            "note: {} files are stored only in iCloud and could not be downloaded; {}",
-            s.not_downloaded,
+            "note: {files} stored only in iCloud and could not be downloaded; {}",
             dataless::HINT
         );
     }
