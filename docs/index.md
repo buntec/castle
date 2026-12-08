@@ -12,7 +12,7 @@ metadata index.
   hash, so duplicates are stored once. Blobs and an append-only per-device log
   are the source of truth.
 - **Derived SQLite index.** Stores source paths, ingestion times, EXIF and video
-  metadata, full text (plain text, PDF, DjVu, EPUB, MOBI, OCR), book metadata,
+  metadata, full text (plain text, PDF, DjVu, EPUB, MOBI, FB2, OCR), book metadata,
   perceptual hashes for similar photos, and user tags and corrections. Rebuilt anytime with
   `castle reindex`.
 - **Single binary.** Ships both the CLI and `castle serve`, an embedded web UI

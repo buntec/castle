@@ -236,8 +236,8 @@ How `castle replicate TO` copies what `TO` lacks (see
 | `removed` | Tombstones for removed hashes |
 | `media` | Capture time, GPS, and camera from EXIF (photos) and `ffprobe` (videos); documents' dates from `pdfinfo` (PDFs), ebook metadata and filenames |
 | `phash` | 64-bit perceptual hashes of photos for `dups --similar` |
-| `docmeta` | What documents say about themselves: title, authors, publisher, publication date, ISBN, … ([EPUB, MOBI](metadata.md#books-epub-mobi)) |
+| `docmeta` | What documents say about themselves: title, authors, publisher, publication date, ISBN, … ([EPUB, MOBI](metadata.md#books-epub-mobi), [FB2](metadata.md#fictionbook-fb2)) |
 | `tags` | Active tags per blob, replayed from the log |
 | `corrections` | Manual capture time and location overrides from the log |
-| `text_fts` | SQLite FTS5 index over text, PDFs, DjVu, EPUBs, MOBIs, and OCRed photos (first 1 MiB per blob), plus books' titles and authors |
+| `text_fts` | SQLite FTS5 index over text, PDFs, DjVu, EPUBs, MOBIs, FictionBooks, and OCRed photos (first 1 MiB per blob), plus books' titles and authors |
 | `log_state` | Highest applied log sequence number (behind log triggers rebuild) |

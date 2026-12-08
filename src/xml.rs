@@ -37,7 +37,7 @@ fn declared(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     (enc != encoding_rs::UTF_16LE && enc != encoding_rs::UTF_16BE).then_some(enc)
 }
 
-fn reader(text: &str) -> Reader<&[u8]> {
+pub(crate) fn reader(text: &str) -> Reader<&[u8]> {
     let mut r = Reader::from_str(text);
     let c = r.config_mut();
     c.check_end_names = false;
@@ -47,7 +47,7 @@ fn reader(text: &str) -> Reader<&[u8]> {
     r
 }
 
-fn local(name: &[u8]) -> String {
+pub(crate) fn local(name: &[u8]) -> String {
     let name = String::from_utf8_lossy(name);
     match name.rsplit_once(':') {
         Some((_, l)) => l.to_ascii_lowercase(),
@@ -144,8 +144,8 @@ fn attrs(e: &BytesStart) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Elements whose content is not text to read.
-fn skipped(name: &str) -> bool {
+/// HTML elements whose content is not text to read.
+fn html_skipped(name: &str) -> bool {
     matches!(
         name,
         "head" | "script" | "style" | "template" | "svg" | "math"
@@ -191,6 +191,15 @@ fn block(name: &str) -> bool {
     )
 }
 
+/// Breaks between runs of text: none, a space, a line, a paragraph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Break {
+    None,
+    Space,
+    Line,
+    Paragraph,
+}
+
 /// Builds text from runs and breaks: whitespace within a run collapses to
 /// one space (as in HTML), breaks collapse to the strongest one asked for,
 /// and nothing is written beyond `max` bytes.
@@ -214,6 +223,11 @@ impl TextBuf {
 
     fn brk(&mut self, strength: u8) {
         self.pending = self.pending.max(strength);
+    }
+
+    /// Ask for a break before the next text.
+    pub fn brk_of(&mut self, b: Break) {
+        self.brk(b as u8);
     }
 
     /// A paragraph break, e.g. between chapters.
@@ -285,6 +299,19 @@ impl TextBuf {
 /// dropped, the content of `head`, `script`, `style` and the like left
 /// out, references resolved, blocks as paragraphs, table cells apart.
 pub fn html_text(doc: &str, buf: &mut TextBuf) {
+    markup_text(doc, buf, html_break, html_skipped);
+}
+
+/// Append the text of a document of markup to `buf`, as `html_text` does,
+/// with the break each element's tags make given by `breaks`, and the
+/// elements whose content is left out by `skipped` (both by the name
+/// without prefix, in lowercase).
+pub fn markup_text(
+    doc: &str,
+    buf: &mut TextBuf,
+    breaks: fn(&str) -> Break,
+    skipped: fn(&str) -> bool,
+) {
     let mut r = reader(doc);
     // The skipped elements open around here (only those: a tag inside a
     // script, or a void one like `<base>` in `head`, never closes them),
@@ -308,7 +335,11 @@ pub fn html_text(doc: &str, buf: &mut TextBuf) {
             Event::Start(e) => {
                 let name = local(e.local_name().as_ref().as_bytes());
                 if skipped(&name) {
-                    skip.push(name);
+                    // Nested deeper than any real document: the outer
+                    // ones still skip it all, and ends stay cheap.
+                    if skip.len() < MAX_DEPTH {
+                        skip.push(name);
+                    }
                     continue;
                 }
                 if !skip.is_empty() {
@@ -317,11 +348,11 @@ pub fn html_text(doc: &str, buf: &mut TextBuf) {
                 if name == "pre" {
                     pre += 1;
                 }
-                breaks(&name, buf);
+                buf.brk_of(breaks(&name));
             }
             Event::Empty(e) => {
                 if skip.is_empty() {
-                    breaks(&local(e.local_name().as_ref().as_bytes()), buf);
+                    buf.brk_of(breaks(&local(e.local_name().as_ref().as_bytes())));
                 }
             }
             Event::End(e) => {
@@ -336,7 +367,7 @@ pub fn html_text(doc: &str, buf: &mut TextBuf) {
                     pre = pre.saturating_sub(1);
                 }
                 if name != "br" {
-                    breaks(&name, buf);
+                    buf.brk_of(breaks(&name));
                 }
             }
             _ if !skip.is_empty() => {}
@@ -349,15 +380,17 @@ pub fn html_text(doc: &str, buf: &mut TextBuf) {
     }
 }
 
-/// The break an element's tag makes: a line for `br`, a paragraph around a
-/// block, a space around a table cell.
-fn breaks(name: &str, buf: &mut TextBuf) {
+/// The break an HTML element's tag makes: a line for `br`, a paragraph
+/// around a block, a space around a table cell.
+fn html_break(name: &str) -> Break {
     if name == "br" {
-        buf.brk(2);
+        Break::Line
     } else if block(name) {
-        buf.brk(3);
+        Break::Paragraph
     } else if matches!(name, "td" | "th") {
-        buf.brk(1);
+        Break::Space
+    } else {
+        Break::None
     }
 }
 

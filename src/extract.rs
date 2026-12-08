@@ -12,7 +12,7 @@ use anyhow::Result;
 
 use crate::books::{Book, DocMeta};
 use crate::store::Store;
-use crate::{epub, mobi, ocr, phash, raw, tools, video};
+use crate::{epub, fb2, mobi, ocr, phash, raw, tools, video};
 
 const EPUB: &str = "application/epub+zip";
 /// MOBI, AZW, AZW3 (KF8) and PRC: Palm databases of type `BOOKMOBI`.
@@ -186,7 +186,9 @@ fn text_of(
             tools::extract_text(&tools::PDFTOTEXT, path, MAX_TEXT).or_else(|| scanned(m))
         }
         Some("image/vnd.djvu") => tools::extract_text(&tools::DJVUTXT, path, MAX_TEXT),
-        Some(EPUB | MOBI) => read_book(path, mime).flatten().and_then(|b| b.text),
+        Some(EPUB | MOBI | fb2::MIME | fb2::ZIP_MIME) => {
+            read_book(path, mime).flatten().and_then(|b| b.text)
+        }
         Some(m) if ocr::source_of(m) == Some(ocr::Source::Image) => scanned(m),
         _ => None,
     })
@@ -195,9 +197,11 @@ fn text_of(
 /// The book at `path`, if `mime` is a book format read for its text and
 /// metadata: None if not, Some(None) if it could not be read.
 fn read_book(path: &Path, mime: Option<&str>) -> Option<Option<Book>> {
+    let max = MAX_TEXT as usize;
     match mime? {
-        EPUB => Some(epub::read(path, MAX_TEXT as usize)),
-        MOBI => Some(mobi::read(path, MAX_TEXT as usize)),
+        EPUB => Some(epub::read(path, max)),
+        MOBI => Some(mobi::read(path, max)),
+        m @ (fb2::MIME | fb2::ZIP_MIME) => Some(fb2::read(path, m, max)),
         _ => None,
     }
 }
@@ -206,6 +210,10 @@ fn read_book(path: &Path, mime: Option<&str>) -> Option<Option<Book>> {
 pub fn sniff(head: &[u8]) -> Option<String> {
     if head.is_empty() {
         return None;
+    }
+    // Before `infer`, which takes them for XML or zip.
+    if let Some(mime) = fb2::sniff(head) {
+        return Some(mime.to_string());
     }
     // Before `infer`, which takes most RAW formats for TIFF or nothing.
     if let Some(mime) = raw::sniff(head) {
@@ -252,6 +260,8 @@ pub fn kind_of(mime: Option<&str>) -> &'static str {
         "application/pdf"
         | "application/epub+zip"
         | "application/x-mobipocket-ebook"
+        | fb2::MIME
+        | fb2::ZIP_MIME
         | "application/rtf"
         | "application/msword"
         | "application/vnd.ms-excel"
@@ -970,6 +980,35 @@ mod tests {
         let x = analyze_file(&path, |_| None).unwrap();
         assert_eq!(x.kind, "document");
         assert!(x.text.is_none() && x.doc.is_none() && x.media.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fb2_is_a_document_with_text_metadata_and_a_date() {
+        let dir = crate::store::tests::temp_dir("extract-fb2");
+        let plain = dir.join("a");
+        std::fs::write(&plain, crate::fb2::tests::BOOK).unwrap();
+        let zipped = dir.join("b");
+        let zip =
+            crate::zipread::tests::zip_of(&[("book.fb2", crate::fb2::tests::BOOK.as_bytes())]);
+        std::fs::write(&zipped, zip).unwrap();
+        for (path, mime) in [(&plain, crate::fb2::MIME), (&zipped, crate::fb2::ZIP_MIME)] {
+            let x = analyze_file(path, |_| None).unwrap();
+            assert_eq!((x.mime.as_deref(), x.kind), (Some(mime), "document"));
+            assert!(
+                x.text
+                    .unwrap()
+                    .starts_with("The Lighthouse Keeper\n\nChapter One")
+            );
+            assert_eq!(x.doc.unwrap().authors, ["Ada B. Quill", "Inkpot"]);
+            let m = x.media.unwrap();
+            assert_eq!(
+                (m.taken_at.as_deref(), m.taken_source),
+                (Some("2014-03-09"), Some("metadata"))
+            );
+            let text = text_of(path, x.mime.as_deref(), x.kind, |_| None).unwrap();
+            assert!(text.unwrap().ends_with("A note."));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
