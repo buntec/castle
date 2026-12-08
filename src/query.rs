@@ -449,7 +449,9 @@ fn search_sql(a: &FindArgs) -> (String, Vec<Value>) {
 fn filter_sql(a: &FilterArgs) -> (String, Vec<Value>) {
     let mut sql = format!("FROM blobs b {MEDIA_JOIN} WHERE 1");
     if a.no_text {
-        sql.push_str(" AND NOT EXISTS (SELECT 1 FROM text_fts t WHERE t.rowid = b.id)");
+        sql.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM text_fts t WHERE t.rowid = b.id AND t.body IS NOT NULL)",
+        );
     }
     let mut args: Vec<Value> = Vec::new();
     let mut push = |clause: &str, v: String| {
@@ -983,6 +985,8 @@ pub struct BlobInfo {
     pub tags: Vec<String>,
     /// Sorted by device, then path, then the path's bytes.
     pub sources: Vec<SourceRef>,
+    /// What a document or book says about itself (EPUB metadata).
+    pub doc: Option<crate::books::DocMeta>,
     /// The start of the extracted text, at most the requested length.
     pub text: Option<String>,
     /// Whether the extracted text goes on after `text`.
@@ -1061,7 +1065,9 @@ pub fn blob_info(conn: &Connection, prefix: &str, text_chars: usize) -> Result<B
             [&hash],
             |r| r.get(0),
         )
-        .optional()?;
+        .optional()?
+        .flatten();
+    let doc = db::docmeta_of(conn, &hash)?;
     let (text, text_truncated) = match body {
         Some(body) => {
             let text: String = body.chars().take(text_chars).collect();
@@ -1086,6 +1092,7 @@ pub fn blob_info(conn: &Connection, prefix: &str, text_chars: usize) -> Result<B
         camera: (!camera.is_empty()).then_some(camera),
         tags: ann.tags,
         sources,
+        doc,
         text,
         text_truncated,
     })
@@ -1175,6 +1182,32 @@ pub fn show(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
         }
     }
 
+    if let Some(d) = &b.doc {
+        let lines = [
+            ("title", d.title.clone()),
+            ("author", d.authors_joined()),
+            ("published", d.published.clone()),
+            ("publisher", d.publisher.clone()),
+            ("language", d.language.clone()),
+            ("isbn", d.isbn.clone()),
+            ("identifier", d.identifier.clone()),
+            (
+                "subjects",
+                (!d.subjects.is_empty()).then(|| d.subjects.join(", ")),
+            ),
+        ];
+        for (label, value) in lines {
+            if let Some(v) = value {
+                println!("{label:<12}{v}");
+            }
+        }
+        if let Some(desc) = &d.description {
+            let short: String = desc.chars().take(300).collect();
+            let more = if short.len() < desc.len() { "…" } else { "" };
+            println!("description:\n{short}{more}");
+        }
+    }
+
     println!("ingested from:");
     for s in &b.sources {
         println!("  {}:{}", s.device, s.path);
@@ -1229,7 +1262,8 @@ pub fn stats_of(conn: &Connection) -> Result<Stats> {
     let one = |sql: &str| -> rusqlite::Result<i64> { conn.query_row(sql, [], |r| r.get(0)) };
     let with_text = |kind: &str| -> rusqlite::Result<i64> {
         conn.query_row(
-            "SELECT count(*) FROM blobs b JOIN text_fts t ON t.rowid = b.id WHERE b.kind = ?1",
+            "SELECT count(*) FROM blobs b JOIN text_fts t ON t.rowid = b.id
+             WHERE b.kind = ?1 AND t.body IS NOT NULL",
             [kind],
             |r| r.get(0),
         )
@@ -1654,6 +1688,7 @@ mod tests {
                 media,
                 text: None,
                 phash: None,
+                doc: None,
             };
             db::put_blob(&conn, &hash, 1, &a, 1).unwrap();
             db::add_provenance(
@@ -1703,6 +1738,63 @@ mod tests {
             .into_iter()
             .map(|h| h.paths[0].clone())
             .collect()
+    }
+
+    #[test]
+    fn books_are_found_by_title_and_author_with_or_without_text() {
+        let conn = index_with(&[
+            ("/b/open.epub", "application/epub+zip", None),
+            ("/b/locked.epub", "application/epub+zip", None),
+        ]);
+        let book = |title: &str, author: &str, text: Option<&str>| Analysis {
+            mime: Some("application/epub+zip".into()),
+            kind: "document",
+            media: None,
+            text: text.map(Into::into),
+            phash: None,
+            doc: Some(crate::books::DocMeta {
+                title: Some(title.into()),
+                authors: vec![author.into()],
+                ..Default::default()
+            }),
+        };
+        let (open, locked) = (format!("{:064x}", 1), format!("{:064x}", 2));
+        let a = book("Harbour Lights", "Ada Quill", Some("gulls over the pier"));
+        db::put_blob(&conn, &open, 1, &a, 1).unwrap();
+        let a = book("Salt Winds", "Tom Ink", None);
+        db::put_blob(&conn, &locked, 1, &a, 1).unwrap();
+
+        let text = |q: &str| {
+            found(
+                &conn,
+                FilterArgs {
+                    text: Some(q.into()),
+                    ..Default::default()
+                }
+                .into(),
+            )
+        };
+        assert_eq!(text("salt"), ["/b/locked.epub"]);
+        assert_eq!(text("author:quill"), ["/b/open.epub"]);
+        assert_eq!(text("title:quill"), Vec::<String>::new());
+        assert_eq!(text("gulls"), ["/b/open.epub"]);
+        // Words of the title are not the book's text.
+        let no_text = FilterArgs {
+            no_text: true,
+            ..Default::default()
+        };
+        assert_eq!(found(&conn, no_text.into()), ["/b/locked.epub"]);
+        assert_eq!(stats_of(&conn).unwrap().documents_with_text, 1);
+
+        let info = blob_info(&conn, &locked, 100).unwrap();
+        assert_eq!(info.text, None);
+        let doc = info.doc.unwrap();
+        assert_eq!(
+            (doc.title.as_deref(), doc.authors),
+            (Some("Salt Winds"), vec!["Tom Ink".to_string()])
+        );
+        let info = blob_info(&conn, &open, 100).unwrap();
+        assert_eq!(info.text.as_deref(), Some("gulls over the pier"));
     }
 
     #[test]
@@ -1913,6 +2005,7 @@ mod tests {
             media: None,
             text: None,
             phash: None,
+            doc: None,
         };
         db::put_blob(&conn, &hash, 1, &a, 1).unwrap();
         db::add_provenance(
@@ -2510,6 +2603,7 @@ mod tests {
                 media: None,
                 text: None,
                 phash: Some(p),
+                doc: None,
             };
             let hash = hash_of(name);
             db::put_blob(&conn, &hash, size, &a, 1).unwrap();

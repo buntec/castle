@@ -3,8 +3,10 @@ mod progress;
 mod annotate;
 mod archive;
 mod backup;
+mod books;
 mod config;
 mod db;
+mod epub;
 mod export;
 mod extract;
 mod folder_export;
@@ -34,6 +36,8 @@ mod tools;
 mod video;
 mod web;
 mod web_ingest;
+mod xml;
+mod zipread;
 
 use std::path::{Path, PathBuf};
 

@@ -45,6 +45,10 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/backup.rs`     | `backup`, `restore` with restic; `locked`               |
 | `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |
 | `src/raw.rs`        | camera RAW types and where their EXIF is                |
+| `src/epub.rs`       | EPUB text (spine order) and Dublin Core metadata        |
+| `src/books.rs`      | `DocMeta`: any document's own metadata; ISBNs, dates    |
+| `src/zipread.rs`    | reading zip entries, with inflate caps (zip bombs)      |
+| `src/xml.rs`        | lenient XHTML-to-text, small XML element trees          |
 | `src/phash.rs`      | perceptual hashes of photos, grouping similar ones      |
 | `src/video.rs`      | video metadata via `ffprobe`                            |
 | `src/ocr.rs`        | OCR via `pdftoppm` + `tesseract`                        |

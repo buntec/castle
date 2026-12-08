@@ -169,6 +169,7 @@ export function BlobDetail({
     onChanged?.();
   };
   const found = blob.found;
+  const doc = blob.doc;
   const foundLatlon =
     found?.lat != null && found.lon != null
       ? `${found.lat.toFixed(6)},${found.lon.toFixed(6)}`
@@ -283,6 +284,39 @@ export function BlobDetail({
             )}
             {blob.camera != null && (
               <MetadataListItem label="Camera">{blob.camera}</MetadataListItem>
+            )}
+            {doc?.title != null && <MetadataListItem label="Title">{doc.title}</MetadataListItem>}
+            {doc != null && doc.authors.length > 0 && (
+              <MetadataListItem label={doc.authors.length === 1 ? 'Author' : 'Authors'}>
+                {doc.authors.join('; ')}
+              </MetadataListItem>
+            )}
+            {doc?.published != null && (
+              <MetadataListItem label="Published">{doc.published}</MetadataListItem>
+            )}
+            {doc?.publisher != null && (
+              <MetadataListItem label="Publisher">{doc.publisher}</MetadataListItem>
+            )}
+            {doc?.language != null && (
+              <MetadataListItem label="Language">{doc.language}</MetadataListItem>
+            )}
+            {doc?.isbn != null && (
+              <MetadataListItem label="ISBN">
+                <Code>{doc.isbn}</Code>
+              </MetadataListItem>
+            )}
+            {doc?.identifier != null && (
+              <MetadataListItem label="Identifier">
+                <Code>{doc.identifier}</Code>
+              </MetadataListItem>
+            )}
+            {doc != null && doc.subjects.length > 0 && (
+              <MetadataListItem label="Subjects">{doc.subjects.join(', ')}</MetadataListItem>
+            )}
+            {doc?.description != null && (
+              <MetadataListItem label="Description">
+                <Text type="supporting">{doc.description}</Text>
+              </MetadataListItem>
             )}
             {latlon != null && (
               <MetadataListItem label="Location">
