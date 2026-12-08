@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::books::{self, DocMeta};
+use crate::books::{self, Book, DocMeta};
 use crate::epub::resolve;
 use crate::xml::{self, Ev, TextBuf};
 use crate::zipread::{self, Zip};
@@ -246,15 +246,9 @@ fn main_part(zip: &mut Zip) -> Option<String> {
         .map(|r| r.target)
 }
 
-#[derive(Debug, Default)]
-pub struct Office {
-    pub meta: DocMeta,
-    pub text: Option<String>,
-}
-
 /// Read the Office document at `path`, of `family`, with at most `max_text`
 /// bytes of text. None if it is no zip.
-pub fn read(path: &Path, family: Family, max_text: usize) -> Option<Office> {
+pub fn read(path: &Path, family: Family, max_text: usize) -> Option<Book> {
     let mut zip = Zip::open(path)?;
     let mut buf = TextBuf::new(max_text);
     // Metadata first: the small parts are read before the body parts can
@@ -295,7 +289,7 @@ pub fn read(path: &Path, family: Family, max_text: usize) -> Option<Office> {
         meta
     };
     let text = buf.into_string();
-    Some(Office {
+    Some(Book {
         meta,
         text: (!text.trim().is_empty()).then_some(text),
     })
@@ -985,7 +979,7 @@ pub(crate) mod tests {
         dir
     }
 
-    fn read_bytes(name: &str, bytes: &[u8], family: Family, max: usize) -> Option<Office> {
+    fn read_bytes(name: &str, bytes: &[u8], family: Family, max: usize) -> Option<Book> {
         read(&write(name, bytes).join("doc"), family, max)
     }
 

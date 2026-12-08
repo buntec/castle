@@ -39,9 +39,10 @@ use crate::store;
 /// 15: `phash`, perceptual hashes of photos.
 /// 16: dates of documents, from PDF metadata and filenames.
 /// 17: `docmeta` (EPUB metadata), EPUB text, `text_fts.title` and `.author`.
-/// 18: Office documents' text and metadata (`docmeta.created`, `.modified`),
+/// 18: MOBI, AZW and AZW3 typed as documents, with text and `docmeta`.
+/// 19: Office documents' text and metadata (`docmeta.created`, `.modified`),
 ///     and their types told from their entries (templates, macro-enabled).
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -62,9 +63,10 @@ const SCHEMA_VERSION: i64 = 18;
 /// 16: the same tables, before `docmeta` and the title and author of
 ///     `text_fts` (an empty `docmeta` stands in; a search for words in a
 ///     title or author finds none).
-/// 17: the same tables, before `docmeta.created` and `.modified` (a view
-///     stands in).
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17];
+/// 17: the same tables, before MOBI, AZW and AZW3 were typed as documents.
+/// 18: the same tables, before `docmeta.created` and `.modified` (a view
+///     stands in; 17 lacks them too).
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -334,7 +336,7 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
              subjects TEXT, description TEXT, created TEXT, modified TEXT);",
         )?;
     } else {
-        // Before version 18, it had no creation and modification dates.
+        // Before version 19, it had no creation and modification dates.
         let has_created: bool = conn.query_row(
             "SELECT count(*) > 0 FROM pragma_table_info('docmeta', 'main') WHERE name = 'created'",
             [],
@@ -1401,13 +1403,13 @@ pub mod tests {
 
     #[test]
     fn an_index_from_before_docmeta_dates_is_read_with_a_stand_in() {
-        let dir = crate::store::tests::temp_dir("db-v17");
+        let dir = crate::store::tests::temp_dir("db-v18");
         let path = dir.join("index.sqlite");
         let conn = create(&path).unwrap();
         put_blob(&conn, H, 3, &epub(Some("2014"), Some("fox")), 1).unwrap();
         conn.execute_batch(
             "ALTER TABLE docmeta DROP COLUMN created; ALTER TABLE docmeta DROP COLUMN modified;
-             PRAGMA user_version = 17;",
+             PRAGMA user_version = 18;",
         )
         .unwrap();
         drop(conn);

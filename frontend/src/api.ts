@@ -71,7 +71,7 @@ export type Blob = {
   /** Sorted, ignoring case. */
   tags: string[];
   sources: SourceRef[];
-  /** What a document or book says about itself (EPUB metadata). */
+  /** What a document or book says about itself (EPUB, MOBI metadata). */
   doc: DocMeta | null;
   text: string | null;
   text_truncated: boolean;
