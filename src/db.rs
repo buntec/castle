@@ -21,6 +21,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 
 use crate::annotate::{self, Annotations};
+use crate::books::DocMeta;
 use crate::extract::{self, Analysis, Media};
 use crate::log::{Correction, Location, Record};
 use crate::store;
@@ -37,7 +38,8 @@ use crate::store;
 /// 14: `provenance.raw`, the exact bytes of source paths that are not UTF-8.
 /// 15: `phash`, perceptual hashes of photos.
 /// 16: dates of documents, from PDF metadata and filenames.
-const SCHEMA_VERSION: i64 = 16;
+/// 17: `docmeta` (EPUB metadata), EPUB text, `text_fts.title` and `.author`.
+const SCHEMA_VERSION: i64 = 17;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -55,7 +57,10 @@ const SCHEMA_VERSION: i64 = 16;
 /// 14: the same tables, before `phash` (all of these lack it; an empty one
 ///     stands in).
 /// 15: the same tables, before documents had dates.
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15];
+/// 16: the same tables, before `docmeta` and the title and author of
+///     `text_fts` (an empty `docmeta` stands in; a search for words in a
+///     title or author finds none).
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -100,12 +105,12 @@ CREATE TABLE IF NOT EXISTS removed (
 );
 
 -- Capture metadata of photos (EXIF), videos (container tags, via ffprobe) and
--- documents (PDF CreationDate via pdfinfo, or filename dates): what the files
--- say. Corrections, where there are any, take precedence.
+-- documents (PDF CreationDate via pdfinfo, an EPUB's publication date, or
+-- filename dates): what the files say. Corrections, where there are any, take precedence.
 CREATE TABLE IF NOT EXISTS media (
     hash          TEXT PRIMARY KEY,
     taken_at      TEXT,                -- ISO-8601, local time, offset appended if known (Z: UTC)
-    taken_source  TEXT,                -- 'exif' | 'metadata' (videos, PDFs) | 'filename'
+    taken_source  TEXT,                -- 'exif' | 'metadata' (videos, PDFs, EPUBs) | 'filename'
     lat           REAL,
     lon           REAL,
     make          TEXT,
@@ -118,6 +123,21 @@ CREATE INDEX IF NOT EXISTS media_geo   ON media(lat, lon);
 CREATE TABLE IF NOT EXISTS phash (
     hash   TEXT PRIMARY KEY,
     phash  INTEGER NOT NULL            -- 64 bits, as a signed integer
+);
+
+-- What documents and books say about themselves (EPUB metadata), for any
+-- format that has some. Lists are JSON arrays of strings.
+CREATE TABLE IF NOT EXISTS docmeta (
+    hash         TEXT PRIMARY KEY,
+    title        TEXT,
+    authors      TEXT NOT NULL,        -- JSON array
+    language     TEXT,
+    publisher    TEXT,
+    published    TEXT,                 -- 2019, 2019-06 or 2019-06-14: as precise as it says
+    isbn         TEXT,                 -- digits (and X), check digit verified
+    identifier   TEXT,                 -- its own identifier, when not an ISBN
+    subjects     TEXT NOT NULL,        -- JSON array
+    description  TEXT
 );
 
 -- Tags, from the log. One row per blob and tag key (the tag in lowercase).
@@ -150,8 +170,10 @@ CREATE TABLE IF NOT EXISTS log_state (
 INSERT OR IGNORE INTO log_state (id, applied_seq) VALUES (1, 0);
 
 -- rowid = blobs.id. Always address rows by rowid: filtering an FTS5 table on any
--- other column is a full scan.
-CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(body);
+-- other column is a full scan. `body` is the extracted text (NULL: none);
+-- `title` and `author` a document's own (`docmeta`), so a search finds
+-- books by them too (`title:word`, `author:word` for just those).
+CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(body, title, author);
 -- Deleting a row removes its words from the full-text index at once, rather
 -- than marking them deleted until segments are merged.
 INSERT INTO text_fts (text_fts, rank) VALUES ('secure-delete', 1);
@@ -292,6 +314,19 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
     )?;
     if !has_phash {
         conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS phash (hash TEXT, phash INTEGER);")?;
+    }
+    // Before version 17, there was no document metadata.
+    let has_docmeta: bool = conn.query_row(
+        "SELECT count(*) > 0 FROM main.sqlite_master WHERE type = 'table' AND name = 'docmeta'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_docmeta {
+        conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS docmeta (hash TEXT, title TEXT, authors TEXT,
+             language TEXT, publisher TEXT, published TEXT, isbn TEXT, identifier TEXT,
+             subjects TEXT, description TEXT);",
+        )?;
     }
     // Before version 14, paths were stored lossily as text, so their bytes are
     // the text's. A temporary view hides the table of its name.
@@ -445,13 +480,83 @@ pub fn put_blob(conn: &Connection, hash: &str, size: u64, a: &Analysis, at: i64)
             .execute(params![hash, p as i64])?;
     }
 
+    conn.prepare_cached("DELETE FROM docmeta WHERE hash = ?1")?
+        .execute([hash])?;
+    if let Some(d) = a.doc.as_ref() {
+        write_docmeta(conn, hash, d)?;
+    }
+
+    let title = a.doc.as_ref().and_then(|d| d.title.as_deref());
+    let author = a.doc.as_ref().and_then(DocMeta::authors_joined);
+    write_fts(conn, id, a.text.as_deref(), title, author.as_deref())
+}
+
+/// The full-text row of blob `id`: replaced, or deleted if it has nothing.
+fn write_fts(
+    conn: &Connection,
+    id: i64,
+    body: Option<&str>,
+    title: Option<&str>,
+    author: Option<&str>,
+) -> Result<()> {
     conn.prepare_cached("DELETE FROM text_fts WHERE rowid = ?1")?
         .execute([id])?;
-    if let Some(body) = &a.text {
-        conn.prepare_cached("INSERT INTO text_fts (rowid, body) VALUES (?1, ?2)")?
-            .execute(params![id, body])?;
+    if body.is_some() || title.is_some() || author.is_some() {
+        conn.prepare_cached(
+            "INSERT INTO text_fts (rowid, body, title, author) VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![id, body, title, author])?;
     }
     Ok(())
+}
+
+fn write_docmeta(conn: &Connection, hash: &str, d: &DocMeta) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO docmeta (hash, title, authors, language, publisher,
+             published, isbn, identifier, subjects, description)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    )?
+    .execute(params![
+        hash,
+        d.title,
+        serde_json::to_string(&d.authors)?,
+        d.language,
+        d.publisher,
+        d.published,
+        d.isbn,
+        d.identifier,
+        serde_json::to_string(&d.subjects)?,
+        d.description,
+    ])?;
+    Ok(())
+}
+
+/// What the index says a document says about itself, if anything.
+pub fn docmeta_of(conn: &Connection, hash: &str) -> Result<Option<DocMeta>> {
+    let list = |s: Option<String>| -> Vec<String> {
+        s.and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    };
+    Ok(conn
+        .prepare_cached(
+            "SELECT title, authors, language, publisher, published, isbn, identifier,
+                    subjects, description
+             FROM docmeta WHERE hash = ?1",
+        )?
+        .query_row([hash], |r| {
+            Ok(DocMeta {
+                title: r.get(0)?,
+                authors: list(r.get(1)?),
+                language: r.get(2)?,
+                publisher: r.get(3)?,
+                published: r.get(4)?,
+                isbn: r.get(5)?,
+                identifier: r.get(6)?,
+                subjects: list(r.get(7)?),
+                description: r.get(8)?,
+            })
+        })
+        .optional()?)
 }
 
 /// Replace the indexed text of a blob the index has (OCR text kept for it
@@ -464,20 +569,21 @@ pub fn set_text(conn: &Connection, hash: &str, text: Option<&str>) -> Result<()>
     let Some(id) = id else {
         bail!("blob {} is not in the index", &hash[..12.min(hash.len())]);
     };
-    conn.prepare_cached("DELETE FROM text_fts WHERE rowid = ?1")?
-        .execute([id])?;
-    if let Some(body) = text {
-        conn.prepare_cached("INSERT INTO text_fts (rowid, body) VALUES (?1, ?2)")?
-            .execute(params![id, body])?;
-    }
-    Ok(())
+    // The title and author stay.
+    let (title, author): (Option<String>, Option<String>) = conn
+        .prepare_cached("SELECT title, author FROM text_fts WHERE rowid = ?1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .unwrap_or_default();
+    write_fts(conn, id, text, title.as_deref(), author.as_deref())
 }
 
 /// Whether the index has text for a blob.
 pub fn has_text(conn: &Connection, hash: &str) -> Result<bool> {
     Ok(conn
         .prepare_cached(
-            "SELECT 1 FROM text_fts WHERE rowid = (SELECT id FROM blobs WHERE hash = ?1)",
+            "SELECT 1 FROM text_fts
+             WHERE rowid = (SELECT id FROM blobs WHERE hash = ?1) AND body IS NOT NULL",
         )?
         .exists([hash])?)
 }
@@ -541,7 +647,8 @@ pub fn add_provenance(conn: &Connection, s: &Source) -> Result<()> {
 /// Give a photo or video without a capture time, or a document, the date
 /// found in a source filename. For a document, a date in a name someone
 /// chose beats the PDF's own `CreationDate` (often when it was scanned or
-/// exported); for photos and videos the file's metadata wins. Either way the
+/// exported); for photos and videos the file's metadata wins, and so does a
+/// book's publication date (`docmeta.published`), which its publisher set. Either way the
 /// first dated name (in log order) wins over later ones. Taken from the
 /// path's exact bytes, not its text, whose `\xNN` escapes could run into a
 /// date; split on both separators, so a log from one platform gives the
@@ -576,7 +683,7 @@ pub fn fill_date_from_name(conn: &Connection, hash: &str, raw: &[u8]) -> Result<
         .unwrap_or_default();
     let keep = match media.taken_source {
         Some("filename") => true,
-        _ => media.taken_at.is_some() && !document,
+        _ => media.taken_at.is_some() && (!document || published_on_a_day(conn, hash)?),
     };
     if keep {
         return Ok(());
@@ -591,6 +698,14 @@ pub fn fill_date_from_name(conn: &Connection, hash: &str, raw: &[u8]) -> Result<
         write_media(conn, hash, &media)?;
     }
     Ok(())
+}
+
+/// Whether a document's metadata says the day it was published, which then
+/// is its date (`DocMeta::date`).
+fn published_on_a_day(conn: &Connection, hash: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM docmeta WHERE hash = ?1 AND length(published) = 10")?
+        .exists([hash])?)
 }
 
 /// Set when a blob was first ingested (since its last removal).
@@ -670,6 +785,7 @@ pub fn remove_blob(conn: &Connection, hash: &str, at: i64) -> Result<()> {
     for table in [
         "media",
         "phash",
+        "docmeta",
         "tags",
         "corrections",
         "provenance",
@@ -883,6 +999,7 @@ pub mod tests {
             media: None,
             text: text.map(Into::into),
             phash: None,
+            doc: None,
         }
     }
 
@@ -959,16 +1076,103 @@ pub mod tests {
         let conn = memory().unwrap();
         let mut a = analysis("text/plain", Some("secret"));
         a.phash = Some(u64::MAX);
+        a.doc = Some(book(Some("2001")));
         put_blob(&conn, H, 3, &a, 1).unwrap();
         add_provenance(&conn, &src("/a.txt", H, 3, 1, 1)).unwrap();
         assert_eq!(count(&conn, "SELECT count(*) FROM phash"), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM docmeta"), 1);
         remove_blob(&conn, H, 2).unwrap();
-        for t in ["blobs", "provenance", "media", "phash", "text_fts"] {
+        for t in [
+            "blobs",
+            "provenance",
+            "media",
+            "phash",
+            "docmeta",
+            "text_fts",
+        ] {
             assert_eq!(count(&conn, &format!("SELECT count(*) FROM {t}")), 0, "{t}");
         }
         assert!(removed_set(&conn).unwrap().contains(H));
         unmark_removed(&conn, H).unwrap();
         assert!(removed_set(&conn).unwrap().is_empty());
+    }
+
+    fn book(published: Option<&str>) -> DocMeta {
+        DocMeta {
+            title: Some("Salt Winds".into()),
+            authors: vec!["Ada Quill".into(), "Tom Ink".into()],
+            published: published.map(Into::into),
+            subjects: vec!["Sea".into()],
+            ..DocMeta::default()
+        }
+    }
+
+    fn epub(published: Option<&str>, text: Option<&str>) -> Analysis {
+        let doc = book(published);
+        let mut a = analysis("application/epub+zip", text);
+        a.media = doc.date().map(|d| Media {
+            taken_at: Some(d),
+            taken_source: Some("metadata"),
+            ..Media::default()
+        });
+        a.doc = Some(doc);
+        a
+    }
+
+    fn taken(conn: &Connection) -> (Option<String>, Option<String>) {
+        conn.query_row("SELECT taken_at, taken_source FROM media", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .unwrap()
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_book_s_publication_day_beats_a_filename_but_a_year_does_not() {
+        let conn = memory().unwrap();
+        put_blob(&conn, H, 3, &epub(Some("2014-03-09"), None), 1).unwrap();
+        add_provenance(&conn, &src("/b/2020-01-02 book.epub", H, 3, 1, 1)).unwrap();
+        assert_eq!(
+            taken(&conn),
+            (Some("2014-03-09".into()), Some("metadata".into()))
+        );
+
+        let conn = memory().unwrap();
+        put_blob(&conn, H, 3, &epub(Some("2014"), None), 1).unwrap();
+        add_provenance(&conn, &src("/b/2020-01-02 book.epub", H, 3, 1, 1)).unwrap();
+        assert_eq!(
+            taken(&conn),
+            (Some("2020-01-02".into()), Some("filename".into()))
+        );
+    }
+
+    #[test]
+    fn metadata_is_kept_and_searchable_by_title_and_author() {
+        let conn = memory().unwrap();
+        put_blob(&conn, H, 3, &epub(Some("2014"), None), 1).unwrap();
+        assert_eq!(docmeta_of(&conn, H).unwrap(), Some(book(Some("2014"))));
+        // A title and author are no text.
+        assert!(!has_text(&conn, H).unwrap());
+        let found = |q: &str| {
+            count(
+                &conn,
+                &format!("SELECT count(*) FROM text_fts WHERE text_fts MATCH '{q}'"),
+            )
+        };
+        assert_eq!(found("salt"), 1);
+        assert_eq!(found("author:quill"), 1);
+        assert_eq!(found("title:quill"), 0);
+        // OCR text or not, the title and author stay.
+        set_text(&conn, H, Some("waves")).unwrap();
+        assert!(has_text(&conn, H).unwrap());
+        assert_eq!((found("waves"), found("title:salt")), (1, 1));
+        set_text(&conn, H, None).unwrap();
+        assert_eq!((found("waves"), found("ink")), (0, 1));
+        // Without metadata, nothing is left of it.
+        put_blob(&conn, H, 3, &analysis("application/epub+zip", None), 1).unwrap();
+        assert_eq!(docmeta_of(&conn, H).unwrap(), None);
+        assert_eq!(count(&conn, "SELECT count(*) FROM text_fts"), 0);
     }
 
     #[test]
@@ -1137,6 +1341,37 @@ pub mod tests {
         );
         let info = crate::query::blob_info(&conn, H, 10).unwrap();
         assert_eq!(info.sources.len(), 1);
+        drop(conn);
+        assert_eq!(state(&path).unwrap(), State::Stale, "nothing was written");
+    }
+
+    #[test]
+    fn an_index_from_before_docmeta_is_read_with_a_stand_in() {
+        let dir = crate::store::tests::temp_dir("db-v16");
+        let path = dir.join("index.sqlite");
+        let conn = create(&path).unwrap();
+        put_blob(&conn, H, 3, &analysis("text/plain", Some("fox")), 1).unwrap();
+        // Version 16's full-text table had only `body`.
+        conn.execute_batch(
+            "DROP TABLE docmeta; DROP TABLE text_fts;
+             CREATE VIRTUAL TABLE text_fts USING fts5(body);
+             INSERT INTO text_fts (rowid, body) SELECT id, 'fox' FROM blobs;
+             PRAGMA user_version = 16;",
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(state(&path).unwrap(), State::Stale);
+        let conn = open_read_only(&path).unwrap();
+        let info = crate::query::blob_info(&conn, H, 100).unwrap();
+        assert_eq!((info.doc, info.text.as_deref()), (None, Some("fox")));
+        let a = crate::query::FindArgs {
+            filter: crate::query::FilterArgs {
+                no_text: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(crate::query::search(&conn, &a).unwrap().0.is_empty());
         drop(conn);
         assert_eq!(state(&path).unwrap(), State::Stale, "nothing was written");
     }

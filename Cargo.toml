@@ -43,6 +43,7 @@ tower-http = { version = "0.7", features = ["fs"] }
 unicode-normalization = "0.1.26"
 wait-timeout = "0.2.1"
 walkdir = "2.5.1"
+quick-xml = "0.42.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

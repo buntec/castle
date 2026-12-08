@@ -10,8 +10,11 @@ use std::sync::LazyLock;
 
 use anyhow::Result;
 
+use crate::books::DocMeta;
 use crate::store::Store;
-use crate::{ocr, phash, raw, tools, video};
+use crate::{epub, ocr, phash, raw, tools, video};
+
+const EPUB: &str = "application/epub+zip";
 
 /// Bytes read for type sniffing.
 pub const SNIFF_LEN: u64 = 8 * 1024;
@@ -26,6 +29,8 @@ pub struct Analysis {
     pub text: Option<String>,
     /// Perceptual hash of a photo (`phash`), for finding similar ones.
     pub phash: Option<u64>,
+    /// What a document or book says about itself: title, authors, …
+    pub doc: Option<DocMeta>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -36,7 +41,7 @@ pub struct Media {
     pub make: Option<String>,
     pub model: Option<String>,
     /// Where `taken_at` came from: "exif", "metadata" (a video's container,
-    /// a PDF's Info dictionary) or "filename".
+    /// a PDF's Info dictionary, an EPUB's publication date) or "filename".
     pub taken_source: Option<&'static str>,
 }
 
@@ -123,11 +128,22 @@ fn analyze_file(path: &Path, scanned: impl FnOnce(&str) -> Option<String>) -> Re
     let mime = sniff(&head);
     let kind = kind_of(mime.as_deref());
 
+    // A book's text and metadata come from one reading of it.
+    let book = (mime.as_deref() == Some(EPUB)).then(|| epub::read(path, MAX_TEXT as usize));
+    let doc = book
+        .as_ref()
+        .and_then(|b| Some(b.as_ref()?.meta.clone()))
+        .filter(|m| !m.is_empty());
+
     let media = match kind {
         "image" => read_exif(path, mime.as_deref()),
         "video" => video::read(path),
         _ if mime.as_deref() == Some("application/pdf") => pdf_created(path),
-        _ => None,
+        _ => doc.as_ref().and_then(DocMeta::date).map(|d| Media {
+            taken_at: Some(d),
+            taken_source: Some("metadata"),
+            ..Media::default()
+        }),
     };
 
     let phash = match (kind, mime.as_deref()) {
@@ -135,7 +151,10 @@ fn analyze_file(path: &Path, scanned: impl FnOnce(&str) -> Option<String>) -> Re
         _ => None,
     };
 
-    let text = text_of(path, mime.as_deref(), kind, scanned)?;
+    let text = match book {
+        Some(b) => b.and_then(|b| b.text),
+        None => text_of(path, mime.as_deref(), kind, scanned)?,
+    };
 
     Ok(Analysis {
         mime,
@@ -143,6 +162,7 @@ fn analyze_file(path: &Path, scanned: impl FnOnce(&str) -> Option<String>) -> Re
         media,
         text,
         phash,
+        doc,
     })
 }
 
@@ -164,6 +184,7 @@ fn text_of(
             tools::extract_text(&tools::PDFTOTEXT, path, MAX_TEXT).or_else(|| scanned(m))
         }
         Some("image/vnd.djvu") => tools::extract_text(&tools::DJVUTXT, path, MAX_TEXT),
+        Some(EPUB) => epub::read(path, MAX_TEXT as usize).and_then(|b| b.text),
         Some(m) if ocr::source_of(m) == Some(ocr::Source::Image) => scanned(m),
         _ => None,
     })
@@ -458,7 +479,7 @@ pub fn date_from_filename(name: &str) -> Option<String> {
     None
 }
 
-fn days_in_month(y: u32, m: u32) -> u32 {
+pub(crate) fn days_in_month(y: u32, m: u32) -> u32 {
     match m {
         2 if (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400) => 29,
         2 => 28,
@@ -853,6 +874,37 @@ mod tests {
         assert!(x.text.unwrap().contains("Pachtvertrag"));
         assert!(x.media.is_none(), "DjVu has no metadata date");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn epub_is_a_document_with_text_metadata_and_a_date() {
+        let dir = crate::store::tests::temp_dir("extract-epub");
+        let path = dir.join("book.epub");
+        std::fs::write(&path, crate::epub::tests::epub3()).unwrap();
+        let x = analyze_file(&path, |_| None).unwrap();
+        assert_eq!(
+            (x.mime.as_deref(), x.kind),
+            (Some("application/epub+zip"), "document")
+        );
+        assert!(x.text.unwrap().starts_with("Chapter One\n\nThe lamp"));
+        let doc = x.doc.unwrap();
+        assert_eq!(doc.title.as_deref(), Some("The Lighthouse Keeper"));
+        let m = x.media.unwrap();
+        assert_eq!(
+            (m.taken_at.as_deref(), m.taken_source),
+            (Some("2014-03-09"), Some("metadata"))
+        );
+        // The same text when it is looked for on its own (`text_with_kept`).
+        let text = text_of(&path, x.mime.as_deref(), x.kind, |_| None).unwrap();
+        assert!(text.unwrap().ends_with("Fog rolled\u{a0}in."));
+
+        // A broken one is a document without text or metadata.
+        let mut bytes = crate::epub::tests::epub3();
+        bytes.truncate(bytes.len() - 30);
+        std::fs::write(&path, bytes).unwrap();
+        let x = analyze_file(&path, |_| None).unwrap();
+        assert_eq!(x.mime.as_deref(), Some("application/epub+zip"));
+        assert!(x.text.is_none() && x.doc.is_none() && x.media.is_none());
     }
 
     #[test]

@@ -6,8 +6,9 @@ new metadata (`castle reindex --ocr` for scanned PDFs).
 
 ## Text
 
-- Plain text files, PDFs, DjVu files, and [OCRed](#ocr) photos are full-text
-  indexed with SQLite FTS5 (first 1 MiB of text per file).
+- Plain text files, PDFs, DjVu files, [EPUBs](#books-epub), and
+  [OCRed](#ocr) photos are full-text indexed with SQLite FTS5 (first 1 MiB of
+  text per file).
 - PDF text requires `pdftotext` (poppler); DjVu text requires `djvutxt`
   (djvulibre).
 - Without them, those files are still stored and indexed without extracted text.
@@ -75,10 +76,12 @@ column, like photos and videos. Sources, first match wins:
 |--------|-----------|----------------|
 | A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, … | `filename` |
 | `CreationDate` in the PDF's Info dictionary, via `pdfinfo` (poppler) | PDFs | `metadata` |
+| The publication day in an EPUB's metadata ([below](#books-epub)) | EPUBs | `metadata` |
 
 - A date someone put in a file name (`2019-06-14 lease.pdf`) is usually the
   document's own date; a PDF's `CreationDate` is often when it was scanned or
-  exported, so the name wins. (For photos and videos, their metadata wins.)
+  exported, so the name wins. A book's publication day was set by its
+  publisher, so it wins over a name, as metadata does for photos and videos.
 - Without `pdfinfo`, PDFs get no metadata date; `ingest` and `reindex` report
   how many files went without, and filename dates still apply.
 - The PDF date keeps its offset from UTC when it gives one (`Z`, `+02:00`);
@@ -87,10 +90,49 @@ column, like photos and videos. Sources, first match wins:
 - Ignored rather than guessed: unparseable dates, a year or month without a
   day, dates before 1993 (when PDF appeared; often zero timestamps such as
   1970-01-01) and after 2100.
-- Not read: XMP metadata, other document types' own metadata, dates in the
-  text.
+- Not read: XMP metadata, other document types' own metadata (besides
+  [EPUB](#books-epub)), dates in the text.
 - [`correct --taken`](commands.md#correct) overrides any of them; `show` still
   shows what the file says.
+
+## Books (EPUB)
+
+EPUB 2 and 3 files are read without external tools:
+
+- **Text:** the chapters in reading order (`META-INF/container.xml` → the
+  package document (OPF) → its spine), tags, scripts and styles dropped,
+  entities decoded, paragraphs kept, capped at 1 MiB like other text.
+- **Metadata** from the OPF's Dublin Core elements:
+
+| Field | From |
+|-------|------|
+| title | `dc:title` (EPUB 3: the one refined as `main`, else the first) |
+| authors | `dc:creator` without a role or with role `aut` (not illustrators, editors, …) |
+| published | `dc:date`: EPUB 2's `opf:event="publication"`, else one without an event; never a modification date |
+| language, publisher | `dc:language`, `dc:publisher` |
+| isbn | A `dc:identifier` that is an ISBN (labelled as one, or 13 digits starting 978/979) with a valid check digit; stored as digits |
+| identifier | The book's own identifier when it is not an ISBN (a UUID, a URL) |
+| subjects | Every `dc:subject` |
+| description | `dc:description`, markup removed |
+
+- **Search:** title and authors are in the full-text index next to the text,
+  so `castle find lighthouse` finds a book by its title too;
+  `title:lighthouse` or `author:quill` (FTS5 column filters) search only
+  those. `--no-text` still lists books whose chapters gave no text.
+- **Shown** by `castle show` (and `doc` in its [JSON](commands.md#json-output)),
+  and in the web UI's file details.
+- **Date:** a publication date that names a day becomes the book's
+  [date](#documents) (`taken_source` `metadata`); the time and offset of a
+  date-time are dropped, as they are an artefact of the tool that wrote them
+  and could shift the day. A year or month alone (`2014`, `2014-03`) is kept
+  as *published* but does not become a date: castle does not invent a day.
+  Years before 1450 (`0101-01-01` often stands for unknown) and after 2100 are
+  ignored.
+- **Not read:** DRM-protected chapters (listed in `META-INF/encryption.xml`;
+  such a book has metadata but no text), covers, the table of contents
+  outside the spine. A malformed EPUB just gets what could be read.
+- **Limits:** each zip entry may inflate to 16 MiB and a whole book to 64 MiB
+  (zip bombs); the OPF and the container to 4 MiB.
 
 ## Dates from filenames
 

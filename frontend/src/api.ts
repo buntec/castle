@@ -71,6 +71,8 @@ export type Blob = {
   /** Sorted, ignoring case. */
   tags: string[];
   sources: SourceRef[];
+  /** What a document or book says about itself (EPUB metadata). */
+  doc: DocMeta | null;
   text: string | null;
   text_truncated: boolean;
   /** The name export gives it, as text: bytes that are not UTF-8 as `\xNN`. */
@@ -99,6 +101,23 @@ export type SimilarPhoto = {
   /** Bits in which the perceptual hashes differ, of 64. */
   distance: number;
   sources: SourceRef[];
+};
+
+export type DocMeta = {
+  title: string | null;
+  authors: string[];
+  /** A language tag as given, e.g. `en`. */
+  language: string | null;
+  publisher: string | null;
+  /** As precise as the file says: `2019`, `2019-06` or `2019-06-14`. */
+  published: string | null;
+  /** Digits (and X), check digit verified. */
+  isbn: string | null;
+  /** Its own identifier, when not an ISBN. */
+  identifier: string | null;
+  subjects: string[];
+  /** Plain text. */
+  description: string | null;
 };
 
 export type Found = {

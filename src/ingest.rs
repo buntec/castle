@@ -125,7 +125,7 @@ impl Stat {
 
 enum Outcome {
     /// Copied into the store and analysed.
-    Stored(String, Analysis),
+    Stored(String, Box<Analysis>),
     /// The store already had it.
     Known(String),
     /// Would be stored (dry run).
@@ -421,7 +421,7 @@ fn write_results(
                 }
                 Ok(outcome @ (Outcome::Stored(..) | Outcome::Known(_))) => 'file: {
                     let (hash, analysis) = match outcome {
-                        Outcome::Stored(h, a) => (h, Some(a)),
+                        Outcome::Stored(h, a) => (h, Some(*a)),
                         Outcome::Known(h) => (h, None),
                         _ => unreachable!(),
                     };
@@ -606,7 +606,7 @@ fn process(
             // Analyse the stored copy: it is what the index describes from now on.
             Put::New => {
                 let analysis = extract::analyze(store, &hash, ocr)?;
-                Outcome::Stored(hash, analysis)
+                Outcome::Stored(hash, Box::new(analysis))
             }
             // Another worker stored the same content a moment ago.
             Put::Existing => Outcome::Known(hash),
@@ -1212,7 +1212,11 @@ pub mod tests {
             Candidate {
                 path: dir.join("src/scan.pdf"),
             },
-            Ok((Outcome::Stored(hash.clone(), stored_analysis), stat, false)),
+            Ok((
+                Outcome::Stored(hash.clone(), Box::new(stored_analysis)),
+                stat,
+                false,
+            )),
         ))
         .unwrap();
         drop(tx);
