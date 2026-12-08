@@ -18,6 +18,7 @@ mod fsync;
 mod ingest;
 mod log;
 mod maintenance;
+mod mobi;
 mod ocr;
 mod ocr_jobs;
 mod phash;

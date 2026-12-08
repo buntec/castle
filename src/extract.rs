@@ -10,11 +10,13 @@ use std::sync::LazyLock;
 
 use anyhow::Result;
 
-use crate::books::DocMeta;
+use crate::books::{Book, DocMeta};
 use crate::store::Store;
-use crate::{epub, ocr, phash, raw, tools, video};
+use crate::{epub, mobi, ocr, phash, raw, tools, video};
 
 const EPUB: &str = "application/epub+zip";
+/// MOBI, AZW, AZW3 (KF8) and PRC: Palm databases of type `BOOKMOBI`.
+const MOBI: &str = "application/x-mobipocket-ebook";
 
 /// Bytes read for type sniffing.
 pub const SNIFF_LEN: u64 = 8 * 1024;
@@ -41,7 +43,7 @@ pub struct Media {
     pub make: Option<String>,
     pub model: Option<String>,
     /// Where `taken_at` came from: "exif", "metadata" (a video's container,
-    /// a PDF's Info dictionary, an EPUB's publication date) or "filename".
+    /// a PDF's Info dictionary, an ebook's publication date) or "filename".
     pub taken_source: Option<&'static str>,
 }
 
@@ -129,7 +131,7 @@ fn analyze_file(path: &Path, scanned: impl FnOnce(&str) -> Option<String>) -> Re
     let kind = kind_of(mime.as_deref());
 
     // A book's text and metadata come from one reading of it.
-    let book = (mime.as_deref() == Some(EPUB)).then(|| epub::read(path, MAX_TEXT as usize));
+    let book = read_book(path, mime.as_deref());
     let doc = book
         .as_ref()
         .and_then(|b| Some(b.as_ref()?.meta.clone()))
@@ -184,10 +186,20 @@ fn text_of(
             tools::extract_text(&tools::PDFTOTEXT, path, MAX_TEXT).or_else(|| scanned(m))
         }
         Some("image/vnd.djvu") => tools::extract_text(&tools::DJVUTXT, path, MAX_TEXT),
-        Some(EPUB) => epub::read(path, MAX_TEXT as usize).and_then(|b| b.text),
+        Some(EPUB | MOBI) => read_book(path, mime).flatten().and_then(|b| b.text),
         Some(m) if ocr::source_of(m) == Some(ocr::Source::Image) => scanned(m),
         _ => None,
     })
+}
+
+/// The book at `path`, if `mime` is a book format read for its text and
+/// metadata: None if not, Some(None) if it could not be read.
+fn read_book(path: &Path, mime: Option<&str>) -> Option<Option<Book>> {
+    match mime? {
+        EPUB => Some(epub::read(path, MAX_TEXT as usize)),
+        MOBI => Some(mobi::read(path, MAX_TEXT as usize)),
+        _ => None,
+    }
 }
 
 /// The type of a file from its first `SNIFF_LEN` bytes.
@@ -198,6 +210,11 @@ pub fn sniff(head: &[u8]) -> Option<String> {
     // Before `infer`, which takes most RAW formats for TIFF or nothing.
     if let Some(mime) = raw::sniff(head) {
         return Some(mime.to_string());
+    }
+    // Before `infer` too, which takes a book whose (Palm database) name
+    // starts with `MZ` or `BC` for a Windows program or LLVM bitcode.
+    if head.get(60..68) == Some(b"BOOKMOBI") {
+        return Some(MOBI.to_string());
     }
     if let Some(t) = infer::get(head) {
         return Some(t.mime_type().to_string());
@@ -234,6 +251,7 @@ pub fn kind_of(mime: Option<&str>) -> &'static str {
         "image/vnd.djvu" => "document",
         "application/pdf"
         | "application/epub+zip"
+        | "application/x-mobipocket-ebook"
         | "application/rtf"
         | "application/msword"
         | "application/vnd.ms-excel"
@@ -905,6 +923,54 @@ mod tests {
         let x = analyze_file(&path, |_| None).unwrap();
         assert_eq!(x.mime.as_deref(), Some("application/epub+zip"));
         assert!(x.text.is_none() && x.doc.is_none() && x.media.is_none());
+    }
+
+    #[test]
+    fn mobi_is_a_document_with_text_metadata_and_a_date() {
+        let dir = crate::store::tests::temp_dir("extract-mobi");
+        let path = dir.join("book.azw3");
+        std::fs::write(&path, crate::mobi::tests::mobi7()).unwrap();
+        let x = analyze_file(&path, |_| None).unwrap();
+        assert_eq!(
+            (x.mime.as_deref(), x.kind),
+            (Some("application/x-mobipocket-ebook"), "document")
+        );
+        assert!(x.text.unwrap().starts_with("Chapter One\n\nThe lamp"));
+        let doc = x.doc.unwrap();
+        assert_eq!(doc.title.as_deref(), Some("The Lighthouse Keeper"));
+        let m = x.media.unwrap();
+        assert_eq!(
+            (m.taken_at.as_deref(), m.taken_source),
+            (Some("2014-03-09"), Some("metadata"))
+        );
+        let text = text_of(&path, x.mime.as_deref(), x.kind, |_| None).unwrap();
+        assert!(text.unwrap().ends_with("log said so."));
+
+        // Its Palm database name comes first: one starting with `MZ` or
+        // `BC` must not make it a Windows program or LLVM bitcode.
+        for name in [b"MZ", b"BC"] {
+            let mut bytes = crate::mobi::tests::mobi7();
+            bytes[..2].copy_from_slice(name);
+            assert_eq!(
+                sniff(&bytes).as_deref(),
+                Some("application/x-mobipocket-ebook")
+            );
+        }
+
+        // A joint MOBI 7 + KF8 book: KF8's text.
+        std::fs::write(&path, crate::mobi::tests::joint()).unwrap();
+        let x = analyze_file(&path, |_| None).unwrap();
+        assert_eq!(x.kind, "document");
+        assert_eq!(x.text.as_deref(), Some("New format text."));
+
+        // A broken one is a document without text or metadata.
+        let mut bytes = crate::mobi::tests::mobi7();
+        bytes.truncate(100);
+        std::fs::write(&path, bytes).unwrap();
+        let x = analyze_file(&path, |_| None).unwrap();
+        assert_eq!(x.kind, "document");
+        assert!(x.text.is_none() && x.doc.is_none() && x.media.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
