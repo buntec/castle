@@ -28,8 +28,15 @@ pub const ZIP_MIME: &str = "application/x-zip-compressed-fb2";
 const NAMESPACE: &str = "http://www.gribuser.ru/xml/fictionbook/";
 
 /// Bytes read of a book: its text and description come before its images,
-/// so a longer one is read in part. The same for a zipped one's entry.
+/// so a longer one is read in part. A zipped one's entry that inflates to
+/// more is not read at all (as for any zip entry: zip bombs).
 const MAX_BOOK: u64 = zipread::MAX_TOTAL;
+
+/// Bytes of a `<description>` read as a tree, as for an EPUB's OPF.
+const MAX_DESCRIPTION: usize = 4 * 1024 * 1024;
+
+/// Elements open outside a part that are tracked; deeper ones are ignored.
+const MAX_DEPTH: usize = 64;
 
 /// Bytes inflated of a zipped book's head, to see what it is.
 const MAX_HEAD: usize = 16 * 1024;
@@ -79,12 +86,21 @@ fn is_fictionbook(head: &[u8]) -> bool {
     }
 }
 
+/// Whether `e` is a `FictionBook` whose own prefix (or the default
+/// namespace, without one) is bound to FictionBook's namespace.
 fn is_root(e: &BytesStart) -> bool {
-    e.local_name().as_ref() == "FictionBook"
-        && e.attributes().with_checks(false).flatten().any(|a| {
-            let key = a.key.as_ref();
-            (key == "xmlns" || key.starts_with("xmlns:")) && a.value.starts_with(NAMESPACE)
-        })
+    let name = e.name();
+    if name.local_name().as_ref() != "FictionBook" {
+        return false;
+    }
+    let decl = match name.prefix() {
+        Some(p) => format!("xmlns:{}", p.as_ref()),
+        None => "xmlns".to_string(),
+    };
+    e.attributes()
+        .with_checks(false)
+        .flatten()
+        .any(|a| a.key.as_ref() == decl && a.value.starts_with(NAMESPACE))
 }
 
 /// The first entry of a zip, from its local header at the start of the file.
@@ -181,7 +197,9 @@ fn parse(doc: &str, max_text: usize) -> Book {
     let parts = parts(doc);
     let meta = parts
         .description
-        .and_then(|r| xml::parse(&doc[r]))
+        .and_then(|r| {
+            xml::parse(&doc[r.start..floor_char(doc, r.end.min(r.start + MAX_DESCRIPTION))])
+        })
         .and_then(|root| Some(metadata(root.child("description")?)))
         .unwrap_or_default();
     let mut buf = TextBuf::new(max_text);
@@ -190,7 +208,9 @@ fn parse(doc: &str, max_text: usize) -> Book {
             break;
         }
         buf.paragraph();
-        xml::markup_text(&doc[body], &mut buf, fb2_break);
+        xml::markup_text(&doc[body], &mut buf, fb2_break, |n| {
+            matches!(n, "binary" | "stylesheet")
+        });
     }
     let text = buf.into_string();
     Book {
@@ -206,16 +226,26 @@ struct Parts {
     bodies: Vec<Range<usize>>,
 }
 
+/// The largest char boundary in `s` at or before `i`.
+fn floor_char(s: &str, mut i: usize) -> usize {
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// Find the parts of a document: the first `description` child of the root
-/// and its `body` children. An unclosed one runs to the end. Reading stops
-/// at the first `binary`: the images come last.
+/// and its `body` children. An unclosed one runs to the end. Linear in the
+/// document, however malformed: inside a part only its own name's nesting
+/// is counted; outside, at most `MAX_DEPTH` open elements are tracked.
 fn parts(doc: &str) -> Parts {
     let mut out = Parts::default();
     let mut r = xml::reader(doc);
-    // The names of the open elements, the root first.
+    // The names of the open elements outside a part, the root first.
     let mut open: Vec<String> = Vec::new();
-    // The part being read, its name, and where it starts.
-    let mut part: Option<(String, usize)> = None;
+    // The part being read: its name, where it starts, and how many elements
+    // of its name are open in it (itself included).
+    let mut part: Option<(String, usize, usize)> = None;
     let done = |out: &mut Parts, name: &str, range: Range<usize>| {
         if name == "description" {
             out.description.get_or_insert(range);
@@ -234,31 +264,44 @@ fn parts(doc: &str) -> Parts {
         match ev {
             Event::Start(e) => {
                 let name = xml::local(e.local_name().as_ref().as_bytes());
-                if open.len() == 1 {
-                    match name.as_str() {
-                        "binary" => break,
-                        "description" | "body" => part = Some((name.clone(), at)),
-                        _ => {}
+                if let Some((own, _, depth)) = &mut part {
+                    if name == *own {
+                        *depth += 1;
                     }
+                } else if open.len() == 1 && matches!(name.as_str(), "description" | "body") {
+                    part = Some((name, at, 1));
+                } else if open.len() < MAX_DEPTH {
+                    open.push(name);
                 }
-                open.push(name);
             }
             Event::End(e) => {
                 let name = xml::local(e.local_name().as_ref().as_bytes());
-                let Some(i) = open.iter().rposition(|n| *n == name) else {
-                    continue;
-                };
-                open.truncate(i);
-                if open.len() <= 1
-                    && let Some((name, start)) = part.take()
-                {
-                    done(&mut out, &name, start..r.buffer_position() as usize);
+                if let Some((own, start, depth)) = &mut part {
+                    // The part ends with its own end tag, or the root's.
+                    let root = name == "fictionbook";
+                    if name == *own {
+                        *depth -= 1;
+                    }
+                    if *depth == 0 || root {
+                        let end = if root {
+                            at
+                        } else {
+                            r.buffer_position() as usize
+                        };
+                        done(&mut out, own, *start..end);
+                        part = None;
+                        if root {
+                            open.clear();
+                        }
+                    }
+                } else if let Some(i) = open.iter().rposition(|n| *n == name) {
+                    open.truncate(i);
                 }
             }
             _ => {}
         }
     }
-    if let Some((name, start)) = part {
+    if let Some((name, start, _)) = part {
         done(&mut out, &name, start..doc.len());
     }
     out
@@ -504,6 +547,62 @@ pub(crate) mod tests {
         assert_eq!(sniff(b"plain text"), None);
         assert_eq!(sniff(b""), None);
         assert_eq!(sniff(b"PK\x03\x04"), None);
+    }
+
+    #[test]
+    fn inline_styles_are_text() {
+        let b = parse(
+            r#"<FictionBook><body><section><p>Hello <style name="smallcaps">secret</style> world.</p>
+            <v>A <style name="x">verse</style></v></section></body></FictionBook>"#,
+            100,
+        );
+        assert_eq!(b.text.as_deref(), Some("Hello secret world.\n\nA verse"));
+    }
+
+    #[test]
+    fn binaries_anywhere_are_passed_over() {
+        let b = parse(
+            r#"<FictionBook><binary id="c">AAAA</binary><body><p>One</p></body>
+            <binary id="d">BBBB</binary><body name="notes"><p>Two</p></body>
+            <description><title-info><book-title>Late</book-title></title-info></description>
+            </FictionBook>"#,
+            100,
+        );
+        assert_eq!(b.text.as_deref(), Some("One\n\nTwo"));
+        assert_eq!(b.meta.title.as_deref(), Some("Late"));
+    }
+
+    #[test]
+    fn the_root_prefix_must_be_fictionbooks() {
+        assert_eq!(
+            sniff(br#"<other:FictionBook xmlns:other="http://example.com/" xmlns:fb="http://www.gribuser.ru/xml/fictionbook/2.0">"#),
+            None
+        );
+        assert_eq!(
+            sniff(br#"<FictionBook xmlns="http://example.com/" xmlns:fb="http://www.gribuser.ru/xml/fictionbook/2.0">"#),
+            None
+        );
+    }
+
+    #[test]
+    fn deep_or_unmatched_markup_takes_linear_time() {
+        // Quadratic, this would take minutes.
+        let n = 200_000;
+        for wrap in ["", "<body>"] {
+            let doc = format!(
+                "<FictionBook>{wrap}{}{}<p>end</p>",
+                "<a>".repeat(n),
+                "</z>".repeat(n)
+            );
+            let b = parse(&doc, 100);
+            assert_eq!(b.text.is_some(), !wrap.is_empty());
+        }
+        // A huge description is read in part.
+        let doc = format!(
+            "<FictionBook><description><title-info><book-title>Big</book-title>{}",
+            "<x/>é".repeat(MAX_DESCRIPTION / 3)
+        );
+        assert_eq!(parse(&doc, 100).meta.title.as_deref(), Some("Big"));
     }
 
     #[test]

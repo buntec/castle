@@ -166,13 +166,15 @@ used (`windows-1251` is common), else UTF-8.
 
 - **Search, display and date:** as for an [EPUB](#books-epub).
 - **Limits:** the first 64 MiB of a book are read (the text and description
-  come before the images), the same for a zipped one's entry.
+  come before the images), and 4 MiB of its description. A zipped book's
+  entry that inflates to more than 64 MiB is not read at all, as for any zip
+  entry (zip bombs): such a book is a document without text or metadata.
 
 ## Dates from filenames
 
 Photos and videos without a capture time in their metadata, and
 [documents](#documents) without a publication day in theirs (all but some
-EPUBs), get dates parsed from source filenames such as
+EPUBs and FictionBooks), get dates parsed from source filenames such as
 `IMG_20150614_123045.jpg`, `VID_20150614_123045.mp4` or
 `2019-06-14 lease.pdf`. If several names of the same content have dates, the
 first one ingested wins.

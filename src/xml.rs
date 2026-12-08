@@ -144,12 +144,11 @@ fn attrs(e: &BytesStart) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Elements whose content is not text to read (`binary`: FictionBook's
-/// base64 images).
-fn skipped(name: &str) -> bool {
+/// HTML elements whose content is not text to read.
+fn html_skipped(name: &str) -> bool {
     matches!(
         name,
-        "head" | "script" | "style" | "template" | "svg" | "math" | "binary"
+        "head" | "script" | "style" | "template" | "svg" | "math"
     )
 }
 
@@ -300,13 +299,19 @@ impl TextBuf {
 /// dropped, the content of `head`, `script`, `style` and the like left
 /// out, references resolved, blocks as paragraphs, table cells apart.
 pub fn html_text(doc: &str, buf: &mut TextBuf) {
-    markup_text(doc, buf, html_break);
+    markup_text(doc, buf, html_break, html_skipped);
 }
 
 /// Append the text of a document of markup to `buf`, as `html_text` does,
-/// with the break each element's tags make given by `breaks` (by its name
+/// with the break each element's tags make given by `breaks`, and the
+/// elements whose content is left out by `skipped` (both by the name
 /// without prefix, in lowercase).
-pub fn markup_text(doc: &str, buf: &mut TextBuf, breaks: fn(&str) -> Break) {
+pub fn markup_text(
+    doc: &str,
+    buf: &mut TextBuf,
+    breaks: fn(&str) -> Break,
+    skipped: fn(&str) -> bool,
+) {
     let mut r = reader(doc);
     // The skipped elements open around here (only those: a tag inside a
     // script, or a void one like `<base>` in `head`, never closes them),
@@ -330,7 +335,11 @@ pub fn markup_text(doc: &str, buf: &mut TextBuf, breaks: fn(&str) -> Break) {
             Event::Start(e) => {
                 let name = local(e.local_name().as_ref().as_bytes());
                 if skipped(&name) {
-                    skip.push(name);
+                    // Nested deeper than any real document: the outer
+                    // ones still skip it all, and ends stay cheap.
+                    if skip.len() < MAX_DEPTH {
+                        skip.push(name);
+                    }
                     continue;
                 }
                 if !skip.is_empty() {
