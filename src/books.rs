@@ -1,8 +1,15 @@
 //! Bibliographic metadata of documents and books (`DocMeta`), whatever the
-//! format: EPUB fills it now; MOBI, FB2, comics and Office documents can
+//! format: EPUB and FB2 fill it now; MOBI, comics and Office documents can
 //! later. The helpers here (ISBNs, dates, caps) are shared by them.
 
 use serde::Serialize;
+
+/// A book as read from its file: what it says about itself, and its text.
+#[derive(Debug, Default)]
+pub struct Book {
+    pub meta: DocMeta,
+    pub text: Option<String>,
+}
 
 /// What a document says about itself. Every field is optional; lists may
 /// be empty.

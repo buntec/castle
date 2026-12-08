@@ -10,9 +10,10 @@ use std::sync::LazyLock;
 
 use anyhow::Result;
 
+use crate::books::Book;
 use crate::books::DocMeta;
 use crate::store::Store;
-use crate::{epub, ocr, phash, raw, tools, video};
+use crate::{epub, fb2, ocr, phash, raw, tools, video};
 
 const EPUB: &str = "application/epub+zip";
 
@@ -41,7 +42,7 @@ pub struct Media {
     pub make: Option<String>,
     pub model: Option<String>,
     /// Where `taken_at` came from: "exif", "metadata" (a video's container,
-    /// a PDF's Info dictionary, an EPUB's publication date) or "filename".
+    /// a PDF's Info dictionary, a book's publication date) or "filename".
     pub taken_source: Option<&'static str>,
 }
 
@@ -129,7 +130,7 @@ fn analyze_file(path: &Path, scanned: impl FnOnce(&str) -> Option<String>) -> Re
     let kind = kind_of(mime.as_deref());
 
     // A book's text and metadata come from one reading of it.
-    let book = (mime.as_deref() == Some(EPUB)).then(|| epub::read(path, MAX_TEXT as usize));
+    let book = mime.as_deref().and_then(|m| read_book(path, m));
     let doc = book
         .as_ref()
         .and_then(|b| Some(b.as_ref()?.meta.clone()))
@@ -184,16 +185,33 @@ fn text_of(
             tools::extract_text(&tools::PDFTOTEXT, path, MAX_TEXT).or_else(|| scanned(m))
         }
         Some("image/vnd.djvu") => tools::extract_text(&tools::DJVUTXT, path, MAX_TEXT),
-        Some(EPUB) => epub::read(path, MAX_TEXT as usize).and_then(|b| b.text),
+        Some(m @ (EPUB | fb2::MIME | fb2::ZIP_MIME)) => {
+            read_book(path, m).flatten().and_then(|b| b.text)
+        }
         Some(m) if ocr::source_of(m) == Some(ocr::Source::Image) => scanned(m),
         _ => None,
     })
+}
+
+/// The book at `path`, of type `mime`: None if it is not of a type read
+/// as a book, Some(None) if it is but could not be read.
+fn read_book(path: &Path, mime: &str) -> Option<Option<Book>> {
+    let max = MAX_TEXT as usize;
+    match mime {
+        EPUB => Some(epub::read(path, max)),
+        fb2::MIME | fb2::ZIP_MIME => Some(fb2::read(path, mime, max)),
+        _ => None,
+    }
 }
 
 /// The type of a file from its first `SNIFF_LEN` bytes.
 pub fn sniff(head: &[u8]) -> Option<String> {
     if head.is_empty() {
         return None;
+    }
+    // Before `infer`, which takes them for XML or zip.
+    if let Some(mime) = fb2::sniff(head) {
+        return Some(mime.to_string());
     }
     // Before `infer`, which takes most RAW formats for TIFF or nothing.
     if let Some(mime) = raw::sniff(head) {
@@ -234,6 +252,8 @@ pub fn kind_of(mime: Option<&str>) -> &'static str {
         "image/vnd.djvu" => "document",
         "application/pdf"
         | "application/epub+zip"
+        | fb2::MIME
+        | fb2::ZIP_MIME
         | "application/rtf"
         | "application/msword"
         | "application/vnd.ms-excel"
@@ -905,6 +925,35 @@ mod tests {
         let x = analyze_file(&path, |_| None).unwrap();
         assert_eq!(x.mime.as_deref(), Some("application/epub+zip"));
         assert!(x.text.is_none() && x.doc.is_none() && x.media.is_none());
+    }
+
+    #[test]
+    fn fb2_is_a_document_with_text_metadata_and_a_date() {
+        let dir = crate::store::tests::temp_dir("extract-fb2");
+        let plain = dir.join("a");
+        std::fs::write(&plain, crate::fb2::tests::BOOK).unwrap();
+        let zipped = dir.join("b");
+        let zip =
+            crate::zipread::tests::zip_of(&[("book.fb2", crate::fb2::tests::BOOK.as_bytes())]);
+        std::fs::write(&zipped, zip).unwrap();
+        for (path, mime) in [(&plain, crate::fb2::MIME), (&zipped, crate::fb2::ZIP_MIME)] {
+            let x = analyze_file(path, |_| None).unwrap();
+            assert_eq!((x.mime.as_deref(), x.kind), (Some(mime), "document"));
+            assert!(
+                x.text
+                    .unwrap()
+                    .starts_with("The Lighthouse Keeper\n\nChapter One")
+            );
+            assert_eq!(x.doc.unwrap().authors, ["Ada B. Quill", "Inkpot"]);
+            let m = x.media.unwrap();
+            assert_eq!(
+                (m.taken_at.as_deref(), m.taken_source),
+                (Some("2014-03-09"), Some("metadata"))
+            );
+            let text = text_of(path, x.mime.as_deref(), x.kind, |_| None).unwrap();
+            assert!(text.unwrap().ends_with("A note."));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -39,7 +39,9 @@ use crate::store;
 /// 15: `phash`, perceptual hashes of photos.
 /// 16: dates of documents, from PDF metadata and filenames.
 /// 17: `docmeta` (EPUB metadata), EPUB text, `text_fts.title` and `.author`.
-const SCHEMA_VERSION: i64 = 17;
+/// 18: FictionBook (FB2, `.fb2.zip`) typed as documents, with text and
+/// metadata.
+const SCHEMA_VERSION: i64 = 18;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -60,7 +62,8 @@ const SCHEMA_VERSION: i64 = 17;
 /// 16: the same tables, before `docmeta` and the title and author of
 ///     `text_fts` (an empty `docmeta` stands in; a search for words in a
 ///     title or author finds none).
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16];
+/// 17: the same tables, before FictionBooks were typed as documents.
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -105,12 +108,12 @@ CREATE TABLE IF NOT EXISTS removed (
 );
 
 -- Capture metadata of photos (EXIF), videos (container tags, via ffprobe) and
--- documents (PDF CreationDate via pdfinfo, an EPUB's publication date, or
+-- documents (PDF CreationDate via pdfinfo, a book's (EPUB, FB2) publication date, or
 -- filename dates): what the files say. Corrections, where there are any, take precedence.
 CREATE TABLE IF NOT EXISTS media (
     hash          TEXT PRIMARY KEY,
     taken_at      TEXT,                -- ISO-8601, local time, offset appended if known (Z: UTC)
-    taken_source  TEXT,                -- 'exif' | 'metadata' (videos, PDFs, EPUBs) | 'filename'
+    taken_source  TEXT,                -- 'exif' | 'metadata' (videos, PDFs, books) | 'filename'
     lat           REAL,
     lon           REAL,
     make          TEXT,
@@ -125,7 +128,7 @@ CREATE TABLE IF NOT EXISTS phash (
     phash  INTEGER NOT NULL            -- 64 bits, as a signed integer
 );
 
--- What documents and books say about themselves (EPUB metadata), for any
+-- What documents and books say about themselves (EPUB, FB2 metadata), for any
 -- format that has some. Lists are JSON arrays of strings.
 CREATE TABLE IF NOT EXISTS docmeta (
     hash         TEXT PRIMARY KEY,

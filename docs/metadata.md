@@ -6,8 +6,8 @@ new metadata (`castle reindex --ocr` for scanned PDFs).
 
 ## Text
 
-- Plain text files, PDFs, DjVu files, [EPUBs](#books-epub), and
-  [OCRed](#ocr) photos are full-text indexed with SQLite FTS5 (first 1 MiB of
+- Plain text files, PDFs, DjVu files, [EPUBs](#books-epub),
+  [FictionBooks](#books-fb2), and [OCRed](#ocr) photos are full-text indexed with SQLite FTS5 (first 1 MiB of
   text per file).
 - PDF text requires `pdftotext` (poppler); DjVu text requires `djvutxt`
   (djvulibre).
@@ -74,8 +74,8 @@ column, like photos and videos. Sources, first match wins:
 
 | Source | Documents | `taken_source` |
 |--------|-----------|----------------|
-| The publication day in an EPUB's metadata ([below](#books-epub)) | EPUBs | `metadata` |
-| A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, … | `filename` |
+| The publication day in a book's metadata ([EPUB](#books-epub), [FB2](#books-fb2)) | EPUBs, FictionBooks | `metadata` |
+| A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, FB2, … | `filename` |
 | `CreationDate` in the PDF's Info dictionary, via `pdfinfo` (poppler) | PDFs | `metadata` |
 
 - A date someone put in a file name (`2019-06-14 lease.pdf`) is usually the
@@ -91,7 +91,7 @@ column, like photos and videos. Sources, first match wins:
   day, dates before 1993 (when PDF appeared; often zero timestamps such as
   1970-01-01) and after 2100.
 - Not read: XMP metadata, other document types' own metadata (besides
-  [EPUB](#books-epub)), dates in the text.
+  [EPUB](#books-epub) and [FB2](#books-fb2)), dates in the text.
 - [`correct --taken`](commands.md#correct) overrides any of them; `show` still
   shows what the file says.
 
@@ -133,6 +133,40 @@ EPUB 2 and 3 files are read without external tools:
   outside the spine. A malformed EPUB just gets what could be read.
 - **Limits:** each zip entry may inflate to 16 MiB and a whole book to 64 MiB
   (zip bombs); the OPF and the container to 4 MiB.
+
+## Books (FB2)
+
+FictionBook 2 files are read without external tools. They are told from
+their bytes, not their names:
+
+| MIME type | What |
+|-----------|------|
+| `application/x-fictionbook+xml` | XML whose root element is `FictionBook`, in the namespace `http://www.gribuser.ru/xml/fictionbook/2.0` (or another of `…/fictionbook/`) |
+| `application/x-zip-compressed-fb2` | A zip (`.fb2.zip`) whose first entry is named `*.fb2` and is such a document |
+
+Both are of kind `document` (before, an FB2 file was plain text with its
+tags, a zipped one an archive). The encoding the XML declaration names is
+used (`windows-1251` is common), else UTF-8.
+
+- **Text:** the `<body>` elements (the notes body too), tags dropped,
+  paragraphs, titles and stanzas apart, verse lines on lines of their own;
+  embedded images (`<binary>`) are not read. Capped at 1 MiB like other text.
+- **Metadata** from `<description>`, the same fields as for an EPUB:
+
+| Field | From |
+|-------|------|
+| title | `title-info/book-title` |
+| authors | `title-info/author`: first, middle and last name, else the nickname (not `document-info`'s authors, who made the file) |
+| published | `title-info/date` (its `value` attribute, else its text), else `publish-info/year` |
+| language | `title-info/lang` |
+| publisher, isbn | `publish-info/publisher`, `publish-info/isbn` (with a valid check digit) |
+| identifier | `document-info/id` |
+| subjects | Every `title-info/genre` (FB2 genre codes, such as `sf_fantasy`) |
+| description | `title-info/annotation`, as plain text |
+
+- **Search, display and date:** as for an [EPUB](#books-epub).
+- **Limits:** the first 64 MiB of a book are read (the text and description
+  come before the images), the same for a zipped one's entry.
 
 ## Dates from filenames
 

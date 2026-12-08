@@ -9,6 +9,7 @@ mod db;
 mod epub;
 mod export;
 mod extract;
+mod fb2;
 mod folder_export;
 mod folders;
 #[cfg(test)]

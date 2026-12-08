@@ -244,11 +244,12 @@ castle show 6d941b40 --json | jq .stored_at
 - `show`:
   - `hash`, `size`, `kind`, `mime`, `first_seen`, `camera`, `tags`
   - `taken_at`, `taken_source`: `exif` (photos), `metadata` (videos' container,
-    PDFs' Info dictionary, EPUBs' publication date), `filename`, or `corrected`
+    PDFs' Info dictionary, books' publication date), `filename`, or `corrected`
   - `lat`, `lon`, `location_corrected`, `found` (original metadata when
     corrected)
   - `sources`, `similar` (up to 12 photos)
-  - `doc`: what a book says about itself ([EPUB](metadata.md#books-epub)), or
+  - `doc`: what a book says about itself ([EPUB](metadata.md#books-epub),
+    [FB2](metadata.md#books-fb2)), or
     `null`: `title`, `authors` (list), `language`, `publisher`, `published`
     (`2014`, `2014-03` or `2014-03-09`), `isbn`, `identifier`, `subjects`
     (list), `description`

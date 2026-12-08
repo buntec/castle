@@ -9,22 +9,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::books::{self, DocMeta};
+use crate::books::{self, Book, DocMeta};
 use crate::xml::{self, Element, TextBuf};
 use crate::zipread::{self, Zip};
 
 /// Bytes read of a container, OPF or encryption document.
 const MAX_XML: u64 = 4 * 1024 * 1024;
 
-#[derive(Debug, Default)]
-pub struct Epub {
-    pub meta: DocMeta,
-    pub text: Option<String>,
-}
-
 /// Read the EPUB at `path`, with at most `max_text` bytes of text. None if
 /// it is not an EPUB this can read (no container, no OPF).
-pub fn read(path: &Path, max_text: usize) -> Option<Epub> {
+pub fn read(path: &Path, max_text: usize) -> Option<Book> {
     let mut zip = Zip::open(path)?;
     let container = xml::parse(&xml::decode(&zip.read("META-INF/container.xml", MAX_XML)?))?;
     let opf_path = opf_path(&container)?;
@@ -52,7 +46,7 @@ pub fn read(path: &Path, max_text: usize) -> Option<Epub> {
         xml::html_text(&xml::decode(&bytes), &mut buf);
     }
     let text = buf.into_string();
-    Some(Epub {
+    Some(Book {
         meta,
         text: (!text.trim().is_empty()).then_some(text),
     })
@@ -416,7 +410,7 @@ pub(crate) mod tests {
         zip_of(&entries)
     }
 
-    fn read_bytes(name: &str, bytes: &[u8], max: usize) -> Option<Epub> {
+    fn read_bytes(name: &str, bytes: &[u8], max: usize) -> Option<Book> {
         let dir = crate::store::tests::temp_dir(name);
         let p = dir.join("book.epub");
         std::fs::write(&p, bytes).unwrap();
