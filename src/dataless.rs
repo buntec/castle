@@ -46,10 +46,19 @@ pub fn allow_downloads() {
     }
 }
 
+/// What `ingest` reports for a file that `not_downloaded` describes.
+pub const NOT_DOWNLOADED: &str = "stored only in iCloud and could not be downloaded";
+
+/// The plain message for `err`, from reading `path`, if it is because the file
+/// is stored only in iCloud and could not be downloaded; `None` otherwise.
+pub fn message(err: &anyhow::Error, path: &Path) -> Option<&'static str> {
+    not_downloaded(err, path).then_some(NOT_DOWNLOADED)
+}
+
 /// Whether `err`, from reading `path`, is because the file is stored only in
 /// iCloud and could not be downloaded: a read refused with `EDEADLK`, or any
 /// error on a file that is still dataless (offline, for example).
-pub fn not_downloaded(err: &anyhow::Error, path: &Path) -> bool {
+fn not_downloaded(err: &anyhow::Error, path: &Path) -> bool {
     err.chain()
         .filter_map(|e| e.downcast_ref::<io::Error>())
         .any(is_refused_download)
@@ -57,8 +66,14 @@ pub fn not_downloaded(err: &anyhow::Error, path: &Path) -> bool {
 }
 
 /// A read of a dataless file that the I/O policy did not let download it.
+#[cfg(target_os = "macos")]
 fn is_refused_download(e: &io::Error) -> bool {
-    cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EDEADLK)
+    e.raw_os_error() == Some(libc::EDEADLK)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_refused_download(_e: &io::Error) -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -77,6 +92,7 @@ mod tests {
     use super::*;
     use anyhow::Context;
 
+    #[cfg(unix)]
     #[test]
     fn refused_read_is_not_downloaded() {
         let path = Path::new("/nonexistent/castle-test/a.jpg");
@@ -84,11 +100,14 @@ mod tests {
             .context("reading /nonexistent/castle-test/a.jpg")
             .unwrap_err();
         assert_eq!(not_downloaded(&err, path), cfg!(target_os = "macos"));
+        let expected = cfg!(target_os = "macos").then_some(NOT_DOWNLOADED);
+        assert_eq!(message(&err, path), expected);
 
         let other = Err::<(), _>(io::Error::from_raw_os_error(libc::EIO))
             .context("reading /nonexistent/castle-test/a.jpg")
             .unwrap_err();
         assert!(!not_downloaded(&other, path));
+        assert_eq!(message(&other, path), None);
     }
 
     #[test]

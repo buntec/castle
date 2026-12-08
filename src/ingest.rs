@@ -403,16 +403,14 @@ fn write_results(
                 ),
             };
             match result {
-                Err(e) if dataless::not_downloaded(&e, &c.path) => {
-                    say!(
-                        "error: {}: stored only in iCloud and could not be downloaded",
-                        c.path.display()
-                    );
-                    summary.errors += 1;
-                    summary.not_downloaded += 1;
-                }
                 Err(e) => {
-                    say!("error: {}: {e:#}", c.path.display());
+                    match dataless::message(&e, &c.path) {
+                        Some(m) => {
+                            say!("error: {}: {m}", c.path.display());
+                            summary.not_downloaded += 1;
+                        }
+                        None => say!("error: {}: {e:#}", c.path.display()),
+                    }
                     summary.errors += 1;
                 }
                 Ok(Outcome::Removed(hash)) => {
@@ -717,15 +715,12 @@ fn walk(
                 Err(e) => {
                     let path = e.path().map(Path::to_path_buf);
                     let e = anyhow::Error::from(e);
-                    match path {
-                        Some(p) if dataless::not_downloaded(&e, &p) => {
-                            say!(
-                                "error: {}: stored only in iCloud and could not be downloaded",
-                                p.display()
-                            );
+                    match path.and_then(|p| dataless::message(&e, &p).map(|m| (p, m))) {
+                        Some((p, m)) => {
+                            say!("error: {}: {m}", p.display());
                             summary.not_downloaded += 1;
                         }
-                        _ => say!("error: {e}"),
+                        None => say!("error: {e}"),
                     }
                     summary.errors += 1;
                     continue;
@@ -1279,6 +1274,55 @@ pub mod tests {
         assert_eq!(taken_source.as_deref(), Some("filename"));
         assert!(db::has_text(&conn, &hash).unwrap());
         assert_eq!(summary.pdfs_without_text, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file macOS could not download from iCloud is an error like any
+    /// other, counted apart so the summary can say how to download it.
+    #[cfg(unix)]
+    #[test]
+    fn not_downloaded_files_are_counted() {
+        let (dir, store, mut conn) = setup("ingest-not-downloaded");
+        let failed = |errno: i32| {
+            Err(
+                anyhow::Error::from(std::io::Error::from_raw_os_error(errno))
+                    .context("reading the file"),
+            )
+        };
+        let (tx, rx) = mpsc::sync_channel(4);
+        for (name, errno) in [("a.jpg", libc::EDEADLK), ("b.jpg", libc::EIO)] {
+            let path = dir.join("src").join(name);
+            tx.send((Candidate { path }, failed(errno))).unwrap();
+        }
+        drop(tx);
+
+        let o = opts();
+        let bar = Progress::bar(2, "ingesting");
+        let mut summary = Summary::default();
+        let mut log = Some(LogWriter::open(&store, &o.device).unwrap());
+        write_results(
+            &store,
+            &mut conn,
+            rx,
+            Tagging {
+                tags: &[],
+                unchanged: &[],
+                removed: &HashSet::new(),
+            },
+            &o,
+            1,
+            2,
+            &bar,
+            &mut summary,
+            &mut log,
+        )
+        .unwrap();
+        drop(bar);
+
+        assert_eq!(summary.processed, 2);
+        assert_eq!(summary.errors, 2);
+        // `EDEADLK` means a refused download only on macOS.
+        assert_eq!(summary.not_downloaded, cfg!(target_os = "macos") as u64);
         fs::remove_dir_all(&dir).unwrap();
     }
 
