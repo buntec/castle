@@ -33,6 +33,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/fsync.rs`      | durable syncs; on macOS, threads share a full flush     |
 | `src/log.rs`        | per-device log, the source of truth; `remove` scrubs it |
 | `src/ingest.rs`     | `ingest`                                                |
+| `src/dataless.rs`   | macOS: download iCloud-only files on read; their errors |
 | `src/maintenance.rs`| `remove`, `reindex`, `verify`, log replay               |
 | `src/annotate.rs`   | tags and corrections (log records)                      |
 | `src/db.rs`         | SQLite index: derived, rebuilt from blobs + log         |
@@ -46,6 +47,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |
 | `src/raw.rs`        | camera RAW types and where their EXIF is                |
 | `src/epub.rs`       | EPUB text (spine order) and Dublin Core metadata        |
+| `src/mobi.rs`       | MOBI/AZW/AZW3 (PalmDB): text records, EXTH metadata     |
 | `src/comic.rs`      | comics (CBZ, CBR): told by `ComicInfo.xml`, its metadata |
 | `src/rar.rs`        | RAR 4/5 entry names from headers, for CBR detection     |
 | `src/books.rs`      | `DocMeta`, `Book`: a document's own metadata; ISBNs, dates |

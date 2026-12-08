@@ -6,8 +6,9 @@ new metadata (`castle reindex --ocr` for scanned PDFs).
 
 ## Text
 
-- Plain text files, PDFs, DjVu files, [EPUBs](#books-epub), the summaries
-  of [comics](#comics-cbz-cbr), and [OCRed](#ocr) photos are full-text indexed with SQLite FTS5 (first 1 MiB of
+- Plain text files, PDFs, DjVu files, [EPUBs and MOBIs](#books-epub-mobi), the
+  summaries of [comics](#comics-cbz-cbr), and [OCRed](#ocr) photos are
+  full-text indexed with SQLite FTS5 (first 1 MiB of
   text per file).
 - PDF text requires `pdftotext` (poppler); DjVu text requires `djvutxt`
   (djvulibre).
@@ -74,8 +75,8 @@ column, like photos and videos. Sources, first match wins:
 
 | Source | Documents | `taken_source` |
 |--------|-----------|----------------|
-| The publication day in an EPUB's metadata ([below](#books-epub)) or a comic's `ComicInfo.xml` ([below](#comics-cbz-cbr)) | EPUBs, comics | `metadata` |
-| A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, comics, … | `filename` |
+| The publication day in an ebook's metadata ([below](#books-epub-mobi)) or a comic's `ComicInfo.xml` ([below](#comics-cbz-cbr)) | EPUB, MOBI, comics | `metadata` |
+| A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, MOBI, comics, … | `filename` |
 | `CreationDate` in the PDF's Info dictionary, via `pdfinfo` (poppler) | PDFs | `metadata` |
 
 - A date someone put in a file name (`2019-06-14 lease.pdf`) is usually the
@@ -91,11 +92,11 @@ column, like photos and videos. Sources, first match wins:
   day, dates before 1993 (when PDF appeared; often zero timestamps such as
   1970-01-01) and after 2100.
 - Not read: XMP metadata, other document types' own metadata (besides
-  [EPUB](#books-epub) and [comics](#comics-cbz-cbr)), dates in the text.
+  [EPUB and MOBI](#books-epub-mobi) and [comics](#comics-cbz-cbr)), dates in the text.
 - [`correct --taken`](commands.md#correct) overrides any of them; `show` still
   shows what the file says.
 
-## Books (EPUB)
+## Books (EPUB, MOBI)
 
 EPUB 2 and 3 files are read without external tools:
 
@@ -134,6 +135,38 @@ EPUB 2 and 3 files are read without external tools:
 - **Limits:** each zip entry may inflate to 16 MiB and a whole book to 64 MiB
   (zip bombs); the OPF and the container to 4 MiB.
 
+### MOBI, AZW, AZW3
+
+Kindle and Mobipocket books (`.mobi`, `.azw`, `.azw3`, `.prc`: Palm
+databases of type `BOOKMOBI`, MIME type `application/x-mobipocket-ebook`)
+are read without external tools too, into the same fields:
+
+- **Text:** the book's HTML, decompressed (none, PalmDOC or HUFF/CDIC),
+  decoded (CP1252 or UTF-8), then made plain text as for EPUB. A book with
+  both a MOBI 7 and a KF8 (AZW3) part gives KF8's text (MOBI 7's if KF8's
+  cannot be read), without its stylesheets. KF8's text is in the order the
+  file stores it, which is the reading order of its files but not always
+  of the pieces within one. Capped at 1 MiB.
+- **Metadata** from the MOBI header and its EXTH records:
+
+| Field | From |
+|-------|------|
+| title | EXTH 503 (updated title), else the MOBI header's full name |
+| authors | Every EXTH 100 |
+| published | EXTH 106; a day becomes the book's date, as for EPUB |
+| language | EXTH 524, else the header's locale (`en`, `de`, …) |
+| publisher | EXTH 101 |
+| isbn | EXTH 104, if its check digit is right |
+| identifier | The ASIN: EXTH 113, else 504 |
+| subjects | Every EXTH 105 |
+| description | EXTH 103, markup removed |
+
+- **Not read:** the text of DRM-encrypted books (they have metadata but no
+  text), Topaz (`.azw` with a `TPZ` header) and PalmDOC (`TEXtREAd`) files,
+  covers, the table of contents. A malformed book just gets what could be
+  read.
+- **Limits:** 1 MiB a record, 32 MiB of HTML a book; HUFF/CDIC
+  dictionaries 16 MiB, their expanded phrases 32 MiB.
 ## Comics (CBZ, CBR)
 
 A zip (CBZ) or RAR (CBR) archive with a `ComicInfo.xml` at its root (the
@@ -151,7 +184,7 @@ that ComicRack, Komga, Kavita and ComicTagger write) is a comic:
   `archive`: a zip of holiday photos looks just like a comic without metadata,
   and the name (`.cbz`) is not looked at. A CBR whose headers are encrypted
   stays an archive too.
-- **Metadata**, into the same fields as a [book's](#books-epub):
+- **Metadata**, into the same fields as a [book's](#books-epub-mobi):
 
 | Field | From |
 |-------|------|
@@ -172,13 +205,13 @@ that ComicRack, Komga, Kavita and ComicTagger write) is a comic:
 - **Without `bsdtar`,** a CBR is still a comic, without metadata; `ingest`
   and `reindex` report how many. `bsdtar` runs with the usual timeout.
 - **Limits:** `ComicInfo.xml` up to 4 MiB, and the zip limits of
-  [EPUBs](#books-epub).
+  [EPUBs](#books-epub-mobi).
 
 ## Dates from filenames
 
 Photos and videos without a capture time in their metadata, and
 [documents](#documents) without a publication day in theirs (all but some
-EPUBs and comics), get dates parsed from source filenames such as
+EPUBs, MOBIs and comics), get dates parsed from source filenames such as
 `IMG_20150614_123045.jpg`, `VID_20150614_123045.mp4` or
 `2019-06-14 lease.pdf`. If several names of the same content have dates, the
 first one ingested wins.

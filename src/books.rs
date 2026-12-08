@@ -1,5 +1,5 @@
 //! Bibliographic metadata of documents and books (`DocMeta`), whatever the
-//! format: EPUB and comics (ComicInfo.xml) fill it now; MOBI, FB2 and
+//! format: EPUB, MOBI and comics (ComicInfo.xml) fill it now; FB2 and
 //! Office documents can later. The helpers here (ISBNs, dates, caps) are
 //! shared by them.
 
@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::xml::{self, TextBuf};
 
-/// What a book (EPUB, comic) gives: its metadata and its text.
+/// What reading a book gives: its metadata and its text.
 #[derive(Debug, Default)]
 pub struct Book {
     pub meta: DocMeta,
@@ -70,8 +70,8 @@ pub fn field(s: &str) -> Option<String> {
 }
 
 /// A description as plain text, at most `max` bytes: often HTML (escaped in
-/// an EPUB's OPF, or in a comic's summary), else whitespace collapsed.
-/// None if empty.
+/// an EPUB's OPF or a MOBI's EXTH record, or in a comic's summary), else
+/// whitespace collapsed. None if empty.
 pub fn plain_text(s: &str, max: usize) -> Option<String> {
     let has_tags = s
         .match_indices('<')
