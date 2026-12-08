@@ -74,10 +74,18 @@ pub fn push_unique(list: &mut Vec<String>, value: Option<String>) {
 pub fn isbn(s: &str) -> Option<String> {
     let s = s.trim();
     let lower = s.to_ascii_lowercase();
-    let s = ["urn:isbn:", "isbn:", "isbn-13:", "isbn-10:", "isbn"]
-        .iter()
-        .find_map(|p| lower.strip_prefix(p).map(|_| &s[p.len()..]))
-        .unwrap_or(s);
+    let s = [
+        "urn:isbn:",
+        "isbn-13:",
+        "isbn-10:",
+        "isbn-13",
+        "isbn-10",
+        "isbn:",
+        "isbn",
+    ]
+    .iter()
+    .find_map(|p| lower.strip_prefix(p).map(|_| &s[p.len()..]))
+    .unwrap_or(s);
     let mut digits = String::new();
     for c in s.trim().chars() {
         match c {
@@ -120,14 +128,22 @@ pub fn isbn(s: &str) -> Option<String> {
 }
 
 /// A publication date as precisely as `s` gives it: `2019`, `2019-06` or
-/// `2019-06-14` from an ISO-8601 date or date-time (`2019-06-14T00:00:00Z`:
+/// `2019-06-14` from an ISO-8601 date, maybe with an offset (`2019-06-14Z`),
+/// or date-time (`2019-06-14T00:00:00Z`:
 /// the time of a publication date is an artefact of the tool that wrote it,
 /// and its offset would shift the day), or a compact `20190614`. None for
 /// anything else, and for years before printing (1450; `0101-01-01` is a
 /// common "unknown") or after 2100.
 pub fn published(s: &str) -> Option<String> {
     let s = s.trim();
-    let date = s.split(['T', ' ']).next()?;
+    // The date part: before a time, a `Z` or a positive offset. (A
+    // negative offset is left: `-` also separates the date's parts.)
+    let date = s.split(['T', 't', ' ', 'Z', 'z', '+']).next()?;
+    let date = match date.len() {
+        // `2019-06-14-05:00` (xs:date with an offset).
+        16 if date.as_bytes()[10] == b'-' => &date[..10],
+        _ => date,
+    };
     let b = date.as_bytes();
     let num = |r: std::ops::Range<usize>| -> Option<u32> {
         let d = b.get(r)?;
@@ -167,6 +183,14 @@ mod tests {
         );
         assert_eq!(isbn("ISBN 0-306-40615-2").as_deref(), Some("0306406152"));
         assert_eq!(isbn("isbn:080442957X").as_deref(), Some("080442957X"));
+        assert_eq!(
+            isbn("ISBN-13 978-3-16-148410-0").as_deref(),
+            Some("9783161484100")
+        );
+        assert_eq!(
+            isbn("ISBN-10: 0-306-40615-2").as_deref(),
+            Some("0306406152")
+        );
         assert_eq!(isbn("978-3-16-148410-1"), None);
         assert_eq!(isbn("0306406153"), None);
         assert_eq!(isbn("urn:uuid:12345678-1234"), None);
@@ -185,6 +209,14 @@ mod tests {
             Some("2019-06-14")
         );
         assert_eq!(published("20190614").as_deref(), Some("2019-06-14"));
+        for s in [
+            "2019-06-14Z",
+            "2019-06-14t00:00:00z",
+            "2019-06-14+02:00",
+            "2019-06-14-05:00",
+        ] {
+            assert_eq!(published(s).as_deref(), Some("2019-06-14"), "{s}");
+        }
         assert_eq!(published("0101-01-01T00:00:00+00:00"), None);
         assert_eq!(published("2019-02-30"), None);
         assert_eq!(published("2019-13"), None);

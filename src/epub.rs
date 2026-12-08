@@ -153,7 +153,11 @@ fn spine(package: &Element, base: &str) -> Vec<String> {
         .filter_map(|r| {
             let (href, media) = items.get(r.attr("idref")?)?;
             let html = match media {
-                Some(m) => matches!(m.trim(), "application/xhtml+xml" | "text/html"),
+                Some(m) => {
+                    let m = m.split(';').next().unwrap_or("").trim();
+                    m.eq_ignore_ascii_case("application/xhtml+xml")
+                        || m.eq_ignore_ascii_case("text/html")
+                }
                 None => {
                     let h = href.to_ascii_lowercase();
                     h.ends_with(".xhtml") || h.ends_with(".html") || h.ends_with(".htm")
@@ -175,9 +179,9 @@ fn dc_elements(package: &Element) -> Vec<&Element> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for c in &md.children {
+    for c in md.children() {
         if c.name == "dc-metadata" || c.name == "x-metadata" {
-            out.extend(c.children.iter());
+            out.extend(c.children());
         } else {
             out.push(c);
         }
@@ -204,14 +208,17 @@ fn refinements<'a>(elements: &[&'a Element]) -> HashMap<&'a str, Vec<(&'a str, S
 fn metadata(package: &Element) -> DocMeta {
     let elements = dc_elements(package);
     let refined = refinements(&elements);
-    // What an element's refinements say about it, by property.
-    let refine = |e: &Element, prop: &str| -> Option<String> {
-        refined
-            .get(e.attr("id")?.trim())?
-            .iter()
-            .find(|(p, _)| *p == prop)
+    // What an element's refinements say about it, by property: all values.
+    let refine_all = |e: &Element, prop: &str| -> Vec<String> {
+        e.attr("id")
+            .and_then(|id| refined.get(id.trim()))
+            .into_iter()
+            .flatten()
+            .filter(|(p, _)| *p == prop)
             .map(|(_, v)| v.clone())
+            .collect()
     };
+    let refine = |e: &Element, prop: &str| refine_all(e, prop).into_iter().next();
     let named = |name: &'static str| elements.iter().copied().filter(move |e| e.name == name);
 
     let mut m = DocMeta::default();
@@ -221,21 +228,20 @@ fn metadata(package: &Element) -> DocMeta {
         .iter()
         .find(|t| refine(t, "title-type").as_deref() == Some("main"))
         .or_else(|| titles.first());
-    m.title = title.and_then(|t| books::field(&t.text));
+    m.title = title.and_then(|t| books::field(&t.text()));
 
     // Authors: creators without a role, or with the role `aut`.
     for c in named("creator") {
-        let role = c
-            .attr("role")
-            .map(str::to_string)
-            .or_else(|| refine(c, "role"));
-        if role.is_none_or(|r| r.trim().eq_ignore_ascii_case("aut")) {
-            books::push_unique(&mut m.authors, books::field(&c.text));
+        // EPUB 2's role, and any EPUB 3 refines: one may have several.
+        let mut roles = refine_all(c, "role");
+        roles.extend(c.attr("role").map(str::to_string));
+        if roles.is_empty() || roles.iter().any(|r| r.trim().eq_ignore_ascii_case("aut")) {
+            books::push_unique(&mut m.authors, books::field(&c.text()));
         }
     }
 
-    m.language = named("language").find_map(|e| books::field(&e.text));
-    m.publisher = named("publisher").find_map(|e| books::field(&e.text));
+    m.language = named("language").find_map(|e| books::field(&e.text()));
+    m.publisher = named("publisher").find_map(|e| books::field(&e.text()));
 
     // Publication date: EPUB 2 says what a date is (`opf:event`); EPUB 3's
     // `dc:date` is the publication date. Creation and modification dates
@@ -249,14 +255,14 @@ fn metadata(package: &Element) -> DocMeta {
     let mut dates: Vec<(u8, &Element)> =
         named("date").filter_map(|e| Some((rank(e)?, e))).collect();
     dates.sort_by_key(|(r, _)| *r);
-    m.published = dates.iter().find_map(|(_, e)| books::published(&e.text));
+    m.published = dates.iter().find_map(|(_, e)| books::published(&e.text()));
 
     // Identifiers: the first that is an ISBN, and the package's own
     // (`unique-identifier`) if that is not one.
     let unique = package.attr("unique-identifier").map(str::trim);
     let mut own = None;
     for e in named("identifier") {
-        let Some(value) = books::field(&e.text) else {
+        let Some(value) = books::field(&e.text()) else {
             continue;
         };
         let scheme = e
@@ -288,10 +294,10 @@ fn metadata(package: &Element) -> DocMeta {
     m.identifier = own;
 
     for s in named("subject") {
-        books::push_unique(&mut m.subjects, books::field(&s.text));
+        books::push_unique(&mut m.subjects, books::field(&s.text()));
     }
 
-    m.description = named("description").find_map(|e| description(&e.text));
+    m.description = named("description").find_map(|e| description(&e.text()));
     m
 }
 
@@ -328,6 +334,21 @@ pub(crate) mod tests {
         epub3_with(&[])
     }
 
+    /// `epub3` with its chapters encrypted (DRM): metadata, no text.
+    pub(crate) fn epub3_drm() -> Vec<u8> {
+        epub3_with(&[("META-INF/encryption.xml", ENCRYPTION.as_bytes())])
+    }
+
+    const ENCRYPTION: &str = r#"<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
+  xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+ <enc:EncryptedData><enc:CipherData>
+  <enc:CipherReference URI="OEBPS/text/ch1.xhtml"/>
+ </enc:CipherData></enc:EncryptedData>
+ <enc:EncryptedData><enc:CipherData>
+  <enc:CipherReference URI="OEBPS/text/chapter%202.xhtml"/>
+ </enc:CipherData></enc:EncryptedData>
+</encryption>"#;
+
     /// `epub3` with more entries.
     fn epub3_with(more: &[(&str, &[u8])]) -> Vec<u8> {
         let opf = r##"<?xml version="1.0" encoding="UTF-8"?>
@@ -343,6 +364,9 @@ pub(crate) mod tests {
     <meta refines="#c1" property="role" scheme="marc:relators">aut</meta>
     <dc:creator id="c2">Ivo Brush</dc:creator>
     <meta refines="#c2" property="role" scheme="marc:relators">ill</meta>
+    <dc:creator id="c3">Lu Both</dc:creator>
+    <meta refines="#c3" property="role" scheme="marc:relators">ill</meta>
+    <meta refines="#c3" property="role" scheme="marc:relators">AUT</meta>
     <dc:language>en</dc:language>
     <dc:publisher>Harbour Press</dc:publisher>
     <dc:date>2014-03-09T00:00:00Z</dc:date>
@@ -353,7 +377,7 @@ pub(crate) mod tests {
   </metadata>
   <manifest>
     <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
-    <item id="c2" href="text/chapter%202.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="text/chapter%202.xhtml" media-type="Application/XHTML+XML; charset=utf-8"/>
     <item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
     <item id="img" href="images/cover.jpg" media-type="image/jpeg"/>
     <item id="css" href="../style.css" media-type="text/css"/>
@@ -403,7 +427,7 @@ pub(crate) mod tests {
             e.meta,
             DocMeta {
                 title: Some("The Lighthouse Keeper".into()),
-                authors: vec!["Ada Quill".into()],
+                authors: vec!["Ada Quill".into(), "Lu Both".into()],
                 language: Some("en".into()),
                 publisher: Some("Harbour Press".into()),
                 published: Some("2014-03-09".into()),
@@ -461,16 +485,7 @@ pub(crate) mod tests {
 
     #[test]
     fn encrypted_chapters_give_no_text() {
-        let enc = r#"<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
-  xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
- <enc:EncryptedData><enc:CipherData>
-  <enc:CipherReference URI="OEBPS/text/ch1.xhtml"/>
- </enc:CipherData></enc:EncryptedData>
- <enc:EncryptedData><enc:CipherData>
-  <enc:CipherReference URI="OEBPS/text/chapter%202.xhtml"/>
- </enc:CipherData></enc:EncryptedData>
-</encryption>"#;
-        let bytes = epub3_with(&[("META-INF/encryption.xml", enc.as_bytes())]);
+        let bytes = epub3_drm();
         let e = read_bytes("epub-drm", &bytes, 1 << 20).unwrap();
         assert_eq!(e.text, None);
         assert_eq!(e.meta.title.as_deref(), Some("The Lighthouse Keeper"));

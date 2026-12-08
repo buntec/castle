@@ -10,7 +10,8 @@ use std::path::Path;
 
 use rawzip::{CompressionMethod, FileReader, ZipArchive, ZipArchiveEntryWayfinder};
 
-/// Entries listed, at most: more is not a document.
+/// Entries in the central directory, at most (directories and repeated
+/// names included): more is not a document.
 const MAX_ENTRIES: usize = 100_000;
 
 /// Bytes one entry may inflate to, by default.
@@ -39,8 +40,10 @@ impl Zip {
         let mut entries = HashMap::new();
         {
             let mut it = archive.entries(&mut buf);
+            let mut seen = 0usize;
             while let Some(e) = it.next_entry().ok()? {
-                if entries.len() >= MAX_ENTRIES {
+                seen += 1;
+                if seen > MAX_ENTRIES {
                     return None;
                 }
                 if e.is_dir() {
