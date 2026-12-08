@@ -744,7 +744,17 @@ fn odf_meta(doc: &str) -> DocMeta {
 /// OLE's 1899 and 1900, the Mac's 1904, Unix's 1970, DOS's 1980).
 fn date(s: &str) -> Option<String> {
     // XML Schema allows `t` and `z` in lowercase.
-    let s = s.trim().to_ascii_uppercase();
+    let mut s = s.trim().to_ascii_uppercase();
+    // W3CDTF (OOXML's dates) may leave out the seconds: `2019-06-14T12:30Z`.
+    let b = s.as_bytes();
+    if b.len() >= 16
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b.get(16) != Some(&b':')
+    {
+        s.insert_str(16, ":00");
+    }
     // A day alone, exactly; else a whole date-time, never just its day.
     let d = match s.len() {
         10 => books::published(&s).filter(|d| *d == s)?,
@@ -1178,6 +1188,14 @@ pub(crate) mod tests {
         );
         assert_eq!(date("2021-03-04").as_deref(), Some("2021-03-04"));
         assert_eq!(
+            date("2021-03-04T09:15Z").as_deref(),
+            Some("2021-03-04T09:15:00Z")
+        );
+        assert_eq!(
+            date("2021-03-04T09:15+01:00").as_deref(),
+            Some("2021-03-04T09:15:00+01:00")
+        );
+        assert_eq!(
             date("2021-03-04t09:15:00z").as_deref(),
             Some("2021-03-04T09:15:00Z")
         );
@@ -1191,6 +1209,9 @@ pub(crate) mod tests {
             "2021-03",
             "20210304xx",
             "2021-03-04T25:00:00Z",
+            "2021-03-04T09:1Z",
+            "2021-03-04T09:15:0Z",
+            "2021-03-04T09:1é",
             "2021-03-04T09:15:00+25:00",
             "2021-03-04T09:15:00 junk",
             "2021-03-04 junk",
