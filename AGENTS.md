@@ -33,6 +33,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/fsync.rs`      | durable syncs; on macOS, threads share a full flush     |
 | `src/log.rs`        | per-device log, the source of truth; `remove` scrubs it |
 | `src/ingest.rs`     | `ingest`                                                |
+| `src/dataless.rs`   | macOS: download iCloud-only files on read; their errors |
 | `src/maintenance.rs`| `remove`, `reindex`, `verify`, log replay               |
 | `src/annotate.rs`   | tags and corrections (log records)                      |
 | `src/db.rs`         | SQLite index: derived, rebuilt from blobs + log         |

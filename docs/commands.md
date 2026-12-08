@@ -60,6 +60,18 @@ XDG specification).
 - The web UI can add files too, from any browser it serves: see
   [Adding files](web-ui.md#adding-files).
 
+### iCloud Drive
+
+- On macOS, files in iCloud Drive that were evicted ("Optimize Mac Storage")
+  are downloaded as castle reads them, so ingesting a folder there may take a
+  while and needs a network connection. castle allows these downloads even when
+  the process that started it (a terminal multiplexer, say) forbids them.
+- A file that still cannot be downloaded (offline, for example) fails like any
+  unreadable file, with `stored only in iCloud and could not be downloaded`;
+  the rest are ingested. The run ends with one note counting such files. Download
+  them first (in Finder: *Download Now*, or `brctl download ~/Documents/Trips`),
+  then ingest again: files already stored are skipped as unchanged.
+
 ## find
 
 Filters combine with logical AND:
