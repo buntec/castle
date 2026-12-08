@@ -39,9 +39,10 @@ use crate::store;
 /// 15: `phash`, perceptual hashes of photos.
 /// 16: dates of documents, from PDF metadata and filenames.
 /// 17: `docmeta` (EPUB metadata), EPUB text, `text_fts.title` and `.author`.
-/// 18: FictionBook (FB2, `.fb2.zip`) typed as documents, with text and
+/// 18: MOBI, AZW and AZW3 typed as documents, with text and `docmeta`.
+/// 19: FictionBook (FB2, `.fb2.zip`) typed as documents, with text and
 /// metadata.
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -62,8 +63,9 @@ const SCHEMA_VERSION: i64 = 18;
 /// 16: the same tables, before `docmeta` and the title and author of
 ///     `text_fts` (an empty `docmeta` stands in; a search for words in a
 ///     title or author finds none).
-/// 17: the same tables, before FictionBooks were typed as documents.
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17];
+/// 17: the same tables, before MOBI, AZW and AZW3 were typed as documents.
+/// 18: the same tables, before FictionBooks were typed as documents.
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).

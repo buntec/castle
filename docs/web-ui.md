@@ -29,7 +29,7 @@ running at login, see [In the background](#in-the-background).
 - A file's details show its *Taken* time, or for a document its *Date*, and
   where it came from when that is the file name or a correction; for a book,
   its title, authors, publisher and the rest of its
-  [metadata](metadata.md#books-epub).
+  [metadata](metadata.md#books-epub-mobi).
 - *Added* is when the content was first ingested (since its last `remove`) in
   browser local time, matching `find --sort added`. (In [Folders](#folders),
   *Added* is per source path.)

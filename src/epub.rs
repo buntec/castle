@@ -298,24 +298,8 @@ fn metadata(package: &Element) -> DocMeta {
         books::push_unique(&mut m.subjects, books::field(&s.text()));
     }
 
-    m.description = named("description").find_map(|e| description(&e.text()));
+    m.description = named("description").find_map(|e| books::description(&e.text()));
     m
-}
-
-/// A description as plain text: often HTML, escaped in the OPF.
-fn description(s: &str) -> Option<String> {
-    let has_tags = s
-        .match_indices('<')
-        .any(|(i, _)| s[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/'));
-    let text = if has_tags {
-        xml::fragment_text(s, books::MAX_DESCRIPTION)
-    } else {
-        let mut buf = TextBuf::new(books::MAX_DESCRIPTION);
-        buf.text(s, false);
-        buf.into_string()
-    };
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
 }
 
 #[cfg(test)]

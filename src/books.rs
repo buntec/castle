@@ -1,10 +1,12 @@
 //! Bibliographic metadata of documents and books (`DocMeta`), whatever the
-//! format: EPUB and FB2 fill it now; MOBI, comics and Office documents can
-//! later. The helpers here (ISBNs, dates, caps) are shared by them.
+//! format: EPUB, MOBI and FB2 fill it now; comics and Office
+//! documents can later. The helpers here (ISBNs, dates, caps) are shared by them.
 
 use serde::Serialize;
 
-/// A book as read from its file: what it says about itself, and its text.
+use crate::xml::{self, TextBuf};
+
+/// What reading a book gives: its metadata and its text.
 #[derive(Debug, Default)]
 pub struct Book {
     pub meta: DocMeta,
@@ -175,6 +177,23 @@ pub fn published(s: &str) -> Option<String> {
         (Some(m), Some(d)) if d == 0 || d > crate::extract::days_in_month(y, m) => None,
         (Some(m), Some(d)) => Some(format!("{y:04}-{m:02}-{d:02}")),
     }
+}
+
+/// A description as plain text: often HTML, escaped in an EPUB's OPF or a
+/// MOBI's EXTH record.
+pub fn description(s: &str) -> Option<String> {
+    let has_tags = s
+        .match_indices('<')
+        .any(|(i, _)| s[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/'));
+    let text = if has_tags {
+        xml::fragment_text(s, MAX_DESCRIPTION)
+    } else {
+        let mut buf = TextBuf::new(MAX_DESCRIPTION);
+        buf.text(s, false);
+        buf.into_string()
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 #[cfg(test)]
