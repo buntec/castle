@@ -39,7 +39,9 @@ use crate::store;
 /// 15: `phash`, perceptual hashes of photos.
 /// 16: dates of documents, from PDF metadata and filenames.
 /// 17: `docmeta` (EPUB metadata), EPUB text, `text_fts.title` and `.author`.
-const SCHEMA_VERSION: i64 = 17;
+/// 18: Office documents' text and metadata (`docmeta.created`, `.modified`),
+///     and their types told from their entries (templates, macro-enabled).
+const SCHEMA_VERSION: i64 = 18;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -60,7 +62,9 @@ const SCHEMA_VERSION: i64 = 17;
 /// 16: the same tables, before `docmeta` and the title and author of
 ///     `text_fts` (an empty `docmeta` stands in; a search for words in a
 ///     title or author finds none).
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16];
+/// 17: the same tables, before `docmeta.created` and `.modified` (a view
+///     stands in).
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -105,12 +109,12 @@ CREATE TABLE IF NOT EXISTS removed (
 );
 
 -- Capture metadata of photos (EXIF), videos (container tags, via ffprobe) and
--- documents (PDF CreationDate via pdfinfo, an EPUB's publication date, or
--- filename dates): what the files say. Corrections, where there are any, take precedence.
+-- documents (PDF CreationDate via pdfinfo, an EPUB's publication date, an
+-- Office document's creation date, or filename dates): what the files say. Corrections, where there are any, take precedence.
 CREATE TABLE IF NOT EXISTS media (
     hash          TEXT PRIMARY KEY,
     taken_at      TEXT,                -- ISO-8601, local time, offset appended if known (Z: UTC)
-    taken_source  TEXT,                -- 'exif' | 'metadata' (videos, PDFs, EPUBs) | 'filename'
+    taken_source  TEXT,                -- 'exif' | 'metadata' (videos, PDFs, EPUBs, Office) | 'filename'
     lat           REAL,
     lon           REAL,
     make          TEXT,
@@ -125,8 +129,8 @@ CREATE TABLE IF NOT EXISTS phash (
     phash  INTEGER NOT NULL            -- 64 bits, as a signed integer
 );
 
--- What documents and books say about themselves (EPUB metadata), for any
--- format that has some. Lists are JSON arrays of strings.
+-- What documents and books say about themselves (EPUB and Office metadata),
+-- for any format that has some. Lists are JSON arrays of strings.
 CREATE TABLE IF NOT EXISTS docmeta (
     hash         TEXT PRIMARY KEY,
     title        TEXT,
@@ -137,7 +141,9 @@ CREATE TABLE IF NOT EXISTS docmeta (
     isbn         TEXT,                 -- digits (and X), check digit verified
     identifier   TEXT,                 -- its own identifier, when not an ISBN
     subjects     TEXT NOT NULL,        -- JSON array
-    description  TEXT
+    description  TEXT,
+    created      TEXT,                 -- same form as media.taken_at
+    modified     TEXT                  -- same form as media.taken_at
 );
 
 -- Tags, from the log. One row per blob and tag key (the tag in lowercase).
@@ -325,8 +331,21 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
         conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS docmeta (hash TEXT, title TEXT, authors TEXT,
              language TEXT, publisher TEXT, published TEXT, isbn TEXT, identifier TEXT,
-             subjects TEXT, description TEXT);",
+             subjects TEXT, description TEXT, created TEXT, modified TEXT);",
         )?;
+    } else {
+        // Before version 18, it had no creation and modification dates.
+        let has_created: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('docmeta', 'main') WHERE name = 'created'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_created {
+            conn.execute_batch(
+                "CREATE TEMP VIEW docmeta AS
+                 SELECT *, NULL AS created, NULL AS modified FROM main.docmeta;",
+            )?;
+        }
     }
     // Before version 14, paths were stored lossily as text, so their bytes are
     // the text's. A temporary view hides the table of its name.
@@ -513,8 +532,8 @@ fn write_fts(
 fn write_docmeta(conn: &Connection, hash: &str, d: &DocMeta) -> Result<()> {
     conn.prepare_cached(
         "INSERT OR REPLACE INTO docmeta (hash, title, authors, language, publisher,
-             published, isbn, identifier, subjects, description)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             published, isbn, identifier, subjects, description, created, modified)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?
     .execute(params![
         hash,
@@ -527,6 +546,8 @@ fn write_docmeta(conn: &Connection, hash: &str, d: &DocMeta) -> Result<()> {
         d.identifier,
         serde_json::to_string(&d.subjects)?,
         d.description,
+        d.created,
+        d.modified,
     ])?;
     Ok(())
 }
@@ -540,7 +561,7 @@ pub fn docmeta_of(conn: &Connection, hash: &str) -> Result<Option<DocMeta>> {
     Ok(conn
         .prepare_cached(
             "SELECT title, authors, language, publisher, published, isbn, identifier,
-                    subjects, description
+                    subjects, description, created, modified
              FROM docmeta WHERE hash = ?1",
         )?
         .query_row([hash], |r| {
@@ -554,6 +575,8 @@ pub fn docmeta_of(conn: &Connection, hash: &str) -> Result<Option<DocMeta>> {
                 identifier: r.get(6)?,
                 subjects: list(r.get(7)?),
                 description: r.get(8)?,
+                created: r.get(9)?,
+                modified: r.get(10)?,
             })
         })
         .optional()?)
@@ -647,7 +670,7 @@ pub fn add_provenance(conn: &Connection, s: &Source) -> Result<()> {
 /// Give a photo or video without a capture time, or a document, the date
 /// found in a source filename. For a document, a date in a name someone
 /// chose beats the PDF's own `CreationDate` (often when it was scanned or
-/// exported); for photos and videos the file's metadata wins, and so does a
+/// exported) and an Office document's creation date; for photos and videos the file's metadata wins, and so does a
 /// book's publication date (`docmeta.published`), which its publisher set. Either way the
 /// first dated name (in log order) wins over later ones. Taken from the
 /// path's exact bytes, not its text, whose `\xNN` escapes could run into a
@@ -1372,6 +1395,25 @@ pub mod tests {
             ..Default::default()
         };
         assert!(crate::query::search(&conn, &a).unwrap().0.is_empty());
+        drop(conn);
+        assert_eq!(state(&path).unwrap(), State::Stale, "nothing was written");
+    }
+
+    #[test]
+    fn an_index_from_before_docmeta_dates_is_read_with_a_stand_in() {
+        let dir = crate::store::tests::temp_dir("db-v17");
+        let path = dir.join("index.sqlite");
+        let conn = create(&path).unwrap();
+        put_blob(&conn, H, 3, &epub(Some("2014"), Some("fox")), 1).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE docmeta DROP COLUMN created; ALTER TABLE docmeta DROP COLUMN modified;
+             PRAGMA user_version = 17;",
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(state(&path).unwrap(), State::Stale);
+        let conn = open_read_only(&path).unwrap();
+        assert_eq!(docmeta_of(&conn, H).unwrap(), Some(book(Some("2014"))));
         drop(conn);
         assert_eq!(state(&path).unwrap(), State::Stale, "nothing was written");
     }

@@ -19,6 +19,7 @@ mod log;
 mod maintenance;
 mod ocr;
 mod ocr_jobs;
+mod office;
 mod phash;
 mod places;
 mod query;

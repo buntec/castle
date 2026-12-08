@@ -1,5 +1,5 @@
-//! Reading entries of a zip blob (EPUB, and later comics and Office
-//! documents), for extraction. Untrusted input: what an archive's entries
+//! Reading entries of a zip blob (EPUB, Office documents, and later comics
+//! archives), for extraction. Untrusted input: what an archive's entries
 //! inflate to is capped per entry and in total (zip bombs), as is the
 //! number of entries listed, and any error just means no data.
 
@@ -60,6 +60,11 @@ impl Zip {
             entries,
             budget: MAX_TOTAL,
         })
+    }
+
+    /// The names of its entries (not directories), in no particular order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
     }
 
     /// The inflated content of entry `name`, if it is stored or deflated,

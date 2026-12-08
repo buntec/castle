@@ -12,7 +12,7 @@ use anyhow::Result;
 
 use crate::books::DocMeta;
 use crate::store::Store;
-use crate::{epub, ocr, phash, raw, tools, video};
+use crate::{epub, ocr, office, phash, raw, tools, video};
 
 const EPUB: &str = "application/epub+zip";
 
@@ -41,7 +41,8 @@ pub struct Media {
     pub make: Option<String>,
     pub model: Option<String>,
     /// Where `taken_at` came from: "exif", "metadata" (a video's container,
-    /// a PDF's Info dictionary, an EPUB's publication date) or "filename".
+    /// a PDF's Info dictionary, an EPUB's publication date, an Office
+    /// document's creation date) or "filename".
     pub taken_source: Option<&'static str>,
 }
 
@@ -73,9 +74,7 @@ pub fn analyze_staged(store: &Store, path: &Path, hash: &str) -> Result<Analysis
 /// `text` (which need not be in the store yet), as `analyze` finds it.
 pub fn text_with_kept(store: &Store, hash: &str, text: &str) -> Result<Option<String>> {
     let path = store.blob_path(hash);
-    let mut head = Vec::new();
-    File::open(&path)?.take(SNIFF_LEN).read_to_end(&mut head)?;
-    let mime = sniff(&head);
+    let mime = file_type(&path)?;
     let kind = kind_of(mime.as_deref());
     text_of(&path, mime.as_deref(), kind, |_| {
         kept(Some(text.to_string()))
@@ -123,27 +122,30 @@ pub fn report_without_text(n: usize, ocr: bool) {
 /// Analyse the file at `path`; `scanned` gives the OCR text of a PDF without
 /// a text layer, or of a photo OCR reads, by its type.
 fn analyze_file(path: &Path, scanned: impl FnOnce(&str) -> Option<String>) -> Result<Analysis> {
-    let mut head = Vec::new();
-    File::open(path)?.take(SNIFF_LEN).read_to_end(&mut head)?;
-    let mime = sniff(&head);
+    let mime = file_type(path)?;
     let kind = kind_of(mime.as_deref());
 
-    // A book's text and metadata come from one reading of it.
-    let book = (mime.as_deref() == Some(EPUB)).then(|| epub::read(path, MAX_TEXT as usize));
+    // A book's or Office document's text and metadata come from one
+    // reading of it.
+    let book = mime.as_deref().and_then(|m| read_doc(path, m));
     let doc = book
         .as_ref()
-        .and_then(|b| Some(b.as_ref()?.meta.clone()))
+        .and_then(|b| Some(b.as_ref()?.0.clone()))
         .filter(|m| !m.is_empty());
 
     let media = match kind {
         "image" => read_exif(path, mime.as_deref()),
         "video" => video::read(path),
         _ if mime.as_deref() == Some("application/pdf") => pdf_created(path),
-        _ => doc.as_ref().and_then(DocMeta::date).map(|d| Media {
-            taken_at: Some(d),
-            taken_source: Some("metadata"),
-            ..Media::default()
-        }),
+        // A book's publication day, else an Office document's creation.
+        _ => doc
+            .as_ref()
+            .and_then(|d| d.date().or(d.created.clone()))
+            .map(|d| Media {
+                taken_at: Some(d),
+                taken_source: Some("metadata"),
+                ..Media::default()
+            }),
     };
 
     let phash = match (kind, mime.as_deref()) {
@@ -152,7 +154,7 @@ fn analyze_file(path: &Path, scanned: impl FnOnce(&str) -> Option<String>) -> Re
     };
 
     let text = match book {
-        Some(b) => b.and_then(|b| b.text),
+        Some(b) => b.and_then(|b| b.1),
         None => text_of(path, mime.as_deref(), kind, scanned)?,
     };
 
@@ -174,6 +176,9 @@ fn text_of(
     kind: &str,
     scanned: impl FnOnce(&str) -> Option<String>,
 ) -> Result<Option<String>> {
+    if let Some(doc) = mime.and_then(|m| read_doc(path, m)) {
+        return Ok(doc.and_then(|d| d.1));
+    }
     Ok(match mime {
         _ if kind == "text" => {
             let mut buf = Vec::new();
@@ -184,9 +189,30 @@ fn text_of(
             tools::extract_text(&tools::PDFTOTEXT, path, MAX_TEXT).or_else(|| scanned(m))
         }
         Some("image/vnd.djvu") => tools::extract_text(&tools::DJVUTXT, path, MAX_TEXT),
-        Some(EPUB) => epub::read(path, MAX_TEXT as usize).and_then(|b| b.text),
         Some(m) if ocr::source_of(m) == Some(ocr::Source::Image) => scanned(m),
         _ => None,
+    })
+}
+
+/// The metadata and text of a book or Office document of type `mime`: None
+/// if this type is neither, Some(None) if it could not be read.
+fn read_doc(path: &Path, mime: &str) -> Option<Option<(DocMeta, Option<String>)>> {
+    if mime == EPUB {
+        return Some(epub::read(path, MAX_TEXT as usize).map(|b| (b.meta, b.text)));
+    }
+    let family = office::family(mime)?;
+    Some(office::read(path, family, MAX_TEXT as usize).map(|o| (o.meta, o.text)))
+}
+
+/// The type of the file at `path`: `sniff` of its head, and for a zip, the
+/// Office document type its entries say (`office::sniff`).
+pub fn file_type(path: &Path) -> Result<Option<String>> {
+    let mut head = Vec::new();
+    File::open(path)?.take(SNIFF_LEN).read_to_end(&mut head)?;
+    let mime = sniff(&head);
+    Ok(match mime {
+        Some(m) if office::may_refine(&m) => office::sniff(path).or(Some(m)),
+        m => m,
     })
 }
 
@@ -239,7 +265,10 @@ pub fn kind_of(mime: Option<&str>) -> &'static str {
         | "application/vnd.ms-excel"
         | "application/vnd.ms-powerpoint" => "document",
         _ if m.starts_with("application/vnd.openxmlformats-officedocument.")
-            || m.starts_with("application/vnd.oasis.opendocument.") =>
+            || m.starts_with("application/vnd.oasis.opendocument.")
+            || m.starts_with("application/vnd.ms-word.")
+            || m.starts_with("application/vnd.ms-excel.")
+            || m.starts_with("application/vnd.ms-powerpoint.") =>
         {
             "document"
         }
@@ -904,6 +933,59 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let x = analyze_file(&path, |_| None).unwrap();
         assert_eq!(x.mime.as_deref(), Some("application/epub+zip"));
+        assert!(x.text.is_none() && x.doc.is_none() && x.media.is_none());
+    }
+
+    #[test]
+    fn office_documents_have_text_metadata_and_a_creation_date() {
+        let dir = crate::store::tests::temp_dir("extract-office");
+        let path = dir.join("doc");
+        let docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        std::fs::write(&path, crate::office::tests::docx()).unwrap();
+        let head = std::fs::read(&path).unwrap();
+        // `infer` sees no `word/` entry among the first: just a zip.
+        assert_eq!(sniff(&head).as_deref(), Some("application/zip"));
+        let x = analyze_file(&path, |_| None).unwrap();
+        assert_eq!((x.mime.as_deref(), x.kind), (Some(docx), "document"));
+        assert!(x.text.unwrap().starts_with("Hello world"));
+        assert_eq!(
+            x.doc.unwrap().title.as_deref(),
+            Some("Quarterly Garden Report")
+        );
+        let m = x.media.unwrap();
+        assert_eq!(
+            (m.taken_at.as_deref(), m.taken_source),
+            (Some("2021-03-04T09:15:00Z"), Some("metadata"))
+        );
+        let text = text_of(&path, x.mime.as_deref(), x.kind, |_| None).unwrap();
+        assert!(text.unwrap().ends_with("Draft"));
+
+        // Templates and macro-enabled variants are documents too.
+        for (bytes, mime) in [
+            (
+                crate::office::tests::odf(
+                    "application/vnd.oasis.opendocument.spreadsheet-template",
+                ),
+                "application/vnd.oasis.opendocument.spreadsheet-template",
+            ),
+            (
+                crate::office::tests::docx_typed(
+                    "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
+                ),
+                "application/vnd.ms-word.template.macroEnabled.12",
+            ),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            let x = analyze_file(&path, |_| None).unwrap();
+            assert_eq!((x.mime.as_deref(), x.kind), (Some(mime), "document"));
+            assert!(x.text.is_some() && x.doc.is_some());
+        }
+
+        // A broken one is a document without text or metadata.
+        let mut bytes = crate::office::tests::xlsx();
+        bytes.truncate(bytes.len() - 30);
+        std::fs::write(&path, bytes).unwrap();
+        let x = analyze_file(&path, |_| None).unwrap();
         assert!(x.text.is_none() && x.doc.is_none() && x.media.is_none());
     }
 

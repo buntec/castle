@@ -1,5 +1,5 @@
 //! Bibliographic metadata of documents and books (`DocMeta`), whatever the
-//! format: EPUB fills it now; MOBI, FB2, comics and Office documents can
+//! format: EPUB and Office documents fill it now; MOBI, FB2 and comics can
 //! later. The helpers here (ISBNs, dates, caps) are shared by them.
 
 use serde::Serialize;
@@ -25,6 +25,11 @@ pub struct DocMeta {
     pub subjects: Vec<String>,
     /// Plain text, markup removed.
     pub description: Option<String>,
+    /// When the document was created and last modified, as its metadata
+    /// says (Office documents): `2019-06-14T12:30:45` with `Z` or an
+    /// offset if it gives one, or a day, `2019-06-14`.
+    pub created: Option<String>,
+    pub modified: Option<String>,
 }
 
 /// Characters kept of a short field (a title, a name).

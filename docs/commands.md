@@ -66,7 +66,7 @@ Filters combine with logical AND:
 
 | Filter | Matches |
 |--------|---------|
-| `TEXT` | Full text using [SQLite FTS5 syntax](https://sqlite.org/fts5.html#full_text_query_syntax): `lease AND 2019`, `"exact phrase"`; also a book's title and authors, alone with `title:WORD`, `author:WORD` ([books](metadata.md#books-epub)) |
+| `TEXT` | Full text using [SQLite FTS5 syntax](https://sqlite.org/fts5.html#full_text_query_syntax): `lease AND 2019`, `"exact phrase"`; also a book's or Office document's title and authors, alone with `title:WORD`, `author:WORD` ([books](metadata.md#books-epub)) |
 | `--path S` | Source path containing `S` (literal substring, case-insensitive) |
 | `--path-glob G` | Source path matching the glob `G` as a whole (case-insensitive; see [below](#--path-glob)) |
 | `--kind K` | `image`, `video`, `audio`, `document`, `text`, `archive`, `other` |
@@ -186,8 +186,8 @@ castle ocr --lang deu+eng 6d941b40
 
 ## show, stats, dups
 
-- `show HASH`: prints metadata (for a book also its title, authors and the
-  rest of [its metadata](metadata.md#books-epub)), provenance, tags,
+- `show HASH`: prints metadata (for a book or Office document also its
+  title, authors and the rest of [its metadata](metadata.md#books-epub)), provenance, tags,
   corrections, and a text excerpt for one blob (a hash prefix is enough; `--json` also includes similar
   photos and OCR state).
 - `stats`: summarizes sources, unique blobs, deduplication, and metadata
@@ -244,14 +244,16 @@ castle show 6d941b40 --json | jq .stored_at
 - `show`:
   - `hash`, `size`, `kind`, `mime`, `first_seen`, `camera`, `tags`
   - `taken_at`, `taken_source`: `exif` (photos), `metadata` (videos' container,
-    PDFs' Info dictionary, EPUBs' publication date), `filename`, or `corrected`
+    PDFs' Info dictionary, EPUBs' publication date, Office documents'
+    creation date), `filename`, or `corrected`
   - `lat`, `lon`, `location_corrected`, `found` (original metadata when
     corrected)
   - `sources`, `similar` (up to 12 photos)
-  - `doc`: what a book says about itself ([EPUB](metadata.md#books-epub)), or
-    `null`: `title`, `authors` (list), `language`, `publisher`, `published`
+  - `doc`: what a book or document says about itself
+    ([EPUB](metadata.md#books-epub), [Office](metadata.md#office-documents)),
+    or `null`: `title`, `authors` (list), `language`, `publisher`, `published`
     (`2014`, `2014-03` or `2014-03-09`), `isbn`, `identifier`, `subjects`
-    (list), `description`
+    (list), `description`, `created`, `modified` (same form as `taken_at`)
   - `text` (up to 20,000 characters), `text_truncated`
   - `name`, `name_hex` (export filename)
   - `ocr` (`{"source": "pdf"|"image", "kept"}` or `null`)

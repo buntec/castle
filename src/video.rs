@@ -121,7 +121,7 @@ fn from_probe(json: &Value) -> Media {
 /// `2019-06-14T12:30:45+0200`, `2019-06-14 12:30:45`) as castle's
 /// `2019-06-14T12:30:45[+02:00|Z]`. None for malformed dates and the zero
 /// dates of QuickTime (1904) and Unix (1970).
-fn iso_date(raw: &str) -> Option<String> {
+pub(crate) fn iso_date(raw: &str) -> Option<String> {
     let raw = raw.trim();
     let b = raw.as_bytes();
     if b.len() < 19 || !matches!(b[10], b'T' | b' ') {

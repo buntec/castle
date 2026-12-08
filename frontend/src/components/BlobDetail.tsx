@@ -294,6 +294,12 @@ export function BlobDetail({
             {doc?.published != null && (
               <MetadataListItem label="Published">{doc.published}</MetadataListItem>
             )}
+            {doc?.created != null && (
+              <MetadataListItem label="Created">{takenAt(doc.created)}</MetadataListItem>
+            )}
+            {doc?.modified != null && (
+              <MetadataListItem label="Modified">{takenAt(doc.modified)}</MetadataListItem>
+            )}
             {doc?.publisher != null && (
               <MetadataListItem label="Publisher">{doc.publisher}</MetadataListItem>
             )}

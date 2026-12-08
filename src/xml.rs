@@ -221,6 +221,16 @@ impl TextBuf {
         self.brk(3);
     }
 
+    /// A line break.
+    pub fn line(&mut self) {
+        self.brk(2);
+    }
+
+    /// A space, e.g. between table cells.
+    pub fn space(&mut self) {
+        self.brk(1);
+    }
+
     fn push_str(&mut self, s: &str) {
         if self.full {
             return;
@@ -367,6 +377,73 @@ pub fn fragment_text(html: &str, max: usize) -> String {
     let mut buf = TextBuf::new(max);
     html_text(html, &mut buf);
     buf.into_string()
+}
+
+/// An event of `walk`.
+pub enum Ev<'a> {
+    /// An element starts (an empty one is followed by its `End`).
+    Start(Tag<'a>),
+    /// An element ends: its name without prefix, in lowercase.
+    End(&'a str),
+    /// Text, references resolved.
+    Text(&'a str),
+}
+
+/// A start tag, for `walk`.
+pub struct Tag<'a> {
+    /// Without its namespace prefix, in lowercase.
+    pub name: &'a str,
+    raw: &'a BytesStart<'a>,
+}
+
+impl Tag<'_> {
+    /// The value of an attribute, by name without prefix (in lowercase).
+    pub fn attr(&self, name: &str) -> Option<String> {
+        attrs(self.raw)
+            .into_iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v)
+    }
+}
+
+/// Stream the events of a (large) XML document to `f`, which returns false
+/// to stop. Lenient as `html_text`: malformed markup is skipped while the
+/// reader gets anywhere.
+pub fn walk(doc: &str, mut f: impl FnMut(Ev) -> bool) {
+    let mut r = reader(doc);
+    loop {
+        let at = r.buffer_position();
+        let ev = match r.read_event() {
+            Ok(Event::Eof) => return,
+            Err(_) if r.buffer_position() > at => continue,
+            Err(_) => return,
+            Ok(ev) => ev,
+        };
+        let go_on = match ev {
+            Event::Start(e) => {
+                let name = local(e.local_name().as_ref().as_bytes());
+                f(Ev::Start(Tag {
+                    name: &name,
+                    raw: &e,
+                }))
+            }
+            Event::Empty(e) => {
+                let name = local(e.local_name().as_ref().as_bytes());
+                f(Ev::Start(Tag {
+                    name: &name,
+                    raw: &e,
+                })) && f(Ev::End(&name))
+            }
+            Event::End(e) => f(Ev::End(&local(e.local_name().as_ref().as_bytes()))),
+            Event::Text(t) => f(Ev::Text(&t.xml10_content())),
+            Event::CData(t) => f(Ev::Text(&t.xml10_content())),
+            Event::GeneralRef(g) => f(Ev::Text(&entity(&g))),
+            _ => true,
+        };
+        if !go_on {
+            return;
+        }
+    }
 }
 
 /// An element of a small XML document.

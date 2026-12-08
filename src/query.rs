@@ -1187,6 +1187,8 @@ pub fn show(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
             ("title", d.title.clone()),
             ("author", d.authors_joined()),
             ("published", d.published.clone()),
+            ("created", d.created.clone()),
+            ("modified", d.modified.clone()),
             ("publisher", d.publisher.clone()),
             ("language", d.language.clone()),
             ("isbn", d.isbn.clone()),

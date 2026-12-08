@@ -6,8 +6,9 @@ new metadata (`castle reindex --ocr` for scanned PDFs).
 
 ## Text
 
-- Plain text files, PDFs, DjVu files, [EPUBs](#books-epub), and
-  [OCRed](#ocr) photos are full-text indexed with SQLite FTS5 (first 1 MiB of
+- Plain text files, PDFs, DjVu files, [EPUBs](#books-epub),
+  [Office and OpenDocument files](#office-documents), and [OCRed](#ocr)
+  photos are full-text indexed with SQLite FTS5 (first 1 MiB of
   text per file).
 - PDF text requires `pdftotext` (poppler); DjVu text requires `djvutxt`
   (djvulibre).
@@ -77,10 +78,12 @@ column, like photos and videos. Sources, first match wins:
 | The publication day in an EPUB's metadata ([below](#books-epub)) | EPUBs | `metadata` |
 | A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, … | `filename` |
 | `CreationDate` in the PDF's Info dictionary, via `pdfinfo` (poppler) | PDFs | `metadata` |
+| The creation date in an Office document's metadata ([below](#office-documents)) | DOCX, XLSX, PPTX, ODT, ODS, ODP, … | `metadata` |
 
 - A date someone put in a file name (`2019-06-14 lease.pdf`) is usually the
   document's own date; a PDF's `CreationDate` is often when it was scanned or
-  exported, so the name wins. A book's publication day was set by its
+  exported, and an Office document's creation date may be its template's,
+  so the name wins. A book's publication day was set by its
   publisher, so it wins over a name, as metadata does for photos and videos.
 - Without `pdfinfo`, PDFs get no metadata date; `ingest` and `reindex` report
   how many files went without, and filename dates still apply.
@@ -91,7 +94,7 @@ column, like photos and videos. Sources, first match wins:
   day, dates before 1993 (when PDF appeared; often zero timestamps such as
   1970-01-01) and after 2100.
 - Not read: XMP metadata, other document types' own metadata (besides
-  [EPUB](#books-epub)), dates in the text.
+  [EPUB](#books-epub) and [Office](#office-documents)), dates in the text.
 - [`correct --taken`](commands.md#correct) overrides any of them; `show` still
   shows what the file says.
 
@@ -133,6 +136,51 @@ EPUB 2 and 3 files are read without external tools:
   outside the spine. A malformed EPUB just gets what could be read.
 - **Limits:** each zip entry may inflate to 16 MiB and a whole book to 64 MiB
   (zip bombs); the OPF and the container to 4 MiB.
+
+## Office documents
+
+Office Open XML (Word, Excel, PowerPoint: `.docx`, `.xlsx`, `.pptx`, their
+templates and macro-enabled variants) and OpenDocument files (`.odt`, `.ods`,
+`.odp`, their templates, …) are read without external tools. The legacy
+binary formats (`.doc`, `.xls`, `.ppt`) get no text or metadata.
+
+- **Type:** told from the zip's entries: OpenDocument's `mimetype` entry, or
+  the main part's type in OOXML's `[Content_Types].xml` (so a `.dotx` is a
+  `…wordprocessingml.template`, a `.docm` an
+  `application/vnd.ms-word.document.macroEnabled.12`). All are `--kind
+  document`.
+- **Text**, capped at 1 MiB like other text:
+
+| Format | Text |
+|--------|------|
+| Word | The body's paragraphs and tables, text boxes, then footnotes, endnotes, headers and footers; not deleted text (tracked changes) or field codes |
+| PowerPoint | Each slide's text in the presentation's order, followed by its speaker notes; not slide numbers and other fields |
+| Excel | Each sheet in the workbook's order: its name, then the text of its cells (shared, inline and formula strings), a row per line; numbers are left out |
+| OpenDocument | `content.xml`: headings, paragraphs, lists, table cells (spreadsheets' cells as shown, numbers included), slides and notes; not comments or tracked deletions |
+
+- **Metadata**, shown and searched as for [books](#books-epub):
+
+| Field | OOXML (`docProps/core.xml`) | OpenDocument (`meta.xml`) |
+|-------|------|------|
+| title | `dc:title` | `dc:title` |
+| authors | `dc:creator` (split at `;`) | `meta:initial-creator`, else `dc:creator` (who last saved it) |
+| language | `dc:language` | `dc:language` |
+| subjects | `dc:subject`, then `cp:keywords` (split at `,` and `;`) | `dc:subject`, then each `meta:keyword` (split likewise) |
+| description | `dc:description` | `dc:description` |
+| created | `dcterms:created` | `meta:creation-date` |
+| modified | `dcterms:modified` | `dc:date` |
+
+- **Date:** the creation date becomes the document's [date](#documents)
+  (`taken_source` `metadata`) unless a source filename has one. It keeps its
+  offset from UTC when it gives one (OOXML's are UTC, `Z`); OpenDocument's
+  have none and are local time. Dates before 1984 are ignored: no Office
+  document is older, so they are zero dates (1601, 1899, 1900, 1904, 1970,
+  1980). The modification date is shown but never becomes the date.
+- **Not read:** embedded objects and images, comments, extended properties
+  (`docProps/app.xml`: company, page counts), legacy binary formats, flat XML
+  OpenDocument (`.fodt`). A malformed file just gets what could be read.
+- **Limits:** as for [EPUB](#books-epub): 16 MiB per zip entry, 64 MiB per
+  file, 4 MiB for metadata and relationship parts.
 
 ## Dates from filenames
 
