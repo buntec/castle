@@ -97,7 +97,11 @@ fn attr_value(raw: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let after = &rest[at + 1..];
-        match after.find(';').filter(|&end| end <= 32) {
+        // A reference is a name or number: `&` alone (`Q & A`) is literal.
+        let is_ref = |end: &usize| {
+            *end <= 32 && !after[..*end].contains(|c: char| c == '&' || c.is_whitespace())
+        };
+        match after.find(';').filter(is_ref) {
             Some(end) => {
                 out.push_str(&entity(&BytesRef::new(&after[..end])));
                 rest = &after[end + 1..];
@@ -268,75 +272,81 @@ impl TextBuf {
 
 /// Append the text of an XHTML (or lenient HTML) document to `buf`: tags
 /// dropped, the content of `head`, `script`, `style` and the like left
-/// out, references resolved, blocks as paragraphs.
+/// out, references resolved, blocks as paragraphs, table cells apart.
 pub fn html_text(doc: &str, buf: &mut TextBuf) {
     let mut r = reader(doc);
-    // Depth inside skipped elements, and inside `pre`.
-    let (mut skip, mut pre) = (0usize, 0usize);
+    // The skipped elements open around here (only those: a tag inside a
+    // script, or a void one like `<base>` in `head`, never closes them),
+    // and the depth inside `pre`.
+    let mut skip: Vec<String> = Vec::new();
+    let mut pre = 0usize;
     loop {
         if buf.full {
             return;
         }
+        let at = r.buffer_position();
         let ev = match r.read_event() {
-            Ok(Event::Eof) | Err(_) => return,
+            Ok(Event::Eof) => return,
+            // Malformed markup: go on after it, as browsers do, as long as
+            // the reader gets anywhere.
+            Err(_) if r.buffer_position() > at => continue,
+            Err(_) => return,
             Ok(ev) => ev,
         };
         match ev {
             Event::Start(e) => {
                 let name = local(e.local_name().as_ref().as_bytes());
-                if skip > 0 || skipped(&name) {
-                    // Void HTML elements never close; never let them hide the rest.
-                    if !matches!(name.as_str(), "br" | "img" | "hr" | "meta" | "link") {
-                        skip += 1;
-                    }
+                if skipped(&name) {
+                    skip.push(name);
+                    continue;
+                }
+                if !skip.is_empty() {
                     continue;
                 }
                 if name == "pre" {
                     pre += 1;
                 }
-                if name == "br" {
-                    buf.brk(2);
-                } else if block(&name) {
-                    buf.brk(3);
-                }
+                breaks(&name, buf);
             }
             Event::Empty(e) => {
-                if skip > 0 {
-                    continue;
-                }
-                let name = local(e.local_name().as_ref().as_bytes());
-                if name == "br" {
-                    buf.brk(2);
-                } else if block(&name) {
-                    buf.brk(3);
+                if skip.is_empty() {
+                    breaks(&local(e.local_name().as_ref().as_bytes()), buf);
                 }
             }
             Event::End(e) => {
                 let name = local(e.local_name().as_ref().as_bytes());
-                if skip > 0 {
-                    if skipped(&name)
-                        || !matches!(name.as_str(), "br" | "img" | "hr" | "meta" | "link")
-                    {
-                        skip -= 1;
+                if !skip.is_empty() {
+                    if let Some(i) = skip.iter().rposition(|s| *s == name) {
+                        skip.truncate(i);
                     }
                     continue;
                 }
                 if name == "pre" {
                     pre = pre.saturating_sub(1);
                 }
-                if block(&name) {
-                    buf.brk(3);
+                if name != "br" {
+                    breaks(&name, buf);
                 }
             }
-            Event::Text(t) if skip == 0 => buf.text(&t.xml10_content(), pre > 0),
-            Event::CData(t) if skip == 0 => buf.text(&t.xml10_content(), pre > 0),
-            Event::GeneralRef(g) if skip == 0 => {
-                let s = entity(&g);
-                // A reference standing for whitespace is whitespace.
-                buf.text(&s, pre > 0);
-            }
+            _ if !skip.is_empty() => {}
+            Event::Text(t) => buf.text(&t.xml10_content(), pre > 0),
+            Event::CData(t) => buf.text(&t.xml10_content(), pre > 0),
+            // A reference standing for whitespace is whitespace.
+            Event::GeneralRef(g) => buf.text(&entity(&g), pre > 0),
             _ => {}
         }
+    }
+}
+
+/// The break an element's tag makes: a line for `br`, a paragraph around a
+/// block, a space around a table cell.
+fn breaks(name: &str, buf: &mut TextBuf) {
+    if name == "br" {
+        buf.brk(2);
+    } else if block(name) {
+        buf.brk(3);
+    } else if matches!(name, "td" | "th") {
+        buf.brk(1);
     }
 }
 
@@ -355,9 +365,14 @@ pub struct Element {
     pub name: String,
     /// Names without their prefix (`opf:role` is `role`), in lowercase.
     pub attrs: Vec<(String, String)>,
-    pub children: Vec<Element>,
-    /// The element's own text and that of its descendants, as written.
-    pub text: String,
+    /// Child elements and text, in document order.
+    pub nodes: Vec<Node>,
+}
+
+#[derive(Debug)]
+pub enum Node {
+    Element(Element),
+    Text(String),
 }
 
 /// Elements deeper than this are dropped: a document nested that deep is
@@ -373,19 +388,27 @@ impl Element {
             .map(|(_, v)| v.as_str())
     }
 
+    /// The child elements.
+    pub fn children(&self) -> impl Iterator<Item = &Element> {
+        self.nodes.iter().filter_map(|n| match n {
+            Node::Element(e) => Some(e),
+            Node::Text(_) => None,
+        })
+    }
+
     /// The first child of this name.
     pub fn child(&self, name: &str) -> Option<&Element> {
-        self.children.iter().find(|c| c.name == name)
+        self.children().find(|c| c.name == name)
     }
 
     /// The children of this name.
     pub fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Element> {
-        self.children.iter().filter(move |c| c.name == name)
+        self.children().filter(move |c| c.name == name)
     }
 
     /// Every element below this one of this name, in document order.
     pub fn descendants<'a>(&'a self, name: &str, out: &mut Vec<&'a Element>) {
-        for c in &self.children {
+        for c in self.children() {
             if c.name == name {
                 out.push(c);
             }
@@ -393,20 +416,53 @@ impl Element {
         }
     }
 
+    /// Its own text and that of its descendants, as written.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        self.text_into(&mut out);
+        out
+    }
+
+    fn text_into(&self, out: &mut String) {
+        for n in &self.nodes {
+            match n {
+                Node::Element(e) => e.text_into(out),
+                Node::Text(t) => out.push_str(t),
+            }
+        }
+    }
+
     /// Its text, whitespace collapsed and trimmed; None if empty.
     pub fn clean_text(&self) -> Option<String> {
-        let t = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let t = self.text().split_whitespace().collect::<Vec<_>>().join(" ");
         (!t.is_empty()).then_some(t)
     }
 }
 
+/// Close the innermost open element: it becomes its parent's child.
+fn close(stack: &mut Vec<Element>) {
+    if stack.len() > 1
+        && let Some(done) = stack.pop()
+        && let Some(parent) = stack.last_mut()
+    {
+        parent.nodes.push(Node::Element(done));
+    }
+}
+
 /// A document as a tree under an unnamed root; None if it has no elements.
+/// An end tag closes the innermost open element of its name, and what is
+/// open inside it; one that closes nothing open is ignored.
 pub fn parse(doc: &str) -> Option<Element> {
     let mut r = reader(doc);
     let mut stack = vec![Element::default()];
     let push_text = |stack: &mut Vec<Element>, s: &str| {
-        for e in stack.iter_mut().skip(1) {
-            e.text.push_str(s);
+        if stack.len() > 1
+            && let Some(e) = stack.last_mut()
+        {
+            match e.nodes.last_mut() {
+                Some(Node::Text(t)) => t.push_str(s),
+                _ => e.nodes.push(Node::Text(s.to_string())),
+            }
         }
     };
     loop {
@@ -428,12 +484,15 @@ pub fn parse(doc: &str) -> Option<Element> {
                     attrs: attrs(&e),
                     ..Element::default()
                 };
-                stack.last_mut()?.children.push(el);
+                stack.last_mut()?.nodes.push(Node::Element(el));
             }
-            Ok(Event::End(_)) => {
-                if stack.len() > 1 {
-                    let done = stack.pop()?;
-                    stack.last_mut()?.children.push(done);
+            Ok(Event::End(e)) => {
+                let name = local(e.local_name().as_ref().as_bytes());
+                if let Some(i) = stack.iter().skip(1).rposition(|el| el.name == name) {
+                    // `i` counts from `stack[1]`.
+                    while stack.len() > i + 1 {
+                        close(&mut stack);
+                    }
                 }
             }
             Ok(Event::Text(t)) => push_text(&mut stack, &t.xml10_content()),
@@ -444,11 +503,11 @@ pub fn parse(doc: &str) -> Option<Element> {
     }
     // Close what was left open.
     while stack.len() > 1 {
-        let done = stack.pop()?;
-        stack.last_mut()?.children.push(done);
+        close(&mut stack);
     }
     let root = stack.pop()?;
-    (!root.children.is_empty()).then_some(root)
+    let has_elements = root.children().next().is_some();
+    has_elements.then_some(root)
 }
 
 #[cfg(test)]
@@ -482,6 +541,43 @@ mod tests {
     }
 
     #[test]
+    fn skipped_elements_end_where_they_end() {
+        let head = r#"<html><head><base href="x/"><meta charset="utf-8"><title>T</title></head>
+            <body><p>kept</p></body></html>"#;
+        assert_eq!(text(head), "kept");
+        assert_eq!(
+            text(r#"<script>var s = "<p>x";</script><p>after</p>"#),
+            "after"
+        );
+        assert_eq!(text("<style>/* <foo> */</style><p>after</p>"), "after");
+        assert_eq!(
+            text("<p>a</p><svg><g><svg><text>no</text></svg></g></svg><p>b</p>"),
+            "a\n\nb"
+        );
+        assert_eq!(
+            text("<script>if (a<b && c>d) {}</script><p>still here</p>"),
+            "still here"
+        );
+    }
+
+    #[test]
+    fn table_cells_are_apart() {
+        assert_eq!(
+            text(
+                "<table><tr><th>Name</th><th>Year</th></tr><tr><td>Alice</td><td>1998</td></tr></table>"
+            ),
+            "Name Year\n\nAlice 1998"
+        );
+    }
+
+    #[test]
+    fn attribute_references() {
+        assert_eq!(attr_value("Q & A &amp; B"), "Q & A & B");
+        assert_eq!(attr_value("a?x=1&y=2&amp;z=3"), "a?x=1&y=2&z=3");
+        assert_eq!(attr_value("&#233;t&mdash;&unknown;&;"), "ét—&unknown;&;");
+    }
+
+    #[test]
     fn lenient_html_and_caps() {
         assert_eq!(text("<p>a<br>b</p><p>c"), "a\nb\n\nc");
         assert_eq!(text("<p>one</div> two</p>"), "one\n\ntwo");
@@ -509,6 +605,14 @@ mod tests {
         let metas: Vec<_> = md.children_named("meta").collect();
         assert_eq!(metas[1].attr("content"), Some("c&1"));
         assert!(parse("not xml").is_none());
+        // A stray end tag closes nothing; one that skips open elements
+        // closes them too.
+        let root = parse("<a><m></bogus><t>1</t></m><n><o>2</n><p/></a>").unwrap();
+        let a = root.child("a").unwrap();
+        assert_eq!(a.child("m").unwrap().child("t").unwrap().text(), "1");
+        assert_eq!(a.child("n").unwrap().child("o").unwrap().text(), "2");
+        assert!(a.child("p").is_some());
+        assert_eq!(a.text(), "12");
         assert!(parse(&"<a>".repeat(1000)).is_none());
     }
 
