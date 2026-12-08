@@ -1741,6 +1741,63 @@ mod tests {
     }
 
     #[test]
+    fn books_are_found_by_title_and_author_with_or_without_text() {
+        let conn = index_with(&[
+            ("/b/open.epub", "application/epub+zip", None),
+            ("/b/locked.epub", "application/epub+zip", None),
+        ]);
+        let book = |title: &str, author: &str, text: Option<&str>| Analysis {
+            mime: Some("application/epub+zip".into()),
+            kind: "document",
+            media: None,
+            text: text.map(Into::into),
+            phash: None,
+            doc: Some(crate::books::DocMeta {
+                title: Some(title.into()),
+                authors: vec![author.into()],
+                ..Default::default()
+            }),
+        };
+        let (open, locked) = (format!("{:064x}", 1), format!("{:064x}", 2));
+        let a = book("Harbour Lights", "Ada Quill", Some("gulls over the pier"));
+        db::put_blob(&conn, &open, 1, &a, 1).unwrap();
+        let a = book("Salt Winds", "Tom Ink", None);
+        db::put_blob(&conn, &locked, 1, &a, 1).unwrap();
+
+        let text = |q: &str| {
+            found(
+                &conn,
+                FilterArgs {
+                    text: Some(q.into()),
+                    ..Default::default()
+                }
+                .into(),
+            )
+        };
+        assert_eq!(text("salt"), ["/b/locked.epub"]);
+        assert_eq!(text("author:quill"), ["/b/open.epub"]);
+        assert_eq!(text("title:quill"), Vec::<String>::new());
+        assert_eq!(text("gulls"), ["/b/open.epub"]);
+        // Words of the title are not the book's text.
+        let no_text = FilterArgs {
+            no_text: true,
+            ..Default::default()
+        };
+        assert_eq!(found(&conn, no_text.into()), ["/b/locked.epub"]);
+        assert_eq!(stats_of(&conn).unwrap().documents_with_text, 1);
+
+        let info = blob_info(&conn, &locked, 100).unwrap();
+        assert_eq!(info.text, None);
+        let doc = info.doc.unwrap();
+        assert_eq!(
+            (doc.title.as_deref(), doc.authors),
+            (Some("Salt Winds"), vec!["Tom Ink".to_string()])
+        );
+        let info = blob_info(&conn, &open, 100).unwrap();
+        assert_eq!(info.text.as_deref(), Some("gulls over the pier"));
+    }
+
+    #[test]
     fn sorts_by_each_key_with_missing_values_last() {
         let conn = index_with(&[
             ("/z/b.txt", "text/plain", None),

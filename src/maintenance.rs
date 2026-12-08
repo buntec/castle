@@ -862,7 +862,8 @@ pub mod tests {
             "SELECT hash FROM removed ORDER BY hash",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(taken_source, '') FROM media ORDER BY 1",
             "SELECT hash || ' ' || phash FROM phash ORDER BY 1",
-            "SELECT b.hash || ' ' || t.body FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
+            "SELECT b.hash || ' ' || coalesce(t.body, '-') || ' ' || coalesce(t.title, '-') || ' ' || coalesce(t.author, '-') FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
+            "SELECT hash || ' ' || coalesce(title, '') || ' ' || authors || ' ' || coalesce(language, '') || ' ' || coalesce(publisher, '') || ' ' || coalesce(published, '') || ' ' || coalesce(isbn, '') || ' ' || coalesce(identifier, '') || ' ' || subjects || ' ' || coalesce(description, '') FROM docmeta ORDER BY 1",
             "SELECT hash || ' ' || tag || ' ' || tag_key FROM tags ORDER BY 1",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(lat, '') || ' ' || coalesce(lon, '') FROM corrections ORDER BY 1",
         ] {
@@ -1107,6 +1108,50 @@ pub mod tests {
         }
         let s = reindex(&store, None).unwrap();
         assert_eq!((s.blobs, s.missing, s.errors), (2, 0, 0));
+        let conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(snapshot(&conn), before);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reindex_reproduces_books_with_and_without_text() {
+        let (dir, store, mut conn) = setup("reindex-epub");
+        fs::write(
+            dir.join("src/2020-01-02 book.epub"),
+            crate::epub::tests::epub3(),
+        )
+        .unwrap();
+        fs::write(dir.join("src/locked.epub"), crate::epub::tests::epub3_drm()).unwrap();
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let book = hash_of(&conn, "book.epub");
+        let locked = hash_of(&conn, "locked.epub");
+        // The publication day beats the name's date.
+        let taken: String = conn
+            .query_row(
+                "SELECT taken_at || ' ' || taken_source FROM media WHERE hash = ?1",
+                [&book],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(taken, "2014-03-09 metadata");
+        assert_eq!(count(&conn, "SELECT count(*) FROM docmeta"), 2);
+        let body_of = |h: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT t.body FROM text_fts t JOIN blobs b ON b.id = t.rowid WHERE b.hash = ?1",
+                [h],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(body_of(&book).unwrap().contains("The lamp was lit"));
+        assert_eq!(body_of(&locked), None);
+        let before = snapshot(&conn);
+
+        drop(conn);
+        for f in with_companions(&store.index_path()) {
+            let _ = fs::remove_file(f);
+        }
+        reindex(&store, None).unwrap();
         let conn = db::open(&store.index_path()).unwrap();
         assert_eq!(snapshot(&conn), before);
         fs::remove_dir_all(&dir).unwrap();
