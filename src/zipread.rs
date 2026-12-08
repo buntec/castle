@@ -62,7 +62,8 @@ impl Zip {
         })
     }
 
-    /// The names of its entries (not directories), in no particular order.
+    /// The names of its file entries (not directories), in no particular
+    /// order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(String::as_str)
     }

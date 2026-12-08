@@ -7,9 +7,9 @@ new metadata (`castle reindex --ocr` for scanned PDFs).
 ## Text
 
 - Plain text files, PDFs, DjVu files, [EPUBs and MOBIs](#books-epub-mobi),
-  [FictionBooks](#fictionbook-fb2), [Office and OpenDocument
-  files](#office-documents), and [OCRed](#ocr) photos are full-text indexed
-  with SQLite FTS5 (first 1 MiB of text per file).
+  [FictionBooks](#fictionbook-fb2), the summaries of [comics](#comics-cbz-cbr),
+  [Office and OpenDocument files](#office-documents), and [OCRed](#ocr) photos
+  are full-text indexed with SQLite FTS5 (first 1 MiB of text per file).
 - PDF text requires `pdftotext` (poppler); DjVu text requires `djvutxt`
   (djvulibre).
 - Without them, those files are still stored and indexed without extracted text.
@@ -75,8 +75,8 @@ column, like photos and videos. Sources, first match wins:
 
 | Source | Documents | `taken_source` |
 |--------|-----------|----------------|
-| The publication day in an ebook's metadata ([below](#books-epub-mobi)) | EPUB, MOBI, [FB2](#fictionbook-fb2) | `metadata` |
-| A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, MOBI, FB2, … | `filename` |
+| The publication day in an ebook's metadata ([below](#books-epub-mobi)) or a comic's `ComicInfo.xml` ([below](#comics-cbz-cbr)) | EPUB, MOBI, [FB2](#fictionbook-fb2), comics | `metadata` |
+| A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, MOBI, FB2, comics, … | `filename` |
 | `CreationDate` in the PDF's Info dictionary, via `pdfinfo` (poppler) | PDFs | `metadata` |
 | The creation date in an Office document's metadata ([below](#office-documents)) | DOCX, XLSX, PPTX, ODT, ODS, ODP, … | `metadata` |
 
@@ -94,8 +94,8 @@ column, like photos and videos. Sources, first match wins:
   day, dates before 1993 (when PDF appeared; often zero timestamps such as
   1970-01-01) and after 2100.
 - Not read: XMP metadata, other document types' own metadata (besides
-  [EPUB, MOBI](#books-epub-mobi), [FB2](#fictionbook-fb2) and
-  [Office](#office-documents)), dates in the text.
+  [EPUB, MOBI](#books-epub-mobi), [FB2](#fictionbook-fb2), [comics](#comics-cbz-cbr)
+  and [Office](#office-documents)), dates in the text.
 - [`correct --taken`](commands.md#correct) overrides any of them; `show` still
   shows what the file says.
 
@@ -170,7 +170,6 @@ are read without external tools too, into the same fields:
   read.
 - **Limits:** 1 MiB a record, 32 MiB of HTML a book; HUFF/CDIC
   dictionaries 16 MiB, their expanded phrases 32 MiB.
-
 ### FictionBook (FB2)
 
 FictionBook 2 files are read without external tools too, into the same
@@ -206,6 +205,46 @@ used (`windows-1251` is common), else UTF-8.
   come before the images), and 4 MiB of its description. A zipped book's
   entry that inflates to more than 64 MiB is not read at all, as for any zip
   entry (zip bombs): such a book is a document without text or metadata.
+
+## Comics (CBZ, CBR)
+
+A zip (CBZ) or RAR (CBR) archive with a `ComicInfo.xml` at its root (the
+[Anansi Project](https://anansi-project.github.io/docs/comicinfo/intro) schema
+that ComicRack, Komga, Kavita and ComicTagger write) is a comic:
+
+| | CBZ | CBR |
+|-|-----|-----|
+| MIME type | `application/vnd.comicbook+zip` | `application/vnd.comicbook-rar` |
+| Kind | `document`, like EPUBs | `document` |
+| Told from other archives | Without external tools | Without external tools (RAR 4 and 5 headers) |
+| `ComicInfo.xml` read | Without external tools | With `bsdtar` (libarchive; macOS has it) |
+
+- **Only with `ComicInfo.xml`:** an archive of only images stays an
+  `archive`: a zip of holiday photos looks just like a comic without metadata,
+  and the name (`.cbz`) is not looked at. A CBR whose headers are encrypted
+  stays an archive too.
+- **Metadata**, into the same fields as a [book's](#books-epub-mobi):
+
+| Field | From |
+|-------|------|
+| title | `Series #Number: Title` (`Harbour Tales #3: The Fog`); what of it is given |
+| authors | `Writer`, `Penciller`, `Inker`, `Colorist`, `Letterer`, `CoverArtist`, in that order, each split at commas (not `Editor` or `Translator`) |
+| published | `Year`, `Month`, `Day`, as far as they are given and valid |
+| language, publisher | `LanguageISO`, `Publisher` |
+| isbn | `GTIN` when it is an ISBN-13 (a book's EAN), else a non-standard `ISBN` |
+| identifier | `GTIN` when it is not an ISBN (a magazine's UPC) |
+| subjects | `Genre`, then `Tags`, split at commas |
+| description | `Summary`, markup removed |
+
+- **Text:** the summary, so a plain search finds it; title and authors as
+  for books. The pages are images and are not OCRed; a comic without a
+  summary is a document without text (`--no-text`).
+- **Date:** as for books: a day becomes the comic's date (`metadata`); a year
+  or month alone is kept as *published* only.
+- **Without `bsdtar`,** a CBR is still a comic, without metadata; `ingest`
+  and `reindex` report how many. `bsdtar` runs with the usual timeout.
+- **Limits:** `ComicInfo.xml` up to 4 MiB, and the zip limits of
+  [EPUBs](#books-epub-mobi).
 
 ## Office documents
 
@@ -259,7 +298,7 @@ binary formats (`.doc`, `.xls`, `.ppt`) get no text or metadata.
 
 Photos and videos without a capture time in their metadata, and
 [documents](#documents) without a publication day in theirs (all but some
-EPUBs, MOBIs and FictionBooks), get dates parsed from source filenames such as
+EPUBs, MOBIs, FictionBooks and comics), get dates parsed from source filenames such as
 `IMG_20150614_123045.jpg`, `VID_20150614_123045.mp4` or
 `2019-06-14 lease.pdf`. If several names of the same content have dates, the
 first one ingested wins.

@@ -49,7 +49,9 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/epub.rs`       | EPUB text (spine order) and Dublin Core metadata        |
 | `src/mobi.rs`       | MOBI/AZW/AZW3 (PalmDB): text records, EXTH metadata     |
 | `src/fb2.rs`        | FictionBook (FB2, `.fb2.zip`): sniffing, text, metadata |
-| `src/books.rs`      | `DocMeta`: any document's own metadata; ISBNs, dates    |
+| `src/comic.rs`      | comics (CBZ, CBR): told by `ComicInfo.xml`, its metadata |
+| `src/rar.rs`        | RAR 4/5 entry names from headers, for CBR detection     |
+| `src/books.rs`      | `DocMeta`, `Book`: a document's own metadata; ISBNs, dates |
 | `src/office.rs`     | DOCX/XLSX/PPTX, OpenDocument: types, text, metadata     |
 | `src/zipread.rs`    | reading zip entries, with inflate caps (zip bombs)      |
 | `src/xml.rs`        | lenient XHTML-to-text, small XML element trees          |

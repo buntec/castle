@@ -12,7 +12,7 @@ use anyhow::Result;
 
 use crate::books::{Book, DocMeta};
 use crate::store::Store;
-use crate::{epub, fb2, mobi, ocr, office, phash, raw, tools, video};
+use crate::{comic, epub, fb2, mobi, ocr, office, phash, raw, tools, video};
 
 const EPUB: &str = "application/epub+zip";
 /// MOBI, AZW, AZW3 (KF8) and PRC: Palm databases of type `BOOKMOBI`.
@@ -76,7 +76,7 @@ pub fn analyze_staged(store: &Store, path: &Path, hash: &str) -> Result<Analysis
 /// `text` (which need not be in the store yet), as `analyze` finds it.
 pub fn text_with_kept(store: &Store, hash: &str, text: &str) -> Result<Option<String>> {
     let path = store.blob_path(hash);
-    let mime = file_type(&path)?;
+    let mime = sniff_file(&path)?;
     let kind = kind_of(mime.as_deref());
     text_of(&path, mime.as_deref(), kind, |_| {
         kept(Some(text.to_string()))
@@ -124,7 +124,7 @@ pub fn report_without_text(n: usize, ocr: bool) {
 /// Analyse the file at `path`; `scanned` gives the OCR text of a PDF without
 /// a text layer, or of a photo OCR reads, by its type.
 fn analyze_file(path: &Path, scanned: impl FnOnce(&str) -> Option<String>) -> Result<Analysis> {
-    let mime = file_type(path)?;
+    let mime = sniff_file(path)?;
     let kind = kind_of(mime.as_deref());
 
     // A book's or Office document's text and metadata come from one
@@ -204,6 +204,7 @@ fn read_book(path: &Path, mime: Option<&str>) -> Option<Option<Book>> {
         EPUB => Some(epub::read(path, max)),
         MOBI => Some(mobi::read(path, max)),
         m @ (fb2::MIME | fb2::ZIP_MIME) => Some(fb2::read(path, m, max)),
+        m @ (comic::CBZ | comic::CBR) => Some(comic::read(path, m, max)),
         m => {
             let family = office::family(m)?;
             Some(office::read(path, family, max))
@@ -211,16 +212,21 @@ fn read_book(path: &Path, mime: Option<&str>) -> Option<Option<Book>> {
     }
 }
 
-/// The type of the file at `path`: `sniff` of its head, and for a zip, the
-/// Office document type its entries say (`office::sniff`).
-pub fn file_type(path: &Path) -> Result<Option<String>> {
+/// The type of the file at `path`: from its first `SNIFF_LEN` bytes, and a
+/// zip or RAR archive's list of entries: the Office document type its
+/// entries say (`office::sniff`), else a comic (`comic::sniff`).
+pub fn sniff_file(path: &Path) -> Result<Option<String>> {
     let mut head = Vec::new();
     File::open(path)?.take(SNIFF_LEN).read_to_end(&mut head)?;
-    let mime = sniff(&head);
-    Ok(match mime {
-        Some(m) if office::may_refine(&m) => office::sniff(path).or(Some(m)),
-        m => m,
-    })
+    Ok(sniff(&head).map(|m| {
+        let office = office::may_refine(&m)
+            .then(|| office::sniff(path))
+            .flatten();
+        match office.or_else(|| comic::sniff(path, &m).map(str::to_string)) {
+            Some(refined) => refined,
+            None => m,
+        }
+    }))
 }
 
 /// The type of a file from its first `SNIFF_LEN` bytes.
@@ -279,6 +285,8 @@ pub fn kind_of(mime: Option<&str>) -> &'static str {
         | "application/x-mobipocket-ebook"
         | fb2::MIME
         | fb2::ZIP_MIME
+        | comic::CBZ
+        | comic::CBR
         | "application/rtf"
         | "application/msword"
         | "application/vnd.ms-excel"
@@ -883,6 +891,8 @@ mod tests {
             "document"
         );
         assert_eq!(kind_of(Some("application/gzip")), "archive");
+        assert_eq!(kind_of(Some(comic::CBZ)), "document");
+        assert_eq!(kind_of(Some(comic::CBR)), "document");
         assert_eq!(kind_of(Some("text/plain")), "text");
         assert_eq!(kind_of(Some("audio/x-aiff")), "audio");
         assert_eq!(kind_of(Some("application/x-executable")), "other");
@@ -1083,6 +1093,41 @@ mod tests {
             assert!(text.unwrap().ends_with("A note."));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn comic_is_a_document_with_metadata_and_a_date() {
+        let dir = crate::store::tests::temp_dir("extract-comic");
+        let path = dir.join("issue");
+        std::fs::write(&path, crate::comic::tests::cbz()).unwrap();
+        let x = analyze_file(&path, |_| None).unwrap();
+        assert_eq!((x.mime.as_deref(), x.kind), (Some(comic::CBZ), "document"));
+        assert_eq!(x.text.as_deref(), Some("Gulls & a lighthouse at night."));
+        let doc = x.doc.unwrap();
+        assert_eq!(doc.title.as_deref(), Some("Harbour Tales #3: The Fog"));
+        let m = x.media.unwrap();
+        assert_eq!(
+            (m.taken_at.as_deref(), m.taken_source),
+            (Some("2016-04-27"), Some("metadata"))
+        );
+        let text = text_of(&path, x.mime.as_deref(), x.kind, |_| None).unwrap();
+        assert_eq!(text.as_deref(), Some("Gulls & a lighthouse at night."));
+
+        // A zip of pages (or photos) without ComicInfo.xml stays an archive.
+        let pages = crate::zipread::tests::zip_of(&[("01.jpg", b"\xff\xd8\xff")]);
+        std::fs::write(&path, pages).unwrap();
+        let x = analyze_file(&path, |_| None).unwrap();
+        assert_eq!(
+            (x.mime.as_deref(), x.kind),
+            (Some("application/zip"), "archive")
+        );
+        assert!(x.doc.is_none());
+
+        // A RAR with one: a comic (its metadata needs bsdtar).
+        let rar = crate::rar::tests::rar5_of(&[("ComicInfo.xml", comic::tests::INFO.as_bytes())]);
+        std::fs::write(&path, rar).unwrap();
+        let x = analyze_file(&path, |_| None).unwrap();
+        assert_eq!((x.mime.as_deref(), x.kind), (Some(comic::CBR), "document"));
     }
 
     #[test]
