@@ -142,8 +142,10 @@ are read without external tools too, into the same fields:
 
 - **Text:** the book's HTML, decompressed (none, PalmDOC or HUFF/CDIC),
   decoded (CP1252 or UTF-8), then made plain text as for EPUB. A book with
-  both a MOBI 7 and a KF8 (AZW3) part gives KF8's text, without its
-  stylesheets. Capped at 1 MiB.
+  both a MOBI 7 and a KF8 (AZW3) part gives KF8's text (MOBI 7's if KF8's
+  cannot be read), without its stylesheets. KF8's text is in the order the
+  file stores it, which is the reading order of its files but not always
+  of the pieces within one. Capped at 1 MiB.
 - **Metadata** from the MOBI header and its EXTH records:
 
 | Field | From |
@@ -162,7 +164,8 @@ are read without external tools too, into the same fields:
   text), Topaz (`.azw` with a `TPZ` header) and PalmDOC (`TEXtREAd`) files,
   covers, the table of contents. A malformed book just gets what could be
   read.
-- **Limits:** 1 MiB a record, 32 MiB of HTML a book.
+- **Limits:** 1 MiB a record, 32 MiB of HTML a book; HUFF/CDIC
+  dictionaries 16 MiB, their expanded phrases 32 MiB.
 
 ## Dates from filenames
 

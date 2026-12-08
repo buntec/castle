@@ -284,9 +284,9 @@ fn locale(id: u32) -> Option<&'static str> {
     })
 }
 
-/// The book's text: the KF8 section's if there is one, else the MOBI 7
-/// text. None if it is encrypted, compressed in a way not known, or says
-/// nothing.
+/// The book's text: the KF8 section's if there is one and it can be read,
+/// else the MOBI 7 text. None if either part is encrypted, or the text is
+/// compressed in a way not known, or says nothing.
 fn text<R: Read + Seek>(
     db: &mut PalmDb<R>,
     rec0: &[u8],
@@ -294,13 +294,24 @@ fn text<R: Read + Seek>(
     max_text: usize,
 ) -> Option<String> {
     let kf8 = kf8(db, rec0, h);
-    let (base, h) = match &kf8 {
-        Some((base, h)) => (*base, h),
-        None => (0, h),
-    };
-    if h.encrypted {
+    if h.encrypted || kf8.as_ref().is_some_and(|(_, k)| k.encrypted) {
         return None;
     }
+    if let Some((base, k)) = &kf8
+        && let Some(text) = part_text(db, *base, k, max_text)
+    {
+        return Some(text);
+    }
+    part_text(db, 0, h, max_text)
+}
+
+/// The text of the part (MOBI 7 or KF8) whose record 0 is `base`.
+fn part_text<R: Read + Seek>(
+    db: &mut PalmDb<R>,
+    base: usize,
+    h: &Header,
+    max_text: usize,
+) -> Option<String> {
     let mut raw = raw_text(db, base, h)?;
     if let Some(fdst) = h.fdst
         && let Some(end) = base
@@ -923,6 +934,23 @@ pub(crate) mod tests {
             let book = read_bytes(joint_at(b)).unwrap();
             assert_eq!(book.text.as_deref(), Some("Old format text."), "{b}");
         }
+        // KF8's record 0 (record 3) and its PalmDOC header.
+        let kf8_rec0 = |b: &[u8]| be32(b, 78 + 3 * 8).unwrap() as usize;
+        // A KF8 part compressed in a way not known: MOBI 7's text.
+        let mut b = joint();
+        let at = kf8_rec0(&b);
+        b[at..at + 2].copy_from_slice(&99u16.to_be_bytes());
+        let book = read_bytes(b).unwrap();
+        assert_eq!(book.text.as_deref(), Some("Old format text."));
+        // Either part encrypted: no text.
+        let mut b = joint();
+        let at = kf8_rec0(&b);
+        b[at + 12..at + 14].copy_from_slice(&2u16.to_be_bytes());
+        assert!(read_bytes(b).unwrap().text.is_none());
+        let mut b = joint();
+        let at = be32(&b, 78).unwrap() as usize;
+        b[at + 12..at + 14].copy_from_slice(&2u16.to_be_bytes());
+        assert!(read_bytes(b).unwrap().text.is_none());
     }
 
     #[test]
@@ -1009,11 +1037,10 @@ pub(crate) mod tests {
         ])
     }
 
-    #[test]
-    fn huff_cdic() {
-        // A code where every byte is an 8-bit code (terminal: its first
-        // byte says it all) for phrase 255 - byte; phrases are literal
-        // bytes, but phrase 254 (code 0x01) is itself compressed: "ab".
+    /// A HUFF/CDIC book: every byte is an 8-bit code (terminal: its first
+    /// byte says it all) for phrase 255 - byte; phrases are literal bytes,
+    /// but phrase 254 (code 0x01) is itself compressed: "ab".
+    fn huff_example() -> Vec<u8> {
         let dict1 = [(255 << 8) | 0x80 | 8; 256];
         let phrases: Vec<(bool, Vec<u8>)> = (0..256usize)
             .map(|r| match r {
@@ -1022,7 +1049,12 @@ pub(crate) mod tests {
             })
             .collect();
         let records = huff_cdic_records(&dict1, &[0; 64], &phrases, 8, None);
-        let book = read_bytes(huff_book(b"<p>xx\x01yy</p>".to_vec(), records)).unwrap();
+        huff_book(b"<p>xx\x01yy</p>".to_vec(), records)
+    }
+
+    #[test]
+    fn huff_cdic() {
+        let book = read_bytes(huff_example()).unwrap();
         assert_eq!(book.text.as_deref(), Some("xxabyy"));
     }
 
@@ -1096,7 +1128,7 @@ pub(crate) mod tests {
     #[test]
     fn malformed_books_never_panic() {
         assert!(read_bytes(b"not a book".to_vec()).is_none());
-        for book in [mobi7(), joint()] {
+        for book in [mobi7(), joint(), huff_example()] {
             for cut in (0..book.len()).step_by(7) {
                 let _ = read_bytes(book[..cut].to_vec());
             }
