@@ -6,7 +6,7 @@ new metadata (`castle reindex --ocr` for scanned PDFs).
 
 ## Text
 
-- Plain text files, PDFs, DjVu files, [EPUBs](#books-epub), and
+- Plain text files, PDFs, DjVu files, [EPUBs and MOBIs](#books-epub-mobi), and
   [OCRed](#ocr) photos are full-text indexed with SQLite FTS5 (first 1 MiB of
   text per file).
 - PDF text requires `pdftotext` (poppler); DjVu text requires `djvutxt`
@@ -74,8 +74,8 @@ column, like photos and videos. Sources, first match wins:
 
 | Source | Documents | `taken_source` |
 |--------|-----------|----------------|
-| The publication day in an EPUB's metadata ([below](#books-epub)) | EPUBs | `metadata` |
-| A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, … | `filename` |
+| The publication day in an ebook's metadata ([below](#books-epub-mobi)) | EPUB, MOBI | `metadata` |
+| A date in a source filename ([below](#dates-from-filenames)) | All: PDF, DjVu, Office, OpenDocument, EPUB, MOBI, … | `filename` |
 | `CreationDate` in the PDF's Info dictionary, via `pdfinfo` (poppler) | PDFs | `metadata` |
 
 - A date someone put in a file name (`2019-06-14 lease.pdf`) is usually the
@@ -91,11 +91,11 @@ column, like photos and videos. Sources, first match wins:
   day, dates before 1993 (when PDF appeared; often zero timestamps such as
   1970-01-01) and after 2100.
 - Not read: XMP metadata, other document types' own metadata (besides
-  [EPUB](#books-epub)), dates in the text.
+  [EPUB and MOBI](#books-epub-mobi)), dates in the text.
 - [`correct --taken`](commands.md#correct) overrides any of them; `show` still
   shows what the file says.
 
-## Books (EPUB)
+## Books (EPUB, MOBI)
 
 EPUB 2 and 3 files are read without external tools:
 
@@ -134,11 +134,41 @@ EPUB 2 and 3 files are read without external tools:
 - **Limits:** each zip entry may inflate to 16 MiB and a whole book to 64 MiB
   (zip bombs); the OPF and the container to 4 MiB.
 
+### MOBI, AZW, AZW3
+
+Kindle and Mobipocket books (`.mobi`, `.azw`, `.azw3`, `.prc`: Palm
+databases of type `BOOKMOBI`, MIME type `application/x-mobipocket-ebook`)
+are read without external tools too, into the same fields:
+
+- **Text:** the book's HTML, decompressed (none, PalmDOC or HUFF/CDIC),
+  decoded (CP1252 or UTF-8), then made plain text as for EPUB. A book with
+  both a MOBI 7 and a KF8 (AZW3) part gives KF8's text, without its
+  stylesheets. Capped at 1 MiB.
+- **Metadata** from the MOBI header and its EXTH records:
+
+| Field | From |
+|-------|------|
+| title | The MOBI header's full name, else EXTH 503 (updated title) |
+| authors | Every EXTH 100 |
+| published | EXTH 106; a day becomes the book's date, as for EPUB |
+| language | EXTH 524, else the header's locale (`en`, `de`, …) |
+| publisher | EXTH 101 |
+| isbn | EXTH 104, if its check digit is right |
+| identifier | The ASIN: EXTH 113, else 504 |
+| subjects | Every EXTH 105 |
+| description | EXTH 103, markup removed |
+
+- **Not read:** the text of DRM-encrypted books (they have metadata but no
+  text), Topaz (`.azw` with a `TPZ` header) and PalmDOC (`TEXtREAd`) files,
+  covers, the table of contents. A malformed book just gets what could be
+  read.
+- **Limits:** 1 MiB a record, 32 MiB of HTML a book.
+
 ## Dates from filenames
 
 Photos and videos without a capture time in their metadata, and
 [documents](#documents) without a publication day in theirs (all but some
-EPUBs), get dates parsed from source filenames such as
+EPUBs and MOBIs), get dates parsed from source filenames such as
 `IMG_20150614_123045.jpg`, `VID_20150614_123045.mp4` or
 `2019-06-14 lease.pdf`. If several names of the same content have dates, the
 first one ingested wins.

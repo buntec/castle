@@ -39,7 +39,8 @@ use crate::store;
 /// 15: `phash`, perceptual hashes of photos.
 /// 16: dates of documents, from PDF metadata and filenames.
 /// 17: `docmeta` (EPUB metadata), EPUB text, `text_fts.title` and `.author`.
-const SCHEMA_VERSION: i64 = 17;
+/// 18: MOBI, AZW and AZW3 typed as documents, with text and `docmeta`.
+const SCHEMA_VERSION: i64 = 18;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
