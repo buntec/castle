@@ -201,17 +201,19 @@ fn rar4_header<R: Read>(r: &mut R, pos: u64) -> Option<Header> {
     } else {
         0
     };
+    // A file, or a service block (0x7a: comment, recovery record) laid out
+    // like one, whose data may be bigger than 4 GiB.
+    let file_like = kind == 0x74 || kind == 0x7a;
+    if file_like && flags & 0x100 != 0 {
+        data |= u64::from(u32_at(&rest, 25)?) << 32;
+    }
     match kind {
         // The archive header: its headers are encrypted.
         0x73 if flags & 0x80 != 0 => Some(Header::End),
         // A file.
         0x74 => {
             let len = usize::from(u16_at(&rest, 19)?);
-            let mut at = 25;
-            if flags & 0x100 != 0 {
-                data |= u64::from(u32_at(&rest, 25)?) << 32;
-                at += 8;
-            }
+            let at = if flags & 0x100 != 0 { 33 } else { 25 };
             let mut name = rest.get(at..at + len)?;
             // A Unicode name follows the plain one, after a NUL.
             if flags & 0x200 != 0
@@ -361,6 +363,24 @@ pub(crate) mod tests {
             Some("ComicInfo.xml")
         );
         assert_eq!(find_bytes(&rar4, "pages"), None);
+
+        // A RAR 4 service block (a comment, with 64-bit sizes) is skipped
+        // with its data.
+        let mut sub = Vec::new();
+        sub.extend(3u32.to_le_bytes()); // packed, low
+        sub.extend(3u32.to_le_bytes()); // unpacked, low
+        sub.extend([0; 13]); // host OS, CRC, time, version, method, name size
+        sub.extend(0u32.to_le_bytes()); // attributes
+        sub.extend(0u32.to_le_bytes()); // packed, high
+        sub.extend(0u32.to_le_bytes()); // unpacked, high
+        let mut with_sub = rar4_of(&[])[..7 + 13].to_vec();
+        with_sub.extend(rar4_block(0x7a, 0x8000 | 0x100, &sub));
+        with_sub.extend(b"abc");
+        with_sub.extend(&rar4_of(&[("ComicInfo.xml", b"<ComicInfo/>")])[7 + 13..]);
+        assert_eq!(
+            find_bytes(&with_sub, "comicinfo.xml").as_deref(),
+            Some("ComicInfo.xml")
+        );
     }
 
     #[test]
