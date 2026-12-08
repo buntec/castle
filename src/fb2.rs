@@ -488,6 +488,8 @@ pub(crate) mod tests {
                 identifier: Some("0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0".into()),
                 subjects: vec!["sf_fantasy".into(), "adventure".into()],
                 description: Some("A keeper & his light.\n\nSecond.".into()),
+                created: None,
+                modified: None,
             }
         );
         // Text is capped.

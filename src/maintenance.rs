@@ -863,7 +863,7 @@ pub mod tests {
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(taken_source, '') FROM media ORDER BY 1",
             "SELECT hash || ' ' || phash FROM phash ORDER BY 1",
             "SELECT b.hash || ' ' || coalesce(t.body, '-') || ' ' || coalesce(t.title, '-') || ' ' || coalesce(t.author, '-') FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
-            "SELECT hash || ' ' || coalesce(title, '') || ' ' || authors || ' ' || coalesce(language, '') || ' ' || coalesce(publisher, '') || ' ' || coalesce(published, '') || ' ' || coalesce(isbn, '') || ' ' || coalesce(identifier, '') || ' ' || subjects || ' ' || coalesce(description, '') FROM docmeta ORDER BY 1",
+            "SELECT hash || ' ' || coalesce(title, '') || ' ' || authors || ' ' || coalesce(language, '') || ' ' || coalesce(publisher, '') || ' ' || coalesce(published, '') || ' ' || coalesce(isbn, '') || ' ' || coalesce(identifier, '') || ' ' || subjects || ' ' || coalesce(description, '') || ' ' || coalesce(created, '') || ' ' || coalesce(modified, '') FROM docmeta ORDER BY 1",
             "SELECT hash || ' ' || tag || ' ' || tag_key FROM tags ORDER BY 1",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(lat, '') || ' ' || coalesce(lon, '') FROM corrections ORDER BY 1",
         ] {
@@ -1145,6 +1145,56 @@ pub mod tests {
         };
         assert!(body_of(&book).unwrap().contains("The lamp was lit"));
         assert_eq!(body_of(&locked), None);
+        let before = snapshot(&conn);
+
+        drop(conn);
+        for f in with_companions(&store.index_path()) {
+            let _ = fs::remove_file(f);
+        }
+        reindex(&store, None).unwrap();
+        let conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(snapshot(&conn), before);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reindex_reproduces_office_documents() {
+        let (dir, store, mut conn) = setup("reindex-office");
+        fs::write(
+            dir.join("src/2020-01-02 report.docx"),
+            crate::office::tests::docx(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/pond.odt"),
+            crate::office::tests::odf("application/vnd.oasis.opendocument.text"),
+        )
+        .unwrap();
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        let taken = |name: &str| -> String {
+            conn.query_row(
+                "SELECT m.taken_at || ' ' || m.taken_source || ' ' || b.kind
+                 FROM media m JOIN blobs b ON b.hash = m.hash WHERE m.hash = ?1",
+                [hash_of(&conn, name)],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        // A name's date beats the creation date, as for PDFs.
+        assert_eq!(taken("report.docx"), "2020-01-02 filename document");
+        assert_eq!(taken("pond.odt"), "2018-07-01T20:15:30 metadata document");
+        assert_eq!(count(&conn, "SELECT count(*) FROM docmeta"), 2);
+        let found = |q: &str| -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM text_fts WHERE text_fts MATCH ?1",
+                [q],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(found("footnote"), 1);
+        assert_eq!(found("frogs"), 1);
+        assert_eq!(found("author:quill"), 1);
         let before = snapshot(&conn);
 
         drop(conn);

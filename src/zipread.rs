@@ -1,5 +1,5 @@
-//! Reading entries of a zip blob (EPUB, and later comics and Office
-//! documents), for extraction. Untrusted input: what an archive's entries
+//! Reading entries of a zip blob (EPUB, Office documents, and later comics
+//! archives), for extraction. Untrusted input: what an archive's entries
 //! inflate to is capped per entry and in total (zip bombs), as is the
 //! number of entries listed, and any error just means no data.
 

@@ -118,6 +118,10 @@ export type DocMeta = {
   subjects: string[];
   /** Plain text. */
   description: string | null;
+  /** When it was created and last modified, as its metadata says (Office
+   * documents): same form as `taken_at`. */
+  created: string | null;
+  modified: string | null;
 };
 
 export type Found = {

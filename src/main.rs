@@ -23,6 +23,7 @@ mod maintenance;
 mod mobi;
 mod ocr;
 mod ocr_jobs;
+mod office;
 mod phash;
 mod places;
 mod query;

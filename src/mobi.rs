@@ -830,6 +830,8 @@ pub(crate) mod tests {
                 identifier: Some("B00MADEUP1".into()),
                 subjects: vec!["Fiction".into(), "Sea".into()],
                 description: Some("A quiet story.".into()),
+                created: None,
+                modified: None,
             }
         );
         let text = book.text.unwrap();

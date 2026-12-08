@@ -68,7 +68,7 @@ fn opf_path(container: &Element) -> Option<String> {
 /// Resolve `href` (a relative URL: percent-encoded, maybe with a fragment)
 /// against the directory `base` (empty or ending in `/`) to a zip entry
 /// name. None if it leaves the archive's root or is absolute.
-fn resolve(base: &str, href: &str) -> Option<String> {
+pub(crate) fn resolve(base: &str, href: &str) -> Option<String> {
     let href = href.split(['#', '?']).next()?;
     if href.is_empty() || href.starts_with('/') || href.contains("://") {
         return None;
@@ -420,6 +420,8 @@ pub(crate) mod tests {
                 identifier: Some("urn:uuid:0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0".into()),
                 subjects: vec!["Fiction".into(), "Sea stories".into()],
                 description: Some("A keeper & his light.".into()),
+                created: None,
+                modified: None,
             }
         );
         // Text is capped.

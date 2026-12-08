@@ -224,6 +224,8 @@ pub(crate) mod tests {
                 identifier: None,
                 subjects: vec!["Adventure".into(), "Mystery".into()],
                 description: Some("Gulls & a lighthouse at night.".into()),
+                created: None,
+                modified: None,
             }
         );
         assert_eq!(b.text.as_deref(), Some("Gulls & a lighthouse at night."));

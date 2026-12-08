@@ -27,9 +27,10 @@ running at login, see [In the background](#in-the-background).
 - Where files of mixed kinds are shown (list, folders, filters, timeline, bulk
   *Correct*), a file's date is called *Date*.
 - A file's details show its *Taken* time, or for a document its *Date*, and
-  where it came from when that is the file name or a correction; for a book
-  or comic, its title, authors, publisher and the rest of its
-  metadata ([books](metadata.md#books-epub-mobi), [comics](metadata.md#comics-cbz-cbr)).
+  where it came from when that is the file name or a correction; for a book,
+  comic or Office document, its title, authors, publisher and the rest of its
+  metadata ([books](metadata.md#books-epub-mobi), [comics](metadata.md#comics-cbz-cbr),
+  [Office](metadata.md#office-documents)).
 - *Added* is when the content was first ingested (since its last `remove`) in
   browser local time, matching `find --sort added`. (In [Folders](#folders),
   *Added* is per source path.)

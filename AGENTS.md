@@ -52,6 +52,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/comic.rs`      | comics (CBZ, CBR): told by `ComicInfo.xml`, its metadata |
 | `src/rar.rs`        | RAR 4/5 entry names from headers, for CBR detection     |
 | `src/books.rs`      | `DocMeta`, `Book`: a document's own metadata; ISBNs, dates |
+| `src/office.rs`     | DOCX/XLSX/PPTX, OpenDocument: types, text, metadata     |
 | `src/zipread.rs`    | reading zip entries, with inflate caps (zip bombs)      |
 | `src/xml.rs`        | lenient XHTML-to-text, small XML element trees          |
 | `src/phash.rs`      | perceptual hashes of photos, grouping similar ones      |
