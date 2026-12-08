@@ -123,7 +123,7 @@ fn title(series: Option<String>, number: Option<String>, title: Option<String>) 
         (None, _) => None,
     };
     let t = match (issue, title) {
-        (Some(i), Some(t)) if Some(&t) != series.as_ref() => format!("{i}: {t}"),
+        (Some(i), Some(t)) if t != i && Some(&t) != series.as_ref() => format!("{i}: {t}"),
         (Some(i), _) => i,
         (None, t) => t?,
     };
@@ -265,6 +265,7 @@ pub(crate) mod tests {
         assert_eq!(title(s("S"), s("2"), None).as_deref(), Some("S #2"));
         assert_eq!(title(s("S"), None, s("T")).as_deref(), Some("S: T"));
         assert_eq!(title(s("S"), s("1"), s("S")).as_deref(), Some("S #1"));
+        assert_eq!(title(s("S"), s("1"), s("S #1")).as_deref(), Some("S #1"));
         assert_eq!(title(None, s("2"), s("T")).as_deref(), Some("T"));
         assert_eq!(title(None, s("2"), None), None);
     }
@@ -326,6 +327,10 @@ pub(crate) mod tests {
         let p = write("comic-cbr", &rar);
         assert_eq!(sniff(&p, "application/vnd.rar"), Some(CBR));
         if tools::BSDTAR.path().is_none() {
+            // CI installs it on Linux: there it must run.
+            if std::env::var_os("CI").is_some() && cfg!(target_os = "linux") {
+                panic!("bsdtar must be installed in CI");
+            }
             say!("bsdtar not installed; skipping");
             return;
         }

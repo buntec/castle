@@ -178,7 +178,7 @@ that ComicRack, Komga, Kavita and ComicTagger write) is a comic:
 
 Photos and videos without a capture time in their metadata, and
 [documents](#documents) without a publication day in theirs (all but some
-EPUBs), get dates parsed from source filenames such as
+EPUBs and comics), get dates parsed from source filenames such as
 `IMG_20150614_123045.jpg`, `VID_20150614_123045.mp4` or
 `2019-06-14 lease.pdf`. If several names of the same content have dates, the
 first one ingested wins.

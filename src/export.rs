@@ -625,7 +625,15 @@ fn sniff_extension(path: &Path) -> Option<&'static str> {
     // RAW first, as `extract` does: most look like TIFF to `infer`.
     crate::raw::sniff(&head)
         .and_then(crate::raw::extension)
-        .or_else(|| infer::get(&head).map(|t| t.extension()))
+        .or_else(|| {
+            let t = infer::get(&head)?;
+            // A comic is a zip or RAR to `infer`, as `extract` refines it.
+            Some(match crate::comic::sniff(path, t.mime_type()) {
+                Some(crate::comic::CBZ) => "cbz",
+                Some(crate::comic::CBR) => "cbr",
+                _ => t.extension(),
+            })
+        })
 }
 
 /// `photo.tar.gz` → ("photo.tar", ".gz"); `notes` → ("notes", "").
@@ -732,6 +740,27 @@ mod tests {
         let pdf = hash_of(&conn, "/scan");
         let out = export_hashes(&store, &conn, &[pdf], &dir.join("out")).unwrap();
         assert_eq!(out, vec![dir.join("out/scan.pdf")]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn adds_a_comic_extension_from_the_content() {
+        let (dir, store, mut conn) = setup("export-comic-ext");
+        fs::write(dir.join("src/issue"), crate::comic::tests::cbz()).unwrap();
+        let rar = crate::rar::tests::rar5_of(&[("ComicInfo.xml", b"<ComicInfo/>")]);
+        fs::write(dir.join("src/other"), rar).unwrap();
+        let pages = crate::zipread::tests::zip_of(&[("01.jpg", b"\xff\xd8\xff")]);
+        fs::write(dir.join("src/pages"), pages).unwrap();
+        ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
+        for (name, want) in [
+            ("issue", "issue.cbz"),
+            ("other", "other.cbr"),
+            ("pages", "pages.zip"),
+        ] {
+            let h = hash_of(&conn, &format!("/{name}"));
+            let out = export_hashes(&store, &conn, &[h], &dir.join("out")).unwrap();
+            assert_eq!(out, vec![dir.join("out").join(want)]);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

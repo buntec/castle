@@ -186,8 +186,9 @@ castle ocr --lang deu+eng 6d941b40
 
 ## show, stats, dups
 
-- `show HASH`: prints metadata (for a book also its title, authors and the
-  rest of [its metadata](metadata.md#books-epub)), provenance, tags,
+- `show HASH`: prints metadata (for a book or comic also its title, authors
+  and the rest of its metadata: [books](metadata.md#books-epub),
+  [comics](metadata.md#comics-cbz-cbr)), provenance, tags,
   corrections, and a text excerpt for one blob (a hash prefix is enough; `--json` also includes similar
   photos and OCR state).
 - `stats`: summarizes sources, unique blobs, deduplication, and metadata
