@@ -664,7 +664,7 @@ fn ooxml_meta(doc: &str) -> DocMeta {
     let mut m = DocMeta {
         title: text("title").and_then(|t| books::field(&t)),
         language: text("language").and_then(|t| books::field(&t)),
-        description: text("description").and_then(|t| books::field(&t)),
+        description: text("description").and_then(|t| description(&t)),
         created: text("created").and_then(|t| date(&t)),
         modified: text("modified").and_then(|t| date(&t)),
         ..DocMeta::default()
@@ -682,6 +682,15 @@ fn ooxml_meta(doc: &str) -> DocMeta {
         keywords(&mut m.subjects, &e.text());
     }
     m
+}
+
+/// A description (plain text in both formats), whitespace collapsed, at
+/// most `books::MAX_DESCRIPTION` bytes as for books.
+fn description(s: &str) -> Option<String> {
+    let mut buf = TextBuf::new(books::MAX_DESCRIPTION);
+    buf.text(s, false);
+    let t = buf.into_string();
+    (!t.is_empty()).then_some(t)
 }
 
 /// Keywords as subjects: separated by commas or semicolons.
@@ -706,7 +715,7 @@ fn odf_meta(doc: &str) -> DocMeta {
     let mut m = DocMeta {
         title: text("title").and_then(|t| books::field(&t)),
         language: text("language").and_then(|t| books::field(&t)),
-        description: text("description").and_then(|t| books::field(&t)),
+        description: text("description").and_then(|t| description(&t)),
         created: text("creation-date").and_then(|t| date(&t)),
         // `dc:date`: when it was last saved.
         modified: text("date").and_then(|t| date(&t)),
@@ -1132,6 +1141,29 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(family("application/vnd.ms-excel"), None);
+    }
+
+    #[test]
+    fn descriptions_are_kept_as_long_as_books_are() {
+        let long = "word ".repeat(1000);
+        let core = format!(
+            "<cp:coreProperties><dc:description>{long}</dc:description></cp:coreProperties>"
+        );
+        let d = ooxml_meta(&core).description.unwrap();
+        assert_eq!(d.len(), long.trim_end().len());
+        let core = format!(
+            "<cp:coreProperties><dc:description>{}</dc:description></cp:coreProperties>",
+            "x".repeat(20_000)
+        );
+        assert_eq!(
+            ooxml_meta(&core).description.map(|d| d.len()),
+            Some(books::MAX_DESCRIPTION)
+        );
+        assert_eq!(
+            ooxml_meta("<cp:coreProperties><dc:description> </dc:description></cp:coreProperties>")
+                .description,
+            None
+        );
     }
 
     #[test]
