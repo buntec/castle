@@ -985,7 +985,7 @@ pub struct BlobInfo {
     pub tags: Vec<String>,
     /// Sorted by device, then path, then the path's bytes.
     pub sources: Vec<SourceRef>,
-    /// What a document or book says about itself (EPUB metadata).
+    /// What a document or book says about itself (EPUB, FB2 metadata).
     pub doc: Option<crate::books::DocMeta>,
     /// The start of the extracted text, at most the requested length.
     pub text: Option<String>,

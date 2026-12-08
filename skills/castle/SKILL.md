@@ -57,7 +57,7 @@ groups, with no sign of more: pass `--limit` with a large number for all.
 | duplicates, look-alike photos | `castle dups --json`, `castle dups --similar --json` |
 
 - `TEXT` is SQLite FTS5 full-text syntax: `lease AND 2019`, `"exact phrase"`.
-  It also matches a book's (EPUB's, MOBI's) or comic's (CBZ, CBR) title and authors; `title:WORD` and
+  It also matches a book's (EPUB's, MOBI's, FB2's) or comic's (CBZ, CBR) title and authors; `title:WORD` and
   `author:WORD` match only those. `show --json` gives them under `doc`.
 - `--kind`: `image`, `video`, `audio`, `document`, `text`, `archive`, `other`.
   `--mime application/pdf --no-text` finds scans without text.

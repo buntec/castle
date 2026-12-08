@@ -262,7 +262,7 @@ castle show 6d941b40 --json | jq .stored_at
     corrected)
   - `sources`, `similar` (up to 12 photos)
   - `doc`: what a book says about itself ([EPUB, MOBI](metadata.md#books-epub-mobi),
-    [comic](metadata.md#comics-cbz-cbr)), or
+    [FB2](metadata.md#fictionbook-fb2), [comic](metadata.md#comics-cbz-cbr)), or
     `null`: `title`, `authors` (list), `language`, `publisher`, `published`
     (`2014`, `2014-03` or `2014-03-09`), `isbn`, `identifier`, `subjects`
     (list), `description`
