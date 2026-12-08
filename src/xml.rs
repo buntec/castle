@@ -7,14 +7,34 @@
 use quick_xml::Reader;
 use quick_xml::events::{BytesRef, BytesStart, Event};
 
-/// Bytes as text: UTF-8 (the default for XML, and what EPUB requires), or
-/// UTF-16 with a byte order mark. Invalid sequences are replaced.
+/// Bytes as text: UTF-16 with a byte order mark, else the encoding the
+/// XML declaration names (older books say `ISO-8859-1` or `windows-1252`),
+/// else UTF-8 (the default for XML, and what EPUB 3 requires). Invalid
+/// sequences are replaced.
 pub fn decode(bytes: &[u8]) -> String {
-    let (text, _, _) = match encoding_rs::Encoding::for_bom(bytes) {
-        Some((enc, _)) => enc.decode(bytes),
-        None => encoding_rs::UTF_8.decode(bytes),
+    let enc = match encoding_rs::Encoding::for_bom(bytes) {
+        Some((enc, _)) => enc,
+        None => declared(bytes).unwrap_or(encoding_rs::UTF_8),
     };
-    text.into_owned()
+    enc.decode(bytes).0.into_owned()
+}
+
+/// The encoding an XML declaration (`<?xml version="1.0" encoding="…"?>`)
+/// names, if it is one that a declaration readable as ASCII can name (not
+/// UTF-16).
+fn declared(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let head = bytes.get(..bytes.len().min(1024))?;
+    let head = head.strip_prefix(b"<?xml")?;
+    let decl = &head[..memchr::memmem::find(head, b"?>")?];
+    let at = memchr::memmem::find(decl, b"encoding")? + b"encoding".len();
+    let rest = decl[at..]
+        .trim_ascii_start()
+        .strip_prefix(b"=")?
+        .trim_ascii_start();
+    let quote = *rest.first().filter(|q| matches!(q, b'"' | b'\''))?;
+    let value = &rest[1..1 + memchr::memchr(quote, &rest[1..])?];
+    let enc = encoding_rs::Encoding::for_label(value)?;
+    (enc != encoding_rs::UTF_16LE && enc != encoding_rs::UTF_16BE).then_some(enc)
 }
 
 fn reader(text: &str) -> Reader<&[u8]> {
@@ -227,27 +247,18 @@ impl TextBuf {
             }
             return;
         }
-        let mut words = s.split(|c: char| c.is_whitespace() && c != '\u{a0}');
-        let starts_with_space = s.starts_with(|c: char| c.is_whitespace() && c != '\u{a0}');
-        let mut first = true;
-        if starts_with_space {
+        let space = |c: char| c.is_whitespace() && c != '\u{a0}';
+        if s.starts_with(space) {
             self.brk(1);
         }
-        for w in words.by_ref() {
-            if w.is_empty() {
-                if !first {
-                    self.brk(1);
-                }
-                continue;
-            }
-            if !first {
+        for (i, word) in s.split(space).filter(|w| !w.is_empty()).enumerate() {
+            if i > 0 {
                 self.brk(1);
             }
             self.flush();
-            self.push_str(w);
-            first = false;
+            self.push_str(word);
         }
-        if s.ends_with(|c: char| c.is_whitespace() && c != '\u{a0}') {
+        if s.ends_with(space) {
             self.brk(1);
         }
     }
@@ -617,11 +628,23 @@ mod tests {
     }
 
     #[test]
-    fn decodes_utf16_with_a_bom() {
+    fn decodes_utf16_with_a_bom_and_declared_encodings() {
         let bytes: Vec<u8> = [0xff, 0xfe]
             .into_iter()
             .chain("<p>hé</p>".encode_utf16().flat_map(u16::to_le_bytes))
             .collect();
         assert_eq!(decode(&bytes), "<p>hé</p>");
+        // The encoding the declaration names; UTF-8 without one.
+        let latin1 = b"<?xml version='1.0' encoding = 'ISO-8859-1'?><p>h\xe9</p>";
+        assert_eq!(
+            decode(latin1),
+            "<?xml version='1.0' encoding = 'ISO-8859-1'?><p>hé</p>"
+        );
+        assert_eq!(decode("<p>hé</p>".as_bytes()), "<p>hé</p>");
+        let utf8 = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><p>hé</p>";
+        assert_eq!(decode(utf8.as_bytes()), utf8);
+        // A declaration claiming UTF-16 in ASCII bytes is wrong: UTF-8.
+        let wrong = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><p>hé</p>";
+        assert_eq!(decode(wrong.as_bytes()), wrong);
     }
 }
