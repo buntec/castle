@@ -40,8 +40,8 @@ type Span = {from: number; to: number};
 
 /**
  * How all files the search finds spread over time, as bars per year, month
- * or day: the finer, the narrower the range searched or the files' dates. Clicking a bar, or
- * dragging across several, searches that period.
+ * or day: the finer, the narrower the range searched or the files' dates.
+ * Clicking a bar, or dragging across several, searches that period.
  */
 export function Timeline({filters, located, onRangeChange, onSignedOut, revision}: Props) {
   // The latest reply and the range it was asked for: drawn until the next

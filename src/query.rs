@@ -741,38 +741,60 @@ pub struct Timeline {
     pub imprecise: u64,
 }
 
-/// Count a search's results per year, month or day of their capture time,
-/// in SQLite: the same files `search` finds (whatever its limit), by the
+/// Count a search's results per year, month or day of their capture time
+/// (per day in SQLite, added up here): the same files `search` finds (whatever its limit), by the
 /// capture time it shows. A time is local, as the camera had it, so its
 /// period is the one its digits say, whatever its offset: that is what
 /// `--after` and `--before` compare too.
 pub fn timeline(conn: &Connection, a: &FilterArgs, unit: Unit) -> Result<Timeline> {
+    Ok(by_unit(&day_counts(conn, a)?, unit))
+}
+
+/// A timeline of the unit `timeline_unit` picks: one query for both.
+pub fn timeline_auto(conn: &Connection, a: &FilterArgs) -> Result<Timeline> {
+    let days = day_counts(conn, a)?;
+    Ok(by_unit(&days, timeline_unit(a, &days)))
+}
+
+/// Results per day of their capture time, in order: `2019-06-14`, or the
+/// time itself when it is less precise (`2019`, `2019-06`); None for
+/// results without one.
+fn day_counts(conn: &Connection, a: &FilterArgs) -> Result<Vec<(Option<String>, u64)>> {
     let (times, args) = capture_times(a);
-    let n = unit.len();
     let sql = format!(
-        "SELECT CASE WHEN t IS NULL THEN NULL WHEN length(t) < {n} THEN '' \
-                ELSE substr(t, 1, {n}) END AS period, count(*)
-         FROM ({times})
-         GROUP BY period ORDER BY period"
+        "SELECT substr(t, 1, 10) AS day, count(*) FROM ({times}) GROUP BY day ORDER BY day"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |r| {
         Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? as u64))
     })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Day counts added up per period of `unit`.
+fn by_unit(days: &[(Option<String>, u64)], unit: Unit) -> Timeline {
+    let n = unit.len() as usize;
     let mut t = Timeline {
         unit,
         buckets: Vec::new(),
         undated: 0,
         imprecise: 0,
     };
-    for row in rows {
-        match row? {
-            (None, count) => t.undated = count,
-            (Some(p), count) if p.is_empty() => t.imprecise = count,
-            (Some(period), count) => t.buckets.push(Bucket { period, count }),
+    for (day, count) in days {
+        match day.as_deref().map(|d| d.get(..n)) {
+            None => t.undated += count,
+            Some(None) => t.imprecise += count,
+            Some(Some(period)) => match t.buckets.last_mut() {
+                // In order, so a period's days are next to each other.
+                Some(b) if b.period == period => b.count += count,
+                _ => t.buckets.push(Bucket {
+                    period: period.to_string(),
+                    count: *count,
+                }),
+            },
         }
     }
-    Ok(t)
+    t
 }
 
 /// SQL for the capture time `t` of each result `search` finds (whatever its
@@ -861,43 +883,30 @@ fn unit_for_days(days: i64) -> Unit {
 /// precisely (a correction to just a year or a month) do not change it, and
 /// are counted apart on a finer timeline. Only when no result has a day do
 /// those dated to a month pick between months and years.
-pub fn timeline_unit(conn: &Connection, a: &FilterArgs) -> Result<Unit> {
+fn timeline_unit(a: &FilterArgs, days: &[(Option<String>, u64)]) -> Unit {
     let range =
         range_days(a.after.as_deref(), a.before.as_deref()).map_or(Unit::Year, unit_for_days);
-    let (times, args) = capture_times(a);
-    let (first_day, last_day, first_month, last_month): (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ) = conn.query_row(
-        &format!(
-            "SELECT min(CASE WHEN length(t) >= 10 THEN substr(t, 1, 10) END),
-                    max(CASE WHEN length(t) >= 10 THEN substr(t, 1, 10) END),
-                    min(CASE WHEN length(t) >= 7 THEN substr(t, 1, 7) END),
-                    max(CASE WHEN length(t) >= 7 THEN substr(t, 1, 7) END)
-             FROM ({times})"
-        ),
-        params_from_iter(args),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
-    let day = |p: Option<String>| p.as_deref().and_then(period_day);
-    let span = match (day(first_day), day(last_day)) {
+    // The first and last of the results' days, and of their months.
+    let dated = |len: usize| {
+        let mut them = days
+            .iter()
+            .filter_map(|(d, _)| period_day(d.as_deref()?.get(..len)?));
+        let first = them.next()?;
+        Some((first, them.fold(first, i64::max)))
+    };
+    let span = match dated(Unit::Day.len() as usize) {
         // Days the results cover, the last one too.
-        (Some(a), Some(b)) => match b - a + 1 {
+        Some((a, b)) => match b - a + 1 {
             1 => Unit::Month,
             days => unit_for_days(days),
         },
-        _ => match (day(first_month), day(last_month)) {
-            // From the first month's first day to the last month's last.
-            (Some(a), Some(b)) => match unit_for_days(b + 31 - a) {
-                Unit::Year => Unit::Year,
-                _ => Unit::Month,
-            },
+        // From the first month's first day to the last month's last.
+        None => match dated(Unit::Month.len() as usize) {
+            Some((a, b)) if unit_for_days(b + 31 - a) != Unit::Year => Unit::Month,
             _ => Unit::Year,
         },
     };
-    Ok(range.max(span))
+    range.max(span)
 }
 
 pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
@@ -2597,7 +2606,7 @@ mod tests {
                 before: given(before),
                 ..Default::default()
             };
-            timeline_unit(&conn, &a).unwrap()
+            timeline_auto(&conn, &a).unwrap().unit
         };
         let (year, month, day) = (Unit::Year, Unit::Month, Unit::Day);
         // No date filter: the span of the results' dates.

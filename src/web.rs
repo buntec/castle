@@ -1067,12 +1067,11 @@ async fn timeline(
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))??;
     let reply = with_index(&app, move |_, conn| {
-        let failed = |e: anyhow::Error| bad_request(format!("{e:#}"));
-        let unit = match unit {
-            Some(u) => u,
-            None => query::timeline_unit(conn, &args).map_err(failed)?,
-        };
-        query::timeline(conn, &args, unit).map_err(failed)
+        match unit {
+            Some(unit) => query::timeline(conn, &args, unit),
+            None => query::timeline_auto(conn, &args),
+        }
+        .map_err(|e| bad_request(format!("{e:#}")))
     })
     .await?;
     // Counts of the user's files by date: never kept by the browser either.
