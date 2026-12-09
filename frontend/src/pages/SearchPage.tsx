@@ -600,7 +600,12 @@ export function SearchPage({
   const header = (
     <LayoutHeader hasDivider label="Search">
       <VStack gap={0}>
-        {(isFolders ? folderStatus.isLoading : isLoading) && <ProgressBar label="Searching" isLabelHidden isIndeterminate />}
+        {/* Always there, hidden when idle: showing it moves nothing below it. */}
+        <StackItem
+          style={{visibility: (isFolders ? folderStatus.isLoading : isLoading) ? 'visible' : 'hidden'}}
+        >
+          <ProgressBar label="Searching" isLabelHidden isIndeterminate />
+        </StackItem>
         <Section variant="transparent" padding={4}>
           <VStack gap={3}>
             <HStack gap={3} vAlign="center" wrap="wrap">

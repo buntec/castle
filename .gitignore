@@ -4,6 +4,7 @@
 *.sqlite-shm
 /.dev
 /frontend/node_modules
+/scripts/readme-video/node_modules
 /frontend/dist
 /result
 /result-*

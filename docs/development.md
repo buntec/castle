@@ -70,6 +70,27 @@ GitHub macOS runners are scarce and frequently queue to timeout, so
 - The Docs workflow builds and validates the site on every pull request and
   deploys to GitHub Pages from `main`.
 
+## README video
+
+`just readme-video` records the web UI demo in the README to
+`target/readme-video.mp4` (`scripts/readme-video/`, Playwright and `ffmpeg`;
+also needs `zip`).
+
+- Everything in it is made up: photos painted on a canvas with EXIF dates and
+  places, PDFs printed by Chromium, a scan without text, an EPUB and two clips
+  (`samples.ts`), uploaded as device `laptop` under `/Users/sam`. Samples are
+  cached in `target/readme-video-samples` (`READMEVIDEO_FRESH=1` remakes them).
+- `castle serve` runs on a temporary store with a made-up `HOME` and no
+  config. Two pages, dark and light, go through the scenes (`scenes.ts`) in
+  step; the video wipes between them at each scene's end.
+- It stops if a page's DOM or storage, or the video file, contains your user
+  name, full name, host name, home or the temporary paths.
+- Upload the MP4 by dropping it into a GitHub comment box, then put the
+  `https://github.com/user-attachments/assets/…` link on its own line in the
+  README.
+- The map scene's box assumes the samples and the 1440×900 viewport; the scene
+  checks the count it finds.
+
 ## Place names
 
 `scripts/places.py` downloads GeoNames data and regenerates `data/places.tsv`

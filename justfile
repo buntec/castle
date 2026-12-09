@@ -72,6 +72,10 @@ docs:
 docs-build:
     cd site && bun install --frozen-lockfile && bun run check && bun run build
 
+# Record the README's web UI demo from made-up files into target/readme-video.mp4 (Playwright, ffmpeg)
+readme-video:
+    cd scripts/readme-video && bun install --frozen-lockfile && bunx playwright install chromium && bun record.ts
+
 # Regenerate the place names for `--near` from GeoNames (downloads them)
 places:
     python3 scripts/places.py
