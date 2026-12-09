@@ -98,7 +98,7 @@ test('an upload is a line of JSON, then the files', async () => {
       {file: b, path: '/N/b.txt'},
     ],
     '/Users/sam',
-    {device: 'phone', allowRemoved: false, ocr: true},
+    {device: 'phone', allowRemoved: false, ocr: true, tags: ['Lisbon trip']},
   );
   const text = await body.text();
   const [line, rest] = [text.slice(0, text.indexOf('\n')), text.slice(text.indexOf('\n') + 1)];
@@ -106,6 +106,7 @@ test('an upload is a line of JSON, then the files', async () => {
     device: 'phone',
     allow_removed: false,
     ocr: true,
+    tags: ['Lisbon trip'],
     files: [
       {path: '/Users/sam/N/a.txt', size: 5, modified: 1_700_000_000_123},
       {path: '/Users/sam/N/b.txt', size: 4, modified: 7},

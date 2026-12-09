@@ -12,6 +12,7 @@ import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
+import {Tokenizer} from '@astryxdesign/core/Tokenizer';
 import {Upload} from 'lucide-react';
 import {SignedOut, ingestInfo} from '../api';
 import type {IngestInfo} from '../api';
@@ -20,6 +21,9 @@ import {isRunning, useIngest} from '../ingest';
 import type {Run} from '../ingest';
 import {deviceProblem, folderPrefix, isExcluded} from '../ingestFiles';
 import {readStored, writeStored} from '../storage';
+import {distinctTags, tagProblem, taggedText} from '../tags';
+import {tagSource} from '../tagSource';
+import type {TagItem} from '../tagSource';
 import {InfoCheckbox} from './InfoCheckbox';
 
 /** The device name last used, a UI preference like the theme. */
@@ -62,6 +66,12 @@ function tally(run: Run): string {
     run.failures.length > 0 ? `${count(run.failures.length)} failed` : null,
   ];
   return parts.filter(p => p != null).join(', ');
+}
+
+/** What the run's tags did, once there is something to say. */
+function tagLine(run: Run): string | null {
+  if (run.tags.length === 0 || run.tagged + run.alreadyTagged === 0) return null;
+  return taggedText(run.tags, run.tagged, run.alreadyTagged);
 }
 
 function headline(run: Run): string {
@@ -132,6 +142,10 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
   const [folder, setFolder] = useState('');
   const [ocr, setOcr] = useState<boolean | null>(null);
   const [allowRemoved, setAllowRemoved] = useState(false);
+  // Not remembered, unlike the device: old tags are not given by mistake.
+  const [tags, setTags] = useState<TagItem[]>([]);
+  // Typed, not yet confirmed with Enter: not a tag yet, and not to be lost.
+  const [tagQuery, setTagQuery] = useState('');
 
   useEffect(() => {
     const abort = new AbortController();
@@ -153,12 +167,21 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
   const skipped = selection.filter(e => isExcluded((prefix ?? '') + e.path)).length;
   const isOcr = ocr ?? info?.ocr_on_ingest ?? false;
   const isTight = info?.free_bytes != null && total > info.free_bytes;
-  const canStart = selection.length > 0 && deviceError == null && prefix != null && !ingest.isReading;
+  const tagNames = distinctTags(tags.map(t => t.label));
+  const tagError = tagNames.map(tagProblem).find(p => p != null) ?? null;
+  const isTagPending = tagQuery.trim() !== '';
+  const canStart =
+    selection.length > 0 &&
+    deviceError == null &&
+    prefix != null &&
+    tagError == null &&
+    !isTagPending &&
+    !ingest.isReading;
 
   const start = () => {
     if (!canStart || prefix == null) return;
     writeStored(DEVICE_KEY, device);
-    ingest.start({device, prefix, allowRemoved, ocr: isOcr});
+    ingest.start({device, prefix, allowRemoved, ocr: isOcr, tags: tagNames});
   };
 
   return (
@@ -250,6 +273,31 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
                   : undefined
               }
             />
+            <Tokenizer
+              label="Tags"
+              isOptional
+              labelTooltip="Given to every file added, including those already in the store or unchanged since they were last added, as castle ingest --tag. Type a tag and press Enter; a tag may contain spaces."
+              placeholder={tags.length === 0 ? 'Type a tag' : 'Add another'}
+              searchSource={tagSource}
+              value={tags}
+              onChange={items => {
+                // Tags that differ only in case or spacing are one.
+                const distinct = distinctTags(items.map(i => i.label));
+                setTags(items.filter(i => distinct.includes(i.label)));
+              }}
+              onChangeQuery={setTagQuery}
+              hasCreate
+              hasEntriesOnFocus
+              emptySearchText="Type a new tag and press Enter"
+              status={
+                tagError != null
+                  ? {type: 'error', message: tagError}
+                  : isTagPending
+                    ? {type: 'warning', message: 'Press Enter to add this tag'}
+                    : undefined
+              }
+              width="100%"
+            />
             <InfoCheckbox
               label="OCR new scans"
               info="Queues OCR of new PDFs without text, as castle ingest --ocr."
@@ -304,6 +352,7 @@ function Progress({run, onClose}: {run: Run; onClose: () => void}) {
             <Text color="secondary" hasTabularNumbers>
               {tally(run)}
             </Text>
+            {tagLine(run) != null && <Text hasTabularNumbers>{tagLine(run)}</Text>}
             {run.removed > 0 && !run.options.allowRemoved && (
               <Text type="supporting" color="secondary">
                 Content removed from the store before is skipped: tick “Ingest previously removed
@@ -384,7 +433,7 @@ export function AddFilesBanner() {
         running ? 'info' : run.failures.length > 0 || run.phase === 'stopped' ? 'warning' : 'success'
       }
       title={running ? `${headline(run)} ${percentOf(run)}%` : `Add files: ${headline(run)}`}
-      description={tally(run)}
+      description={[tally(run), tagLine(run)].filter(s => s != null).join('. ')}
       isDismissable={!running}
       onDismiss={ingest.dismiss}
       collapsible={false}

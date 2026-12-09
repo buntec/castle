@@ -132,12 +132,13 @@ export function fileInfo(e: Entry, prefix: string): FileInfo {
 export function uploadBody(
   entries: Entry[],
   prefix: string,
-  options: {device: string; allowRemoved: boolean; ocr: boolean},
+  options: {device: string; allowRemoved: boolean; ocr: boolean; tags: string[]},
 ): Blob {
   const manifest = {
     device: options.device,
     allow_removed: options.allowRemoved,
     ocr: options.ocr,
+    tags: options.tags,
     files: entries.map(e => fileInfo(e, prefix)),
   };
   return new Blob([JSON.stringify(manifest), '\n', ...entries.map(e => e.file)]);

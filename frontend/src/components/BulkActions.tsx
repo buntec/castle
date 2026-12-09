@@ -18,6 +18,7 @@ import type {SelectionContext} from '../folderSelection';
 import {bytes, count} from '../format';
 import {useOcr} from '../ocr';
 import {removeAllowed} from '../remove';
+import {distinctTags, tagNames} from '../tags';
 import {tagItem, tagSource} from '../tagSource';
 import {InfoCheckbox} from './InfoCheckbox';
 import {OcrForm} from './Ocr';
@@ -86,27 +87,11 @@ function files(n: number): string {
   return `${count(n)} ${n === 1 ? 'file' : 'files'}`;
 }
 
-function tagNames(tags: string[]): string {
-  return tags.length === 1 ? `“${tags[0]}”` : `${tags.length} tags`;
-}
-
 function messageOf(e: unknown): string {
   if (e instanceof ApiError && e.status === 503) {
     return 'The store is busy with another castle command. Try again when it has finished.';
   }
   return e instanceof Error ? e.message : String(e);
-}
-
-/** Tags as the server takes them: equal ignoring case and spacing are one. */
-function distinctTags(tags: string[]): string[] {
-  const seen = new Set<string>();
-  return tags.filter(t => {
-    // Upper then lower case folds more than lower case alone (ß, SS).
-    const key = t.trim().replace(/\s+/g, ' ').normalize('NFD').toUpperCase().toLowerCase().normalize('NFC');
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
 }
 
 function distinctErrors(errors: BatchReply['errors']): BatchReply['errors'] {

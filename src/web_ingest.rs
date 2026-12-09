@@ -15,6 +15,13 @@
 //! analysing or publishing it then finds it gone (`store::Interrupted`), and
 //! the browser sends it again.
 //!
+//! Tags given in the dialog go to every file the run logs, as `castle ingest
+//! --tag` gives them: each upload tags what it stores or finds stored, after
+//! logging it, in the same log sync and index transaction. Files the browser
+//! does not send, as unchanged (`unchanged`), are tagged by a request of
+//! their own (`tag_unchanged`). Both log in the device's log, as `ingest
+//! --device` does.
+//!
 //! Browsers give no file's real path: a dropped or picked folder's files
 //! come with paths relative to it. The UI logs them as `/` + that path, under
 //! a device named in its dialog, so the Folders view shows them as a tree.
@@ -28,9 +35,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use crate::annotate;
 use crate::db;
 use crate::extract::{self, Analysis};
-use crate::ingest::{self, Ingested};
+use crate::ingest::{self, Ingested, Tagged, Tagger};
 use crate::log::LogWriter;
 use crate::store::{Busy, Interrupted, Put, Staged, Store, StoreLock};
 
@@ -42,6 +50,9 @@ pub const MAX_FILES: usize = 50;
 pub const MAX_UPLOADS: usize = 3;
 /// Paths the UI may ask about at once, before uploading (`unchanged`).
 pub const MAX_CHECK: usize = 10_000;
+/// Unchanged files' content tagged at once (`tag_unchanged`), as the bulk
+/// changes of `castle serve` take.
+pub const MAX_TAG: usize = 10_000;
 /// The manifest line: `MAX_FILES` paths of `MAX_PATH` bytes, and some.
 const MAX_MANIFEST: u64 = 1 << 20;
 /// Longest source path accepted, as Linux's `PATH_MAX`.
@@ -70,6 +81,10 @@ pub struct Manifest {
     /// Queue OCR of new PDFs without text once they are stored.
     #[serde(default)]
     pub ocr: bool,
+    /// Given to the content of every file logged, as `ingest --tag`.
+    /// Normalized, each once, once read (`read_manifest`).
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub files: Vec<FileEntry>,
 }
 
@@ -138,11 +153,41 @@ impl FileReply {
     }
 }
 
+/// What tagging did, as `castle ingest --tag` sums it up.
+#[derive(Serialize, Debug, Default, PartialEq, Eq)]
+pub struct TagReply {
+    /// The tags as written: in the store's spelling if it had the tag.
+    pub tags: Vec<String>,
+    /// Content that gained at least one of them.
+    pub tagged: Vec<String>,
+    /// Content that had them all already.
+    pub already_tagged: Vec<String>,
+}
+
+impl TagReply {
+    fn of(tagger: &Tagger) -> TagReply {
+        TagReply {
+            tags: tagger.spellings(),
+            ..TagReply::default()
+        }
+    }
+
+    fn add(&mut self, hash: &str, tagged: Tagged) {
+        match tagged {
+            Tagged::Gained => self.tagged.push(hash.to_string()),
+            Tagged::Already => self.already_tagged.push(hash.to_string()),
+            Tagged::Skipped => {}
+        }
+    }
+}
+
 /// What an upload did.
 #[derive(Debug)]
 pub struct Received {
     /// For each file of the manifest, in its order.
     pub files: Vec<FileReply>,
+    /// What its tags did.
+    pub tags: TagReply,
     /// Stored PDFs without text, to OCR if the manifest asks for it.
     pub without_text: Vec<String>,
     pub ocr: bool,
@@ -220,8 +265,15 @@ pub fn excluded(path: &str) -> bool {
     path.split('/').any(ingest::excluded_by_default)
 }
 
-fn check_manifest(m: &Manifest) -> Result<()> {
+/// Normalize the tags given in the UI, as `ingest --tag` does.
+pub fn check_tags(tags: &[String]) -> Result<Vec<String>> {
+    annotate::normalize_tags(tags).context("tags")
+}
+
+/// Check a manifest, and normalize its tags.
+fn check_manifest(m: &mut Manifest) -> Result<()> {
     check_device(&m.device)?;
+    m.tags = check_tags(&m.tags)?;
     if m.files.is_empty() {
         bail!("no files given");
     }
@@ -250,9 +302,9 @@ pub fn read_manifest(body: &mut dyn Read) -> Result<Manifest, Failure> {
             return Err(Failure::Bad(anyhow!("the upload's first line is too long")));
         }
     }
-    let manifest: Manifest = serde_json::from_slice(&line)
+    let mut manifest: Manifest = serde_json::from_slice(&line)
         .map_err(|e| Failure::Bad(anyhow!("the upload's first line: {e}")))?;
-    check_manifest(&manifest).map_err(Failure::Bad)?;
+    check_manifest(&mut manifest).map_err(Failure::Bad)?;
     Ok(manifest)
 }
 
@@ -302,17 +354,21 @@ pub fn receive(root: &Path, body: &mut dyn Read) -> Result<Received, Failure> {
             Err(e) => return Err(Failure::Store(anyhow!(e).context("reading the upload"))),
         }
     }
-    // Uploads received at once publish one after the other: waiting for
-    // each other is no reason to give up (`Busy`) and have the browser send
-    // their files again. Only other holders of the lock count against
-    // `LOCK_PATIENCE`.
-    let _turn = PUBLISHING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = my_turn();
     let lock = lock_exclusive(&store)?;
     let received = publish(&store, &manifest, pending)?;
     drop(lock);
     Ok(received)
+}
+
+/// Uploads received at once publish one after the other (and tag unchanged
+/// files): waiting for each other is no reason to give up (`Busy`) and have
+/// the browser send their files again. Only other holders of the lock count
+/// against `LOCK_PATIENCE`.
+fn my_turn() -> std::sync::MutexGuard<'static, ()> {
+    PUBLISHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The exclusive lock, waiting `LOCK_PATIENCE` for it.
@@ -342,13 +398,15 @@ fn publish(store: &Store, manifest: &Manifest, pending: Vec<Pending>) -> Result<
     let now = ingest::unix_secs(SystemTime::now()).unwrap_or(0);
     let mut without_text = Vec::new();
     let tx = conn.transaction()?;
+    let mut tagger = Tagger::new(&tx, &manifest.tags, now)?;
+    let mut tags = TagReply::of(&tagger);
     let mut files = Vec::with_capacity(pending.len());
     for (f, p) in manifest.files.iter().zip(pending) {
         let reply = match p {
             Pending::Done(reply) => reply,
             Pending::Staged(staged) => {
                 let (staged, analysis) = *staged;
-                publish_one(
+                let reply = publish_one(
                     store,
                     &tx,
                     &mut log,
@@ -359,7 +417,12 @@ fn publish(store: &Store, manifest: &Manifest, pending: Vec<Pending>) -> Result<
                     &removed,
                     now,
                     &mut without_text,
-                )?
+                )?;
+                // Tagged after its ingest record, as `castle ingest` does.
+                if let (Status::Stored | Status::Known, Some(hash)) = (reply.status, &reply.hash) {
+                    tags.add(hash, tagger.tag(&tx, Some(&mut log), hash)?);
+                }
+                reply
             }
         };
         files.push(reply);
@@ -369,6 +432,7 @@ fn publish(store: &Store, manifest: &Manifest, pending: Vec<Pending>) -> Result<
     tx.commit()?;
     Ok(Received {
         files,
+        tags,
         without_text,
         ocr: manifest.ocr,
     })
@@ -444,39 +508,96 @@ fn publish_one(
     ))
 }
 
-/// For each file, whether it need not be uploaded: as `castle ingest`
-/// skips a file, the same device and path were ingested before with the
-/// same size and modification time, and that content is still stored.
-/// Paths it would exclude are not: the UI skips them itself, and the
-/// server reports them as excluded if sent.
+/// For each file, whether it need not be uploaded, and if so, its content:
+/// as `castle ingest` skips a file, the same device and path were ingested
+/// before with the same size and modification time, and that content is
+/// still stored. Paths it would exclude are not: the UI skips them itself,
+/// and the server reports them as excluded if sent.
 pub fn unchanged(
     store: &Store,
     conn: &Connection,
     device: &str,
     files: &[FileEntry],
-) -> Result<Vec<bool>> {
+) -> Result<Vec<Option<String>>> {
     files
         .iter()
         .map(|f| {
             if excluded(&f.path) {
-                return Ok(false);
+                return Ok(None);
             }
             let Some(mtime_ns) = f.mtime_ns() else {
-                return Ok(false);
+                return Ok(None);
             };
             let raw = source_path(&f.path)?;
             Ok(match db::last_ingest(conn, device, &raw)? {
                 // At the browser's precision (milliseconds): `castle ingest`
                 // may have logged this path with nanoseconds.
-                Some((size, Some(m), hash)) => {
-                    size == f.size as i64
+                Some((size, Some(m), hash))
+                    if size == f.size as i64
                         && m.div_euclid(1_000_000).checked_mul(1_000_000) == Some(mtime_ns)
-                        && store.has(&hash)
+                        && store.has(&hash) =>
+                {
+                    Some(hash)
                 }
-                _ => false,
+                _ => None,
             })
         })
         .collect()
+}
+
+/// Tag the content of files the UI did not send, as unchanged (`unchanged`
+/// gave their hashes), as `castle ingest --tag` tags files it skips: logged
+/// in `device`'s log. Content removed (or no longer stored) since is not
+/// tagged. `tags` as given; at most `MAX_TAG` hashes.
+pub fn tag_unchanged(
+    root: &Path,
+    device: &str,
+    tags: &[String],
+    hashes: &[String],
+) -> Result<TagReply, Failure> {
+    check_device(device).map_err(Failure::Bad)?;
+    let tags = check_tags(tags).map_err(Failure::Bad)?;
+    if tags.is_empty() {
+        return Err(Failure::Bad(anyhow!("no tags given")));
+    }
+    if hashes.len() > MAX_TAG {
+        return Err(Failure::Bad(anyhow!(
+            "at most {MAX_TAG} files can be tagged at once"
+        )));
+    }
+    if let Some(h) = hashes.iter().find(|h| !crate::store::is_hash(h)) {
+        return Err(Failure::Bad(anyhow!("{h:?} is not a content hash")));
+    }
+    let store = Store::open_writable(root)?;
+    let _turn = my_turn();
+    let lock = lock_exclusive(&store)?;
+    crate::rebuild_if_needed(&store)?;
+    let mut conn = db::open(&store.index_path())?;
+    let removed = db::removed_set(&conn)?;
+    let now = ingest::unix_secs(SystemTime::now()).unwrap_or(0);
+    let tx = conn.transaction().map_err(anyhow::Error::from)?;
+    let mut tagger = Tagger::new(&tx, &tags, now)?;
+    let mut reply = TagReply::of(&tagger);
+    // Opened only once a record is to be written: content that has the
+    // tags already makes no log for the device, nor syncs one.
+    let mut log: Option<LogWriter> = None;
+    for hash in hashes {
+        if removed.contains(hash) || !db::has_blob(&tx, hash)? || !store.has(hash) {
+            continue;
+        }
+        if log.is_none() && tagger.would_log(&tx, hash)? {
+            log = Some(LogWriter::open(&store, device)?);
+        }
+        // Without a log, it has every tag: nothing is written.
+        reply.add(hash, tagger.tag(&tx, log.as_mut(), hash)?);
+    }
+    if let Some(log) = &mut log {
+        log.sync()?;
+        db::set_applied(&tx, log.last_seq())?;
+    }
+    tx.commit().map_err(anyhow::Error::from)?;
+    drop(lock);
+    Ok(reply)
 }
 
 /// Bytes free for the store's files, if the system says.
@@ -507,7 +628,7 @@ pub fn free_bytes(root: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingest::tests::{count, setup};
+    use crate::ingest::tests::{count, indexed_tags, logged_tags, pairs, setup, sorted};
     use crate::log::Record;
 
     fn upload(manifest: serde_json::Value, files: &[&[u8]]) -> Vec<u8> {
@@ -602,12 +723,188 @@ mod tests {
         ];
         assert_eq!(
             unchanged(&store, &conn, "phone", &files).unwrap(),
-            [true, false, false, false]
+            [Some(hash.clone()), None, None, None]
         );
         assert_eq!(
             unchanged(&store, &conn, "laptop", &files[..1]).unwrap(),
-            [false]
+            [None]
         );
+    }
+
+    /// The ops of a device's log, in order, with the hash of each.
+    fn device_log(store: &Store, device: &str) -> Vec<(String, String)> {
+        let text = std::fs::read_to_string(store.log_dir().join(format!("{device}.jsonl")))
+            .unwrap_or_default();
+        text.lines()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                (
+                    v["op"].as_str().unwrap().to_string(),
+                    v["hash"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn uploads_with_tags_tag_what_they_log_once() {
+        let (_dir, store, mut conn) = setup("web-ingest-tags");
+        let tagged_upload = |tags: &[&str], files: &[(&str, &[u8])]| {
+            let manifest = serde_json::json!({
+                "device": "phone",
+                "tags": tags,
+                "files": files.iter().map(|(p, c)| file(p, c, Some(1_700_000_000_000)))
+                    .collect::<Vec<_>>(),
+            });
+            let contents: Vec<&[u8]> = files.iter().map(|(_, c)| *c).collect();
+            let body = upload(manifest, &contents);
+            receive(store.root(), &mut &body[..]).unwrap()
+        };
+        let set = |v: &[&String]| v.iter().map(|h| h.to_string()).collect::<Vec<_>>();
+
+        // Already in the store before: from another device, without tags.
+        let r = tagged_upload(&[], &[("/Old/known.txt", b"known")]);
+        let known = r.files[0].hash.clone().unwrap();
+        assert_eq!(r.tags, TagReply::default());
+        // Removed before.
+        let r = tagged_upload(&[], &[("/Old/gone.txt", b"gone")]);
+        let gone = r.files[0].hash.clone().unwrap();
+        crate::maintenance::remove(&store, &mut conn, std::slice::from_ref(&gone), "host", true)
+            .unwrap();
+
+        let before = device_log(&store, "phone").len();
+        let r = tagged_upload(
+            &["  Lisbon   trip ", "LISBON TRIP", "family"],
+            &[
+                ("/Trip/a.txt", b"alpha"),
+                ("/Trip/copy-of-a.txt", b"alpha"),
+                ("/Trip/known.txt", b"known"),
+                ("/Trip/.DS_Store", b"litter"),
+                ("/Trip/gone.txt", b"gone"),
+            ],
+        );
+        assert_eq!(
+            statuses(&r),
+            [
+                Status::Stored,
+                Status::Known,
+                Status::Known,
+                Status::Excluded,
+                Status::Removed
+            ]
+        );
+        let alpha = r.files[0].hash.clone().unwrap();
+        // Normalized, each once; each blob tagged once.
+        assert_eq!(r.tags.tags, ["Lisbon trip", "family"]);
+        assert_eq!(r.tags.tagged, set(&[&alpha, &known]));
+        assert!(r.tags.already_tagged.is_empty());
+        let want = pairs(&[&alpha, &known], &["Lisbon trip", "family"]);
+        assert_eq!(sorted(logged_tags(&store)), want);
+        assert_eq!(indexed_tags(&conn), want);
+
+        // In the device's log, each blob's tags right after its first
+        // ingest of the upload.
+        let ops = device_log(&store, "phone").split_off(before);
+        let ingest_at = |h: &str| ops.iter().position(|o| o.0 == "ingest" && o.1 == h);
+        for h in [&alpha, &known] {
+            let i = ingest_at(h).unwrap();
+            assert_eq!(ops[i + 1], ("tag".to_string(), h.to_string()));
+            assert_eq!(ops[i + 2], ("tag".to_string(), h.to_string()));
+        }
+        assert!(!ops.iter().any(|o| o.0 == "tag" && o.1 == gone));
+
+        // Sent again, unchanged: the UI asks, and tags their content alone.
+        // known.txt has changed since.
+        let files: Vec<FileEntry> = [
+            ("/Trip/a.txt", &b"alpha"[..]),
+            ("/Trip/copy-of-a.txt", b"alpha"),
+            ("/Trip/known.txt", b"known, edited"),
+        ]
+        .iter()
+        .map(|(p, c)| serde_json::from_value(file(p, c, Some(1_700_000_000_000))).unwrap())
+        .collect();
+        let hashes = unchanged(&store, &conn, "phone", &files).unwrap();
+        assert_eq!(hashes, [Some(alpha.clone()), Some(alpha.clone()), None]);
+        let hashes: Vec<String> = hashes.into_iter().flatten().collect();
+        drop(conn);
+        let r = tag_unchanged(store.root(), "phone", &["beach".into()], &hashes).unwrap();
+        assert_eq!(r.tags, ["beach"]);
+        assert_eq!(r.tagged, set(&[&alpha]));
+        assert!(r.already_tagged.is_empty());
+        // The store's spelling of a tag it has.
+        let r = tag_unchanged(
+            store.root(),
+            "phone",
+            &["FAMILY".into(), "Beach".into()],
+            &[alpha.clone(), gone.clone()],
+        )
+        .unwrap();
+        assert_eq!(r.tags, ["family", "beach"]);
+        assert!(r.tagged.is_empty());
+        assert_eq!(r.already_tagged, set(&[&alpha]));
+        // Content that has the tags already: no log for another device.
+        let r = tag_unchanged(
+            store.root(),
+            "tablet",
+            &["beach".into()],
+            std::slice::from_ref(&alpha),
+        )
+        .unwrap();
+        assert_eq!(r.already_tagged, set(&[&alpha]));
+        assert!(!store.log_dir().join("tablet.jsonl").exists());
+        assert_eq!(
+            device_log(&store, "phone").last().unwrap(),
+            &("tag".to_string(), alpha.clone())
+        );
+
+        let mut want = want;
+        want.push((alpha.clone(), "beach".into()));
+        let want = sorted(want);
+        let conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(indexed_tags(&conn), want);
+        drop(conn);
+        crate::maintenance::reindex(&store, None).unwrap();
+        let conn = db::open(&store.index_path()).unwrap();
+        assert_eq!(indexed_tags(&conn), want, "reindex reproduces the tags");
+    }
+
+    #[test]
+    fn bad_tags_are_refused_before_anything_is_stored() {
+        let (_dir, store, _) = setup("web-ingest-bad-tags");
+        for bad in ["a,b", " ", &"x".repeat(101)] {
+            let body = upload(
+                serde_json::json!({"device": "web", "tags": ["fine", bad],
+                    "files": [file("/a.txt", b"one", None)]}),
+                &[b"one"],
+            );
+            assert!(
+                matches!(receive(store.root(), &mut &body[..]), Err(Failure::Bad(_))),
+                "{bad:?}"
+            );
+            assert!(matches!(
+                tag_unchanged(store.root(), "web", &[bad.into()], &[]),
+                Err(Failure::Bad(_))
+            ));
+        }
+        assert!(!store.has(&blake3::hash(b"one").to_hex()));
+        assert!(crate::log::read_all(&store).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_dir(store.root().join("tmp")).unwrap().count(),
+            0
+        );
+        // Nothing to tag with, or not content hashes.
+        assert!(matches!(
+            tag_unchanged(store.root(), "web", &[], &[]),
+            Err(Failure::Bad(_))
+        ));
+        assert!(matches!(
+            tag_unchanged(store.root(), "web", &["a".into()], &["../x".into()]),
+            Err(Failure::Bad(_))
+        ));
+        // Nothing stored to tag: no log for the device.
+        let r = tag_unchanged(store.root(), "web", &["a".into()], &["0".repeat(64)]).unwrap();
+        assert_eq!((r.tagged.len(), r.already_tagged.len()), (0, 0));
+        assert!(!store.log_dir().join("web.jsonl").exists());
     }
 
     #[test]

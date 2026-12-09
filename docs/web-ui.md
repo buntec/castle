@@ -44,7 +44,9 @@ running at login, see [In the background](#in-the-background).
   [deleting files](#deleting-files) (unless turned off). Never modifies stored
   files.
 - Logs tags and corrections under the hostname of the machine running `serve`,
-  and added files under the device named in the dialog.
+  and added files under the device named in the dialog. Tags given while
+  [adding files](#adding-files) are the exception: they go in that device's
+  log, as `ingest --device X --tag` puts them.
 - Explanations of fields and options (date formats, what a checkbox does) are
   in info tips: hover, focus, or tap the ⓘ next to a label.
 - If another Castle command holds the write lock, the UI reports that the store
@@ -60,6 +62,7 @@ folder…*, then shows the file count and size before anything is sent.
 |-------|---------|
 | *Device* | Logged as the files' device, as `ingest --device` (default `web`, remembered in this browser) |
 | *Folder* | Optional absolute path put before every logged path, e.g. `/Users/sam` |
+| *Tags* | Optional tags for every file added, as `ingest --tag`; each typed and confirmed with Enter, existing tags suggested; not remembered |
 | *OCR new scans* | Queues new PDFs without text as [OCR](#ocr) jobs; starts ticked with `ocr.on_ingest` |
 | *Ingest previously removed content* | As `ingest --allow-removed`; off by default and not remembered |
 
@@ -74,6 +77,22 @@ What gets logged:
 - The same name sent again to the same device and path, with other content
   (two phones' `IMG_0001.jpg`), becomes a newer version of that path, as with
   `castle ingest`. Pick different device names to keep them apart.
+
+Tags:
+
+- Given to the content of every file the run logs: new, already in the
+  store, and unchanged (not sent, but tagged all the same). Not to files
+  removed before, skipped by name or failed; an interrupted file is tagged
+  once it is sent again and stored.
+- Each file's content is tagged once, in the store's spelling
+  of a tag it already has (`FAMILY` is written `Family` if the store has
+  that). Tags that differ only in case or spacing are one.
+- Logged in the device's log, right after each file's ingest record, in the
+  same sync. Unchanged files' content is tagged by a request of its own.
+- Bad tags (empty, with a comma, over 100 characters) are refused before
+  anything is sent. **Retry failed** uses the same tags; after **Cancel**,
+  tags given by finished requests stay. There is no Undo: remove tags with
+  [*Remove tags*](#changing-many-files-at-once).
 
 How it runs:
 
@@ -90,7 +109,9 @@ How it runs:
 - Each request answers once its files are logged and synced, so "new" means
   stored for good, as a successful `castle ingest` does.
 - Progress shows files and bytes sent and a tally: new, already in the store,
-  unchanged, removed before, skipped by name, failed. The dialog can be
+  unchanged, removed before, skipped by name, failed; and with tags, how
+  many files were tagged and how many already had them (*Tagged 120 files
+  with “Lisbon trip”*). The dialog can be
   closed; the upload goes on, the header button shows its percentage, and a
   banner on the search page shows how it's going (**Show** reopens it).
   Leaving the page asks first, since it stops the upload.

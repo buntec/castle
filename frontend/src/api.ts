@@ -1,5 +1,7 @@
 // The castle serve API. Every call but `signIn` and `pair` needs the session cookie.
 
+import type {TagReply} from './tags';
+
 export type Kind =
   | 'image'
   | 'video'
@@ -785,18 +787,32 @@ export function ingestInfo(signal?: AbortSignal): Promise<IngestInfo> {
 }
 
 /** For each file: it need not be sent, as unchanged since it was last added. */
-export async function ingestCheck(
+export type CheckReply = {
+  unchanged: boolean[];
+  /** For each file not to send, its content, to tag (`ingestTag`); else null. */
+  hashes: (string | null)[];
+};
+
+export function ingestCheck(
   device: string,
   files: {path: string; size: number; modified: number}[],
   signal?: AbortSignal,
-): Promise<boolean[]> {
-  const reply = await send<{unchanged: boolean[]}>(
-    'POST',
-    '/api/ingest/check',
-    {device, files},
-    signal,
-  );
-  return reply.unchanged;
+): Promise<CheckReply> {
+  return send<CheckReply>('POST', '/api/ingest/check', {device, files}, signal);
+}
+
+/** Most hashes `ingestTag` takes at once (`web_ingest::MAX_TAG`). */
+export const MAX_TAG = 10_000;
+
+/** Tag the content of files not sent, as unchanged, as uploads tag theirs:
+ *  logged under `device`. */
+export function ingestTag(
+  device: string,
+  tags: string[],
+  hashes: string[],
+  signal?: AbortSignal,
+): Promise<TagReply> {
+  return send<TagReply>('POST', '/api/ingest/tag', {device, tags, hashes}, signal);
 }
 
 export type UploadStatus = 'stored' | 'known' | 'removed' | 'excluded' | 'interrupted' | 'failed';
@@ -804,6 +820,8 @@ export type UploadStatus = 'stored' | 'known' | 'removed' | 'excluded' | 'interr
 export type UploadReply = {
   /** For each file sent, in its order. */
   files: {status: UploadStatus; hash?: string; error?: string}[];
+  /** What the run's tags did to these files. */
+  tags: TagReply;
   /** OCR jobs queued for new scans. */
   ocr_queued: number;
   ocr_error?: string;
