@@ -292,10 +292,11 @@ struct Tagging<'a> {
     removed: &'a HashSet<String>,
 }
 
-/// Gives blobs the tags of `--tag`, each blob once per run. Each tag's
-/// spelling is looked up once (under the store's lock, which keeps it), so a
-/// large batch costs one index lookup per blob and tag.
-struct Tagger {
+/// Gives blobs the tags of `--tag` (and of the web UI's *Add files*), each
+/// blob once per run. Each tag's spelling is looked up once (under the
+/// store's lock, which keeps it), so a large batch costs one index lookup per
+/// blob and tag.
+pub struct Tagger {
     /// Each tag's key and how it is written: as the store already writes
     /// it, else as given (as `annotate::tag_records` does).
     tags: Vec<(String, String)>,
@@ -304,8 +305,30 @@ struct Tagger {
     done: HashSet<String>,
 }
 
+/// What `Tagger::tag` did to a blob.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Tagged {
+    /// It gained at least one tag (or would, in a dry run).
+    Gained,
+    /// It had them all.
+    Already,
+    /// Nothing: there are no tags, or it was handled before in this run.
+    Skipped,
+}
+
+impl Tagged {
+    fn count(self, summary: &mut Summary) {
+        match self {
+            Tagged::Gained => summary.tagged += 1,
+            Tagged::Already => summary.already_tagged += 1,
+            Tagged::Skipped => {}
+        }
+    }
+}
+
 impl Tagger {
-    fn new(conn: &Connection, tags: &[String], at: i64) -> Result<Tagger> {
+    /// `tags` normalized, each once (`annotate::normalize_tags`).
+    pub fn new(conn: &Connection, tags: &[String], at: i64) -> Result<Tagger> {
         let mut keyed = Vec::with_capacity(tags.len());
         for tag in tags {
             let key = annotate::tag_key(tag);
@@ -319,22 +342,26 @@ impl Tagger {
         })
     }
 
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.tags.is_empty()
+    }
+
+    /// The tags as they are written.
+    pub fn spellings(&self) -> Vec<String> {
+        self.tags.iter().map(|(_, t)| t.clone()).collect()
     }
 
     /// Give `hash` (an indexed blob, maybe only in `tx` so far, or a new one
     /// in a dry run) the tags it lacks: log each record (synced before `tx`
     /// is committed), then index it. Without a log (a dry run) only count.
-    fn tag(
+    pub fn tag(
         &mut self,
         tx: &Connection,
         mut log: Option<&mut LogWriter>,
         hash: &str,
-        summary: &mut Summary,
-    ) -> Result<()> {
+    ) -> Result<Tagged> {
         if self.tags.is_empty() || !self.done.insert(hash.to_string()) {
-            return Ok(());
+            return Ok(Tagged::Skipped);
         }
         let mut gained = false;
         for (key, spelling) in &self.tags {
@@ -354,12 +381,11 @@ impl Tagger {
                 db::apply_annotation(tx, &r)?;
             }
         }
-        if gained {
-            summary.tagged += 1;
+        Ok(if gained {
+            Tagged::Gained
         } else {
-            summary.already_tagged += 1;
-        }
-        Ok(())
+            Tagged::Already
+        })
     }
 }
 
@@ -382,12 +408,12 @@ fn write_results(
         let mut without_text = HashSet::new();
         let mut tx = conn.transaction()?;
         let mut tagger = Tagger::new(&tx, tagging.tags, now)?;
-        summary.tags = tagger.tags.iter().map(|(_, t)| t.clone()).collect();
+        summary.tags = tagger.spellings();
         if !tagger.is_empty() {
             for hash in tagging.unchanged {
                 // Skipped as unchanged, but removed meanwhile: as when hashed.
                 if !tagging.removed.contains(hash) {
-                    tagger.tag(&tx, log.as_mut(), hash, summary)?;
+                    tagger.tag(&tx, log.as_mut(), hash)?.count(summary);
                 }
             }
         }
@@ -425,7 +451,7 @@ fn write_results(
                     summary.removed += 1;
                 }
                 Ok(Outcome::WouldStore(hash)) => {
-                    tagger.tag(&tx, None, &hash, summary)?;
+                    tagger.tag(&tx, None, &hash)?.count(summary);
                     if seen_this_run.insert(hash) {
                         summary.new_blobs += 1;
                         summary.new_bytes += stat.size;
@@ -434,7 +460,7 @@ fn write_results(
                     }
                 }
                 Ok(Outcome::Known(hash)) if dry_run => {
-                    tagger.tag(&tx, None, &hash, summary)?;
+                    tagger.tag(&tx, None, &hash)?.count(summary);
                     summary.known += 1;
                 }
                 Ok(outcome @ (Outcome::Stored(..) | Outcome::Known(_))) => 'file: {
@@ -486,7 +512,7 @@ fn write_results(
                             at: now,
                         },
                     )?;
-                    tagger.tag(&tx, Some(&mut *log), &hash, summary)?;
+                    tagger.tag(&tx, Some(&mut *log), &hash)?.count(summary);
                     if let Some(text) = ocr_update.as_ref().and_then(|a| a.text.as_deref()) {
                         db::set_text(&tx, &hash, Some(text))?;
                     }
@@ -1341,7 +1367,7 @@ pub mod tests {
     }
 
     /// The tag records in the log, as (hash, tag), in order.
-    fn logged_tags(store: &Store) -> Vec<(String, String)> {
+    pub fn logged_tags(store: &Store) -> Vec<(String, String)> {
         crate::log::read_all(store)
             .unwrap()
             .into_iter()
@@ -1353,7 +1379,7 @@ pub mod tests {
     }
 
     /// Every (hash, tag) in the index, sorted.
-    fn indexed_tags(conn: &Connection) -> Vec<(String, String)> {
+    pub fn indexed_tags(conn: &Connection) -> Vec<(String, String)> {
         conn.prepare("SELECT hash, tag FROM tags ORDER BY hash, tag")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -1362,12 +1388,12 @@ pub mod tests {
             .unwrap()
     }
 
-    fn sorted(mut v: Vec<(String, String)>) -> Vec<(String, String)> {
+    pub fn sorted(mut v: Vec<(String, String)>) -> Vec<(String, String)> {
         v.sort();
         v
     }
 
-    fn pairs(hashes: &[&String], tags: &[&str]) -> Vec<(String, String)> {
+    pub fn pairs(hashes: &[&String], tags: &[&str]) -> Vec<(String, String)> {
         let mut v = Vec::new();
         for h in hashes {
             for t in tags {

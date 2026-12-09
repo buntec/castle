@@ -471,6 +471,7 @@ fn router_for(app: Shared, side: Side) -> Router {
             "/ingest/check",
             post(ingest_check).layer(axum::extract::DefaultBodyLimit::max(CHECK_BODY_LIMIT)),
         )
+        .route("/ingest/tag", post(ingest_tag))
         .route("/tailnet", get(tailnet_status))
         .route("/tailnet/codes", post(tailnet_code))
         .layer(middleware::from_fn_with_state(
@@ -1871,6 +1872,9 @@ struct CheckRequest {
 struct CheckReply {
     /// For each file: it need not be sent (`web_ingest::unchanged`).
     unchanged: Vec<bool>,
+    /// For each file not to send, its content, to tag (`/api/ingest/tag`);
+    /// null for the others.
+    hashes: Vec<Option<String>>,
 }
 
 /// Which of the files picked need not be uploaded.
@@ -1888,17 +1892,62 @@ async fn ingest_check(
     for f in &req.files {
         web_ingest::source_path(&f.path).map_err(bad_request)?;
     }
-    let unchanged = with_index(&app, move |store, conn| {
+    let hashes = with_index(&app, move |store, conn| {
         Ok(web_ingest::unchanged(store, conn, &req.device, &req.files)?)
     })
     .await?;
-    Ok(no_store(CheckReply { unchanged }))
+    Ok(no_store(CheckReply {
+        unchanged: hashes.iter().map(Option::is_some).collect(),
+        hashes,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TagUnchangedRequest {
+    device: String,
+    tags: Vec<String>,
+    /// Content of files not sent, as unchanged (`CheckReply::hashes`).
+    hashes: Vec<String>,
+}
+
+/// Tag the content of files *Add files* did not send, as unchanged, with
+/// the run's tags: logged in the device's log, as `castle ingest --tag`
+/// does, not the hostname's as other tags from the UI.
+async fn ingest_tag(
+    State(app): State<Shared>,
+    axum::Json(req): axum::Json<TagUnchangedRequest>,
+) -> Result<Response, ApiError> {
+    let root = app.root.clone();
+    let reply = tokio::task::spawn_blocking(move || {
+        web_ingest::tag_unchanged(&root, &req.device, &req.tags, &req.hashes)
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(ingest_failure)?;
+    Ok(no_store(reply))
+}
+
+fn ingest_failure(f: web_ingest::Failure) -> ApiError {
+    match f {
+        web_ingest::Failure::Bad(e) => bad_request(format!("{e:#}")),
+        web_ingest::Failure::Busy => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "another castle command is using the store; the files are sent again \
+             when it has finished",
+        ),
+        web_ingest::Failure::Store(e) => {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+        }
+    }
 }
 
 #[derive(Serialize)]
 struct UploadReply {
     /// For each file of the upload, in its order.
     files: Vec<web_ingest::FileReply>,
+    /// What the run's tags did.
+    tags: web_ingest::TagReply,
     /// OCR jobs queued for new scans, when asked for.
     ocr_queued: usize,
     /// Why new scans were not queued for OCR, if they were not.
@@ -1967,17 +2016,7 @@ async fn ingest_upload(
     let received = work
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .map_err(|f| match f {
-            web_ingest::Failure::Bad(e) => bad_request(format!("{e:#}")),
-            web_ingest::Failure::Busy => ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "another castle command is using the store; the files are sent again \
-                 when it has finished",
-            ),
-            web_ingest::Failure::Store(e) => {
-                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
-            }
-        })?;
+        .map_err(ingest_failure)?;
     let (mut ocr_queued, mut ocr_error) = (0, None);
     if received.ocr && !received.without_text.is_empty() {
         let n = received.without_text.len();
@@ -1997,6 +2036,7 @@ async fn ingest_upload(
     }
     Ok(no_store(UploadReply {
         files: received.files,
+        tags: received.tags,
         ocr_queued,
         ocr_error,
     }))
@@ -3963,9 +4003,55 @@ mod tests {
         assert_eq!(json(&reply)["files"][0]["status"], "stored");
         assert!(store.log_dir().join("phone.jsonl").is_file());
 
+        let stored = json(&reply)["files"][0]["hash"].clone();
         let req = post("/api/ingest/check", "application/json", check, own);
         let (_, _, reply) = call(&app, req).await;
         assert_eq!(json(&reply)["unchanged"], serde_json::json!([true]));
+        assert_eq!(json(&reply)["hashes"], serde_json::json!([stored]));
+
+        // Not sent, as unchanged: tagged in the device's log, with the
+        // store's spelling once it has the tag.
+        let tag = |tags: serde_json::Value| {
+            serde_json::json!({"device": "phone", "tags": tags, "hashes": [stored]})
+                .to_string()
+                .into_bytes()
+        };
+        let req = post(
+            "/api/ingest/tag",
+            "application/json",
+            tag(serde_json::json!(["Lisbon trip"])),
+            own,
+        );
+        let (status, _, reply) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(json(&reply)["tagged"], serde_json::json!([stored]));
+        let req = post(
+            "/api/ingest/tag",
+            "application/json",
+            tag(serde_json::json!(["lisbon TRIP"])),
+            own,
+        );
+        let (_, _, reply) = call(&app, req).await;
+        let reply = json(&reply);
+        assert_eq!(reply["tags"], serde_json::json!(["Lisbon trip"]));
+        assert_eq!(reply["already_tagged"], serde_json::json!([stored]));
+        let phone_log = std::fs::read_to_string(store.log_dir().join("phone.jsonl")).unwrap();
+        assert!(phone_log.lines().last().unwrap().contains(r#""op":"tag""#));
+        assert!(!store.log_dir().join("host.jsonl").exists());
+        let req = post(
+            "/api/ingest/tag",
+            "application/json",
+            tag(serde_json::json!(["a,b"])),
+            own,
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::BAD_REQUEST);
+        let req = post(
+            "/api/ingest/tag",
+            "application/json",
+            tag(serde_json::json!(["x"])),
+            "http://evil.example",
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::FORBIDDEN);
 
         // Bigger than one chunk of a body, and a file the store has.
         let big = vec![7u8; 3 << 20];
