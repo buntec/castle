@@ -90,7 +90,12 @@ How [*Add files*](web-ui.md#adding-files) writes uploads (`src/web_ingest.rs`):
 - A request carrying more bytes than its files is refused as a whole.
 - A crash leaves at worst copies in `tmp/`, which the next `castle ingest`
   deletes.
-- Records are ordinary `ingest` records: nothing in the store format changes.
+- Tags given in the dialog are ordinary `tag` records in the device's log,
+  each after its file's `ingest` record, in the same sync and index
+  transaction, as `castle ingest --tag` writes them. Files not sent, as
+  unchanged, are tagged by a request of their own, under the exclusive lock.
+- Records are ordinary `ingest` and `tag` records: nothing in the store
+  format changes.
 
 ## OCR on demand
 

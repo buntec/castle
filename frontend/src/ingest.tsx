@@ -3,7 +3,7 @@
 import {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import type {ReactNode} from 'react';
 import {useAnnounce} from '@astryxdesign/core/hooks';
-import {ApiError, SignedOut, ingestCheck, upload} from './api';
+import {ApiError, MAX_TAG, SignedOut, ingestCheck, ingestTag, upload} from './api';
 import {
   fileInfo,
   groupUploads,
@@ -16,6 +16,8 @@ import {
 } from './ingestFiles';
 import type {Entry} from './ingestFiles';
 import {useOcr} from './ocr';
+import {TagTally} from './tags';
+import type {TagReply} from './tags';
 
 /** Most files one run adds. */
 export const MAX_FILES = 100_000;
@@ -40,6 +42,9 @@ export type IngestOptions = {
   allowRemoved: boolean;
   /** Queue OCR of new scans. */
   ocr: boolean;
+  /** Given to every file the run adds or finds unchanged, as `castle ingest
+   *  --tag`; each once (`distinctTags`). */
+  tags: string[];
 };
 
 export type Failure = {entry: Entry; error: string};
@@ -70,6 +75,11 @@ export type Run = {
   stopError: string | null;
   ocrQueued: number;
   ocrErrors: string[];
+  /** The options' tags as written: in the store's spelling if it had them. */
+  tags: string[];
+  /** Files' content that gained a tag, and that had them all already. */
+  tagged: number;
+  alreadyTagged: number;
 };
 
 export function isRunning(run: Run | null): boolean {
@@ -323,6 +333,9 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
         stopError: null,
         ocrQueued: 0,
         ocrErrors: [],
+        tags: options.tags,
+        tagged: 0,
+        alreadyTagged: 0,
       };
       const show = () => setRun({...state, failures: [...state.failures]});
       show();
@@ -339,6 +352,13 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
           busyWait = Math.min(busyWait * 2, MAX_BUSY_WAIT_MS);
         }
         await sleep(waitUntil - now, until);
+      };
+      const tally = new TagTally(options.tags);
+      const countTags = (reply: TagReply) => {
+        tally.add(reply);
+        state.tags = tally.tags;
+        state.tagged = tally.tagged;
+        state.alreadyTagged = tally.alreadyTagged;
       };
       const fail = (entries: Entry[], error: string) =>
         state.failures.push(...entries.map(entry => ({entry, error})));
@@ -357,11 +377,21 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
       while (checked < included.length && !signal.aborted && state.stopError == null) {
         const chunk = included.slice(checked, checked + CHECK_CHUNK);
         try {
-          const unchanged = await ingestCheck(
+          const {unchanged, hashes} = await ingestCheck(
             options.device,
             chunk.map(e => fileInfo(e, options.prefix)),
             signal,
           );
+          // Not sent, so tagged on their own, as castle ingest tags files it
+          // skips. Done again if this fails: tagging twice changes nothing.
+          const toTag = hashes.filter(h => h != null);
+          if (options.tags.length > 0) {
+            for (let i = 0; i < toTag.length; i += MAX_TAG) {
+              countTags(
+                await ingestTag(options.device, options.tags, toTag.slice(i, i + MAX_TAG), signal),
+              );
+            }
+          }
           chunk.forEach((e, j) => {
             if (unchanged[j]) state.unchanged += 1;
             else toSend.push(e);
@@ -465,6 +495,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
               }
             });
             if (again.length > 0) queue.push({entries: again, attempt: group.attempt + 1});
+            countTags(reply.tags);
             state.ocrQueued += reply.ocr_queued;
             if (reply.ocr_error != null && !state.ocrErrors.includes(reply.ocr_error)) {
               state.ocrErrors.push(reply.ocr_error);
@@ -522,7 +553,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
       running.current = false;
       if (abort.current === controller) abort.current = null;
       if (signedOut) onSignedOut();
-      if (state.stored + state.known > 0) listeners.current.forEach(l => l());
+      if (state.stored + state.known + state.tagged > 0) listeners.current.forEach(l => l());
       if (state.ocrQueued > 0) ocr?.refresh();
       announce(
         state.phase === 'cancelled'
