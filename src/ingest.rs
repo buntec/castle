@@ -346,6 +346,20 @@ impl Tagger {
         self.tags.is_empty()
     }
 
+    /// Whether `tag` would log anything for `hash`: it was not handled in
+    /// this run and lacks one of the tags.
+    pub fn would_log(&self, tx: &Connection, hash: &str) -> Result<bool> {
+        if self.done.contains(hash) {
+            return Ok(false);
+        }
+        for (key, _) in &self.tags {
+            if !db::has_tag(tx, hash, key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The tags as they are written.
     pub fn spellings(&self) -> Vec<String> {
         self.tags.iter().map(|(_, t)| t.clone()).collect()

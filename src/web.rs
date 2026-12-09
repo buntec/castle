@@ -4065,6 +4065,46 @@ mod tests {
         let hash = reply["files"][0]["hash"].as_str().unwrap();
         assert_eq!(std::fs::read(store.blob_path(hash)).unwrap(), big);
 
+        // With tags: in the store's spelling, refused if bad.
+        let tagged = |tags: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "device": "phone",
+                "tags": tags,
+                "files": [{"path": "/Notes/tagged.txt", "size": 6, "modified": 1_i64}],
+            })
+            .to_string()
+            .into_bytes();
+            body.push(b'\n');
+            body.extend_from_slice(b"tagged");
+            body
+        };
+        let req = post(
+            "/api/ingest",
+            "application/octet-stream",
+            tagged(serde_json::json!(["LISBON trip", "family"])),
+            own,
+        );
+        let (status, _, reply) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let reply = json(&reply);
+        assert_eq!(reply["files"][0]["status"], "stored");
+        assert_eq!(
+            reply["tags"]["tags"],
+            serde_json::json!(["Lisbon trip", "family"])
+        );
+        assert_eq!(
+            reply["tags"]["tagged"],
+            serde_json::json!([reply["files"][0]["hash"]])
+        );
+        assert_eq!(reply["tags"]["already_tagged"], serde_json::json!([]));
+        let req = post(
+            "/api/ingest",
+            "application/octet-stream",
+            tagged(serde_json::json!(["a,b"])),
+            own,
+        );
+        assert_eq!(call(&app, req).await.0, StatusCode::BAD_REQUEST);
+
         // A relative path, or a busy store.
         let req = post(
             "/api/ingest",

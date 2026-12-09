@@ -578,17 +578,18 @@ pub fn tag_unchanged(
     let tx = conn.transaction().map_err(anyhow::Error::from)?;
     let mut tagger = Tagger::new(&tx, &tags, now)?;
     let mut reply = TagReply::of(&tagger);
-    // Opened only if there is something to tag: no empty log for a device.
+    // Opened only once a record is to be written: content that has the
+    // tags already makes no log for the device, nor syncs one.
     let mut log: Option<LogWriter> = None;
     for hash in hashes {
         if removed.contains(hash) || !db::has_blob(&tx, hash)? || !store.has(hash) {
             continue;
         }
-        let log = match &mut log {
-            Some(log) => log,
-            None => log.insert(LogWriter::open(&store, device)?),
-        };
-        reply.add(hash, tagger.tag(&tx, Some(log), hash)?);
+        if log.is_none() && tagger.would_log(&tx, hash)? {
+            log = Some(LogWriter::open(&store, device)?);
+        }
+        // Without a log, it has every tag: nothing is written.
+        reply.add(hash, tagger.tag(&tx, log.as_mut(), hash)?);
     }
     if let Some(log) = &mut log {
         log.sync()?;
@@ -841,6 +842,16 @@ mod tests {
         assert_eq!(r.tags, ["family", "beach"]);
         assert!(r.tagged.is_empty());
         assert_eq!(r.already_tagged, set(&[&alpha]));
+        // Content that has the tags already: no log for another device.
+        let r = tag_unchanged(
+            store.root(),
+            "tablet",
+            &["beach".into()],
+            std::slice::from_ref(&alpha),
+        )
+        .unwrap();
+        assert_eq!(r.already_tagged, set(&[&alpha]));
+        assert!(!store.log_dir().join("tablet.jsonl").exists());
         assert_eq!(
             device_log(&store, "phone").last().unwrap(),
             &("tag".to_string(), alpha.clone())
