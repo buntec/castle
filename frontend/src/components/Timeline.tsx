@@ -40,11 +40,10 @@ type Span = {from: number; to: number};
 
 /**
  * How all files the search finds spread over time, as bars per year, month
- * or day: the finer, the narrower the range searched. Clicking a bar, or
+ * or day: the finer, the narrower the range searched or the files' dates. Clicking a bar, or
  * dragging across several, searches that period.
  */
 export function Timeline({filters, located, onRangeChange, onSignedOut, revision}: Props) {
-  const unit = unitFor(filters.after, filters.before);
   // The latest reply and the range it was asked for: drawn until the next
   // one comes, so the chart does not blink while a click drills down.
   const [shown, setShown] = useState<{reply: TimelineReply; after: string; before: string} | null>(
@@ -68,7 +67,7 @@ export function Timeline({filters, located, onRangeChange, onSignedOut, revision
   useEffect(() => {
     const abort = new AbortController();
     const timer = window.setTimeout(() => {
-      timeline(filters, unit, abort.signal, located)
+      timeline(filters, 'auto', abort.signal, located)
         .then(r => {
           // New bars: the focus, a hover and a half-made pick are not theirs.
           dragging.current = null;
@@ -89,7 +88,7 @@ export function Timeline({filters, located, onRangeChange, onSignedOut, revision
       window.clearTimeout(timer);
       abort.abort();
     };
-  }, [filters, unit, located, onSignedOut, revision, retry]);
+  }, [filters, located, onSignedOut, revision, retry]);
 
   const bars = useMemo(() => {
     if (shown == null) return [];
@@ -118,7 +117,7 @@ export function Timeline({filters, located, onRangeChange, onSignedOut, revision
   if (shown == null && error == null) return null;
   const undated = shown?.reply.undated ?? 0;
   const imprecise = shown?.reply.imprecise ?? 0;
-  const shownUnit = shown?.reply.unit ?? unit;
+  const shownUnit = shown?.reply.unit ?? unitFor(filters.after, filters.before);
   if (error == null && bars.length === 0 && undated === 0 && imprecise === 0 && wider == null) {
     return null;
   }

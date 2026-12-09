@@ -174,8 +174,16 @@ page; on the map, only located files).
 - The *Timeline* switch in the results toolbar shows or hides it (shown by
   default; the choice is [kept in this browser](#theme)). Hidden, it is not
   loaded at all.
-- Years by default; switches to months for ranges of 3 years or less, and days
-  for 2 months or less.
+- The scale follows the date range searched and the matches' own dates,
+  whichever is narrower: years by default, months for 3 years or less, days
+  for 2 months or less. So a search narrow for another reason (text, a tag, a
+  folder, the map) is not drawn as one bar.
+- A scale picked from the matches shows them in context: months from January
+  of the first year to December of the last, or days of whole months. Matches
+  all on one day show as months of that year. A date range that already calls
+  for the scale shown draws all of that range.
+- A match dated only to a year or a month (a correction) keeps the matches'
+  scale from being finer than that.
 - Click a bar or drag across several to set *Date from* and *Date before*
   (as `find --after`/`--before`). Click *Show 2019* or *All time* to widen.
 - Keyboard: `Tab` to focus bars, `←`/`→` (`Home`/`End`) to pick one,
@@ -184,7 +192,7 @@ page; on the map, only located files).
 - Dates bucket by their local digits regardless of UTC offset
   (`2019-12-31T23:30-05:00` counts in 2019).
 - Files without a date, or with coarser precision than the active scale
-  (e.g. a year-only correction in month view), are counted separately.
+  (e.g. a year-only correction in a month's days), are counted separately.
 - Computed in SQLite per request; only aggregate counts reach the browser.
 
 ## Map
