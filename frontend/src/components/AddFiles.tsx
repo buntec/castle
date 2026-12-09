@@ -144,6 +144,8 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
   const [allowRemoved, setAllowRemoved] = useState(false);
   // Not remembered, unlike the device: old tags are not given by mistake.
   const [tags, setTags] = useState<TagItem[]>([]);
+  // Typed, not yet confirmed with Enter: not a tag yet, and not to be lost.
+  const [tagQuery, setTagQuery] = useState('');
 
   useEffect(() => {
     const abort = new AbortController();
@@ -167,11 +169,13 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
   const isTight = info?.free_bytes != null && total > info.free_bytes;
   const tagNames = distinctTags(tags.map(t => t.label));
   const tagError = tagNames.map(tagProblem).find(p => p != null) ?? null;
+  const isTagPending = tagQuery.trim() !== '';
   const canStart =
     selection.length > 0 &&
     deviceError == null &&
     prefix != null &&
     tagError == null &&
+    !isTagPending &&
     !ingest.isReading;
 
   const start = () => {
@@ -281,10 +285,17 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
                 const distinct = distinctTags(items.map(i => i.label));
                 setTags(items.filter(i => distinct.includes(i.label)));
               }}
+              onChangeQuery={setTagQuery}
               hasCreate
               hasEntriesOnFocus
               emptySearchText="Type a new tag and press Enter"
-              status={tagError != null ? {type: 'error', message: tagError} : undefined}
+              status={
+                tagError != null
+                  ? {type: 'error', message: tagError}
+                  : isTagPending
+                    ? {type: 'warning', message: 'Press Enter to add this tag'}
+                    : undefined
+              }
               width="100%"
             />
             <InfoCheckbox
