@@ -29,6 +29,13 @@ export async function scenes(demo: Demo) {
   await demo.click(exact('2019-05-28 Lease agreement.pdf'));
   await demo.both((p) => p.locator('iframe, embed, object').first().waitFor({ state: 'visible' }));
   await demo.pause(1500);
+  // Down the details: what castle read from it, then its text. The wheel
+  // turns in the panel's margin, not over the text box (which scrolls too).
+  const left = (await demo.box(exact('Download'))).x - 8;
+  await demo.scrollTo(exact('Type'), left, 600, 316);
+  await demo.pause(1800);
+  await demo.scrollTo((p) => p.getByRole('heading', { name: 'Text', exact: true }), left, 600, 260);
+  await demo.pause(2200);
   await demo.calm();
   await demo.pause(1200);
 

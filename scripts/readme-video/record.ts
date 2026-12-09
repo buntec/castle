@@ -191,6 +191,44 @@ export class Demo {
     await this.both((p) => p.mouse.up());
   }
 
+  /**
+   * Scroll the panel holding `select` until it is `top` px from the top of
+   * the window, easing, both pages in step; the cursor rests at (x, y). The
+   * panel is scrolled, not wheeled: a wheel over a scrolling child (a text
+   * box) would scroll that instead.
+   */
+  async scrollTo(select: (page: Page) => ReturnType<Page['locator']>, x: number, y: number, top: number, ms = 900) {
+    await this.moveTo(x, y, 400);
+    await this.box(select);
+    await this.both((p) =>
+      select(p)
+        .first()
+        .evaluate(
+          (el, { top, ms }) => {
+            let box: HTMLElement | null = el.parentElement;
+            while (box && !(box.scrollHeight > box.clientHeight && /auto|scroll/.test(getComputedStyle(box).overflowY)))
+              box = box.parentElement;
+            if (!box) throw new Error('nothing to scroll');
+            const scroller = box;
+            const from = scroller.scrollTop;
+            const by = el.getBoundingClientRect().top - top;
+            const ease = (t: number) => (t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2);
+            return new Promise<void>((resolve) => {
+              const start = performance.now();
+              const step = (now: number) => {
+                const t = Math.min(1, (now - start) / ms);
+                scroller.scrollTop = from + by * ease(t);
+                if (t < 1) requestAnimationFrame(step);
+                else resolve();
+              };
+              requestAnimationFrame(step);
+            });
+          },
+          { top, ms },
+        ),
+    );
+  }
+
   async type(text: string, delay = 85) {
     for (const ch of text) {
       await this.both((p) => p.keyboard.type(ch));
@@ -334,7 +372,14 @@ async function main() {
   const root = mkdtempSync(path.join(tmpdir(), 'castle-readme-video-'));
   const forbidden = secrets(root);
   // Chromium, not the headless shell: it has the PDF viewer the UI previews PDFs in.
-  const browser = await chromium.launch({ channel: 'chromium', headless: true });
+  // A real 2x display, not an emulated one: Chromium's PDF viewer ignores the
+  // emulation and lays itself out at half size. The window is taller than
+  // the page by the height of headless Chromium's (invisible) toolbar.
+  const browser = await chromium.launch({
+    channel: 'chromium',
+    headless: true,
+    args: [`--force-device-scale-factor=${scale}`, `--window-size=${width},${height + 87}`],
+  });
   let stop = () => {};
   try {
     const samples = await cachedSamples(browser);
@@ -347,8 +392,7 @@ async function main() {
     const pages: Page[] = [];
     for (const scheme of ['dark', 'light'] as const) {
       const context = await browser.newContext({
-        viewport: { width, height },
-        deviceScaleFactor: scale,
+        viewport: null,
         colorScheme: scheme,
         locale: 'en-US',
         timezoneId: 'UTC',
@@ -372,6 +416,10 @@ async function main() {
       }
     };
 
+    for (const page of pages) {
+      const size = await page.evaluate(() => [innerWidth, innerHeight, devicePixelRatio]);
+      assert.deepEqual(size, [width, height, scale], 'the window is not the size the scenes expect');
+    }
     await Promise.all(pages.map((p) => p.goto(`${stack.url}/#token=${stack.token}`)));
     await Promise.all(pages.map((p) => p.waitForLoadState('networkidle')));
     await check();
