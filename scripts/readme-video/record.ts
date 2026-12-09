@@ -243,7 +243,7 @@ export class Demo {
   /** Both pages settled, nothing leaking: a moment to wipe at. */
   async calm() {
     // The UI shows a progress bar while it loads results.
-    await this.both((p) => p.getByRole('progressbar').first().waitFor({ state: 'detached' }));
+    await this.both((p) => p.getByRole('progressbar', { name: 'Searching' }).waitFor({ state: 'hidden' }));
     await this.check();
     await sleep(300);
     this.marks.push(Date.now() / 1000);
