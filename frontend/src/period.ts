@@ -90,16 +90,23 @@ export function unitFor(after: string, before: string): TimeUnit {
 /** Most bars drawn; a longer run shows only the periods with files. */
 export const MAX_BARS = 400;
 
-const FINENESS: Record<TimeUnit, number> = {year: 0, month: 1, day: 2};
+/** The first and last day of the year around a month or year, or the month around a day. */
+function enclosing(period: string): {first: Day; last: Day} | null {
+  const p = parsePeriod(period);
+  if (p == null) return null;
+  const {y, m} = p.start;
+  return p.unit === 'day'
+    ? {first: {y, m, d: 1}, last: {y, m, d: daysIn(y, m)}}
+    : {first: {y, m: 1, d: 1}, last: {y, m: 12, d: 31}};
+}
 
 /**
- * Every period of `unit` from the first to the last with files, so empty
- * periods show as gaps, widened:
- * - to the range searched, when its own unit (`unitFor`) is `unit`;
- * - else (the server picked a finer unit from the files' dates) to the
- *   year or month around them, within the range searched: a narrow result
- *   shows in context.
- * An empty range (before at or before after) widens nothing.
+ * Every period of `unit` the timeline shows, so empty periods show as gaps:
+ * from the first to the last with files, widened to the year (of months)
+ * or month (of days) around them, so a narrow result shows in context. A
+ * range searched that is narrower than that is shown whole instead; a
+ * wider one only cuts it. Without files, the range searched, if it has
+ * both bounds. An empty range (before at or before after) changes nothing.
  */
 export function periodsToShow(
   withFiles: string[],
@@ -111,30 +118,33 @@ export function periodsToShow(
   const to = parsePeriod(before);
   const days = spanDays(after, before);
   const isEmptyRange = days != null && days <= 0;
-  let first: string | null = withFiles[0] ?? null;
-  let last: string | null = withFiles[withFiles.length - 1] ?? null;
-  // The range's first and last period of `unit`.
-  const rangeFirst = from == null || isEmptyRange ? null : periodOf(from.start, unit);
-  // The bound is exclusive: the range ends the day before it.
-  const rangeLast =
-    to == null || isEmptyRange ? null : periodOf(fromDayNumber(dayNumber(to.start) - 1), unit);
-  if (FINENESS[unit] > FINENESS[unitFor(after, before)]) {
-    const f = first == null ? null : parsePeriod(first);
-    const l = last == null ? null : parsePeriod(last);
-    if (f != null && l != null && unit !== 'year') {
-      // From the first day of the year or month of the first, to the last
-      // day of the year or month of the last.
-      const {y, m} = l.start;
-      const end = unit === 'day' ? utc(y, m + 1, 0) : utc(y, 12, 31);
-      first = periodOf({y: f.start.y, m: unit === 'day' ? f.start.m : 1, d: 1}, unit);
-      last = periodOf({y: end.getUTCFullYear(), m: end.getUTCMonth() + 1, d: end.getUTCDate()}, unit);
+  // The range's first and last day: the bound is exclusive.
+  const rangeFirst = from == null || isEmptyRange ? null : from.start;
+  const rangeLast = to == null || isEmptyRange ? null : fromDayNumber(dayNumber(to.start) - 1);
+  const filesFirst = withFiles[0] ?? null;
+  const filesLast = withFiles[withFiles.length - 1] ?? null;
+  let firstDay: Day | null = rangeFirst;
+  let lastDay: Day | null = rangeLast;
+  const lo = filesFirst == null ? null : enclosing(filesFirst);
+  const hi = filesLast == null ? null : enclosing(filesLast);
+  if (lo != null && hi != null) {
+    const padFirst = dayNumber(lo.first);
+    const padLast = dayNumber(hi.last);
+    const isNarrower =
+      rangeFirst != null &&
+      rangeLast != null &&
+      dayNumber(rangeLast) - dayNumber(rangeFirst) < padLast - padFirst;
+    if (!isNarrower) {
+      firstDay = rangeFirst != null && dayNumber(rangeFirst) > padFirst ? rangeFirst : lo.first;
+      lastDay = rangeLast != null && dayNumber(rangeLast) < padLast ? rangeLast : hi.last;
     }
-    if (rangeFirst != null && first != null && rangeFirst > first) first = rangeFirst;
-    if (rangeLast != null && last != null && rangeLast < last) last = rangeLast;
-  } else {
-    if (rangeFirst != null && (first == null || rangeFirst < first)) first = rangeFirst;
-    if (rangeLast != null && (last == null || rangeLast > last)) last = rangeLast;
   }
+  let first = firstDay == null || lastDay == null ? null : periodOf(firstDay, unit);
+  let last = firstDay == null || lastDay == null ? null : periodOf(lastDay, unit);
+  // The files' periods are always shown, such as one dated to a whole
+  // month that overlaps a range starting within it.
+  if (filesFirst != null && (first == null || filesFirst < first)) first = filesFirst;
+  if (filesLast != null && (last == null || filesLast > last)) last = filesLast;
   if (first == null || last == null) return [];
   const all: string[] = [];
   for (let p: string | null = first; p != null && p <= last; p = nextPeriod(p)) {

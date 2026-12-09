@@ -855,42 +855,47 @@ fn unit_for_days(days: i64) -> Unit {
 /// The unit a timeline of a search shows: the finer of the one its date
 /// range calls for and the one the span of its results' dates does, so a
 /// search narrow for another reason (text, a tag, a place) is not drawn as
-/// one bar. Results all on one day show as months, one bar of a year; a
-/// result dated less precisely than a unit (a correction to just a year)
-/// keeps the span from being drawn finer than it.
+/// one bar. Results all on one day show as months, one bar of a year.
+///
+/// The span is that of the results dated to a day; results dated less
+/// precisely (a correction to just a year or a month) do not change it, and
+/// are counted apart on a finer timeline. Only when no result has a day do
+/// those dated to a month pick between months and years.
 pub fn timeline_unit(conn: &Connection, a: &FilterArgs) -> Result<Unit> {
     let range =
         range_days(a.after.as_deref(), a.before.as_deref()).map_or(Unit::Year, unit_for_days);
     let (times, args) = capture_times(a);
-    let (first, last, shortest): (Option<String>, Option<String>, Option<i64>) = conn.query_row(
+    let (first_day, last_day, first_month, last_month): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn.query_row(
         &format!(
-            "SELECT min(substr(t, 1, 10)), max(substr(t, 1, 10)), min(length(t))
-             FROM ({times}) WHERE t IS NOT NULL"
+            "SELECT min(CASE WHEN length(t) >= 10 THEN substr(t, 1, 10) END),
+                    max(CASE WHEN length(t) >= 10 THEN substr(t, 1, 10) END),
+                    min(CASE WHEN length(t) >= 7 THEN substr(t, 1, 7) END),
+                    max(CASE WHEN length(t) >= 7 THEN substr(t, 1, 7) END)
+             FROM ({times})"
         ),
         params_from_iter(args),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    let span = match (first, last, shortest) {
-        (Some(first), Some(last), Some(shortest)) if shortest >= Unit::Month.len() => {
-            // A month alone (`2019-06`) is its first day here; not finer
-            // than months below.
-            match (period_day(&first), period_day(&last)) {
-                // Days the results cover, the last one too.
-                (Some(a), Some(b)) => match b - a + 1 {
-                    1 => Unit::Month,
-                    days => {
-                        let unit = unit_for_days(days);
-                        if unit == Unit::Day && shortest < Unit::Day.len() {
-                            Unit::Month
-                        } else {
-                            unit
-                        }
-                    }
-                },
-                _ => Unit::Year,
-            }
-        }
-        _ => Unit::Year,
+    let day = |p: Option<String>| p.as_deref().and_then(period_day);
+    let span = match (day(first_day), day(last_day)) {
+        // Days the results cover, the last one too.
+        (Some(a), Some(b)) => match b - a + 1 {
+            1 => Unit::Month,
+            days => unit_for_days(days),
+        },
+        _ => match (day(first_month), day(last_month)) {
+            // From the first month's first day to the last month's last.
+            (Some(a), Some(b)) => match unit_for_days(b + 31 - a) {
+                Unit::Year => Unit::Year,
+                _ => Unit::Month,
+            },
+            _ => Unit::Year,
+        },
     };
     Ok(range.max(span))
 }
@@ -2620,11 +2625,50 @@ mod tests {
         // Many years: years.
         assert_eq!(unit(&["2010-06-01", "2019-12-31"], &[], "", ""), year);
         assert_eq!(unit(&["2016-11-30", "2020-01-02"], &[], "", ""), year);
-        // Dated only to a year or a month: never finer than that.
+        // Dated only to a year or a month: the span is that of the files
+        // with a day, the others are counted apart.
+        let mixed = ["2019-05-27", "2019-05-28", "2019-01-01"];
+        assert_eq!(unit(&mixed, &[(2, "2019-05")], "", ""), day);
+        assert_eq!(unit(&mixed, &[(2, "2019")], "", ""), day);
+        assert_eq!(unit(&mixed, &[(2, "2010")], "", ""), day);
         assert_eq!(unit(&["2019-05-28"], &[(0, "2019")], "", ""), year);
+        // Without a day: months only.
+        let months = ["2019-01-01", "2019-01-01", "2019-01-01"];
         assert_eq!(
-            unit(&["2019-05-02", "2019-05-28"], &[(1, "2019-05")], "", ""),
+            unit(
+                &months,
+                &[(0, "2019-05"), (1, "2019-05"), (2, "2019-05")],
+                "",
+                ""
+            ),
             month
+        );
+        assert_eq!(
+            unit(
+                &months,
+                &[(0, "2019-05"), (1, "2019-06"), (2, "2019")],
+                "",
+                ""
+            ),
+            month
+        );
+        assert_eq!(
+            unit(
+                &months,
+                &[(0, "2017-01"), (1, "2019-12"), (2, "2018")],
+                "",
+                ""
+            ),
+            month
+        );
+        assert_eq!(
+            unit(
+                &months,
+                &[(0, "2016-12"), (1, "2020-01"), (2, "2018")],
+                "",
+                ""
+            ),
+            year
         );
 
         // A date filter wider than the results: as without one.

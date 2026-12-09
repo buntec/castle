@@ -178,12 +178,13 @@ page; on the map, only located files).
   whichever is narrower: years by default, months for 3 years or less, days
   for 2 months or less. So a search narrow for another reason (text, a tag, a
   folder, the map) is not drawn as one bar.
-- A scale picked from the matches shows them in context: months from January
-  of the first year to December of the last, or days of whole months. Matches
-  all on one day show as months of that year. A date range that already calls
-  for the scale shown draws all of that range.
-- A match dated only to a year or a month (a correction) keeps the matches'
-  scale from being finer than that.
+- The matches' span is that of those dated to a day; matches all on one day
+  show as months of that year. Matches dated only to a month or a year (a
+  correction) do not change it; when no match has a day, those dated to a
+  month pick between months and years.
+- The axis shows the matches in context: months from January of the first
+  year to December of the last, days of whole months, cut to the date range
+  searched. A date range narrower than that is shown whole.
 - Click a bar or drag across several to set *Date from* and *Date before*
   (as `find --after`/`--before`). Click *Show 2019* or *All time* to widen.
 - Keyboard: `Tab` to focus bars, `←`/`→` (`Home`/`End`) to pick one,

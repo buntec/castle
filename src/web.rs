@@ -3938,10 +3938,26 @@ mod tests {
         // Two days in two months: days.
         let t = timeline("unit=auto&after=2019-12-31&before=2020-01-02").await;
         assert_eq!(t["unit"], "day");
-        // A file dated only to 2020: not finer than years.
+        // The files dated to a day span two months: days. The one dated
+        // only to 2020 is counted apart.
         let t = timeline("unit=auto").await;
+        assert_eq!(t["unit"], "day");
+        assert_eq!(t["imprecise"], 1);
+        // Only the one dated to 2020: years.
+        let t = timeline("unit=auto&after=2020-03").await;
         assert_eq!(t["unit"], "year");
-        assert_eq!(t["imprecise"], 0);
+        assert_eq!(t["buckets"], serde_json::json!([bucket("2020", 1)]));
+        // One file of one day, in a range of a month (a click on a month's
+        // bar) or of two: days, as without auto, so a click or a drag
+        // always narrows the timeline.
+        let t = timeline("unit=auto&after=2020-02&before=2020-03").await;
+        assert_eq!(t["unit"], "day");
+        assert_eq!(t["buckets"], serde_json::json!([bucket("2020-02-29", 1)]));
+        let t = timeline("unit=auto&after=2020-02&before=2020-04").await;
+        assert_eq!(t["unit"], "day");
+        // In a range of more than two months: months.
+        let t = timeline("unit=auto&after=2020-02&before=2020-05").await;
+        assert_eq!(t["unit"], "month");
         // No dated file: years.
         let t = timeline("unit=auto&text=fox").await;
         assert_eq!(t["unit"], "year");

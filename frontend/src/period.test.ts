@@ -51,7 +51,7 @@ test('unitFor narrows with the range searched', () => {
   expect(unitFor('2025', '2020')).toBe('year');
 });
 
-test('periodsToShow fills gaps and widens to the range searched', () => {
+test('periodsToShow fills gaps, and without files shows the range searched', () => {
   expect(periodsToShow(['2017', '2019'], 'year', '', '')).toEqual(['2017', '2018', '2019']);
   expect(periodsToShow([], 'year', '', '')).toEqual([]);
   expect(periodsToShow(['2019-03'], 'month', '2019', '2020')).toEqual(
@@ -66,7 +66,8 @@ test('periodsToShow fills gaps and widens to the range searched', () => {
   expect(periodsToShow(['9999-12-31'], 'day', '9999-12', '')).toEqual(
     Array.from({length: 31}, (_, i) => `9999-12-${String(i + 1).padStart(2, '0')}`),
   );
-  expect(periodsToShow(['9999'], 'year', '9998', '')).toEqual(['9998', '9999']);
+  expect(periodsToShow(['9999'], 'year', '9998', '')).toEqual(['9999']);
+  expect(periodsToShow([], 'year', '2017', '2020')).toEqual(['2017', '2018', '2019']);
   expect(periodsToShow([], 'year', '', '0000-01-01')).toEqual([]);
   // An empty or inverted range adds no bars.
   expect(periodsToShow([], 'year', '2020-06', '2020-06')).toEqual([]);
@@ -84,7 +85,7 @@ const months = (y: number) =>
 const days = (ym: string, n: number) =>
   Array.from({length: n}, (_, i) => `${ym}-${String(i + 1).padStart(2, '0')}`);
 
-test('periodsToShow pads a unit picked from the files to the year or month around them', () => {
+test('periodsToShow pads the files to the year or month around them', () => {
   // No filter, files on one day: the server says months; all of that year.
   expect(periodsToShow(['2019-05'], 'month', '', '')).toEqual(months(2019));
   // Within one month or two: whole months of days.
@@ -110,11 +111,23 @@ test('periodsToShow pads a unit picked from the files to the year or month aroun
   // ...within the range searched.
   expect(periodsToShow(['2019-05'], 'month', '2019-03-15', '')).toEqual(months(2019).slice(2));
   expect(periodsToShow(['2019-05'], 'month', '2000', '2019-08')).toEqual(months(2019).slice(0, 7));
-  // A filter that calls for the unit shown: its range, as before.
-  expect(periodsToShow(['2019-05'], 'month', '2018', '2021')).toEqual([
-    ...months(2018),
-    ...months(2019),
-    ...months(2020),
+  // A filter that calls for the unit shown, but is wider: the padding too.
+  expect(periodsToShow(['2019-05'], 'month', '2018', '2021')).toEqual(months(2019));
+  expect(periodsToShow(['2010', '2015'], 'year', '2000', '2030')).toEqual([
+    '2010',
+    '2011',
+    '2012',
+    '2013',
+    '2014',
+    '2015',
+  ]);
+  // A narrower filter: all of it.
+  expect(periodsToShow(['2019-05'], 'month', '2019-03', '2019-07')).toEqual(
+    months(2019).slice(2, 6),
+  );
+  expect(periodsToShow(['2019-05'], 'month', '2018-10', '2019-07')).toEqual([
+    ...months(2018).slice(9),
+    ...months(2019).slice(0, 6),
   ]);
   expect(periodsToShow(['2019-05-28'], 'day', '2019-05-20', '2019-06-03')).toEqual([
     ...days('2019-05', 31).slice(19),
