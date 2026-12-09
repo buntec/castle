@@ -692,7 +692,7 @@ pub fn matching_hashes(conn: &Connection, a: &FilterArgs) -> Result<HashSet<Stri
 }
 
 /// A period of a timeline: years, months or days.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Unit {
     Year,
@@ -741,12 +741,65 @@ pub struct Timeline {
     pub imprecise: u64,
 }
 
-/// Count a search's results per year, month or day of their capture time,
-/// in SQLite: the same files `search` finds (whatever its limit), by the
+/// Count a search's results per year, month or day of their capture time
+/// (per day in SQLite, added up here): the same files `search` finds (whatever its limit), by the
 /// capture time it shows. A time is local, as the camera had it, so its
 /// period is the one its digits say, whatever its offset: that is what
 /// `--after` and `--before` compare too.
 pub fn timeline(conn: &Connection, a: &FilterArgs, unit: Unit) -> Result<Timeline> {
+    Ok(by_unit(&day_counts(conn, a)?, unit))
+}
+
+/// A timeline of the unit `timeline_unit` picks: one query for both.
+pub fn timeline_auto(conn: &Connection, a: &FilterArgs) -> Result<Timeline> {
+    let days = day_counts(conn, a)?;
+    Ok(by_unit(&days, timeline_unit(a, &days)))
+}
+
+/// Results per day of their capture time, in order: `2019-06-14`, or the
+/// time itself when it is less precise (`2019`, `2019-06`); None for
+/// results without one.
+fn day_counts(conn: &Connection, a: &FilterArgs) -> Result<Vec<(Option<String>, u64)>> {
+    let (times, args) = capture_times(a);
+    let sql = format!(
+        "SELECT substr(t, 1, 10) AS day, count(*) FROM ({times}) GROUP BY day ORDER BY day"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), |r| {
+        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? as u64))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Day counts added up per period of `unit`.
+fn by_unit(days: &[(Option<String>, u64)], unit: Unit) -> Timeline {
+    let n = unit.len() as usize;
+    let mut t = Timeline {
+        unit,
+        buckets: Vec::new(),
+        undated: 0,
+        imprecise: 0,
+    };
+    for (day, count) in days {
+        match day.as_deref().map(|d| d.get(..n)) {
+            None => t.undated += count,
+            Some(None) => t.imprecise += count,
+            Some(Some(period)) => match t.buckets.last_mut() {
+                // In order, so a period's days are next to each other.
+                Some(b) if b.period == period => b.count += count,
+                _ => t.buckets.push(Bucket {
+                    period: period.to_string(),
+                    count: *count,
+                }),
+            },
+        }
+    }
+    t
+}
+
+/// SQL for the capture time `t` of each result `search` finds (whatever its
+/// limit), and its arguments.
+fn capture_times(a: &FilterArgs) -> (String, Vec<Value>) {
     let (from, mut args) = filter_sql(a);
     // `search` drops what the bounding box of `near` lets in but is farther.
     let near = match a.near {
@@ -757,32 +810,103 @@ pub fn timeline(conn: &Connection, a: &FilterArgs, unit: Unit) -> Result<Timelin
         }
         None => "",
     };
-    let n = unit.len();
     let sql = format!(
-        "SELECT CASE WHEN t IS NULL THEN NULL WHEN length(t) < {n} THEN '' \
-                ELSE substr(t, 1, {n}) END AS period, count(*)
-         FROM (SELECT {TAKEN} AS t, {LAT} AS lat, {LON} AS lon {from})
-         WHERE 1 {near}
-         GROUP BY period ORDER BY period"
+        "SELECT t FROM (SELECT {TAKEN} AS t, {LAT} AS lat, {LON} AS lon {from}) WHERE 1 {near}"
     );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(args), |r| {
-        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? as u64))
-    })?;
-    let mut t = Timeline {
-        unit,
-        buckets: Vec::new(),
-        undated: 0,
-        imprecise: 0,
+    (sql, args)
+}
+
+/// Days from `--after` to `--before` when both are periods (`2019`,
+/// `2019-06`, `2019-06-14`), or None.
+fn range_days(after: Option<&str>, before: Option<&str>) -> Option<i64> {
+    Some(period_day(before?.trim())? - period_day(after?.trim())?)
+}
+
+/// The first day of a period, counted from 1970-01-01; None if it is none.
+fn period_day(s: &str) -> Option<i64> {
+    let mut parts = s.split('-');
+    let num = |p: Option<&str>, len: usize| match p {
+        None => Some(1),
+        Some(p) if p.len() == len && p.bytes().all(|b| b.is_ascii_digit()) => p.parse::<i64>().ok(),
+        Some(_) => None,
     };
-    for row in rows {
-        match row? {
-            (None, count) => t.undated = count,
-            (Some(p), count) if p.is_empty() => t.imprecise = count,
-            (Some(period), count) => t.buckets.push(Bucket { period, count }),
-        }
+    let y = num(parts.next(), 4)?;
+    let m = num(parts.next(), 2)?;
+    let d = num(parts.next(), 2)?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || d < 1 || d > days_in(y, m) {
+        return None;
     }
-    Ok(t)
+    Some(days_from_civil(y, m, d))
+}
+
+fn is_leap(y: i64) -> bool {
+    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+fn days_in(y: i64, m: i64) -> i64 {
+    match m {
+        2 if is_leap(y) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Days since 1970-01-01 of a day in the proleptic Gregorian calendar.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The unit for `days` of time: days for up to two months, months for up
+/// to three years, else years. The web UI's `unitFor` says the same.
+fn unit_for_days(days: i64) -> Unit {
+    match days {
+        ..=0 => Unit::Year,
+        1..=62 => Unit::Day,
+        63..=1098 => Unit::Month,
+        _ => Unit::Year,
+    }
+}
+
+/// The unit a timeline of a search shows: the finer of the one its date
+/// range calls for and the one the span of its results' dates does, so a
+/// search narrow for another reason (text, a tag, a place) is not drawn as
+/// one bar. Results all on one day show as months, one bar of a year.
+///
+/// The span is that of the results dated to a day; results dated less
+/// precisely (a correction to just a year or a month) do not change it, and
+/// are counted apart on a finer timeline. Only when no result has a day do
+/// those dated to a month pick between months and years.
+fn timeline_unit(a: &FilterArgs, days: &[(Option<String>, u64)]) -> Unit {
+    let range =
+        range_days(a.after.as_deref(), a.before.as_deref()).map_or(Unit::Year, unit_for_days);
+    // The first and last of the results' days, and of their months.
+    let dated = |len: usize| {
+        let mut them = days
+            .iter()
+            .filter_map(|(d, _)| period_day(d.as_deref()?.get(..len)?));
+        let first = them.next()?;
+        Some((first, them.fold(first, i64::max)))
+    };
+    let span = match dated(Unit::Day.len() as usize) {
+        // Days the results cover, the last one too.
+        Some((a, b)) => match b - a + 1 {
+            1 => Unit::Month,
+            days => unit_for_days(days),
+        },
+        // From the first month's first day to the last month's last.
+        None => match dated(Unit::Month.len() as usize) {
+            Some((a, b)) if unit_for_days(b + 31 - a) != Unit::Year => Unit::Month,
+            _ => Unit::Year,
+        },
+    };
+    range.max(span)
 }
 
 pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
@@ -2469,6 +2593,130 @@ mod tests {
         // Corrected to 2019: it overlaps December 2019, so a search finds it.
         assert_eq!(days.imprecise, 1);
         assert_eq!(found(&conn, december).len(), 3);
+    }
+
+    #[test]
+    fn timeline_unit_from_the_range_and_the_results() {
+        let unit = |taken: &[&str], corrected: &[(usize, &str)], after: &str, before: &str| {
+            let found: Vec<Option<&str>> = taken.iter().map(|t| Some(*t)).collect();
+            let conn = index_taken(&found, corrected);
+            let given = |s: &str| (!s.is_empty()).then(|| s.to_string());
+            let a = FilterArgs {
+                after: given(after),
+                before: given(before),
+                ..Default::default()
+            };
+            timeline_auto(&conn, &a).unwrap().unit
+        };
+        let (year, month, day) = (Unit::Year, Unit::Month, Unit::Day);
+        // No date filter: the span of the results' dates.
+        assert_eq!(unit(&[], &[], "", ""), year);
+        // One day, however many files: months of its year, not days.
+        assert_eq!(unit(&["2019-05-28T10:00:00"], &[], "", ""), month);
+        let one_day = ["2019-05-28T08:00:00", "2019-05-28T23:59:59+02:00"];
+        assert_eq!(unit(&one_day, &[], "", ""), month);
+        // Within a month, and within two: days.
+        assert_eq!(
+            unit(&["2019-05-02T10:00:00", "2019-05-28"], &[], "", ""),
+            day
+        );
+        assert_eq!(
+            unit(&["2019-05-01", "2019-07-01T12:00:00"], &[], "", ""),
+            day
+        );
+        assert_eq!(unit(&["2019-05-01", "2019-07-03"], &[], "", ""), month);
+        // Within a year, and within three: months.
+        assert_eq!(unit(&["2019-01-05", "2019-11-30"], &[], "", ""), month);
+        assert_eq!(
+            unit(&["2017-01-01", "2019-12-31T23:00:00"], &[], "", ""),
+            month
+        );
+        // Many years: years.
+        assert_eq!(unit(&["2010-06-01", "2019-12-31"], &[], "", ""), year);
+        assert_eq!(unit(&["2016-11-30", "2020-01-02"], &[], "", ""), year);
+        // Dated only to a year or a month: the span is that of the files
+        // with a day, the others are counted apart.
+        let mixed = ["2019-05-27", "2019-05-28", "2019-01-01"];
+        assert_eq!(unit(&mixed, &[(2, "2019-05")], "", ""), day);
+        assert_eq!(unit(&mixed, &[(2, "2019")], "", ""), day);
+        assert_eq!(unit(&mixed, &[(2, "2010")], "", ""), day);
+        assert_eq!(unit(&["2019-05-28"], &[(0, "2019")], "", ""), year);
+        // Without a day: months only.
+        let months = ["2019-01-01", "2019-01-01", "2019-01-01"];
+        assert_eq!(
+            unit(
+                &months,
+                &[(0, "2019-05"), (1, "2019-05"), (2, "2019-05")],
+                "",
+                ""
+            ),
+            month
+        );
+        assert_eq!(
+            unit(
+                &months,
+                &[(0, "2019-05"), (1, "2019-06"), (2, "2019")],
+                "",
+                ""
+            ),
+            month
+        );
+        assert_eq!(
+            unit(
+                &months,
+                &[(0, "2017-01"), (1, "2019-12"), (2, "2018")],
+                "",
+                ""
+            ),
+            month
+        );
+        assert_eq!(
+            unit(
+                &months,
+                &[(0, "2016-12"), (1, "2020-01"), (2, "2018")],
+                "",
+                ""
+            ),
+            year
+        );
+
+        // A date filter wider than the results: as without one.
+        let may = ["2019-05-02T10:00:00", "2019-05-28"];
+        assert_eq!(unit(&may, &[], "2000", "2030"), day);
+        assert_eq!(unit(&may, &[], "2019", ""), day);
+        assert_eq!(unit(&["2019-05-28"], &[], "2010", "2020"), month);
+        // A narrower one keeps its own unit.
+        assert_eq!(unit(&["2019-05-28"], &[], "2019-05", "2019-06"), day);
+        assert_eq!(unit(&["2019-05-28"], &[], "2019", "2020"), month);
+        assert_eq!(
+            unit(&["2015-01-01", "2019-05-28"], &[], "2018", "2020"),
+            month
+        );
+        assert_eq!(unit(&[], &[], "2019-05", "2019-06"), day);
+        // Not periods, or an empty range: as no filter.
+        assert_eq!(unit(&["2019-05-28"], &[], "2019", "2020-13"), month);
+        assert_eq!(unit(&[], &[], "2020", "2019"), year);
+    }
+
+    #[test]
+    fn days_of_periods() {
+        assert_eq!(period_day("1970"), Some(0));
+        assert_eq!(period_day("1970-01-02"), Some(1));
+        assert_eq!(period_day("2000-03-01"), Some(11_017));
+        assert_eq!(period_day("0000-01-01"), Some(-719_528));
+        assert_eq!(range_days(Some("2020-02"), Some("2020-03")), Some(29));
+        assert_eq!(range_days(Some("2019-02"), Some("2019-03")), Some(28));
+        for bad in [
+            "",
+            "19",
+            "2019-2",
+            "2019-02-29",
+            "2019-00",
+            "2019-06-14T10:00",
+            "x019",
+        ] {
+            assert_eq!(period_day(bad), None, "{bad}");
+        }
     }
 
     #[test]

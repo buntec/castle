@@ -570,10 +570,14 @@ export type TimelineReply = {
   imprecise: number;
 };
 
-/** How all files a search finds spread over time, whatever the page shown. */
+/**
+ * How all files a search finds spread over time, whatever the page shown.
+ * `auto`: the finer of the units the date range and the files' dates call
+ * for; the reply says which.
+ */
 export function timeline(
   filters: Filters,
-  unit: TimeUnit,
+  unit: TimeUnit | 'auto',
   signal?: AbortSignal,
   located = false,
 ): Promise<TimelineReply> {

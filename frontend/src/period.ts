@@ -76,8 +76,10 @@ function spanDays(after: string, before: string): number | null {
 }
 
 /**
- * The unit a timeline of this range shows: days for up to two months,
- * months for up to three years, else years.
+ * The unit a timeline of this range calls for: days for up to two months,
+ * months for up to three years, else years. The server's timeline may pick
+ * a finer one from the files' dates (`query::timeline_unit`, the same
+ * thresholds).
  */
 export function unitFor(after: string, before: string): TimeUnit {
   const days = spanDays(after, before);
@@ -88,10 +90,23 @@ export function unitFor(after: string, before: string): TimeUnit {
 /** Most bars drawn; a longer run shows only the periods with files. */
 export const MAX_BARS = 400;
 
+/** The first and last day of the year around a month or year, or the month around a day. */
+function enclosing(period: string): {first: Day; last: Day} | null {
+  const p = parsePeriod(period);
+  if (p == null) return null;
+  const {y, m} = p.start;
+  return p.unit === 'day'
+    ? {first: {y, m, d: 1}, last: {y, m, d: daysIn(y, m)}}
+    : {first: {y, m: 1, d: 1}, last: {y, m: 12, d: 31}};
+}
+
 /**
- * Every period of `unit` from the first to the last with files, widened to
- * the range searched, so empty periods show as gaps. An empty range (before
- * at or before after) widens nothing.
+ * Every period of `unit` the timeline shows, so empty periods show as gaps:
+ * from the first to the last with files, widened to the year (of months)
+ * or month (of days) around them, so a narrow result shows in context. A
+ * range searched that is narrower than that is shown whole instead; a
+ * wider one only cuts it. Without files, the range searched, if it has
+ * both bounds. An empty range (before at or before after) changes nothing.
  */
 export function periodsToShow(
   withFiles: string[],
@@ -103,17 +118,33 @@ export function periodsToShow(
   const to = parsePeriod(before);
   const days = spanDays(after, before);
   const isEmptyRange = days != null && days <= 0;
-  let first = withFiles[0] ?? null;
-  let last = withFiles[withFiles.length - 1] ?? null;
-  if (from != null && !isEmptyRange) {
-    const p = periodOf(from.start, unit);
-    if (p != null && (first == null || p < first)) first = p;
+  // The range's first and last day: the bound is exclusive.
+  const rangeFirst = from == null || isEmptyRange ? null : from.start;
+  const rangeLast = to == null || isEmptyRange ? null : fromDayNumber(dayNumber(to.start) - 1);
+  const filesFirst = withFiles[0] ?? null;
+  const filesLast = withFiles[withFiles.length - 1] ?? null;
+  let firstDay: Day | null = rangeFirst;
+  let lastDay: Day | null = rangeLast;
+  const lo = filesFirst == null ? null : enclosing(filesFirst);
+  const hi = filesLast == null ? null : enclosing(filesLast);
+  if (lo != null && hi != null) {
+    const padFirst = dayNumber(lo.first);
+    const padLast = dayNumber(hi.last);
+    const isNarrower =
+      rangeFirst != null &&
+      rangeLast != null &&
+      dayNumber(rangeLast) - dayNumber(rangeFirst) < padLast - padFirst;
+    if (!isNarrower) {
+      firstDay = rangeFirst != null && dayNumber(rangeFirst) > padFirst ? rangeFirst : lo.first;
+      lastDay = rangeLast != null && dayNumber(rangeLast) < padLast ? rangeLast : hi.last;
+    }
   }
-  if (to != null && !isEmptyRange) {
-    // The bound is exclusive: the range ends the day before it.
-    const p = periodOf(fromDayNumber(dayNumber(to.start) - 1), unit);
-    if (p != null && (last == null || p > last)) last = p;
-  }
+  let first = firstDay == null || lastDay == null ? null : periodOf(firstDay, unit);
+  let last = firstDay == null || lastDay == null ? null : periodOf(lastDay, unit);
+  // The files' periods are always shown, such as one dated to a whole
+  // month that overlaps a range starting within it.
+  if (filesFirst != null && (first == null || filesFirst < first)) first = filesFirst;
+  if (filesLast != null && (last == null || filesLast > last)) last = filesLast;
   if (first == null || last == null) return [];
   const all: string[] = [];
   for (let p: string | null = first; p != null && p <= last; p = nextPeriod(p)) {

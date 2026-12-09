@@ -933,7 +933,8 @@ struct FindQuery {
     /// asc (the default) or desc
     order: Option<String>,
     limit: Option<usize>,
-    /// `/timeline` only: year (the default), month or day.
+    /// `/timeline` only: year (the default), month, day, or `auto`: the
+    /// finer of what the date range and the results' dates call for.
     unit: Option<String>,
     /// `/folders` only: the device to list; without one, the devices.
     device: Option<String>,
@@ -1052,9 +1053,13 @@ async fn timeline(
     State(app): State<Shared>,
     Query(mut q): Query<FindQuery>,
 ) -> Result<Response, ApiError> {
+    // None: auto.
     let unit = match q.unit.take().as_deref().map(str::trim) {
-        None | Some("") => query::Unit::Year,
-        Some(u) => query::Unit::parse(u).ok_or_else(|| bad_request(format!("unknown unit {u}")))?,
+        None | Some("") => Some(query::Unit::Year),
+        Some("auto") => None,
+        Some(u) => {
+            Some(query::Unit::parse(u).ok_or_else(|| bad_request(format!("unknown unit {u}")))?)
+        }
     };
     // They do not matter here, so a value `/find` would refuse is no error.
     (q.sort, q.order, q.limit) = (None, None, None);
@@ -1062,7 +1067,11 @@ async fn timeline(
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))??;
     let reply = with_index(&app, move |_, conn| {
-        query::timeline(conn, &args, unit).map_err(|e| bad_request(format!("{e:#}")))
+        match unit {
+            Some(unit) => query::timeline(conn, &args, unit),
+            None => query::timeline_auto(conn, &args),
+        }
+        .map_err(|e| bad_request(format!("{e:#}")))
     })
     .await?;
     // Counts of the user's files by date: never kept by the browser either.
@@ -3916,6 +3925,41 @@ mod tests {
             t["buckets"],
             serde_json::json!([bucket("2019-12-31", 2), bucket("2020-01-01", 1)])
         );
+        // Auto: the finer of what the range and the results' dates call for.
+        // Both files of 31 December 2019, in a range of 20 years: months.
+        let t = timeline("unit=auto&after=2000&before=2020").await;
+        assert_eq!(t["unit"], "month");
+        assert_eq!(t["buckets"], serde_json::json!([bucket("2019-12", 2)]));
+        // In a range of a day: its days, as with no auto.
+        let t = timeline("unit=auto&after=2019-12-31&before=2020").await;
+        assert_eq!(t["unit"], "day");
+        assert_eq!(t["buckets"], serde_json::json!([bucket("2019-12-31", 2)]));
+        // Two days in two months: days.
+        let t = timeline("unit=auto&after=2019-12-31&before=2020-01-02").await;
+        assert_eq!(t["unit"], "day");
+        // The files dated to a day span two months: days. The one dated
+        // only to 2020 is counted apart.
+        let t = timeline("unit=auto").await;
+        assert_eq!(t["unit"], "day");
+        assert_eq!(t["imprecise"], 1);
+        // Only the one dated to 2020: years.
+        let t = timeline("unit=auto&after=2020-03").await;
+        assert_eq!(t["unit"], "year");
+        assert_eq!(t["buckets"], serde_json::json!([bucket("2020", 1)]));
+        // One file of one day, in a range of a month (a click on a month's
+        // bar) or of two: days, as without auto, so a click or a drag
+        // always narrows the timeline.
+        let t = timeline("unit=auto&after=2020-02&before=2020-03").await;
+        assert_eq!(t["unit"], "day");
+        assert_eq!(t["buckets"], serde_json::json!([bucket("2020-02-29", 1)]));
+        let t = timeline("unit=auto&after=2020-02&before=2020-04").await;
+        assert_eq!(t["unit"], "day");
+        // In a range of more than two months: months.
+        let t = timeline("unit=auto&after=2020-02&before=2020-05").await;
+        assert_eq!(t["unit"], "month");
+        // No dated file: years.
+        let t = timeline("unit=auto&text=fox").await;
+        assert_eq!(t["unit"], "year");
         // The map's: only files with a location, which none of these has.
         let t = timeline("located=true").await;
         assert_eq!(t["buckets"], serde_json::json!([]));
