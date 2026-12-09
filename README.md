@@ -15,6 +15,8 @@ back to its original hierarchy, with optional filters and earlier versions.
 **Status: early.** [Store format 1](https://buntec.github.io/castle/store-format/)
 is stable. **Docs:** [buntec.github.io/castle](https://buntec.github.io/castle/).
 
+<https://github.com/user-attachments/assets/78d13c4c-99a1-4e46-8f5d-4b7e4fc1525f>
+
 ## Install
 
 - **Release binaries** (macOS, static Linux):
