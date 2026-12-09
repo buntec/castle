@@ -62,7 +62,8 @@ export async function scenes(demo: Demo) {
   await demo.calm();
   await demo.pause(1200);
 
-  // 3. The map: every photo with a location; a box around Japan finds the Kyoto trip.
+  // 3. The map: every photo with a location; a box around Japan finds the Kyoto trip,
+  //    which the timeline shows by day.
   await demo.click(role('button', 'Close details'));
   await demo.click(role('button', 'Clear all'));
   await demo.click(role('radio', 'Map'));
@@ -80,7 +81,11 @@ export async function scenes(demo: Demo) {
   await demo.pause(1000);
   await demo.click(role('radio', 'Grid'));
   await shows(demo, /^7 files$/);
-  await demo.pause(1400);
+  await demo.pause(900);
+  // The timeline scales to the matches: the trip's days, not years.
+  await demo.click(role('switch', 'Timeline'));
+  await demo.both((p) => p.locator('[role=slider]').waitFor({ state: 'visible' }));
+  await demo.pause(2200);
   await demo.calm();
   await demo.pause(1200);
 
