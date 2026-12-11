@@ -24,11 +24,13 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::watch;
+
+use crate::secret::Kept;
 
 /// The tailscale CLI: on PATH, or the one inside the macOS app.
 #[cfg(target_os = "macos")]
@@ -55,8 +57,6 @@ const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LEN: usize = 10;
 
 const TOKEN_FILE: &str = "tailnet-token";
-/// How often a running server reads the token file again, to notice a reset.
-const TOKEN_RELOAD: Duration = Duration::from_secs(1);
 const ROUTES_DIR: &str = "tailscale-routes";
 
 /// Whether the UI is on the tailnet yet, as the UI shows it.
@@ -247,9 +247,7 @@ pub struct Tailnet {
     /// Where `tailscale serve` forwards to: the tailnet listener.
     proxy: String,
     /// `tailnet-token` in the data directory.
-    token_file: PathBuf,
-    /// The token, and when it was last read.
-    token: Mutex<(String, Instant)>,
+    token: Kept,
     cookie: String,
     programs: Vec<PathBuf>,
     /// `tailscale-routes/<port>`, the record of the route castle created.
@@ -286,8 +284,7 @@ impl Tailnet {
         Tailnet {
             port,
             proxy: format!("http://127.0.0.1:{target}"),
-            token_file: data_dir.join(TOKEN_FILE),
-            token: Mutex::new((token, Instant::now())),
+            token: Kept::new(data_dir.join(TOKEN_FILE), token),
             // `__Host-`: the browser takes it only from HTTPS, for the whole
             // host and path `/`, so no other path or plain-HTTP service on
             // the host can set one that shadows it.
@@ -314,24 +311,10 @@ impl Tailnet {
     }
 
     /// The token a signed-in browser's cookie holds: the one in the file,
-    /// read again at most every `TOKEN_RELOAD`, so a reset signs every device
-    /// out of a running server too.
+    /// read again within a second, so a reset signs every device out of a
+    /// running server too.
     pub fn token(&self) -> String {
-        self.token_within(TOKEN_RELOAD)
-    }
-
-    fn token_within(&self, max_age: Duration) -> String {
-        let mut token = self.token.lock().unwrap();
-        if token.1.elapsed() >= max_age {
-            // Unreadable (or emptied) meanwhile: keep the one there was.
-            if let Ok(s) = std::fs::read_to_string(&self.token_file)
-                && !s.trim().is_empty()
-            {
-                token.0 = s.trim().to_string();
-            }
-            token.1 = Instant::now();
-        }
-        token.0.clone()
+        self.token.get()
     }
 
     /// The session cookie's name: per port, as cookies are shared between
@@ -628,23 +611,7 @@ pub fn display_code(code: &str) -> String {
 /// The tailnet token: the one kept in `data_dir`, or a new one (kept there)
 /// if there is none or `reset`.
 pub fn load_token(data_dir: &Path, reset: bool) -> Result<String> {
-    let path = data_dir.join(TOKEN_FILE);
-    if !reset {
-        match std::fs::read_to_string(&path) {
-            Ok(s) if !s.trim().is_empty() => return Ok(s.trim().to_string()),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        }
-    }
-    std::fs::create_dir_all(data_dir)
-        .with_context(|| format!("creating {}", data_dir.display()))?;
-    let token = crate::web::random_token()?;
-    // Whole or not at all: a running server reads it again any time.
-    let new = data_dir.join(format!("{TOKEN_FILE}.new"));
-    crate::store::write_private(&new, token.as_bytes())?;
-    std::fs::rename(&new, &path).with_context(|| format!("writing {}", path.display()))?;
-    Ok(token)
+    crate::secret::load(&data_dir.join(TOKEN_FILE), reset)
 }
 
 /// A QR code of `text` for a terminal: light modules drawn as blocks, as
@@ -837,10 +804,10 @@ mod tests {
         assert_eq!(t.token(), first);
         let reset = load_token(dir.as_path(), true).unwrap();
         assert_eq!(t.token(), first, "read again only every second");
-        assert_eq!(t.token_within(Duration::ZERO), reset);
+        assert_eq!(t.token.within(Duration::ZERO), reset);
         // A file gone meanwhile keeps the token there was.
         std::fs::remove_file(dir.join(TOKEN_FILE)).unwrap();
-        assert_eq!(t.token_within(Duration::ZERO), reset);
+        assert_eq!(t.token.within(Duration::ZERO), reset);
     }
 
     #[test]

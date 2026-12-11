@@ -447,6 +447,7 @@ castle service install     # start now and at every login
 castle service open        # open the UI signed in
 castle service status
 castle service restart     # after an upgrade or config change
+castle service sign-out    # sign every browser out
 castle service uninstall
 ```
 
@@ -470,8 +471,17 @@ castle service uninstall
 - Never opens a browser or prints a sign-in link. Writes the link to
   `$XDG_STATE_HOME/castle/serve-url` (else `~/.local/state/castle/serve-url`)
   with mode `0600` and removes it on stop. `castle service open` verifies the
-  token and opens the link like [`castle open`](commands.md#export-open). Each
-  restart changes the link.
+  token and opens the link like [`castle open`](commands.md#export-open).
+- Each restart (an upgrade, a crash, a reboot) changes the link, but browsers
+  stay signed in: the link only buys a cookie, which holds a session secret kept
+  in `~/.local/share/castle/serve-session` (`$XDG_DATA_HOME/castle/`, mode
+  `0600`, outside the store) and lasts 400 days, also after quitting the
+  browser. A plain `castle serve` keeps no secret: its restarts sign browsers
+  out.
+- `castle service sign-out` writes a new session secret, signing every local
+  browser out. The running service picks it up within a second, without a
+  restart. `castle service open` signs a browser in again. Tailnet devices are
+  not affected (see `--tailscale-reset`).
 - `install` and `restart` wait up to 30 seconds for `ready`; if still starting
   (reindexing, waiting on an ingest, or failing), check `status` and the logs.
 - Auto-restarts on failure: on macOS at most once a minute; on Linux after 10
@@ -481,7 +491,8 @@ castle service uninstall
   kill). `uninstall` keeps the unit file if stopping fails so it can be retried.
 - With Home Manager (`programs.castle.service`, see
   [Home Manager](install.md#the-web-ui-in-the-background)), `install` and
-  `uninstall` are refused while `open`, `status`, and `restart` work.
+  `uninstall` are refused while `open`, `status`, `restart`, and `sign-out`
+  work.
 - With `serve.tailscale = true` in config, the service serves the
   [tailnet](#over-tailscale) too and removes its route on stop. It shows no QR
   code; sign devices in with **Connect a device** in the UI.
@@ -538,7 +549,12 @@ How `--tailscale` manages `tailscale serve`:
 
 - The local listener answers only `localhost`, `127.0.0.1`, or `[::1]` hosts.
 - Local API access requires the random per-run token in the startup link (or
-  `serve-url` file).
+  `serve-url` file), traded for an `HttpOnly`, `SameSite=Strict` cookie
+  (`castle_session_<port>`). For a plain `serve` the cookie holds that token
+  and ends with the browser session. Under `castle service` it holds the kept
+  session secret instead, for 400 days: a leaked link stops working at the next
+  restart, a signed-in browser does not. `castle service sign-out` ends every
+  such session.
 - The tailnet listener answers only the machine's tailnet host and port, and
   serves the API only to browsers signed in with a one-time code. One-time codes
   sign browsers in to the tailnet only (not on `127.0.0.1`), and the local

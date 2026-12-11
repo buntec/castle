@@ -5,7 +5,10 @@
 //! (see `web::serve`): it never opens a browser, stays on its port (8071 or
 //! `serve.port`) or fails, prints no token, and writes its sign-in link to an
 //! owner-only file (`link_file`) that `castle service open` reads. The token
-//! is new on every start, as for any `serve`.
+//! in the link is new on every start, as for any `serve`, but the session
+//! cookie a browser trades it for holds a secret kept in castle's data
+//! directory (`session_file`), so browsers stay signed in across restarts
+//! and upgrades. `castle service sign-out` replaces that secret.
 //!
 //! Only what the config file cannot say goes into the unit: `--store` and
 //! `--config` when given by flag or environment, `PATH` (launchd's lacks
@@ -65,6 +68,24 @@ fn xdg_dir(var: &str, fallback: &str) -> Result<PathBuf> {
 /// `$XDG_STATE_HOME/castle/serve-url`, else `~/.local/state/castle/serve-url`.
 pub fn link_file() -> Result<PathBuf> {
     Ok(xdg_dir("XDG_STATE_HOME", ".local/state")?.join("castle/serve-url"))
+}
+
+/// Where `serve --service` keeps its session secret: `serve-session` in
+/// castle's data directory (`$XDG_DATA_HOME/castle`, else
+/// `~/.local/share/castle`), next to the tailnet token.
+pub fn session_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("serve-session")
+}
+
+/// `castle service sign-out`: a new session secret, which signs every browser
+/// out of the service's web UI. The running service reads it within a second.
+pub fn sign_out(data_dir: &Path) -> Result<()> {
+    crate::secret::load(&session_file(data_dir), true)?;
+    say!(
+        "signed every browser out of the service's web UI, also of the running service \
+         (within a second, no restart needed); `castle service open` signs a browser in again"
+    );
+    Ok(())
 }
 
 /// Write the sign-in link for `castle service open`, owner-only, replacing
@@ -883,5 +904,26 @@ mod tests {
         remove_link(&path, "http://127.0.0.1:2/#token=b");
         assert!(!path.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn sign_out_replaces_the_session_secret() {
+        let dir = crate::store::tests::temp_dir("service-sign-out");
+        let data_dir = dir.join("castle");
+        let file = session_file(&data_dir);
+        assert_eq!(file, data_dir.join("serve-session"));
+        // A service's first start creates it, a second keeps it.
+        let first = crate::secret::load(&file, false).unwrap();
+        assert_eq!(crate::secret::load(&file, false).unwrap(), first);
+        sign_out(&data_dir).unwrap();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert_ne!(after, first);
+        assert_eq!(after.len(), 64);
+        assert_eq!(crate::secret::load(&file, false).unwrap(), after);
+        #[cfg(unix)]
+        assert_eq!(crate::store::tests::mode(&file) & 0o777, 0o600);
+        // Without a service ever started, it works too.
+        let other = dir.join("other");
+        sign_out(&other).unwrap();
+        assert!(session_file(&other).exists());
     }
 }

@@ -12,7 +12,12 @@
 //! answers only requests addressed to a loopback host name (no DNS
 //! rebinding), and serves the API only to a browser that has presented the
 //! random token printed at startup (or, run by `castle service`, written to
-//! an owner-only file), which it exchanges for a cookie.
+//! an owner-only file), which it exchanges for a cookie. That token is new on
+//! every start. For a plain `serve` the cookie holds it too, so a restart
+//! signs browsers out. Under `--service` the cookie holds a session secret
+//! kept in castle's data directory (`serve-session`, see `secret.rs`) for 400
+//! days, so browsers stay signed in across restarts; `castle service
+//! sign-out` replaces it, which signs them out within a second.
 //! With `--tailscale`, a second listener on 127.0.0.1 serves the tailnet
 //! through `tailscale serve` (`tailscale.rs`): it answers only requests for
 //! the machine's tailnet name, from browsers signed in with a one-time code.
@@ -99,6 +104,9 @@ pub struct Options {
     /// Run as `castle service` does: write the sign-in link to this file
     /// rather than print it, and never move to another port.
     pub link_file: Option<PathBuf>,
+    /// Under `--service`: the session secret's file (`serve-session` in
+    /// castle's data directory), created when missing.
+    pub session_file: Option<PathBuf>,
     /// Serve the tailnet too, with the login kept in this directory
     /// (castle's data directory).
     pub tailscale: Option<PathBuf>,
@@ -129,6 +137,9 @@ struct App {
     theme: Theme,
     /// With `--tailscale`.
     tailnet: Option<Arc<Tailnet>>,
+    /// Under `--service`: what the local cookie holds, kept across restarts.
+    /// Else the startup token is the session secret too.
+    kept_session: Option<crate::secret::Kept>,
     /// `serve.allow_remove`: written into index.html, and checked by
     /// `/api/remove`.
     allow_remove: bool,
@@ -151,6 +162,7 @@ impl App {
             uploads: Arc::new(tokio::sync::Semaphore::new(web_ingest::MAX_UPLOADS)),
             theme: Theme::System,
             tailnet: None,
+            kept_session: None,
             allow_remove: true,
             info: crate::info::Setup::bare(root.clone()),
             root,
@@ -185,12 +197,26 @@ impl App {
         self.tailnet = Some(tailnet);
         self
     }
+
+    fn with_kept_session(mut self, session: crate::secret::Kept) -> App {
+        self.kept_session = Some(session);
+        self
+    }
+
+    /// What a local browser's cookie must hold.
+    fn session_secret(&self) -> String {
+        match &self.kept_session {
+            Some(k) => k.get(),
+            None => self.token.clone(),
+        }
+    }
 }
 
 /// Which listener a request came in on: what it must present.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Side {
-    /// 127.0.0.1, from this machine's browsers: the startup token.
+    /// 127.0.0.1, from this machine's browsers: the startup token, then
+    /// the session secret.
     Local,
     /// From `tailscale serve`: a one-time code, then the tailnet token.
     Tailnet,
@@ -215,6 +241,11 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
     let token = match std::env::var("CASTLE_WEB_TOKEN") {
         Ok(t) if !t.is_empty() => t,
         _ => random_token()?,
+    };
+
+    let session_secret = match &opts.session_file {
+        Some(file) => Some(crate::secret::load(file, false)?),
+        None => None,
     };
 
     let tailnet_token = match &opts.tailscale {
@@ -242,6 +273,9 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         .with_theme(opts.theme)
         .with_allow_remove(opts.allow_remove)
         .with_info(opts.info);
+        if let (Some(file), Some(secret)) = (opts.session_file, session_secret) {
+            app = app.with_kept_session(crate::secret::Kept::new(file, secret));
+        }
         // `tailscale serve` forwards to a listener of its own, on any free port.
         let mut tailnet_listener = None;
         if let (Some(dir), Some(tailnet_token)) = (&opts.tailscale, tailnet_token) {
@@ -607,7 +641,7 @@ async fn require_session(
     let (name, token, hint) = match (side, &app.tailnet) {
         (Side::Local, _) => (
             app.cookie.as_str(),
-            app.token.clone(),
+            app.session_secret(),
             "open the link that `castle serve` printed to sign in",
         ),
         (Side::Tailnet, Some(t)) => (
@@ -632,7 +666,9 @@ struct SessionRequest {
 }
 
 /// Trade the startup token for a session cookie. The cookie, unlike the
-/// token in the link, is never visible to page scripts.
+/// token in the link, is never visible to page scripts. Under `--service` it
+/// holds the kept session secret, for 400 days: it outlives restarts (which
+/// change the link) and quitting the browser.
 async fn session(
     State(app): State<Shared>,
     axum::Json(req): axum::Json<SessionRequest>,
@@ -640,9 +676,14 @@ async fn session(
     if !same(req.token.as_bytes(), app.token.as_bytes()) {
         return error(StatusCode::UNAUTHORIZED, "this link is not valid (anymore)");
     }
+    let max_age = match app.kept_session {
+        Some(_) => format!("; Max-Age={COOKIE_MAX_AGE}"),
+        None => String::new(),
+    };
     let cookie = format!(
-        "{}={}; Path=/; HttpOnly; SameSite=Strict",
-        app.cookie, app.token
+        "{}={}; Path=/{max_age}; HttpOnly; SameSite=Strict",
+        app.cookie,
+        app.session_secret()
     );
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
 }
@@ -652,9 +693,9 @@ struct PairRequest {
     code: String,
 }
 
-/// How long a device stays signed in to the tailnet: 400 days, the most
-/// browsers keep a cookie.
-const TAILNET_COOKIE_MAX_AGE: u64 = 400 * 24 * 60 * 60;
+/// How long a browser stays signed in to a service, or a device to the
+/// tailnet: 400 days, the most browsers keep a cookie.
+const COOKIE_MAX_AGE: u64 = 400 * 24 * 60 * 60;
 
 /// Trade a one-time code for the tailnet's session cookie.
 async fn pair(State(app): State<Shared>, axum::Json(req): axum::Json<PairRequest>) -> Response {
@@ -668,7 +709,7 @@ async fn pair(State(app): State<Shared>, axum::Json(req): axum::Json<PairRequest
         );
     }
     let cookie = format!(
-        "{}={}; Path=/; Max-Age={TAILNET_COOKIE_MAX_AGE}; HttpOnly; Secure; SameSite=Strict",
+        "{}={}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; Secure; SameSite=Strict",
         t.cookie(),
         t.token()
     );
@@ -2918,6 +2959,102 @@ mod tests {
             .unwrap();
         let (status, _, _) = call(&app, req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    fn sign_in_req(token: &str) -> Request<Body> {
+        Request::post("/api/session")
+            .header(header::HOST, "127.0.0.1:8071")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!("{{\"token\":\"{token}\"}}")))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_service_keeps_browsers_signed_in_across_restarts() {
+        let dir = crate::store::tests::temp_dir("web-kept-session");
+        let file = crate::service::session_file(&dir);
+        let secret = crate::secret::load(&file, false).unwrap();
+        // A service as it starts: a new link token, the kept secret.
+        let start = |token: &str| {
+            let app = Arc::new(
+                App::new(
+                    PathBuf::from("/nonexistent"),
+                    "test".into(),
+                    token.into(),
+                    "castle_session_8071".into(),
+                )
+                .with_kept_session(crate::secret::Kept::new(
+                    file.clone(),
+                    crate::secret::load(&file, false).unwrap(),
+                )),
+            );
+            (router(app.clone()), app)
+        };
+        let (first, _) = start("link-one");
+
+        // The link token buys a lasting cookie with the session secret.
+        let (status, headers, _) = call(&first, sign_in_req("link-one")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            set.starts_with(&format!("castle_session_8071={secret};")),
+            "{set}"
+        );
+        for part in ["HttpOnly", "SameSite=Strict", "Max-Age=34560000"] {
+            assert!(set.contains(part), "{set}");
+        }
+        assert!(!set.contains("link-one"), "{set}");
+        let cookie = format!("castle_session_8071={secret}");
+        let (status, _, _) = call(&first, get("/api/tailnet", Some(&cookie))).await;
+        assert_eq!(status, StatusCode::OK);
+        // The link token itself is no session.
+        let old = "castle_session_8071=link-one";
+        let (status, _, _) = call(&first, get("/api/tailnet", Some(old))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Restarted: the old link no longer works, the cookie still does.
+        let (second, app) = start("link-two");
+        let (status, _, _) = call(&second, sign_in_req("link-one")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(&second, get("/api/tailnet", Some(&cookie))).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // `castle service sign-out` rewrites the file: signed out, at once
+        // once the running service reads it again.
+        crate::service::sign_out(&dir).unwrap();
+        app.kept_session.as_ref().unwrap().read_again();
+        let (status, _, _) = call(&second, get("/api/tailnet", Some(&cookie))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // The link signs in again, with the new secret.
+        let (status, headers, _) = call(&second, sign_in_req("link-two")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let new = std::fs::read_to_string(&file).unwrap();
+        assert_ne!(new, secret);
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            set.starts_with(&format!("castle_session_8071={new};")),
+            "{set}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plain_serve_signs_in_with_its_startup_token() {
+        let app = router(Arc::new(App::new(
+            PathBuf::from("/nonexistent"),
+            "test".into(),
+            "startup".into(),
+            "castle_session_8071".into(),
+        )));
+        let (status, headers, _) = call(&app, sign_in_req("startup")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        // A session cookie: it ends with the browser, as before.
+        assert_eq!(
+            headers[header::SET_COOKIE],
+            "castle_session_8071=startup; Path=/; HttpOnly; SameSite=Strict"
+        );
+        let c = Some("castle_session_8071=startup");
+        let (status, _, _) = call(&app, get("/api/tailnet", c)).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]

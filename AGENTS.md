@@ -67,6 +67,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/web.rs`        | `serve`                                                 |
 | `src/web_ingest.rs` | `serve`'s *Add files*: uploads into the store           |
 | `src/service.rs`    | `service`: `serve` under launchd / systemd              |
+| `src/secret.rs`     | kept secrets (tailnet token, service session): reload |
 | `src/tailscale.rs`  | `serve --tailscale`: route, one-time codes, login token |
 | `src/thumb.rs`      | in-memory photo previews                                |
 | `src/progress.rs`   | progress bars on stderr, `say!`                         |
