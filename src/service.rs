@@ -905,6 +905,7 @@ mod tests {
         assert!(!path.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
     #[test]
     fn sign_out_replaces_the_session_secret() {
         let dir = crate::store::tests::temp_dir("service-sign-out");

@@ -79,6 +79,15 @@ pub fn load(path: &Path, reset: bool) -> Result<String> {
     std::fs::rename(&new, path).with_context(|| format!("writing {}", path.display()))?;
     // Durable before saying so: a crash must not bring back a revoked secret.
     crate::store::sync_dir(dir)?;
+    // A filesystem without permissions shows any file as readable by all:
+    // replacing it again on every read would sign every browser out at once.
+    if let Stored::Exposed = read(path)? {
+        anyhow::bail!(
+            "cannot keep {} readable only by you: its filesystem ignores permissions; \
+             set XDG_DATA_HOME to a directory on another one",
+            path.display()
+        );
+    }
     Ok(secret)
 }
 
