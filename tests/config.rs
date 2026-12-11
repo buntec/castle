@@ -205,7 +205,7 @@ fn configured_tools_and_ocr_on_ingest() {
     assert!(ok, "{err}");
     // pdfinfo is missing on empty PATH: reported, while filename dates still apply.
     assert!(
-        err.contains("without their date from the PDF: `pdfinfo` not found"),
+        err.contains("without PDF dates: `pdfinfo` not found"),
         "{err}"
     );
     let (ok, out, err) = run(&["find", "zebracorn", "--hashes"], &env);

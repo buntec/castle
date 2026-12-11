@@ -104,6 +104,8 @@ pub struct Options {
     pub tailscale: Option<PathBuf>,
     /// Whether the UI may remove files from the store (`serve.allow_remove`).
     pub allow_remove: bool,
+    /// What `/api/info` reports on.
+    pub info: crate::info::Setup,
 }
 
 struct App {
@@ -130,6 +132,8 @@ struct App {
     /// `serve.allow_remove`: written into index.html, and checked by
     /// `/api/remove`.
     allow_remove: bool,
+    /// What `/api/info` reports on.
+    info: crate::info::Setup,
 }
 
 impl App {
@@ -137,7 +141,6 @@ impl App {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         App {
             ocr: ocr_jobs::Queue::new(root.clone(), crate::config::DEFAULT_OCR_JOBS),
-            root,
             device,
             token,
             cookie,
@@ -149,6 +152,8 @@ impl App {
             theme: Theme::System,
             tailnet: None,
             allow_remove: true,
+            info: crate::info::Setup::bare(root.clone()),
+            root,
         }
     }
 
@@ -168,6 +173,11 @@ impl App {
 
     fn with_allow_remove(mut self, allow: bool) -> App {
         self.allow_remove = allow;
+        self
+    }
+
+    fn with_info(mut self, info: crate::info::Setup) -> App {
+        self.info = info;
         self
     }
 
@@ -230,7 +240,8 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         )
         .with_ocr(opts.ocr_langs, opts.ocr_jobs, opts.ocr_on_ingest)
         .with_theme(opts.theme)
-        .with_allow_remove(opts.allow_remove);
+        .with_allow_remove(opts.allow_remove)
+        .with_info(opts.info);
         // `tailscale serve` forwards to a listener of its own, on any free port.
         let mut tailnet_listener = None;
         if let (Some(dir), Some(tailnet_token)) = (&opts.tailscale, tailnet_token) {
@@ -456,6 +467,7 @@ fn router_for(app: Shared, side: Side) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(SELECTION_BODY_LIMIT)),
         )
         .route("/stats", get(stats))
+        .route("/info", get(info))
         .route("/dups", get(dups))
         .route("/ocr", get(ocr_list).post(ocr_start))
         .route("/ocr/languages", get(ocr_languages))
@@ -2412,6 +2424,17 @@ async fn stats(State(app): State<Shared>) -> Result<Response, ApiError> {
     Ok(axum::Json(stats).into_response())
 }
 
+/// What this castle is and how it is set up, as `castle info --json`.
+async fn info(State(app): State<Shared>) -> Result<Response, ApiError> {
+    let langs = installed_langs(&app).await.ok();
+    let setup = app.info.clone();
+    // Looks at files and may ask systemd whether the service is installed.
+    let info = tokio::task::spawn_blocking(move || setup.gather(langs))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(axum::Json(info).into_response())
+}
+
 #[derive(Deserialize)]
 struct DupsQuery {
     limit: Option<usize>,
@@ -2895,6 +2918,44 @@ mod tests {
             .unwrap();
         let (status, _, _) = call(&app, req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn info_is_for_signed_in_browsers_on_both_listeners() {
+        let (local, tailnet) = tailnet_apps();
+        let local_cookie = "castle_session_8071=local-secret";
+        let tailnet_cookie = "__Host-castle_tailnet_8071=tailnet-secret";
+
+        let (status, _, _) = call(&local, get("/api/info", None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(&tailnet, tailnet_req("GET", "/api/info", None, "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let req = tailnet_req("GET", "/api/info", Some(local_cookie), "");
+        assert_eq!(call(&tailnet, req).await.0, StatusCode::UNAUTHORIZED);
+
+        let (status, _, local_body) = call(&local, get("/api/info", Some(local_cookie))).await;
+        assert_eq!(status, StatusCode::OK, "{local_body}");
+        let req = tailnet_req("GET", "/api/info", Some(tailnet_cookie), "");
+        let (status, _, tailnet_body) = call(&tailnet, req).await;
+        assert_eq!(status, StatusCode::OK, "{tailnet_body}");
+
+        for body in [local_body, tailnet_body] {
+            let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(info["store"], "/nonexistent");
+            assert_eq!(info["store_exists"], false);
+            assert_eq!(info["index"], "/nonexistent/index.sqlite");
+            // No config file was given to this app.
+            assert_eq!(info["config"], serde_json::Value::Null);
+            let tools = info["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), crate::config::TOOLS.len());
+            let restic = tools.iter().find(|t| t["name"] == "restic").unwrap();
+            assert_eq!(restic["package"], "restic");
+            assert_eq!(restic["without"], "backups");
+            for t in tools {
+                assert_eq!(t["found"], t["path"].is_string(), "{t}");
+            }
+        }
     }
 
     fn get(uri: &str, cookie: Option<&str>) -> Request<Body> {

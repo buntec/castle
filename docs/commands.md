@@ -29,6 +29,23 @@ XDG specification).
   an existing file.
 - See [Config file](config.md) for all options.
 
+## info
+
+- `castle info`: what this castle is and how it is set up:
+  - its version, and the git commit when built from a git checkout (compare
+    with [the releases](https://github.com/buntec/castle/releases));
+  - the store, its index, and the config file in use (paths only, never the
+    config's contents), each saying when it is not there;
+  - the [service](#service)'s log: a file on macOS, the `journalctl` command
+    on Linux (it logs to journald), and whether the service is installed;
+  - each optional [external tool](install.md#optional-tools): its path and whether it came
+    from `[tools]` in the config file or `PATH`, or, when missing, the package
+    to install and what is lost without it;
+  - the OCR languages Tesseract has data for.
+- `castle info --json`: the same as [JSON](#json-output).
+- Needs no store and takes no lock. The web UI shows the same in *About*.
+- It goes nowhere: castle never checks for a newer version.
+
 ## ingest
 
 - Copies files into the store without touching originals. On APFS, Btrfs, and
@@ -220,7 +237,7 @@ castle ocr --lang deu+eng 6d941b40
 
 ## JSON output
 
-`find`, `show`, `stats`, `tags`, `dups`, and `export` accept `--json` for
+`find`, `show`, `stats`, `tags`, `dups`, `export`, and `info` accept `--json` for
 scripts and agents:
 
 ```sh
@@ -245,6 +262,7 @@ castle show 6d941b40 --json | jq .stored_at
 | `dups` | `[{"hash", "size", "copies", "sources": [source]}]` |
 | `dups --similar` | `[[photo]]`, largest file first in each group |
 | `export` | `{"to", "to_hex", "archive", "files": [file], "bytes"}` |
+| `info` | Setup object (below) |
 
 - `find --json` returns all matches unless `--limit` is passed. `truncated` is
   `true` if more matched than `--limit`. `near_place` is the resolved `--near`
@@ -278,6 +296,17 @@ castle show 6d941b40 --json | jq .stored_at
     updated folder, or the archive), `archive` (boolean), `bytes` (total size)
   - Each file: `hash`, `path`, `path_hex`, `version` (older version number or
     `null`), `reused` (true if an identical file was already there)
+- `info`:
+  - `version`, `commit` (short git hash, or `null` when built without git)
+  - `store`, `store_exists`, `index` (paths)
+  - `config`: `{"path", "exists"}`, or `null` when `HOME` is not set
+  - `service`: `installed` (boolean, or `null` when that cannot be told),
+    `log_file` (macOS), `log_command` (Linux); `null` where they do not apply
+  - `tools`: `[{"name", "found", "path", "from", "package", "without"}]`, every
+    optional tool; `from` is `config` or `PATH` (`null` when missing),
+    `without` what is lost without it
+  - `ocr_languages`: list, or `null` without Tesseract
+  - Paths are display text, with no `*_hex` fields.
 - Absent values are `null`, except optional `*_hex` fields which are omitted
   when not needed.
 
@@ -455,6 +484,7 @@ Into an archive (`-o` ending in `.zip`, `.tar.gz`, or `.tgz`, not `/`):
   runs, and takes the exclusive lock to save each result.
 - `replicate` takes a shared lock on the source and an exclusive lock on the
   destination (tried without waiting over SSH).
+- `info` and `config` read no store and take no lock.
 - Read-only CLI commands (including `ingest --dry-run` and
   `replicate --dry-run`) take a shared lock, open SQLite read-only, and write
   nothing, so they work on a read-only copy.

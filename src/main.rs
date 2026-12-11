@@ -17,6 +17,7 @@ mod folders;
 #[cfg(test)]
 mod format_tests;
 mod fsync;
+mod info;
 mod ingest;
 mod log;
 mod maintenance;
@@ -116,6 +117,13 @@ enum Cmd {
     /// Summary: sources, stored blobs, duplication, metadata coverage
     Stats {
         /// Print the summary as JSON (see docs/commands.md)
+        #[arg(long)]
+        json: bool,
+    },
+    /// What this castle is and how it is set up: version, store, config
+    /// file, index, service log, and which optional tools it found
+    Info {
+        /// Print it as JSON (see docs/commands.md)
         #[arg(long)]
         json: bool,
     },
@@ -520,6 +528,10 @@ fn main() -> Result<()> {
         };
     }
     config.apply_tools()?;
+    // Reads no store: no lock, and it works before there is one.
+    if let Cmd::Info { json } = cli.cmd {
+        return info::run(&config, json);
+    }
     // Before any lock is taken: see `annotate::read_stdin_hashes`.
     if let Cmd::Tag { hashes, .. } | Cmd::Untag { hashes, .. } = &mut cli.cmd {
         *hashes = annotate::read_stdin_hashes(std::mem::take(hashes))?;
@@ -693,6 +705,7 @@ fn main() -> Result<()> {
                 theme: config.serve_theme.value,
                 tailscale: tailscale.value.then_some(data_dir),
                 allow_remove: config.serve_allow_remove.value,
+                info: info::Setup::of(&config),
             },
         );
     }
@@ -1075,6 +1088,7 @@ fn run(
         | Cmd::Ocr { .. }
         | Cmd::Replicate { .. }
         | Cmd::ReplicateReceive { .. }
+        | Cmd::Info { .. }
         | Cmd::Config { .. } => {
             unreachable!("handled before running other commands")
         }

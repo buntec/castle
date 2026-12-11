@@ -217,3 +217,42 @@ fn export_prints_json() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
 }
+
+#[test]
+fn info_prints_json_without_a_store() {
+    let mut c = Castle::new("info");
+    c.config = c.dir.join("config.toml");
+    // Any executable will do for a tool's configured path.
+    fs::write(&c.config, "[tools]\nbsdtar = \"/bin/cat\"\n").unwrap();
+    let (info, _) = c.json(&["info", "--json"]);
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(info["store_exists"], false);
+    assert!(!c.dir.join("store").exists(), "info creates no store");
+    assert_eq!(
+        info["config"],
+        json!({"path": c.config.display().to_string(), "exists": true})
+    );
+    let bsdtar = info["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "bsdtar")
+        .unwrap();
+    assert_eq!(
+        bsdtar,
+        &json!({
+            "name": "bsdtar",
+            "found": true,
+            "path": "/bin/cat",
+            "from": "config",
+            "package": "libarchive",
+            "without": "comic metadata",
+        })
+    );
+
+    let out = c.run(&["info"]);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("castle "), "{text}");
+    assert!(text.contains("/bin/cat (from config)"), "{text}");
+}

@@ -196,7 +196,8 @@ cargo install --path . --locked     # or: just install
 
 Used when on `PATH` or configured under `[tools]` in the
 [config file](config.md). Run `castle reindex` after installing a tool (`--ocr`
-for OCR).
+for OCR). [`castle info`](commands.md#info), or *About* in the web UI, shows
+which ones castle finds and where.
 
 | Tool | Enables |
 |------|---------|

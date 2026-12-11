@@ -77,10 +77,11 @@ pub static FFMPEG: Tool = Tool::new(
     &[],
 );
 // Counted only by PDF dates; OCR (`--ocr`) checks for it up front.
-pub static PDFINFO: Tool = Tool::new("pdfinfo", "poppler", "their date from the PDF", &[]);
+pub static PDFINFO: Tool = Tool::new("pdfinfo", "poppler", "PDF dates", &[]);
 // For OCR (`--ocr`), which checks for them up front instead of counting.
-pub static PDFTOPPM: Tool = Tool::new("pdftoppm", "poppler", TEXT, &[]);
-pub static TESSERACT: Tool = Tool::new("tesseract", "tesseract", TEXT, &[]);
+const OCR_TEXT: &str = "OCR text of scans";
+pub static PDFTOPPM: Tool = Tool::new("pdftoppm", "poppler", OCR_TEXT, &[]);
+pub static TESSERACT: Tool = Tool::new("tesseract", "tesseract", OCR_TEXT, &[]);
 // Unpacks a RAR comic's (CBR's) ComicInfo.xml: libarchive reads RAR 4 and 5.
 pub static BSDTAR: Tool = Tool::new("bsdtar", "libarchive", "comic metadata", &[]);
 // For `castle backup` and `castle restore`, which fail without it.

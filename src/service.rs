@@ -286,8 +286,36 @@ fn plist_path() -> Result<PathBuf> {
     Ok(home()?.join(format!("Library/LaunchAgents/{LABEL}.plist")))
 }
 
-fn log_path() -> Result<PathBuf> {
+/// The launchd agent's log: its standard output and error.
+pub fn log_path() -> Result<PathBuf> {
     Ok(home()?.join("Library/Logs/castle/serve.log"))
+}
+
+/// The command that shows the systemd unit's log: it logs to journald.
+pub fn journal_command() -> String {
+    format!("journalctl --user -u {UNIT}")
+}
+
+/// Where the service's log is, for `castle info`.
+pub enum Log {
+    File(PathBuf),
+    Command(String),
+}
+
+/// The service's log on this OS; None where there is no service (or no
+/// `HOME`).
+pub fn log() -> Option<Log> {
+    match os().ok()? {
+        Os::Macos => log_path().ok().map(Log::File),
+        Os::Linux => Some(Log::Command(journal_command())),
+    }
+}
+
+/// Whether the service is installed: its unit file is there. None if that
+/// cannot be told (another OS, no `HOME`, no systemd).
+pub fn installed() -> Option<bool> {
+    let path = unit_file(os().ok()?).ok()?;
+    Some(path.exists())
 }
 
 /// Where systemd looks for the unit: under the user manager's
@@ -638,7 +666,7 @@ fn wait_ready(before: Option<&str>, os: Os) -> Result<()> {
         if std::time::Instant::now() > deadline {
             let log = match os {
                 Os::Macos => log_path()?.display().to_string(),
-                Os::Linux => format!("journalctl --user -u {UNIT}"),
+                Os::Linux => journal_command(),
             };
             say!(
                 "still starting after {} s; `castle service status` and the log ({log}) say why",
