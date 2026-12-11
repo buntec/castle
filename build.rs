@@ -60,10 +60,18 @@ fn commit() {
         git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]),
         git(&["symbolic-ref", "-q", "HEAD"]),
     ) {
-        for path in [format!("{common}/{head}"), format!("{common}/packed-refs")] {
-            if Path::new(&path).exists() {
-                println!("cargo:rerun-if-changed={path}");
-            }
+        let packed = Path::new(&common).join("packed-refs");
+        if packed.exists() {
+            println!("cargo:rerun-if-changed={}", packed.display());
+        }
+        // The branch's own file; while it is only in packed-refs, the
+        // nearest directory above it that exists, where the next commit
+        // writes it.
+        let loose = Path::new(&common).join(&head);
+        // Not all of the git directory: that changes with every `git add`.
+        let mut dirs = loose.ancestors().take_while(|p| *p != Path::new(&common));
+        if let Some(watch) = dirs.find(|p| p.exists()) {
+            println!("cargo:rerun-if-changed={}", watch.display());
         }
     }
 }
