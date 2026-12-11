@@ -471,14 +471,18 @@ fn installed_langs(tesseract: &Path) -> Result<Vec<String>> {
     if !out.status.success() {
         bail!("`tesseract --list-langs` failed");
     }
+    Ok(parse_langs(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The languages in `tesseract --list-langs` output, as it lists them.
+pub fn parse_langs(list: &str) -> Vec<String> {
     // The first line is a header: `List of available languages in "…" (3):`.
     // `osd` (orientation and script detection) reads no text.
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
+    list.lines()
         .skip(1)
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty() && l != "osd")
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]

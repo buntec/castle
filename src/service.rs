@@ -286,8 +286,45 @@ fn plist_path() -> Result<PathBuf> {
     Ok(home()?.join(format!("Library/LaunchAgents/{LABEL}.plist")))
 }
 
-fn log_path() -> Result<PathBuf> {
+/// The launchd agent's log: its standard output and error.
+pub fn log_path() -> Result<PathBuf> {
     Ok(home()?.join("Library/Logs/castle/serve.log"))
+}
+
+/// The command that shows the systemd unit's log: it logs to journald.
+pub fn journal_command() -> String {
+    format!("journalctl --user -u {UNIT}")
+}
+
+/// Where the service's log is, for `castle info`.
+pub enum Log {
+    File(PathBuf),
+    Command(String),
+}
+
+/// The service's log on this OS; None where there is no service (or no
+/// `HOME`).
+pub fn log() -> Option<Log> {
+    match os().ok()? {
+        Os::Macos => log_path().ok().map(Log::File),
+        Os::Linux => Some(Log::Command(journal_command())),
+    }
+}
+
+/// Whether the service is installed: its unit file is there. None if that
+/// cannot be told within `timeout` (another OS, no `HOME`, no systemd, a
+/// user manager that does not answer).
+pub fn installed(timeout: std::time::Duration) -> Option<bool> {
+    let path = match os().ok()? {
+        Os::Macos => plist_path().ok()?,
+        Os::Linux => {
+            let systemctl = crate::tools::find_in_path("systemctl")?;
+            let mut cmd = Command::new(systemctl);
+            cmd.args(["--user", "show-environment"]);
+            unit_path_in(&crate::tools::ask(cmd, timeout)?).ok()?
+        }
+    };
+    Some(path.exists())
 }
 
 /// Where systemd looks for the unit: under the user manager's
@@ -303,7 +340,12 @@ fn unit_path() -> Result<PathBuf> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    let config_home = match manager_config_home(&String::from_utf8_lossy(&out.stdout))? {
+    unit_path_in(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The unit's path, from `systemctl --user show-environment` output.
+fn unit_path_in(manager_env: &str) -> Result<PathBuf> {
+    let config_home = match manager_config_home(manager_env)? {
         Some(dir) => dir,
         None => home()?.join(".config"),
     };
@@ -638,7 +680,7 @@ fn wait_ready(before: Option<&str>, os: Os) -> Result<()> {
         if std::time::Instant::now() > deadline {
             let log = match os {
                 Os::Macos => log_path()?.display().to_string(),
-                Os::Linux => format!("journalctl --user -u {UNIT}"),
+                Os::Linux => journal_command(),
             };
             say!(
                 "still starting after {} s; `castle service status` and the log ({log}) say why",

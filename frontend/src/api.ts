@@ -884,3 +884,40 @@ export function upload(
     xhr.send(body);
   });
 }
+
+/** One optional external tool, as `castle info` reports it. */
+export type ToolInfo = {
+  name: string;
+  /** An executable file is at `path` now. */
+  found: boolean;
+  /** Where it is on PATH, or the path `[tools]` gives (also when nothing is there). */
+  path: string | null;
+  /** Where the path came from: `[tools]` in the config file, or PATH. */
+  from: 'config' | 'PATH' | null;
+  package: string;
+  /** What is lost without it. */
+  without: string;
+};
+
+/** What this castle is and how it is set up (`castle info --json`). */
+export type Info = {
+  version: string;
+  commit: string | null;
+  store: string;
+  store_exists: boolean;
+  index: string;
+  /** Null when there is no config file to look for (HOME is not set). */
+  /** `exists`: there now; `loaded`: read when castle serve started. */
+  config: {path: string; exists: boolean; loaded: boolean} | null;
+  service: {
+    installed: boolean | null;
+    log_file: string | null;
+    log_command: string | null;
+  };
+  tools: ToolInfo[];
+  ocr_languages: string[] | null;
+};
+
+export function info(signal?: AbortSignal): Promise<Info> {
+  return get('/api/info', signal);
+}

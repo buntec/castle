@@ -29,6 +29,33 @@ XDG specification).
   an existing file.
 - See [Config file](config.md) for all options.
 
+## info
+
+- `castle info`: what this castle is and how it is set up:
+  - its version, and the git commit when built from a git checkout (compare
+    with [the releases](https://github.com/buntec/castle/releases));
+  - the store, its index, and the config file in use (paths only, never the
+    config's contents), each saying when it is not there;
+  - the [service](#service)'s log: a file on macOS, the `journalctl` command
+    on Linux (it logs to journald), and whether the service is installed;
+  - each optional [external tool](install.md#optional-tools): found or
+    missing, the package that provides it, what is lost without it, and its
+    path and whether that came from `[tools]` in the config file or `PATH`
+    (a `[tools]` path with no executable there is shown, as missing);
+  - the OCR languages Tesseract has data for.
+- `castle info --json`: the same as [JSON](#json-output).
+- Shows things as they are now on disk. In the web UI's *About*, a tool
+  installed or a config file written since `castle serve` started shows up,
+  but `serve` reads the config file and finds tools only when it starts:
+  restart it.
+- Tesseract and (on Linux) `systemctl`, asked for the OCR languages and
+  whether the service is installed, get 3 seconds each; past that, those
+  are left out.
+- Needs no store and takes no lock. Unlike other commands, it does not fail
+  when `[tools]` names a path that is not an executable file: it reports it.
+  The web UI shows the same in *About*.
+- It goes nowhere: castle never checks for a newer version.
+
 ## ingest
 
 - Copies files into the store without touching originals. On APFS, Btrfs, and
@@ -220,7 +247,7 @@ castle ocr --lang deu+eng 6d941b40
 
 ## JSON output
 
-`find`, `show`, `stats`, `tags`, `dups`, and `export` accept `--json` for
+`find`, `show`, `stats`, `tags`, `dups`, `export`, and `info` accept `--json` for
 scripts and agents:
 
 ```sh
@@ -245,6 +272,7 @@ castle show 6d941b40 --json | jq .stored_at
 | `dups` | `[{"hash", "size", "copies", "sources": [source]}]` |
 | `dups --similar` | `[[photo]]`, largest file first in each group |
 | `export` | `{"to", "to_hex", "archive", "files": [file], "bytes"}` |
+| `info` | Setup object (below) |
 
 - `find --json` returns all matches unless `--limit` is passed. `truncated` is
   `true` if more matched than `--limit`. `near_place` is the resolved `--near`
@@ -278,6 +306,23 @@ castle show 6d941b40 --json | jq .stored_at
     updated folder, or the archive), `archive` (boolean), `bytes` (total size)
   - Each file: `hash`, `path`, `path_hex`, `version` (older version number or
     `null`), `reused` (true if an identical file was already there)
+- `info`:
+  - `version`, `commit` (short git hash, or `null` when built without git)
+  - `store`, `store_exists`, `index` (paths)
+  - `config`: `{"path", "exists", "loaded"}`, or `null` when `HOME` is not
+    set; `exists`: there now, `loaded`: read when castle started (they
+    differ in `/api/info` when the file was created or removed since)
+  - `service`: `installed` (boolean, or `null` when that cannot be told in
+    time),
+    `log_file` (macOS), `log_command` (Linux); `null` where they do not apply
+  - `tools`: `[{"name", "found", "path", "from", "package", "without"}]`, every
+    optional tool; `found`: an executable is at `path` now; `from` is
+    `config` or `PATH` (`null` when not on PATH); a `[tools]` path is given
+    even when nothing is there (`found` false); `without` is what is lost
+    without it
+  - `ocr_languages`: list, or `null` without Tesseract or when it does not
+    answer in time
+  - Paths are display text, with no `*_hex` fields.
 - Absent values are `null`, except optional `*_hex` fields which are omitted
   when not needed.
 
@@ -455,6 +500,7 @@ Into an archive (`-o` ending in `.zip`, `.tar.gz`, or `.tgz`, not `/`):
   runs, and takes the exclusive lock to save each result.
 - `replicate` takes a shared lock on the source and an exclusive lock on the
   destination (tried without waiting over SSH).
+- `info` and `config` read no store and take no lock.
 - Read-only CLI commands (including `ingest --dry-run` and
   `replicate --dry-run`) take a shared lock, open SQLite read-only, and write
   nothing, so they work on a read-only copy.

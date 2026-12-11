@@ -13,6 +13,7 @@ import {DupsPage} from './pages/DupsPage';
 import {SearchPage} from './pages/SearchPage';
 import type {ResultView} from './pages/SearchPage';
 import {StatsPage} from './pages/StatsPage';
+import {AboutButton} from './components/About';
 import {AddFilesButton, AddFilesDialog} from './components/AddFiles';
 import {ConnectDevice} from './components/ConnectDevice';
 import {SignedOut} from './components/SignedOut';
@@ -181,6 +182,7 @@ export function App({
         <HStack gap={2} vAlign="center">
           {session === 'ready' && <AddFilesButton />}
           {session === 'ready' && <ConnectDevice onSignedOut={onSignedOut} />}
+          {session === 'ready' && <AboutButton onSignedOut={onSignedOut} />}
           <ThemeToggle value={theme} onChange={onThemeChange} />
         </HStack>
       }

@@ -164,6 +164,21 @@ live). Arrow keys move between them.
   no exception to `remove` leaving no copies behind.
 - Applied before first paint so dark mode never flashes light on load.
 
+## About
+
+*About* in the header shows what [`castle info`](commands.md#info) prints:
+
+- the version (and git commit), with a link to the releases to compare it with;
+- each optional tool: found or missing, its path (from `[tools]` or `PATH`),
+  the package that provides it, and what is lost without it; a warning mark
+  on the button says one is missing;
+- the store, index and config file paths, and the service's log.
+
+It looks again each time it opens, at what is on disk now. `castle serve`
+itself reads the config file and finds tools when it starts: after installing
+a tool or changing the config, restart it. castle never checks for a newer
+version itself.
+
 ## Timeline
 
 Bars above the results show how many matching files have a date in each year,

@@ -25,7 +25,7 @@ of the installed version.
 
 | commands | rule |
 |---|---|
-| `find` (without `--export`), `show`, `stats`, `dups`, `tags`, `config`, `ingest --dry-run`, `replicate --dry-run` | read only: run freely |
+| `find` (without `--export`), `show`, `stats`, `dups`, `tags`, `config`, `info`, `ingest --dry-run`, `replicate --dry-run` | read only: run freely |
 | `tag`, `untag`, `correct`, `ocr`, `ingest`, `export`, `find --export`, `open`, `replicate` | change the store or write files: first say what you will run and on how many files, then run it |
 | `remove` | only after the user confirms, naming the files (names and hashes) |
 
@@ -54,6 +54,7 @@ groups, with no sign of more: pass `--limit` with a large number for all.
 | everything about one file | `castle show HASH --json` |
 | how big, how much metadata | `castle stats --json` |
 | which tags exist | `castle tags --json` |
+| version, paths, which optional tools are missing | `castle info --json` |
 | duplicates, look-alike photos | `castle dups --json`, `castle dups --similar --json` |
 
 - `TEXT` is SQLite FTS5 full-text syntax: `lease AND 2019`, `"exact phrase"`.
