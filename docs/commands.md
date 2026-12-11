@@ -404,7 +404,7 @@ one rule:
 
 ## service
 
-`castle service install|uninstall|restart|status|open` runs `castle serve` at
+`castle service install|uninstall|restart|status|open|sign-out` runs `castle serve` at
 login (launchd on macOS, systemd on Linux). See
 [Web UI: In the background](web-ui.md#in-the-background).
 

@@ -50,7 +50,7 @@ GitHub macOS runners are scarce and frequently queue to timeout, so
   Astryx's neutral theme. After editing it or upgrading Astryx, run
   `bunx astryx theme build src/themes/castle/castleTheme.ts` in `frontend/` and
   commit the output (`astryx doctor` checks it in `just ci`).
-- `CASTLE_WEB_TOKEN` fixes the session token for development only.
+- `CASTLE_WEB_TOKEN` fixes the sign-in link's token for development only; `serve --service` ignores it.
 
 ## Docs website
 

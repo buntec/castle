@@ -161,24 +161,26 @@ programs.castle.service = {
 
 - Uses the same label (`com.castle.serve`), unit (`castle-serve.service`),
   restart policy, stop timeout, log file, and sign-in link file as
-  `castle service`: `castle service open`, `status`, and `restart` work with it.
+  `castle service`: `castle service open`, `status`, `restart`, and `sign-out`
+  work with it.
 - `castle service install` and `uninstall` refuse a Home Manager service
   (detected via `CASTLE_SERVICE_MANAGER=home-manager`). Disable it with
   `service.enable = false`.
 - Because the unit runs `castle` and `--config` from the Nix store,
   `home-manager switch` restarts it on upgrades or config changes (on Linux,
   with `systemd.user.startServices` enabled, the default). Each restart creates
-  a new sign-in link; run `castle service open` to sign in again.
+  a new sign-in link, but signed-in browsers stay signed in (see
+  [In the background](web-ui.md#in-the-background)).
 - Service `PATH` is your Home Manager profile `bin` followed by system paths
   (plus `/run/wrappers/bin` first on NixOS), so `tailscale` and tools left on
   `PATH` are found.
 - With `xdg.enable = true`, the service gets `XDG_CONFIG_HOME`,
   `XDG_DATA_HOME`, and `XDG_STATE_HOME` from Home Manager. If you export any of
   those yourself (e.g. in `.zshrc`), set them in `service.environment` too;
-  otherwise the service keeps its sign-in link, login token, and default store
-  somewhere other than where `castle service open` and other commands look. The
-  same applies to `CASTLE_STORE` (which `castle service install` passes as
-  `--store`).
+  otherwise the service keeps its sign-in link, session secret, login token,
+  and default store somewhere other than where `castle service open`,
+  `castle service sign-out` and other commands look. The same applies to
+  `CASTLE_STORE` (which `castle service install` passes as `--store`).
 - Requires a non-null `package`. macOS and Linux only.
 - Before enabling it, remove any existing service installed by
   `castle service install` with `castle service uninstall`.

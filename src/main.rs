@@ -32,6 +32,7 @@ mod rar;
 mod raw;
 mod remote;
 mod replicate;
+mod secret;
 mod service;
 mod source_path;
 mod store;
@@ -363,6 +364,9 @@ enum ServiceCmd {
     Status,
     /// Open the service's web UI in the default browser, signed in
     Open,
+    /// Sign every browser out of the service's web UI, also of the running
+    /// service (within a second, no restart needed)
+    SignOut,
 }
 
 #[derive(clap::Args)]
@@ -476,6 +480,10 @@ fn main() -> Result<()> {
             ServiceCmd::Uninstall => return service::uninstall(),
             ServiceCmd::Restart => return service::restart(),
             ServiceCmd::Status => return service::status(),
+            ServiceCmd::SignOut => {
+                let data_dir = config::Env::from_process().data_dir();
+                return service::sign_out(&data_dir);
+            }
             ServiceCmd::Install { print: false } => service::check_unmanaged()?,
             ServiceCmd::Install { print: true } | ServiceCmd::Open => {}
         }
@@ -700,6 +708,7 @@ fn main() -> Result<()> {
                 port: port.value,
                 open: open.value && !service,
                 link_file: service.then(service::link_file).transpose()?,
+                session_file: service.then(|| service::session_file(&data_dir)),
                 device: hostname,
                 ocr_langs: config.ocr_languages.value.join("+"),
                 ocr_jobs: config.ocr_jobs.value,
