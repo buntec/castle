@@ -321,11 +321,7 @@ pub fn installed(timeout: std::time::Duration) -> Option<bool> {
             let systemctl = crate::tools::find_in_path("systemctl")?;
             let mut cmd = Command::new(systemctl);
             cmd.args(["--user", "show-environment"]);
-            let out = crate::tools::capture(cmd, "systemctl", Path::new("-"), 1 << 20, timeout)?;
-            if !out.success || out.truncated {
-                return None;
-            }
-            unit_path_in(&out.stdout).ok()?
+            unit_path_in(&crate::tools::ask(cmd, timeout)?).ok()?
         }
     };
     Some(path.exists())

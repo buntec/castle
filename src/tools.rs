@@ -254,6 +254,51 @@ pub fn capture_with(
     })
 }
 
+/// Output `ask` reads at most; more counts as a failure.
+const ASK_LIMIT: u64 = 1 << 20;
+
+/// Ask a program something quick, as `castle info` does: its standard output
+/// if it succeeds within `timeout`, else None, without a warning (the answer
+/// is only left out). On a timeout the whole process group is killed, and
+/// nothing waits for the pipe: a wrapper script's child that keeps it open
+/// cannot hold the caller past `timeout`.
+pub fn ask(mut cmd: Command, timeout: Duration) -> Option<String> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(ASK_LIMIT).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let start = std::time::Instant::now();
+    let success = match wait(&mut child, timeout, None) {
+        Waited::Exited(status) => status.success(),
+        _ => false,
+    };
+    // Also after a success: whatever it started is of no further use.
+    #[cfg(unix)]
+    // SAFETY: kill touches no memory; the group is the child's own.
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    if !success {
+        return None;
+    }
+    let left = timeout.saturating_sub(start.elapsed());
+    let buf = rx.recv_timeout(left).ok()?;
+    ((buf.len() as u64) < ASK_LIMIT).then(|| String::from_utf8_lossy(&buf).into_owned())
+}
+
 enum Waited {
     Exited(std::process::ExitStatus),
     TimedOut,
@@ -423,6 +468,28 @@ pub mod tests {
         let out = out.unwrap();
         assert!(!out.success && !out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn asking_is_bounded_also_by_a_child_that_keeps_the_pipe() {
+        let dir = std::env::temp_dir().join(format!("castle-ask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("slow");
+        // `sleep` is a child of the shell and holds stdout open.
+        crate::test_script::write_script(&script, "#!/bin/sh\nsleep 20\necho late\n");
+        let start = std::time::Instant::now();
+        assert_eq!(ask(Command::new(&script), Duration::from_millis(300)), None);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+
+        let mut cmd = Command::new("printf");
+        cmd.arg("eng\\n");
+        assert_eq!(ask(cmd, TIMEOUT).as_deref(), Some("eng\n"));
+        assert_eq!(ask(Command::new("false"), TIMEOUT), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -179,11 +179,8 @@ impl Setup {
 fn ocr_languages(tesseract: &Path) -> Option<Vec<String>> {
     let mut cmd = Command::new(tesseract);
     cmd.arg("--list-langs");
-    let out = tools::capture(cmd, "tesseract", Path::new("-"), 1 << 20, PROBE_TIMEOUT)?;
-    if !out.success || out.truncated {
-        return None;
-    }
-    let mut langs = crate::ocr::parse_langs(&out.stdout);
+    let out = tools::ask(cmd, PROBE_TIMEOUT)?;
+    let mut langs = crate::ocr::parse_langs(&out);
     langs.sort();
     Some(langs)
 }
@@ -287,12 +284,20 @@ pub fn summary(info: &Info) -> String {
         out.push('\n');
     }
 
-    if let Some(langs) = &info.ocr_languages {
-        let langs = if langs.is_empty() {
-            "none installed".to_string()
-        } else {
-            langs.join(", ")
-        };
+    let has_tesseract = info
+        .tools
+        .iter()
+        .any(|t| t.name == tools::TESSERACT.name && t.found);
+    let langs = match &info.ocr_languages {
+        Some(l) if l.is_empty() => Some("none installed".to_string()),
+        Some(l) => Some(l.join(", ")),
+        None if has_tesseract => Some(format!(
+            "unknown: `tesseract --list-langs` failed or took over {} s",
+            PROBE_TIMEOUT.as_secs()
+        )),
+        None => None,
+    };
+    if let Some(langs) = langs {
         out.push_str(&format!("\nOCR languages: {langs}\n"));
     }
     out
@@ -393,13 +398,16 @@ mod tests {
     fn a_tesseract_that_hangs_leaves_out_the_languages() {
         let dir = dir("slow");
         let tesseract = dir.join("tesseract");
-        crate::test_script::write_script(&tesseract, "#!/bin/sh\nexec sleep 30\n");
+        // Not `exec`: the shell's child keeps the pipe open past the timeout.
+        crate::test_script::write_script(&tesseract, "#!/bin/sh\nsleep 30\n");
         let s = setup(&dir, true, &[("tesseract", tesseract)]);
         let start = std::time::Instant::now();
         let info = s.gather();
         assert!(start.elapsed() < PROBE_TIMEOUT + Duration::from_secs(5));
         assert!(info.ocr_languages.is_none());
         assert!(info.tools.iter().any(|t| t.name == "tesseract" && t.found));
+        let out = summary(&info);
+        assert!(out.contains("OCR languages: unknown"), "{out}");
 
         let quick = dir.join("quick");
         std::fs::create_dir_all(&quick).unwrap();
