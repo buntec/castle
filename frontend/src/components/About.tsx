@@ -19,6 +19,7 @@ import {
   aboutTooltip,
   configNote,
   missingTools,
+  ocrLanguagesText,
   plain,
   serviceLog,
   serviceState,
@@ -147,6 +148,7 @@ function AboutContent({info}: {info: Info}) {
   const missing = missingTools(info).length;
   const log = serviceLog(info);
   const state = serviceState(info);
+  const langs = ocrLanguagesText(info);
   return (
     <VStack gap={6}>
       <VStack gap={3}>
@@ -183,14 +185,10 @@ function AboutContent({info}: {info: Info}) {
           dividers="rows"
           density="compact"
         />
-        {info.ocr_languages != null && (
+        {langs != null && (
           <MetadataList>
             <MetadataListItem label="OCR languages">
-              {info.ocr_languages.length === 0 ? (
-                <Text color="secondary">none installed</Text>
-              ) : (
-                info.ocr_languages.join(', ')
-              )}
+              {langs.isNote ? <Text color="secondary">{langs.text}</Text> : langs.text}
             </MetadataListItem>
           </MetadataList>
         )}

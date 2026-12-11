@@ -57,3 +57,15 @@ export function configNote(f: ConfigFile): string | null {
     ? 'created since castle serve started: a restart reads it'
     : 'removed since castle serve started: its settings stay until a restart';
 }
+
+/**
+ * The OCR languages line: null without tesseract; a note when it did not say
+ * (it failed, or took too long).
+ */
+export function ocrLanguagesText(info: Info): {text: string; isNote: boolean} | null {
+  const langs = info.ocr_languages;
+  if (langs != null && langs.length > 0) return {text: langs.join(', '), isNote: false};
+  if (langs != null) return {text: 'none installed', isNote: true};
+  const hasTesseract = info.tools.some(t => t.name === 'tesseract' && t.found);
+  return hasTesseract ? {text: 'unknown: tesseract did not say in time', isNote: true} : null;
+}

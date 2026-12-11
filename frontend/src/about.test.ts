@@ -3,6 +3,7 @@ import {
   aboutTooltip,
   configNote,
   missingTools,
+  ocrLanguagesText,
   plain,
   serviceLog,
   serviceState,
@@ -88,4 +89,21 @@ test('the config file note tells what is there now from what was read at startup
   expect(configNote(f(false, true))).toBe(
     'removed since castle serve started: its settings stay until a restart',
   );
+});
+
+test('the OCR languages line: listed, none, unknown, or left out without tesseract', () => {
+  const withTesseract = [tool('tesseract', true)];
+  expect(ocrLanguagesText(info({tools: withTesseract, ocr_languages: ['deu', 'eng']}))).toEqual({
+    text: 'deu, eng',
+    isNote: false,
+  });
+  expect(ocrLanguagesText(info({tools: withTesseract, ocr_languages: []}))).toEqual({
+    text: 'none installed',
+    isNote: true,
+  });
+  expect(ocrLanguagesText(info({tools: withTesseract}))).toEqual({
+    text: 'unknown: tesseract did not say in time',
+    isNote: true,
+  });
+  expect(ocrLanguagesText(info({tools: [tool('tesseract', false)]}))).toBeNull();
 });
