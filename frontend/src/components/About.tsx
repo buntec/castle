@@ -17,10 +17,12 @@ import type {Info, ToolInfo} from '../api';
 import {
   RELEASES_URL,
   aboutTooltip,
+  configNote,
   missingTools,
   plain,
   serviceLog,
   serviceState,
+  toolSource,
   versionLabel,
 } from '../about';
 import {LoadError} from './LoadError';
@@ -49,7 +51,7 @@ export function AboutButton({onSignedOut}: {onSignedOut: () => void}) {
         size="sm"
         onClick={() => {
           setIsOpen(true);
-          // Afresh: a tool may have been installed meanwhile.
+          // Afresh: the report looks again at what is on disk now.
           load.reload();
         }}
       />
@@ -63,7 +65,7 @@ export function AboutButton({onSignedOut}: {onSignedOut: () => void}) {
                 endContent={
                   <InfoTip
                     label="About this dialog"
-                    content="What castle info prints: this castle's version, the optional tools it uses, and the paths it reads and writes. castle never checks for updates itself."
+                    content="What castle info prints: this castle's version, the optional tools, and the paths it reads and writes, as they are now on disk: each time it opens, it looks again. castle never checks for updates itself."
                   />
                 }
               />
@@ -122,7 +124,7 @@ const toolColumns = [
         <VStack gap={0}>
           <Text type="code" size="sm">{t.path}</Text>
           <Text type="supporting" color="secondary">
-            {t.from === 'config' ? 'from the config file' : 'from PATH'}
+            {toolSource(t)}
           </Text>
         </VStack>
       ),
@@ -166,7 +168,7 @@ function AboutContent({info}: {info: Info}) {
           <Heading level={3}>Tools</Heading>
           <InfoTip
             label="About optional tools"
-            content="castle works without them; files that need a missing one are indexed without what it would find. Install it, or point [tools] in the config file at it, restart castle serve, then reindex."
+            content="castle works without them; files that need a missing one are indexed without what it would find. This shows where each is now. Install a missing one, or point [tools] in the config file at it, then restart castle serve so it uses it, and reindex."
           />
         </HStack>
         <Text color="secondary">
@@ -209,8 +211,8 @@ function AboutContent({info}: {info: Info}) {
             ) : (
               <>
                 <Text type="code" size="sm">{info.config.path}</Text>
-                {!info.config.exists && (
-                  <Text color="secondary"> (not found: using defaults)</Text>
+                {configNote(info.config) != null && (
+                  <Text color="secondary"> ({configNote(info.config)})</Text>
                 )}
               </>
             )}

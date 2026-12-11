@@ -1,8 +1,16 @@
 //! `castle info` and `/api/info`: what this castle is and how it is set up.
 //! The version, the paths it uses, the service's log, and the optional
 //! external tools. Paths only: never the config file's contents.
+//!
+//! Everything is looked at afresh each time, as it is now on disk: a tool
+//! installed or removed since `castle serve` started shows as it is, without
+//! touching the paths the running process has found (`Tool::path`). Probes
+//! that run a program (tesseract, systemctl) are cut off after
+//! `PROBE_TIMEOUT`, leaving their answer out.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::Result;
 use serde::Serialize;
@@ -10,10 +18,13 @@ use serde::Serialize;
 use crate::config::{self, Config, FileInfo};
 use crate::service;
 use crate::store::Store;
-use crate::tools::Tool;
+use crate::tools::{self, Tool};
 
 /// The git commit built, when built from a git checkout (`build.rs`).
 pub const COMMIT: Option<&str> = option_env!("CASTLE_COMMIT");
+
+/// How long a program asked for part of the report may take.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// What `castle info` reports, as `--json` prints it and `/api/info` sends it.
 #[derive(Serialize, Clone, Debug)]
@@ -27,21 +38,26 @@ pub struct Info {
     pub config: Option<ConfigFile>,
     pub service: ServiceInfo,
     pub tools: Vec<ToolInfo>,
-    /// Languages tesseract has data for; None without tesseract.
+    /// Languages tesseract has data for; None without tesseract, or when it
+    /// does not say in time.
     pub ocr_languages: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Clone, Debug)]
 pub struct ConfigFile {
     pub path: String,
+    /// Whether the file is there now.
     pub exists: bool,
+    /// Whether this castle read it when it started: for `castle serve`, a
+    /// file created or changed since takes a restart.
+    pub loaded: bool,
 }
 
 /// `castle service`: whether it is installed and where it logs. All None on
 /// an OS without one.
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct ServiceInfo {
-    /// None when that cannot be told cheaply.
+    /// None when that cannot be told in time.
     pub installed: Option<bool>,
     /// macOS: the file launchd writes the service's output to.
     pub log_file: Option<String>,
@@ -52,9 +68,12 @@ pub struct ServiceInfo {
 #[derive(Serialize, Clone, Debug)]
 pub struct ToolInfo {
     pub name: &'static str,
+    /// An executable file is at `path` now.
     pub found: bool,
+    /// Where it was found on PATH, or the path `[tools]` gives (also when
+    /// that is not an executable file: then `found` is false).
     pub path: Option<String>,
-    /// `config` (the `[tools]` table) or `PATH`; None when not found.
+    /// `config` (the `[tools]` table) or `PATH`; None when not on PATH.
     pub from: Option<&'static str>,
     pub package: &'static str,
     /// What is lost without it.
@@ -66,9 +85,10 @@ pub struct ToolInfo {
 #[derive(Clone, Debug)]
 pub struct Setup {
     store: PathBuf,
+    /// `exists`: whether it was read at startup.
     config: Option<FileInfo>,
-    /// The tools `[tools]` gives a path for.
-    configured: Vec<&'static str>,
+    /// The paths `[tools]` gives, by tool name.
+    configured: Vec<(&'static str, PathBuf)>,
 }
 
 impl Setup {
@@ -88,14 +108,14 @@ impl Setup {
             configured: config::TOOLS
                 .iter()
                 .zip(&config.tools)
-                .filter(|(_, s)| s.value.is_some())
-                .map(|(t, _)| t.name)
+                .filter_map(|(t, s)| Some((t.name, s.value.clone()?)))
                 .collect(),
         }
     }
 
-    /// Everything but the OCR languages, which ask tesseract: pass them in.
-    pub fn gather(&self, ocr_languages: Option<Vec<String>>) -> Info {
+    /// The report, as things are now. Runs tesseract and (on Linux)
+    /// systemctl, each for at most `PROBE_TIMEOUT`.
+    pub fn gather(&self) -> Info {
         let store = Store::at(&self.store);
         let service = match service::log() {
             Some(log) => {
@@ -104,13 +124,18 @@ impl Setup {
                     service::Log::Command(c) => (None, Some(c)),
                 };
                 ServiceInfo {
-                    installed: service::installed(),
+                    installed: service::installed(PROBE_TIMEOUT),
                     log_file,
                     log_command,
                 }
             }
             None => ServiceInfo::default(),
         };
+        let tools: Vec<ToolInfo> = config::TOOLS.iter().map(|t| self.probe(t)).collect();
+        let ocr_languages = tools
+            .iter()
+            .find(|t| t.name == tools::TESSERACT.name && t.found)
+            .and_then(|t| ocr_languages(Path::new(t.path.as_deref()?)));
         Info {
             version: env!("CARGO_PKG_VERSION"),
             commit: COMMIT,
@@ -119,28 +144,48 @@ impl Setup {
             index: text(&store.index_path()),
             config: self.config.as_ref().map(|f| ConfigFile {
                 path: text(&f.path),
-                exists: f.exists,
+                exists: f.path.is_file(),
+                loaded: f.exists,
             }),
             service,
-            tools: config::TOOLS
-                .iter()
-                .map(|t| tool_info(t, self.configured.contains(&t.name)))
-                .collect(),
+            tools,
             ocr_languages,
+        }
+    }
+
+    /// Where `tool` is now: the path `[tools]` gives, else on PATH. Looked
+    /// up afresh, not with `Tool::path`, which keeps what it found first.
+    fn probe(&self, tool: &Tool) -> ToolInfo {
+        let (path, from, found) = match self.configured.iter().find(|(n, _)| *n == tool.name) {
+            Some((_, p)) => (Some(p.clone()), Some("config"), tools::is_executable(p)),
+            None => match tools::find_in_path(tool.name) {
+                Some(p) => (Some(p), Some("PATH"), true),
+                None => (None, None, false),
+            },
+        };
+        ToolInfo {
+            name: tool.name,
+            found,
+            path: path.as_deref().map(text),
+            from,
+            package: tool.package,
+            without: tool.without,
         }
     }
 }
 
-fn tool_info(tool: &Tool, configured: bool) -> ToolInfo {
-    let path = tool.path();
-    ToolInfo {
-        name: tool.name,
-        found: path.is_some(),
-        path: path.map(text),
-        from: path.map(|_| if configured { "config" } else { "PATH" }),
-        package: tool.package,
-        without: tool.without,
+/// The languages `tesseract` has data for, sorted; None if it fails or
+/// takes longer than `PROBE_TIMEOUT`.
+fn ocr_languages(tesseract: &Path) -> Option<Vec<String>> {
+    let mut cmd = Command::new(tesseract);
+    cmd.arg("--list-langs");
+    let out = tools::capture(cmd, "tesseract", Path::new("-"), 1 << 20, PROBE_TIMEOUT)?;
+    if !out.success || out.truncated {
+        return None;
     }
+    let mut langs = crate::ocr::parse_langs(&out.stdout);
+    langs.sort();
+    Some(langs)
 }
 
 fn text(path: &Path) -> String {
@@ -149,8 +194,7 @@ fn text(path: &Path) -> String {
 
 /// `castle info [--json]`.
 pub fn run(config: &Config, json: bool) -> Result<()> {
-    let langs = crate::ocr::installed_languages().ok();
-    let info = Setup::of(config).gather(langs);
+    let info = Setup::of(config).gather();
     if json {
         crate::query::print_json(&info)
     } else {
@@ -178,8 +222,7 @@ pub fn summary(info: &Info) -> String {
     rows.push((
         "config",
         match &info.config {
-            Some(f) if f.exists => f.path.clone(),
-            Some(f) => format!("{} (not found: using defaults)", f.path),
+            Some(f) => format!("{}{}", f.path, config_note(f)),
             None => "none (HOME is not set)".to_string(),
         },
     ));
@@ -198,17 +241,50 @@ pub fn summary(info: &Info) -> String {
         out.push_str(&format!("{k:width$}  {v}\n"));
     }
 
-    out.push_str("\ntools\n");
-    let width = info.tools.iter().map(|t| t.name.len()).max().unwrap_or(0);
+    out.push('\n');
+    let mut table: Vec<[String; 5]> = vec![[
+        "tool".into(),
+        "status".into(),
+        "package".into(),
+        "lost without it".into(),
+        "path".into(),
+    ]];
     for t in &info.tools {
-        let what = match (&t.path, t.from) {
+        let path = match (&t.path, t.from) {
+            (Some(p), Some("config")) if !t.found => {
+                format!("{p} (from config: not an executable file)")
+            }
             (Some(p), Some(from)) => format!("{p} (from {from})"),
-            _ => format!(
-                "missing: install {}; without it: no {}",
-                t.package, t.without
-            ),
+            _ => String::new(),
         };
-        out.push_str(&format!("  {:width$}  {what}\n", t.name));
+        let status = if t.found { "found" } else { "missing" };
+        table.push([
+            t.name.into(),
+            status.into(),
+            t.package.into(),
+            t.without.into(),
+            path,
+        ]);
+    }
+    let widths: Vec<usize> = (0..4)
+        .map(|i| {
+            table
+                .iter()
+                .map(|r| r[i].chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    for row in &table {
+        let mut line = String::new();
+        for (i, cell) in row.iter().enumerate() {
+            match widths.get(i) {
+                Some(w) => line.push_str(&format!("{cell:w$}  ")),
+                None => line.push_str(cell),
+            }
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
     }
 
     if let Some(langs) = &info.ocr_languages {
@@ -222,17 +298,35 @@ pub fn summary(info: &Info) -> String {
     out
 }
 
+/// After the config file's path: whether it is there, and whether what is
+/// there now is what was read at startup.
+fn config_note(f: &ConfigFile) -> &'static str {
+    match (f.exists, f.loaded) {
+        (true, true) => "",
+        (false, false) => " (not found: using defaults)",
+        (true, false) => " (created since castle started: a restart reads it)",
+        (false, true) => " (removed since castle started: its settings stay until a restart)",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn setup(dir: &Path, config_exists: bool, configured: &[&'static str]) -> Setup {
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("castle-info-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn setup(dir: &Path, loaded: bool, configured: &[(&'static str, PathBuf)]) -> Setup {
         Setup {
             store: dir.join("store"),
             config: Some(FileInfo {
                 path: dir.join("config.toml"),
                 source: config::Source::Default,
-                exists: config_exists,
+                exists: loaded,
             }),
             configured: configured.to_vec(),
         }
@@ -240,22 +334,21 @@ mod tests {
 
     #[test]
     fn reports_version_paths_and_every_tool() {
-        let dir = std::env::temp_dir().join(format!("castle-info-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let info = setup(&dir, false, &[]).gather(None);
+        let dir = dir("all");
+        let info = setup(&dir, false, &[]).gather();
         assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
         assert!(!info.store_exists);
         assert!(info.index.starts_with(&info.store), "{info:?}");
-        assert!(!info.config.as_ref().unwrap().exists);
+        let config = info.config.as_ref().unwrap();
+        assert!(!config.exists && !config.loaded);
         let names: Vec<&str> = info.tools.iter().map(|t| t.name).collect();
-        for t in config::TOOLS {
-            assert!(names.contains(&t.name), "{} missing", t.name);
-        }
+        let all: Vec<&str> = config::TOOLS.iter().map(|t| t.name).collect();
+        assert_eq!(names, all);
         for name in ["tesseract", "pdftoppm", "restic"] {
             assert!(names.contains(&name));
         }
         for t in &info.tools {
-            assert_eq!(t.found, t.path.is_some());
+            assert_eq!(t.found, t.path.is_some(), "{t:?}");
             assert_eq!(t.found, t.from == Some("PATH"), "{t:?}");
         }
         let text = summary(&info);
@@ -267,23 +360,62 @@ mod tests {
     }
 
     #[test]
-    fn tools_from_the_config_file_say_so() {
-        let found = config::TOOLS.iter().find(|t| t.path().is_some());
-        let Some(tool) = found else {
-            say!("no optional tool installed; skipping");
-            return;
-        };
-        let dir = std::env::temp_dir();
-        let info = setup(&dir, true, &[tool.name]).gather(Some(vec!["eng".into()]));
-        let t = info.tools.iter().find(|t| t.name == tool.name).unwrap();
+    fn tools_and_the_config_file_are_looked_at_afresh() {
+        let dir = dir("fresh");
+        let tool = dir.join("bsdtar");
+        let s = setup(&dir, false, &[("bsdtar", tool.clone())]);
+        let bsdtar = |info: &Info| info.tools.iter().find(|t| t.name == "bsdtar").cloned();
+
+        // Configured, but not there: missing, with the path it should be at.
+        let info = s.gather();
+        let t = bsdtar(&info).unwrap();
+        assert!(!t.found);
+        assert_eq!(t.path.as_deref(), Some(text(&tool).as_str()));
         assert_eq!(t.from, Some("config"));
-        let text = summary(&info);
-        assert!(text.contains("(from config)"), "{text}");
-        assert!(text.contains("OCR languages: eng"), "{text}");
+        let out = summary(&info);
+        assert!(
+            out.contains("(from config: not an executable file)"),
+            "{out}"
+        );
+
+        // Installed later, the config file written later: both seen.
+        crate::test_script::write_script(&tool, "#!/bin/sh\n");
+        std::fs::write(dir.join("config.toml"), "").unwrap();
+        let info = s.gather();
+        assert!(bsdtar(&info).unwrap().found);
+        let config = info.config.as_ref().unwrap();
+        assert!(config.exists && !config.loaded);
+        assert!(summary(&info).contains("a restart reads it"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn missing_tools_say_what_to_install_and_what_is_lost() {
+    fn a_tesseract_that_hangs_leaves_out_the_languages() {
+        let dir = dir("slow");
+        let tesseract = dir.join("tesseract");
+        crate::test_script::write_script(&tesseract, "#!/bin/sh\nexec sleep 30\n");
+        let s = setup(&dir, true, &[("tesseract", tesseract)]);
+        let start = std::time::Instant::now();
+        let info = s.gather();
+        assert!(start.elapsed() < PROBE_TIMEOUT + Duration::from_secs(5));
+        assert!(info.ocr_languages.is_none());
+        assert!(info.tools.iter().any(|t| t.name == "tesseract" && t.found));
+
+        let quick = dir.join("quick");
+        std::fs::create_dir_all(&quick).unwrap();
+        let tesseract = quick.join("tesseract");
+        crate::test_script::write_script(
+            &tesseract,
+            "#!/bin/sh\nprintf 'List of available languages (3):\\neng\\nosd\\ndeu\\n'\n",
+        );
+        let info = setup(&dir, true, &[("tesseract", tesseract)]).gather();
+        assert_eq!(info.ocr_languages, Some(vec!["deu".into(), "eng".into()]));
+        assert!(summary(&info).contains("OCR languages: deu, eng"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_tool_says_its_package_and_what_is_lost() {
         let info = Info {
             version: "1.2.3",
             commit: Some("abc"),
@@ -296,19 +428,42 @@ mod tests {
                 log_file: None,
                 log_command: Some("journalctl --user -u x".into()),
             },
-            tools: vec![ToolInfo {
-                name: "djvutxt",
-                found: false,
-                path: None,
-                from: None,
-                package: "djvulibre",
-                without: "text",
-            }],
+            tools: vec![
+                ToolInfo {
+                    name: "djvutxt",
+                    found: false,
+                    path: None,
+                    from: None,
+                    package: "djvulibre",
+                    without: "text",
+                },
+                ToolInfo {
+                    name: "bsdtar",
+                    found: true,
+                    path: Some("/bin/bsdtar".into()),
+                    from: Some("PATH"),
+                    package: "libarchive",
+                    without: "comic metadata",
+                },
+            ],
             ocr_languages: None,
         };
         let text = summary(&info);
         assert!(text.starts_with("castle 1.2.3 (commit abc)\n"), "{text}");
-        assert!(text.contains("djvutxt  missing: install djvulibre; without it: no text"));
+        assert!(
+            text.contains("tool     status   package     lost without it  path\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("djvutxt  missing  djvulibre   text\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "bsdtar   found    libarchive  comic metadata   /bin/bsdtar (from PATH)\n"
+            ),
+            "{text}"
+        );
         assert!(text.contains("`journalctl --user -u x` (service not installed)"));
         assert!(text.contains("none (HOME is not set)"));
         assert!(!text.contains("OCR languages"));

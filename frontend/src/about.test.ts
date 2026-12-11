@@ -1,5 +1,14 @@
 import {expect, test} from 'bun:test';
-import {aboutTooltip, missingTools, plain, serviceLog, serviceState, versionLabel} from './about';
+import {
+  aboutTooltip,
+  configNote,
+  missingTools,
+  plain,
+  serviceLog,
+  serviceState,
+  toolSource,
+  versionLabel,
+} from './about';
 import type {Info, ToolInfo} from './api';
 
 const tool = (name: string, found: boolean): ToolInfo => ({
@@ -17,7 +26,7 @@ const info = (over: Partial<Info> = {}): Info => ({
   store: '/s',
   store_exists: true,
   index: '/s/index.sqlite',
-  config: {path: '/c.toml', exists: false},
+  config: {path: '/c.toml', exists: false, loaded: false},
   service: {installed: null, log_file: null, log_command: null},
   tools: [tool('pdftotext', true), tool('djvutxt', false), tool('restic', false)],
   ocr_languages: null,
@@ -59,5 +68,24 @@ test('the service log is a file or a command', () => {
 test('what is lost reads without the terminal\'s backticks', () => {
   expect(plain('perceptual hashes (for `dups --similar`)')).toBe(
     'perceptual hashes (for dups --similar)',
+  );
+});
+
+test('a tool says where its path came from, and a configured one that is not there says so', () => {
+  expect(toolSource(tool('pdftotext', true))).toBe('from PATH');
+  const configured = {...tool('bsdtar', true), from: 'config' as const};
+  expect(toolSource(configured)).toBe('from the config file');
+  expect(toolSource({...configured, found: false})).toBe(
+    'from the config file: not an executable file',
+  );
+});
+
+test('the config file note tells what is there now from what was read at startup', () => {
+  const f = (exists: boolean, loaded: boolean) => ({path: '/c.toml', exists, loaded});
+  expect(configNote(f(true, true))).toBeNull();
+  expect(configNote(f(false, false))).toBe('not found: using defaults');
+  expect(configNote(f(true, false))).toBe('created since castle serve started: a restart reads it');
+  expect(configNote(f(false, true))).toBe(
+    'removed since castle serve started: its settings stay until a restart',
   );
 });

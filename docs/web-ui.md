@@ -174,7 +174,10 @@ live). Arrow keys move between them.
   on the button says one is missing;
 - the store, index and config file paths, and the service's log.
 
-castle never checks for a newer version itself.
+It looks again each time it opens, at what is on disk now. `castle serve`
+itself reads the config file and finds tools when it starts: after installing
+a tool or changing the config, restart it. castle never checks for a newer
+version itself.
 
 ## Timeline
 

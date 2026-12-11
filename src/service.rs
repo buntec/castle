@@ -312,9 +312,22 @@ pub fn log() -> Option<Log> {
 }
 
 /// Whether the service is installed: its unit file is there. None if that
-/// cannot be told (another OS, no `HOME`, no systemd).
-pub fn installed() -> Option<bool> {
-    let path = unit_file(os().ok()?).ok()?;
+/// cannot be told within `timeout` (another OS, no `HOME`, no systemd, a
+/// user manager that does not answer).
+pub fn installed(timeout: std::time::Duration) -> Option<bool> {
+    let path = match os().ok()? {
+        Os::Macos => plist_path().ok()?,
+        Os::Linux => {
+            let systemctl = crate::tools::find_in_path("systemctl")?;
+            let mut cmd = Command::new(systemctl);
+            cmd.args(["--user", "show-environment"]);
+            let out = crate::tools::capture(cmd, "systemctl", Path::new("-"), 1 << 20, timeout)?;
+            if !out.success || out.truncated {
+                return None;
+            }
+            unit_path_in(&out.stdout).ok()?
+        }
+    };
     Some(path.exists())
 }
 
@@ -331,7 +344,12 @@ fn unit_path() -> Result<PathBuf> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    let config_home = match manager_config_home(&String::from_utf8_lossy(&out.stdout))? {
+    unit_path_in(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The unit's path, from `systemctl --user show-environment` output.
+fn unit_path_in(manager_env: &str) -> Result<PathBuf> {
+    let config_home = match manager_config_home(manager_env)? {
         Some(dir) => dir,
         None => home()?.join(".config"),
     };

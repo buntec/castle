@@ -888,7 +888,9 @@ export function upload(
 /** One optional external tool, as `castle info` reports it. */
 export type ToolInfo = {
   name: string;
+  /** An executable file is at `path` now. */
   found: boolean;
+  /** Where it is on PATH, or the path `[tools]` gives (also when nothing is there). */
   path: string | null;
   /** Where the path came from: `[tools]` in the config file, or PATH. */
   from: 'config' | 'PATH' | null;
@@ -905,7 +907,8 @@ export type Info = {
   store_exists: boolean;
   index: string;
   /** Null when there is no config file to look for (HOME is not set). */
-  config: {path: string; exists: boolean} | null;
+  /** `exists`: there now; `loaded`: read when castle serve started. */
+  config: {path: string; exists: boolean; loaded: boolean} | null;
   service: {
     installed: boolean | null;
     log_file: string | null;

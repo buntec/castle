@@ -1,5 +1,7 @@
 import type {Info, ToolInfo} from './api';
 
+type ConfigFile = NonNullable<Info['config']>;
+
 /** Where to compare this version with the released ones. */
 export const RELEASES_URL = 'https://github.com/buntec/castle/releases';
 
@@ -38,4 +40,20 @@ export function serviceState(info: Info): string | null {
 /** Text written for the terminal, without its backticks around commands. */
 export function plain(text: string): string {
   return text.replaceAll('`', '');
+}
+
+/** Where a tool's path came from, and whether it is there. */
+export function toolSource(t: ToolInfo): string {
+  if (t.from === 'config')
+    return t.found ? 'from the config file' : 'from the config file: not an executable file';
+  return 'from PATH';
+}
+
+/** After the config file's path: whether it is there, and read at startup. */
+export function configNote(f: ConfigFile): string | null {
+  if (f.exists && f.loaded) return null;
+  if (!f.exists && !f.loaded) return 'not found: using defaults';
+  return f.exists
+    ? 'created since castle serve started: a restart reads it'
+    : 'removed since castle serve started: its settings stay until a restart';
 }

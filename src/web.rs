@@ -2426,10 +2426,10 @@ async fn stats(State(app): State<Shared>) -> Result<Response, ApiError> {
 
 /// What this castle is and how it is set up, as `castle info --json`.
 async fn info(State(app): State<Shared>) -> Result<Response, ApiError> {
-    let langs = installed_langs(&app).await.ok();
     let setup = app.info.clone();
-    // Looks at files and may ask systemd whether the service is installed.
-    let info = tokio::task::spawn_blocking(move || setup.gather(langs))
+    // Looks at files, and asks tesseract and systemd (for a few seconds at
+    // most): as things are now, not as this process found them at startup.
+    let info = tokio::task::spawn_blocking(move || setup.gather())
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(axum::Json(info).into_response())

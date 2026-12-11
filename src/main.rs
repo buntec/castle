@@ -527,11 +527,13 @@ fn main() -> Result<()> {
             _ => unreachable!("handled before loading the config"),
         };
     }
-    config.apply_tools()?;
-    // Reads no store: no lock, and it works before there is one.
+    // Reads no store: no lock, and it works before there is one. Before the
+    // tools are checked: it reports one `[tools]` points nowhere along with
+    // everything else, rather than failing.
     if let Cmd::Info { json } = cli.cmd {
         return info::run(&config, json);
     }
+    config.apply_tools()?;
     // Before any lock is taken: see `annotate::read_stdin_hashes`.
     if let Cmd::Tag { hashes, .. } | Cmd::Untag { hashes, .. } = &mut cli.cmd {
         *hashes = annotate::read_stdin_hashes(std::mem::take(hashes))?;
