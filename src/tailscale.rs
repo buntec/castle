@@ -317,6 +317,11 @@ impl Tailnet {
         self.token.get()
     }
 
+    /// The token in the file now, for a new cookie: never one just reset.
+    pub fn fresh_token(&self) -> String {
+        self.token.fresh()
+    }
+
     /// The session cookie's name: per port, as cookies are shared between
     /// ports of one host.
     pub fn cookie(&self) -> &str {

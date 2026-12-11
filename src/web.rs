@@ -210,6 +210,16 @@ impl App {
             None => self.token.clone(),
         }
     }
+
+    /// What a local browser's new cookie gets: read from the file now, so a
+    /// browser signing in right after `castle service sign-out` does not get
+    /// the secret it revoked.
+    fn fresh_session_secret(&self) -> String {
+        match &self.kept_session {
+            Some(k) => k.fresh(),
+            None => self.token.clone(),
+        }
+    }
 }
 
 /// Which listener a request came in on: what it must present.
@@ -238,10 +248,10 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
         }
     }
 
-    let token = match std::env::var("CASTLE_WEB_TOKEN") {
-        Ok(t) if !t.is_empty() => t,
-        _ => random_token()?,
-    };
+    let token = link_token(
+        std::env::var("CASTLE_WEB_TOKEN").ok(),
+        opts.link_file.is_some(),
+    )?;
 
     let session_secret = match &opts.session_file {
         Some(file) => Some(crate::secret::load(file, false)?),
@@ -683,7 +693,7 @@ async fn session(
     let cookie = format!(
         "{}={}; Path=/{max_age}; HttpOnly; SameSite=Strict",
         app.cookie,
-        app.session_secret()
+        app.fresh_session_secret()
     );
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
 }
@@ -711,7 +721,7 @@ async fn pair(State(app): State<Shared>, axum::Json(req): axum::Json<PairRequest
     let cookie = format!(
         "{}={}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; Secure; SameSite=Strict",
         t.cookie(),
-        t.token()
+        t.fresh_token()
     );
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
 }
@@ -782,6 +792,16 @@ fn cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'
 /// Compare in time independent of where the inputs differ.
 fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The token in the sign-in link: `CASTLE_WEB_TOKEN` for a plain `serve`
+/// (in development), else new on every start. Never fixed for a service: a
+/// leaked link must stop working at its next restart.
+fn link_token(env: Option<String>, service: bool) -> Result<String> {
+    match env {
+        Some(t) if !t.is_empty() && !service => Ok(t),
+        _ => random_token(),
+    }
 }
 
 pub(crate) fn random_token() -> Result<String> {
@@ -3035,6 +3055,29 @@ mod tests {
             set.starts_with(&format!("castle_session_8071={new};")),
             "{set}"
         );
+
+        // Signing in right after a sign-out, before any request reads the
+        // file again, gets the new secret, not the one just revoked.
+        let (third, app) = start("link-three");
+        let newer = crate::secret::load(&file, true).unwrap();
+        let (status, headers, _) = call(&third, sign_in_req("link-three")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            set.starts_with(&format!("castle_session_8071={newer};")),
+            "{set}"
+        );
+        drop(app);
+    }
+
+    #[test]
+    fn only_a_plain_serve_takes_a_fixed_link_token() {
+        assert_eq!(link_token(Some("dev".into()), false).unwrap(), "dev");
+        let a = link_token(Some("dev".into()), true).unwrap();
+        let b = link_token(Some("dev".into()), true).unwrap();
+        assert!(a != "dev" && a != b && a.len() == 64);
+        assert_eq!(link_token(Some(String::new()), false).unwrap().len(), 64);
+        assert_eq!(link_token(None, false).unwrap().len(), 64);
     }
 
     #[tokio::test]

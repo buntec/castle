@@ -476,8 +476,9 @@ castle service uninstall
   stay signed in: the link only buys a cookie, which holds a session secret kept
   in `~/.local/share/castle/serve-session` (`$XDG_DATA_HOME/castle/`, mode
   `0600`, outside the store) and lasts 400 days, also after quitting the
-  browser. A plain `castle serve` keeps no secret: its restarts sign browsers
-  out.
+  browser. A secret file readable by others, or not yours, is replaced, which
+  signs browsers out. A plain `castle serve` keeps no secret: its restarts sign
+  browsers out.
 - `castle service sign-out` writes a new session secret, signing every local
   browser out. The running service picks it up within a second, without a
   restart. `castle service open` signs a browser in again. Tailnet devices are
