@@ -198,10 +198,14 @@ pub fn replay_minimal(store: &Store) -> Result<Connection> {
     }
     let replayed = replay(store)?;
     for (hash, sources) in &replayed.sources {
+        // A real reindex omits missing blobs along with their sources and tags.
+        if !store.has(hash) {
+            continue;
+        }
         add_sources(&conn, hash, sources)?;
-    }
-    for (hash, annotations) in &replayed.annotations {
-        db::put_annotations(&conn, hash, annotations)?;
+        if let Some(annotations) = replayed.annotations.get(hash) {
+            db::put_annotations(&conn, hash, annotations)?;
+        }
     }
     for (hash, at) in &replayed.removed {
         db::mark_removed(&conn, hash, *at)?;

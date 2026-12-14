@@ -106,7 +106,8 @@ castle find --mime application/pdf --no-text --hashes | castle ocr -
   backup paths with local files in Folders and in unchanged-file checks.
 - `castle ingest --skip-dups DIR` omits new paths for content already stored.
   For identical new files, any one path can win. Skipped copies are hashed
-  again on later runs and still receive any `--tag`.
+  again on later runs. With `--skip-dups`, `--tag` applies only to new content.
+  Add `--tag-dups` to tag existing content too, including unchanged files.
 - Exports never overwrite: clashing names get a number. They keep the
   original name and mtime. Add `--json` to see what was written where.
 - `export --folder DEVICE:PATH` writes a folder's whole tree (current
