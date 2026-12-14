@@ -1057,6 +1057,20 @@ pub mod tests {
             .unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn paths_from_keeps_distinct_non_utf8_names() {
+        // Exercise the reader even on filesystems that reject these names.
+        let dir = temp_dir("paths-from-bytes");
+        let list = dir.join("list");
+        fs::write(&list, b"src/\xfe.txt\0src/\xff.txt").unwrap();
+        let mut paths = Vec::new();
+        read_paths(&list, &mut paths).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(source_path::raw(&paths[0]), b"src/\xfe.txt");
+        assert_eq!(source_path::raw(&paths[1]), b"src/\xff.txt");
+    }
+
     #[test]
     fn writer_decoding_photos_does_not_hang() {
         // Blobs in the store but not in the index: the writer analyses each
