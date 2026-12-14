@@ -60,13 +60,23 @@ XDG specification).
 
 - Copies files into the store without touching originals. On APFS, Btrfs, and
   XFS, same-volume copies use copy-on-write clones.
-- Skips a file only when the same device and path were ingested before with the
-  exact same size and nanosecond mtime, and its blob is still in the store.
-  Everything else is hashed again. Pass `--rehash` to hash everything.
+- Skips hashing a file when the same device and path were ingested before
+  with the exact same size and nanosecond mtime, and its blob is still in the
+  store. Pass `--rehash` to hash everything.
+- By default, Castle records each source path even when it already has the
+  content. Use `--skip-dups` to omit paths for duplicate content so the run adds
+  nothing to [`castle dups`](#show-stats-dups).
+  - For identical copies of new content, Castle records only the first path
+    reported by a worker. Workers run in parallel, so any copy can win.
+  - Castle hashes skipped copies again on later runs because it has no
+    device and path record to check for changes. `--tag` still tags their
+    content.
+  - The summary counts skipped copies as `already in store (paths not recorded)`,
+    including with `--dry-run`.
 - Exits non-zero if any file fails, keeping successfully stored files so scripts
   can gate deleting originals on its exit status.
-- Once ingested, originals can be deleted: the store holds the content and the
-  log records where it came from.
+- Once ingested, originals can be deleted. The store holds the content even
+  if you skipped recording duplicate paths.
 - Skips `.stfolder`, `.stversions`, `.stignore`, `.DS_Store`, and Syncthing temp
   files by default. Add more with `--exclude NAME`.
 - `--ocr` runs OCR on new scans as they arrive (see [OCR](metadata.md#ocr)).

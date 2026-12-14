@@ -39,6 +39,7 @@ const QUEUE: usize = if cfg!(test) { 2 } else { 256 };
 pub struct Options {
     pub device: String,
     pub rehash: bool,
+    pub skip_dups: bool,
     pub exclude: Vec<String>,
     pub dry_run: bool,
     pub allow_removed: bool,
@@ -145,8 +146,13 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
     } else {
         "stored"
     };
+    let paths = if opts.skip_dups {
+        " (paths not recorded)"
+    } else {
+        ""
+    };
     say!(
-        "{}: {} files processed: {verb} {} new ({}), {} already in store; \
+        "{}: {} files processed: {verb} {} new ({}), {} already in store{paths}; \
          {} unchanged since last ingest; {} previously removed; {} errors",
         if opts.dry_run { "dry run" } else { "done" },
         s.processed,
@@ -283,8 +289,7 @@ pub fn ingest(
     Ok(summary)
 }
 
-/// What `write_results` tags: the content of every file it logs, and of
-/// `unchanged`, unless that content was removed.
+/// What `write_results` tags: new, duplicate and unchanged content, unless removed.
 struct Tagging<'a> {
     /// Normalized, each once.
     tags: &'a [String],
@@ -433,7 +438,6 @@ fn write_results(
         }
         for (c, result) in receiver {
             summary.processed += 1;
-            let raw = source_path::raw(&c.path);
             let (result, stat, changed) = match result {
                 Ok((outcome, stat, changed)) => (Ok(outcome), stat, changed),
                 Err(e) => (
@@ -512,20 +516,22 @@ fn write_results(
                         },
                     };
                     let log = log.as_mut().expect("log is open unless dry run");
-                    log_and_index(
-                        &tx,
-                        log,
-                        &Ingested {
-                            device: &opts.device,
-                            raw: &raw,
-                            hash: &hash,
-                            size: stat.size,
-                            mtime_ns: stat.mtime_ns,
-                            analysis: new.as_ref(),
-                            allow_removed: opts.allow_removed,
-                            at: now,
-                        },
-                    )?;
+                    if !opts.skip_dups || !indexed {
+                        log_and_index(
+                            &tx,
+                            log,
+                            &Ingested {
+                                device: &opts.device,
+                                raw: &source_path::raw(&c.path),
+                                hash: &hash,
+                                size: stat.size,
+                                mtime_ns: stat.mtime_ns,
+                                analysis: new.as_ref(),
+                                allow_removed: opts.allow_removed,
+                                at: now,
+                            },
+                        )?;
+                    }
                     tagger.tag(&tx, Some(&mut *log), &hash)?.count(summary);
                     if let Some(text) = ocr_update.as_ref().and_then(|a| a.text.as_deref()) {
                         db::set_text(&tx, &hash, Some(text))?;
@@ -902,6 +908,7 @@ pub mod tests {
         Options {
             device: "test".into(),
             rehash: false,
+            skip_dups: false,
             exclude: vec![],
             dry_run: false,
             allow_removed: false,
@@ -1124,6 +1131,33 @@ pub mod tests {
     }
 
     #[test]
+    fn skip_dups_leaves_new_paths_unrecorded_but_tags_the_content() {
+        let (dir, store, mut conn) = setup("ingest-skip-dups");
+        let original = dir.join("src/a/note.txt");
+        let hash = store::hash_file(&original).unwrap();
+        ingest(&store, &mut conn, &[original], &opts()).unwrap();
+        let copy = [dir.join("src/b/copy.txt")];
+        let mut o = Options {
+            skip_dups: true,
+            ..opts()
+        };
+        let s = ingest(&store, &mut conn, &copy, &o).unwrap();
+        assert_eq!((s.new_blobs, s.known, s.errors), (0, 1, 0));
+        assert_eq!(crate::log::read_all(&store).unwrap().len(), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM provenance"), 1);
+
+        // No path record, so this copy is hashed again.
+        o.tags.push("family".into());
+        let s = ingest(&store, &mut conn, &copy, &o).unwrap();
+        assert_eq!((s.unchanged, s.known, s.tagged), (0, 1, 1));
+        assert_eq!(crate::log::read_all(&store).unwrap().len(), 2);
+        let want = pairs(&[&hash], &["family"]);
+        assert_eq!(logged_tags(&store), want);
+        assert_eq!(indexed_tags(&conn), want);
+        assert_eq!(count(&conn, "SELECT count(*) FROM provenance"), 1);
+    }
+
+    #[test]
     fn dry_run_writes_nothing() {
         let (dir, store, mut conn) = setup("ingest-dry");
         let o = Options {
@@ -1254,6 +1288,11 @@ pub mod tests {
     /// the earlier source already gave the blob.
     #[test]
     fn stored_arriving_after_known_keeps_earlier_filename_date() {
+        check_stored_after_known(false);
+        check_stored_after_known(true);
+    }
+
+    fn check_stored_after_known(skip_dups: bool) {
         let (dir, store, mut conn) = setup("ingest-race-date");
         let pdf = dir.join("src/2018-03-01 lease.pdf");
         let bytes = crate::tools::tests::dated_pdf("", "D:20190614123045+02'00'");
@@ -1287,7 +1326,10 @@ pub mod tests {
         .unwrap();
         drop(tx);
 
-        let o = opts();
+        let o = Options {
+            skip_dups,
+            ..opts()
+        };
         let bar = Progress::bar(2, "ingesting");
         let mut summary = Summary::default();
         let mut log = Some(LogWriter::open(&store, &o.device).unwrap());
@@ -1310,6 +1352,12 @@ pub mod tests {
         .unwrap();
         drop(bar);
 
+        let records = crate::log::read_all(&store).unwrap();
+        assert_eq!(records.len(), if skip_dups { 1 } else { 2 });
+        assert!(matches!(
+            &records[0],
+            Record::Ingest { path, .. } if path.ends_with("2018-03-01 lease.pdf")
+        ));
         let (taken_at, taken_source): (Option<String>, Option<String>) = conn
             .query_row(
                 "SELECT taken_at, taken_source FROM media WHERE hash = ?1",

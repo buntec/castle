@@ -90,6 +90,9 @@ enum Cmd {
         /// Hash files even if the same path was ingested before with the same size and mtime
         #[arg(long)]
         rehash: bool,
+        /// Skip recording paths for content already in the store, including earlier in this run
+        #[arg(long)]
+        skip_dups: bool,
         /// Additional file or directory names to skip (repeatable)
         #[arg(long)]
         exclude: Vec<String>,
@@ -974,6 +977,7 @@ fn run(
             dry_run,
             device,
             rehash,
+            skip_dups,
             exclude,
             allow_removed,
             tags,
@@ -983,6 +987,7 @@ fn run(
             let opts = ingest::Options {
                 device: device.unwrap_or_else(|| hostname.to_string()),
                 rehash,
+                skip_dups,
                 exclude,
                 dry_run,
                 allow_removed,

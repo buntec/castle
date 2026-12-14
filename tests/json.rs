@@ -159,6 +159,41 @@ fn read_commands_print_json() {
 }
 
 #[test]
+fn skip_dups_counts_copies_without_adding_duplicates() {
+    let c = Castle::new("skip-dups");
+    let src = c.dir.join("src");
+    fs::write(src.join("lease.txt"), "lease").unwrap();
+    fs::write(src.join("copies/lease.txt"), "lease").unwrap();
+    let path = src.to_str().unwrap();
+
+    for args in [
+        &["ingest", "--skip-dups", "--dry-run", path][..],
+        &["ingest", "--skip-dups", path],
+    ] {
+        let out = c.run(args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        assert!(stderr.contains("1 new ("), "{stderr}");
+        assert!(
+            stderr.contains("1 already in store (paths not recorded)"),
+            "{stderr}"
+        );
+    }
+    assert_eq!(c.json(&["stats", "--json"]).0["sources"], json!(1));
+    assert_eq!(c.json(&["dups", "--json"]).0, json!([]));
+
+    // A normal ingest still records the other path.
+    let out = c.run(&["ingest", path]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("1 already in store; 1 unchanged"),
+        "{stderr}"
+    );
+    assert_eq!(c.json(&["dups", "--json"]).0[0]["copies"], json!(2));
+}
+
+#[test]
 fn export_prints_json() {
     let c = Castle::new("json-export");
     let src = c.dir.join("src");
