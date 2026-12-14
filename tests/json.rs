@@ -3,7 +3,8 @@
 //! store it ingests into.
 
 use std::fs;
-use std::process::{Command, Output};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
@@ -23,15 +24,19 @@ impl Castle {
         }
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_castle"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_castle"));
+        cmd.current_dir(&self.dir)
             .arg("--store")
             .arg(self.dir.join("store"))
             .args(args)
             .env_remove("CASTLE_STORE")
-            .env("CASTLE_CONFIG", &self.config)
-            .output()
-            .unwrap()
+            .env("CASTLE_CONFIG", &self.config);
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
     }
 
     /// Runs a command that must succeed and print one line of JSON.
@@ -155,6 +160,175 @@ fn read_commands_print_json() {
         let out = c.run(&["find", "--json", other]);
         assert!(!out.status.success(), "{other}");
         assert!(out.stdout.is_empty(), "{other}");
+    }
+}
+
+#[test]
+fn paths_from_combines_files_directories_and_arguments_in_one_preview() {
+    let c = Castle::new("paths-from-preview");
+    fs::write(c.dir.join("src/note"), "same").unwrap();
+    fs::write(c.dir.join("src/copies/note"), "same").unwrap();
+    fs::write(c.dir.join("src/copies/skip"), "excluded").unwrap();
+    fs::write(c.dir.join("src/other"), "other").unwrap();
+    // Relative to the working directory, even when the list lives elsewhere.
+    fs::write(c.dir.join("src/list"), b"\0src/copies\0\0src/other").unwrap();
+    let out = c.run(&[
+        "ingest",
+        "src/note",
+        "--paths-from",
+        "src/list",
+        "--exclude",
+        "skip",
+        "--root-path",
+        "src",
+        "--device",
+        "old-disk",
+        "--skip-dups",
+        "--dry-run",
+    ]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(stderr.matches("files processed").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("dry run: 3 files processed: would store 2 new"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("1 already in store (1 path not recorded)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("would record /other"), "{stderr}");
+    assert!(!c.dir.join("store").exists());
+}
+
+#[test]
+fn paths_from_stdin_preserves_newlines_and_spaces() {
+    let c = Castle::new("paths-from-stdin");
+    fs::write(c.dir.join("src/line\nbreak "), "a note").unwrap();
+    fs::write(c.dir.join("src/other"), "another").unwrap();
+    let mut child = c
+        .command(&[
+            "ingest",
+            "--paths-from",
+            "-",
+            "--root-path",
+            "src",
+            "--device",
+            "disk",
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"src/line\nbreak \0src/other\0")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    let (found, _) = c.json(&["find", "--json"]);
+    let hits = found["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(
+        hits.iter()
+            .any(|hit| hit["paths"] == json!(["/line\nbreak "]))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn paths_from_preserves_non_utf8_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c = Castle::new("paths-from-bytes");
+    let name = std::ffi::OsStr::from_bytes(b"src/\xfe.txt");
+    // APFS rejects these names. Always run the full test on Linux.
+    match fs::write(c.dir.join(name), "a note") {
+        Ok(()) => {}
+        Err(e) if cfg!(target_os = "linux") => panic!("{e}"),
+        Err(_) => return,
+    }
+    fs::write(c.dir.join("list"), name.as_bytes()).unwrap();
+    let out = c.run(&[
+        "ingest",
+        "--paths-from",
+        "list",
+        "--root-path",
+        "src",
+        "--device",
+        "disk",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (found, _) = c.json(&["find", "--json"]);
+    assert_eq!(found["hits"][0]["paths_hex"], json!(["2ffe2e747874"]));
+}
+
+#[test]
+fn paths_from_empty_list_is_a_noop() {
+    let c = Castle::new("paths-from-empty");
+    fs::write(c.dir.join("src/note"), "do not ingest").unwrap();
+    for list in [b"".as_slice(), b"\0\0"] {
+        fs::write(c.dir.join("list"), list).unwrap();
+        let out = c.run(&["ingest", "--paths-from", "list"]);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        assert!(stderr.contains("note: --paths-from"), "{stderr}");
+        assert!(stderr.contains("done: 0 files processed"), "{stderr}");
+        assert!(!c.dir.join("store").exists());
+    }
+}
+
+#[test]
+fn paths_from_input_errors_precede_store_creation() {
+    let c = Castle::new("paths-from-errors");
+    for (args, message) in [
+        (vec!["ingest"], "<PATHS>"),
+        (
+            vec!["ingest", "--paths-from", "-", "--paths-from", "-"],
+            "--paths-from",
+        ),
+        (
+            vec!["ingest", "src", "--paths-from", "missing"],
+            "reading --paths-from missing",
+        ),
+    ] {
+        let out = c.run(&args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(!c.dir.join("store").exists());
+    }
+}
+
+#[test]
+fn paths_from_checks_every_entry_before_ingesting() {
+    let c = Castle::new("paths-from-validation");
+    fs::write(c.dir.join("src/note"), "a note").unwrap();
+    for (last, message) in [
+        ("missing", "resolving missing"),
+        ("list", "outside --root-path"),
+    ] {
+        fs::write(c.dir.join("list"), format!("src/note\0{last}\0")).unwrap();
+        let out = c.run(&[
+            "ingest",
+            "--paths-from",
+            "list",
+            "--root-path",
+            "src",
+            "--device",
+            "disk",
+        ]);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success());
+        assert!(stderr.contains(message), "{stderr}");
+        assert_eq!(c.json(&["stats", "--json"]).0["sources"], json!(0));
     }
 }
 

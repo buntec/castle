@@ -79,8 +79,13 @@ struct Cli {
 enum Cmd {
     /// Copy files into the store and index them. Originals are left untouched.
     Ingest {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "paths_from")]
         paths: Vec<PathBuf>,
+        /// Read NUL-separated file and directory paths from FILE (use - for stdin).
+        /// May be combined with path arguments. Relative paths use the current directory.
+        /// Empty entries are ignored
+        #[arg(long, value_name = "FILE")]
+        paths_from: Option<PathBuf>,
         /// Only report what would be stored; write nothing
         #[arg(long)]
         dry_run: bool,
@@ -577,13 +582,24 @@ fn main() -> Result<()> {
 
     // Missing OCR tools must not leave a new, empty store behind.
     if let Cmd::Ingest {
+        paths,
+        paths_from,
         ocr,
         no_ocr,
         dry_run,
         ..
-    } = &cli.cmd
+    } = &mut cli.cmd
     {
         ingest_ocr(ocr, *no_ocr, *dry_run, &config)?;
+        // Finish reading even a slow pipe before opening or locking the store.
+        if let Some(file) = paths_from {
+            ingest::read_paths(file, paths)?;
+            if paths.is_empty() {
+                say!("note: --paths-from supplied no paths");
+                ingest::report_counts(&ingest::Summary::default(), *dry_run);
+                return Ok(());
+            }
+        }
     }
     if let Cmd::Reindex { ocr } = &cli.cmd {
         ocr.options(false, &config)?;
@@ -995,6 +1011,7 @@ fn run(
     match cmd {
         Cmd::Ingest {
             paths,
+            paths_from: _,
             dry_run,
             device,
             root_path,
