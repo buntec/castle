@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -186,6 +186,9 @@ enum Outcome {
 /// Append the NUL-separated paths to the command-line arguments, byte for byte.
 pub fn read_paths(file: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
     let bytes = if file.as_os_str() == "-" {
+        if io::stdin().is_terminal() {
+            bail!("pipe NUL-separated paths to standard input for --paths-from -");
+        }
         let mut bytes = Vec::new();
         io::stdin()
             .lock()

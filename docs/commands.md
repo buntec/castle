@@ -66,6 +66,8 @@ XDG specification).
   Unlike `xargs -0`, which can split long lists into several commands, Castle
   processes the whole list and any path arguments under one lock with one
   progress bar and one summary.
+  - For `--paths-from -`, pipe or redirect the list into stdin. Castle
+    refuses to read paths from an interactive terminal.
   - Relative paths start in the current directory. NUL separators preserve
     newlines and non-UTF-8 bytes in names. The final NUL is optional.
   - Castle ignores empty entries. With no paths in the list or on the command
