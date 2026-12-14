@@ -298,6 +298,22 @@ fn root_path_preview_skips_an_unchanged_file_ahead_of_the_index() {
 }
 
 #[test]
+fn tag_dups_requires_skip_dups_and_a_tag() {
+    let c = Castle::new("tag-dups-requires");
+    let src = c.dir.join("src");
+    let path = src.to_str().unwrap();
+    for args in [
+        vec!["ingest", "--tag-dups", path],
+        vec!["ingest", "--tag-dups", "--skip-dups", path],
+        vec!["ingest", "--tag-dups", "--tag", "trip", path],
+    ] {
+        let out = c.run(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(!c.dir.join("store").exists());
+    }
+}
+
+#[test]
 fn skip_dups_counts_copies_without_adding_duplicates() {
     let c = Castle::new("skip-dups");
     let src = c.dir.join("src");
@@ -355,6 +371,7 @@ fn skip_dups_preview_reads_sources_and_tags_ahead_of_the_index() {
     let out = c.run(&[
         "ingest",
         "--skip-dups",
+        "--tag-dups",
         "--dry-run",
         "--rehash",
         "--tag",

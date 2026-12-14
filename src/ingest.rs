@@ -41,17 +41,21 @@ pub struct Options {
     pub root_path: Option<PathBuf>,
     pub rehash: bool,
     pub skip_dups: bool,
+    pub tag_dups: bool,
     pub exclude: Vec<String>,
     pub dry_run: bool,
     pub allow_removed: bool,
     /// OCR new PDFs that have no text layer.
     pub ocr: Option<ocr::Options>,
-    /// Tags to give the content of every file this ingest stores, finds
-    /// already stored or skips as unchanged (`annotate::normalize_tag`).
+    /// Tags for new content and, when enabled, existing content.
     pub tags: Vec<String>,
 }
 
 impl Options {
+    fn tag_existing(&self) -> bool {
+        !self.skip_dups || self.tag_dups
+    }
+
     /// For known content, keep refreshing an existing source's size and mtime.
     /// Only a new source would add a copy to `castle dups`.
     fn skip_duplicate(&self, conn: &Connection, raw: &[u8], hash: &str) -> Result<bool> {
@@ -257,10 +261,11 @@ pub fn ingest(
     if !opts.dry_run {
         store.clean_tmp()?;
     }
+    let collect_unchanged = opts.tag_existing() && !tags.is_empty();
     let Walked {
         candidates,
         unchanged,
-    } = walk(store, conn, roots, opts, !tags.is_empty(), &mut summary)?;
+    } = walk(store, conn, roots, opts, collect_unchanged, &mut summary)?;
     let total = candidates.len();
     say!("{total} files to process, {} unchanged", summary.unchanged);
 
@@ -330,7 +335,7 @@ pub fn ingest(
     Ok(summary)
 }
 
-/// What `write_results` tags: new, duplicate and unchanged content, unless removed.
+/// Inputs for tagging in `write_results`.
 struct Tagging<'a> {
     /// Normalized, each once.
     tags: &'a [String],
@@ -510,7 +515,6 @@ fn write_results(
                     summary.removed += 1;
                 }
                 Ok(Outcome::DryRun { hash, on_disk }) => {
-                    tagger.tag(&tx, None, &hash)?.count(summary);
                     // For --skip-dups predict the writer's decision even if a
                     // crash left a blob unlogged or a logged blob went missing.
                     let known = if opts.skip_dups {
@@ -518,6 +522,9 @@ fn write_results(
                     } else {
                         on_disk
                     };
+                    if !known || opts.tag_existing() {
+                        tagger.tag(&tx, None, &hash)?.count(summary);
+                    }
                     let skip = if known {
                         summary.known += 1;
                         opts.skip_duplicate(&tx, &source_path::raw(c.recorded()), &hash)?
@@ -595,7 +602,9 @@ fn write_results(
                             },
                         )?;
                     }
-                    tagger.tag(&tx, Some(&mut *log), &hash)?.count(summary);
+                    if !indexed || opts.tag_existing() {
+                        tagger.tag(&tx, Some(&mut *log), &hash)?.count(summary);
+                    }
                     if let Some(text) = ocr_update.as_ref().and_then(|a| a.text.as_deref()) {
                         db::set_text(&tx, &hash, Some(text))?;
                     }
@@ -990,6 +999,7 @@ pub mod tests {
             root_path: None,
             rehash: false,
             skip_dups: false,
+            tag_dups: false,
             exclude: vec![],
             dry_run: false,
             allow_removed: false,
@@ -1349,7 +1359,7 @@ pub mod tests {
     }
 
     #[test]
-    fn skip_dups_leaves_new_paths_unrecorded_but_tags_the_content() {
+    fn skip_dups_leaves_new_paths_unrecorded_and_tags_only_on_request() {
         let (dir, store, mut conn) = setup("ingest-skip-dups");
         let original = dir.join("src/a/note.txt");
         let hash = store::hash_file(&original).unwrap();
@@ -1368,12 +1378,59 @@ pub mod tests {
         // No path record, so this copy is hashed again.
         o.tags.push("family".into());
         let s = ingest(&store, &mut conn, &copy, &o).unwrap();
+        assert_eq!(
+            (s.known, s.skipped_dups, s.tagged, s.already_tagged),
+            (1, 1, 0, 0)
+        );
+        assert!(logged_tags(&store).is_empty());
+        assert!(indexed_tags(&conn).is_empty());
+
+        o.tag_dups = true;
+        let s = ingest(&store, &mut conn, &copy, &o).unwrap();
         assert_eq!((s.unchanged, s.known, s.tagged), (0, 1, 1));
         assert_eq!(crate::log::read_all(&store).unwrap().len(), 2);
         let want = pairs(&[&hash], &["family"]);
         assert_eq!(logged_tags(&store), want);
         assert_eq!(indexed_tags(&conn), want);
         assert_eq!(count(&conn, "SELECT count(*) FROM provenance"), 1);
+    }
+
+    #[test]
+    fn skip_dups_tags_new_content_once_and_previews_existing_content() {
+        let (dir, store, mut conn) = setup("ingest-skip-dups-tags");
+        let src = [dir.join("src")];
+        let existing = dir.join("src/b/other.txt");
+        let old = store::hash_file(&existing).unwrap();
+        let new = store::hash_file(&dir.join("src/a/note.txt")).unwrap();
+        ingest(&store, &mut conn, &[existing], &tagged(&["family"])).unwrap();
+
+        let tags = ["family", "trip"];
+        let mut o = Options {
+            skip_dups: true,
+            ..tagged(&tags)
+        };
+        for (rehash, tag_dups, gained, already) in [
+            (false, false, 1, 0), // Two new copies and one unchanged file.
+            (true, false, 0, 0),  // All known, including the unrecorded copy.
+            (false, true, 1, 1),  // The unchanged old blob gains trip.
+            (true, true, 0, 2),
+        ] {
+            o.rehash = rehash;
+            o.tag_dups = tag_dups;
+            o.dry_run = true;
+            let before = logged_tags(&store);
+            let preview = ingest(&store, &mut conn, &src, &o).unwrap();
+            assert_eq!(logged_tags(&store), before);
+            assert_eq!((preview.tagged, preview.already_tagged), (gained, already));
+            assert_eq!(preview.skipped_dups, 1);
+            o.dry_run = false;
+            assert_eq!(ingest(&store, &mut conn, &src, &o).unwrap(), preview);
+            let mut want = pairs(&[&new], &tags);
+            want.extend(pairs(&[&old], if tag_dups { &tags } else { &tags[..1] }));
+            want.sort();
+            assert_eq!(sorted(logged_tags(&store)), want);
+            assert_eq!(indexed_tags(&conn), want);
+        }
     }
 
     #[test]

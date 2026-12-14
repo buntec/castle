@@ -104,10 +104,13 @@ enum Cmd {
         /// Ingest content that was removed from the store before
         #[arg(long)]
         allow_removed: bool,
-        /// Tag the content of every file ingested, already stored or unchanged
-        /// (repeatable)
+        /// Tag new, already stored and unchanged content (repeatable).
+        /// With --skip-dups, tag only new content unless --tag-dups is set
         #[arg(long = "tag", value_name = "TAG", value_parser = annotate::normalize_tag_arg)]
         tags: Vec<String>,
+        /// Also tag already stored content, including unchanged files. Requires --skip-dups and --tag.
+        #[arg(long, requires_all = ["skip_dups", "tags"])]
+        tag_dups: bool,
         #[command(flatten)]
         ocr: OcrArgs,
         /// Do not OCR, although `ocr.on_ingest` in the config file says to
@@ -997,6 +1000,7 @@ fn run(
             root_path,
             rehash,
             skip_dups,
+            tag_dups,
             exclude,
             allow_removed,
             tags,
@@ -1008,6 +1012,7 @@ fn run(
                 root_path,
                 rehash,
                 skip_dups,
+                tag_dups,
                 exclude,
                 dry_run,
                 allow_removed,

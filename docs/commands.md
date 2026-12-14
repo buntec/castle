@@ -91,8 +91,7 @@ XDG specification).
   - For identical copies of new content, Castle records only the first path
     reported by a worker. Workers run in parallel, so any copy can win.
   - Castle hashes skipped copies again on later runs because it has no
-    device and path record to check for changes. `--tag` still tags their
-    content.
+    device and path record to check for changes.
   - The summary shows how many paths Castle skipped, including with
     `--dry-run`, e.g. `3 already in store (2 paths not recorded)`.
 - Exits non-zero if any file fails, keeping successfully stored files so scripts
@@ -106,13 +105,18 @@ XDG specification).
   Enable by default with `ocr.on_ingest` in the [config file](config.md), or
   disable for one run with `--no-ocr`.
 - Previously removed content is refused unless `--allow-removed` is passed.
-- `--tag T` (repeatable) tags the content of every file the run handles: new,
-  already in the store from elsewhere, or skipped as unchanged, so running
-  again with a new `--tag` tags a folder ingested before. Content skipped as
-  previously removed is not tagged. Tags follow the rules of
-  [`castle tag`](#tag-untag-tags); a bad tag stops the run before it starts.
-  The summary counts the blobs that gained a tag and those that had them
-  already; `--dry-run` reports what it would tag.
+- By default, `--tag T` (repeatable) tags new, duplicate and unchanged content.
+  Run it again with a new tag to tag a folder ingested before.
+  - With `--skip-dups`, Castle tags only content newly ingested in this run,
+    once per blob even if several files share it. Rehashing an existing file
+    does not make its content new.
+  - Add `--tag-dups` to apply all requested tags to existing content too,
+    including unchanged files, while still skipping new paths for duplicates.
+    This requires both `--skip-dups` and at least one `--tag`.
+  - Castle never tags content skipped as previously removed. Tags follow the
+    rules of [`castle tag`](#tag-untag-tags). A bad tag stops the run before it starts.
+  - The summary counts eligible blobs that gained a tag and those that already
+    had all requested tags. `--dry-run` previews these counts.
 - `--device NAME` records provenance under `NAME` instead of the hostname (must
   be non-empty). Other commands always log under the hostname.
 - Non-UTF-8 source paths are kept byte for byte (see
