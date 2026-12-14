@@ -90,6 +90,9 @@ enum Cmd {
         /// Hash files even if the same path was ingested before with the same size and mtime
         #[arg(long)]
         rehash: bool,
+        /// Skip new paths for content already stored, including earlier in this run
+        #[arg(long)]
+        skip_dups: bool,
         /// Additional file or directory names to skip (repeatable)
         #[arg(long)]
         exclude: Vec<String>,
@@ -579,12 +582,19 @@ fn main() -> Result<()> {
     }
 
     // A dry run must not create or change anything, not even an empty store.
-    if let Cmd::Ingest { dry_run: true, .. } = cli.cmd {
+    if let Cmd::Ingest {
+        dry_run: true,
+        skip_dups,
+        ..
+    } = cli.cmd
+    {
         let store = Store::at(&root);
         let (_lock, mut conn) = if store.exists() {
             let store = Store::open(&root)?;
             let lock = store.lock_shared()?;
-            let conn = read_index(&store)?;
+            // A stale index could omit a source that a real --skip-dups run
+            // would refresh after rebuilding from the log.
+            let conn = read_index_or_replay(&store, skip_dups)?;
             (lock, conn)
         } else {
             // Refuse what a real ingest would refuse.
@@ -886,7 +896,11 @@ fn receive_cmd(to: &Path, dry_run: bool) -> Result<()> {
 /// without history, or replayed from the log in memory if it needs a rebuild
 /// that this command may not perform (a dry run).
 fn read_index(store: &Store) -> Result<rusqlite::Connection> {
-    if maintenance::needs_rebuild(store)? && !maintenance::is_stale(store)? {
+    read_index_or_replay(store, false)
+}
+
+fn read_index_or_replay(store: &Store, require_current: bool) -> Result<rusqlite::Connection> {
+    if maintenance::needs_rebuild(store)? && (require_current || !maintenance::is_stale(store)?) {
         return maintenance::replay_minimal(store);
     }
     match db::state(&store.index_path())? {
@@ -974,6 +988,7 @@ fn run(
             dry_run,
             device,
             rehash,
+            skip_dups,
             exclude,
             allow_removed,
             tags,
@@ -983,6 +998,7 @@ fn run(
             let opts = ingest::Options {
                 device: device.unwrap_or_else(|| hostname.to_string()),
                 rehash,
+                skip_dups,
                 exclude,
                 dry_run,
                 allow_removed,

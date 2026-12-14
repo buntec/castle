@@ -39,6 +39,7 @@ const QUEUE: usize = if cfg!(test) { 2 } else { 256 };
 pub struct Options {
     pub device: String,
     pub rehash: bool,
+    pub skip_dups: bool,
     pub exclude: Vec<String>,
     pub dry_run: bool,
     pub allow_removed: bool,
@@ -47,6 +48,14 @@ pub struct Options {
     /// Tags to give the content of every file this ingest stores, finds
     /// already stored or skips as unchanged (`annotate::normalize_tag`).
     pub tags: Vec<String>,
+}
+
+impl Options {
+    /// For known content, keep refreshing an existing source's size and mtime.
+    /// Only a new source would add a copy to `castle dups`.
+    fn skip_duplicate(&self, conn: &Connection, raw: &[u8], hash: &str) -> Result<bool> {
+        Ok(self.skip_dups && !db::has_source(conn, &self.device, raw, hash)?)
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -61,6 +70,8 @@ pub struct Summary {
     pub new_bytes: u64,
     /// Files whose content the store already had.
     pub known: u64,
+    /// Of `known`, duplicate files whose paths were left out.
+    pub skipped_dups: u64,
     /// Files skipped because their content was removed from the store before.
     pub removed: u64,
     /// Files or directories that could not be read or stored.
@@ -102,6 +113,9 @@ fn progress_message(s: &Summary, dry_run: bool) -> String {
         s.new_blobs,
         crate::query::human_bytes(s.new_bytes as i64)
     );
+    if s.skipped_dups > 0 {
+        msg.push_str(&format!(", duplicates skipped: {}", s.skipped_dups));
+    }
     if s.errors > 0 {
         msg.push_str(&format!(", {} errors", s.errors));
     }
@@ -130,8 +144,8 @@ enum Outcome {
     Stored(String, Box<Analysis>),
     /// The store already had it.
     Known(String),
-    /// Would be stored (dry run).
-    WouldStore(String),
+    /// Hashed without writing. The writer decides whether to record a path.
+    DryRun { hash: String, on_disk: bool },
     /// Content was removed before; skipped.
     Removed(String),
 }
@@ -145,8 +159,13 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
     } else {
         "stored"
     };
+    let paths = match s.skipped_dups {
+        0 => String::new(),
+        1 => " (1 path not recorded)".into(),
+        n => format!(" ({n} paths not recorded)"),
+    };
     say!(
-        "{}: {} files processed: {verb} {} new ({}), {} already in store; \
+        "{}: {} files processed: {verb} {} new ({}), {} already in store{paths}; \
          {} unchanged since last ingest; {} previously removed; {} errors",
         if opts.dry_run { "dry run" } else { "done" },
         s.processed,
@@ -283,8 +302,7 @@ pub fn ingest(
     Ok(summary)
 }
 
-/// What `write_results` tags: the content of every file it logs, and of
-/// `unchanged`, unless that content was removed.
+/// What `write_results` tags: new, duplicate and unchanged content, unless removed.
 struct Tagging<'a> {
     /// Normalized, each once.
     tags: &'a [String],
@@ -433,7 +451,6 @@ fn write_results(
         }
         for (c, result) in receiver {
             summary.processed += 1;
-            let raw = source_path::raw(&c.path);
             let (result, stat, changed) = match result {
                 Ok((outcome, stat, changed)) => (Ok(outcome), stat, changed),
                 Err(e) => (
@@ -464,18 +481,29 @@ fn write_results(
                     );
                     summary.removed += 1;
                 }
-                Ok(Outcome::WouldStore(hash)) => {
+                Ok(Outcome::DryRun { hash, on_disk }) => {
                     tagger.tag(&tx, None, &hash)?.count(summary);
-                    if seen_this_run.insert(hash) {
+                    // For --skip-dups predict the writer's decision even if a
+                    // crash left a blob unlogged or a logged blob went missing.
+                    let known = if opts.skip_dups {
+                        db::has_provenance(&tx, &hash)?
+                    } else {
+                        on_disk
+                    };
+                    if known {
+                        summary.known += 1;
+                        if opts.skip_duplicate(&tx, &source_path::raw(&c.path), &hash)? {
+                            summary.skipped_dups += 1;
+                        }
+                    } else if seen_this_run.insert(hash) {
                         summary.new_blobs += 1;
                         summary.new_bytes += stat.size;
                     } else {
                         summary.known += 1;
+                        if opts.skip_dups {
+                            summary.skipped_dups += 1;
+                        }
                     }
-                }
-                Ok(Outcome::Known(hash)) if dry_run => {
-                    tagger.tag(&tx, None, &hash)?.count(summary);
-                    summary.known += 1;
                 }
                 Ok(outcome @ (Outcome::Stored(..) | Outcome::Known(_))) => 'file: {
                     let (hash, analysis) = match outcome {
@@ -512,20 +540,25 @@ fn write_results(
                         },
                     };
                     let log = log.as_mut().expect("log is open unless dry run");
-                    log_and_index(
-                        &tx,
-                        log,
-                        &Ingested {
-                            device: &opts.device,
-                            raw: &raw,
-                            hash: &hash,
-                            size: stat.size,
-                            mtime_ns: stat.mtime_ns,
-                            analysis: new.as_ref(),
-                            allow_removed: opts.allow_removed,
-                            at: now,
-                        },
-                    )?;
+                    let raw = source_path::raw(&c.path);
+                    if indexed && opts.skip_duplicate(&tx, &raw, &hash)? {
+                        summary.skipped_dups += 1;
+                    } else {
+                        log_and_index(
+                            &tx,
+                            log,
+                            &Ingested {
+                                device: &opts.device,
+                                raw: &raw,
+                                hash: &hash,
+                                size: stat.size,
+                                mtime_ns: stat.mtime_ns,
+                                analysis: new.as_ref(),
+                                allow_removed: opts.allow_removed,
+                                at: now,
+                            },
+                        )?;
+                    }
                     tagger.tag(&tx, Some(&mut *log), &hash)?.count(summary);
                     if let Some(text) = ocr_update.as_ref().and_then(|a| a.text.as_deref()) {
                         db::set_text(&tx, &hash, Some(text))?;
@@ -655,10 +688,13 @@ fn process(
     let hash = store::hash_file(src)?;
     let outcome = if removed.contains(&hash) {
         Outcome::Removed(hash)
+    } else if dry_run {
+        Outcome::DryRun {
+            on_disk: store.has(&hash),
+            hash,
+        }
     } else if store.has(&hash) {
         Outcome::Known(hash)
-    } else if dry_run {
-        Outcome::WouldStore(hash)
     } else {
         match store.put(src, &hash)? {
             // Analyse the stored copy: it is what the index describes from now on.
@@ -673,7 +709,7 @@ fn process(
     if Stat::of(src)? == before {
         return Ok((outcome, before, false));
     }
-    changed_meanwhile(store, src, outcome, dry_run)
+    changed_meanwhile(store, src, outcome)
 }
 
 /// The source changed while it was ingested. What is in the store is a version
@@ -681,20 +717,15 @@ fn process(
 /// with the stored file's size and no mtime, so the next ingest hashes the
 /// source again and picks up the new version. Without a stored version (dry
 /// run, removed content) it is simply an error.
-fn changed_meanwhile(
-    store: &Store,
-    src: &Path,
-    outcome: Outcome,
-    dry_run: bool,
-) -> Result<Processed> {
+fn changed_meanwhile(store: &Store, src: &Path, outcome: Outcome) -> Result<Processed> {
     let hash = match &outcome {
-        Outcome::Stored(h, _) | Outcome::Known(h) if !dry_run => h.clone(),
-        _ => bail!(
+        Outcome::Stored(h, _) | Outcome::Known(h) => h,
+        Outcome::DryRun { .. } | Outcome::Removed(_) => bail!(
             "{} changed while being ingested; ingest it again",
             src.display()
         ),
     };
-    let size = fs::metadata(store.blob_path(&hash))?.len();
+    let size = fs::metadata(store.blob_path(hash))?.len();
     Ok((
         outcome,
         Stat {
@@ -902,6 +933,7 @@ pub mod tests {
         Options {
             device: "test".into(),
             rehash: false,
+            skip_dups: false,
             exclude: vec![],
             dry_run: false,
             allow_removed: false,
@@ -1124,6 +1156,94 @@ pub mod tests {
     }
 
     #[test]
+    fn skip_dups_refreshes_the_mtime_of_an_existing_source() {
+        let (dir, store, mut conn) = setup("ingest-skip-dups-mtime");
+        let paths = [dir.join("src/a/note.txt")];
+        ingest(&store, &mut conn, &paths, &opts()).unwrap();
+        let touched = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_mtime(&paths[0], touched);
+        let o = Options {
+            skip_dups: true,
+            ..opts()
+        };
+        let s = ingest(&store, &mut conn, &paths, &o).unwrap();
+        assert_eq!((s.known, s.skipped_dups), (1, 0));
+        assert_eq!(count(&conn, "SELECT count(*) FROM provenance"), 1);
+        let records = crate::log::read_all(&store).unwrap();
+        assert!(matches!(
+            records.as_slice(),
+            [Record::Ingest { path: first, .. }, Record::Ingest { path, mtime_ns, .. }]
+                if first == path && *mtime_ns == unix_nanos(touched)
+        ));
+
+        let s = ingest(&store, &mut conn, &paths, &o).unwrap();
+        assert_eq!((s.processed, s.unchanged), (0, 1));
+    }
+
+    #[test]
+    fn skip_dups_leaves_new_paths_unrecorded_but_tags_the_content() {
+        let (dir, store, mut conn) = setup("ingest-skip-dups");
+        let original = dir.join("src/a/note.txt");
+        let hash = store::hash_file(&original).unwrap();
+        ingest(&store, &mut conn, &[original], &opts()).unwrap();
+        let copy = [dir.join("src/b/copy.txt")];
+        let mut o = Options {
+            skip_dups: true,
+            ..opts()
+        };
+        let s = ingest(&store, &mut conn, &copy, &o).unwrap();
+        assert_eq!((s.new_blobs, s.known, s.errors), (0, 1, 0));
+        assert_eq!(s.skipped_dups, 1);
+        assert_eq!(crate::log::read_all(&store).unwrap().len(), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM provenance"), 1);
+
+        // No path record, so this copy is hashed again.
+        o.tags.push("family".into());
+        let s = ingest(&store, &mut conn, &copy, &o).unwrap();
+        assert_eq!((s.unchanged, s.known, s.tagged), (0, 1, 1));
+        assert_eq!(crate::log::read_all(&store).unwrap().len(), 2);
+        let want = pairs(&[&hash], &["family"]);
+        assert_eq!(logged_tags(&store), want);
+        assert_eq!(indexed_tags(&conn), want);
+        assert_eq!(count(&conn, "SELECT count(*) FROM provenance"), 1);
+    }
+
+    #[test]
+    fn skip_dups_preview_follows_logged_sources_when_blobs_and_log_differ() {
+        let (dir, store, mut conn) = setup("ingest-skip-dups-recovery");
+        let paths = [dir.join("src/a/note.txt"), dir.join("src/b/copy.txt")];
+        let hash = store::hash_file(&paths[0]).unwrap();
+        let mut o = Options {
+            skip_dups: true,
+            ..opts()
+        };
+
+        // Interrupted before logging: one copy still needs a source record.
+        store.put(&paths[0], &hash).unwrap();
+        o.dry_run = true;
+        let preview = ingest(&store, &mut conn, &paths, &o).unwrap();
+        assert_eq!(
+            (preview.new_blobs, preview.known, preview.skipped_dups),
+            (1, 1, 1)
+        );
+        o.dry_run = false;
+        assert_eq!(ingest(&store, &mut conn, &paths, &o).unwrap(), preview);
+
+        // The blob needs restoring, but neither path is new to this content.
+        ingest(&store, &mut conn, &paths, &opts()).unwrap();
+        fs::remove_file(store.blob_path(&hash)).unwrap();
+        o.dry_run = true;
+        let preview = ingest(&store, &mut conn, &paths, &o).unwrap();
+        assert_eq!(
+            (preview.new_blobs, preview.known, preview.skipped_dups),
+            (0, 2, 0)
+        );
+        o.dry_run = false;
+        assert_eq!(ingest(&store, &mut conn, &paths, &o).unwrap(), preview);
+        assert!(store.has(&hash));
+    }
+
+    #[test]
     fn dry_run_writes_nothing() {
         let (dir, store, mut conn) = setup("ingest-dry");
         let o = Options {
@@ -1163,12 +1283,16 @@ pub mod tests {
         let hash = store::hash_file(&src).unwrap();
         store.put(&src, &hash).unwrap();
         let (_, stat, changed) =
-            changed_meanwhile(&store, &src, Outcome::Known(hash.clone()), false).unwrap();
+            changed_meanwhile(&store, &src, Outcome::Known(hash.clone())).unwrap();
         assert!(changed);
         assert_eq!((stat.size, stat.mtime_ns), (19, None));
         // Nothing stored to log: an error.
-        assert!(changed_meanwhile(&store, &src, Outcome::WouldStore(hash.clone()), true).is_err());
-        assert!(changed_meanwhile(&store, &src, Outcome::Removed(hash), false).is_err());
+        let dry = Outcome::DryRun {
+            hash: hash.clone(),
+            on_disk: false,
+        };
+        assert!(changed_meanwhile(&store, &src, dry).is_err());
+        assert!(changed_meanwhile(&store, &src, Outcome::Removed(hash)).is_err());
     }
 
     #[test]
@@ -1254,6 +1378,11 @@ pub mod tests {
     /// the earlier source already gave the blob.
     #[test]
     fn stored_arriving_after_known_keeps_earlier_filename_date() {
+        check_stored_after_known(false);
+        check_stored_after_known(true);
+    }
+
+    fn check_stored_after_known(skip_dups: bool) {
         let (dir, store, mut conn) = setup("ingest-race-date");
         let pdf = dir.join("src/2018-03-01 lease.pdf");
         let bytes = crate::tools::tests::dated_pdf("", "D:20190614123045+02'00'");
@@ -1287,7 +1416,10 @@ pub mod tests {
         .unwrap();
         drop(tx);
 
-        let o = opts();
+        let o = Options {
+            skip_dups,
+            ..opts()
+        };
         let bar = Progress::bar(2, "ingesting");
         let mut summary = Summary::default();
         let mut log = Some(LogWriter::open(&store, &o.device).unwrap());
@@ -1310,6 +1442,12 @@ pub mod tests {
         .unwrap();
         drop(bar);
 
+        let records = crate::log::read_all(&store).unwrap();
+        assert_eq!(records.len(), if skip_dups { 1 } else { 2 });
+        assert!(matches!(
+            &records[0],
+            Record::Ingest { path, .. } if path.ends_with("2018-03-01 lease.pdf")
+        ));
         let (taken_at, taken_source): (Option<String>, Option<String>) = conn
             .query_row(
                 "SELECT taken_at, taken_source FROM media WHERE hash = ?1",

@@ -159,6 +159,87 @@ fn read_commands_print_json() {
 }
 
 #[test]
+fn skip_dups_counts_copies_without_adding_duplicates() {
+    let c = Castle::new("skip-dups");
+    let src = c.dir.join("src");
+    fs::write(src.join("lease.txt"), "lease").unwrap();
+    fs::write(src.join("copies/lease.txt"), "lease").unwrap();
+    let path = src.to_str().unwrap();
+
+    let check = |args: &[&str], new: usize, known: usize| {
+        let out = c.run(args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        assert!(stderr.contains(&format!("{new} new (")), "{stderr}");
+        assert!(
+            stderr.contains(&format!("{known} already in store (1 path not recorded)")),
+            "{stderr}"
+        );
+    };
+    check(&["ingest", "--skip-dups", "--dry-run", path], 1, 1);
+    check(&["ingest", "--skip-dups", path], 1, 1);
+    // Rehash both files. Only the path chosen on the first run is refreshed.
+    check(
+        &["ingest", "--skip-dups", "--rehash", "--dry-run", path],
+        0,
+        2,
+    );
+    check(&["ingest", "--skip-dups", "--rehash", path], 0, 2);
+    assert_eq!(c.json(&["stats", "--json"]).0["sources"], json!(1));
+    assert_eq!(c.json(&["dups", "--json"]).0, json!([]));
+
+    // A normal ingest still records the other path.
+    let out = c.run(&["ingest", path]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("1 already in store; 1 unchanged"),
+        "{stderr}"
+    );
+    assert_eq!(c.json(&["dups", "--json"]).0[0]["copies"], json!(2));
+}
+
+#[test]
+fn skip_dups_preview_reads_sources_and_tags_ahead_of_the_index() {
+    let c = Castle::new("skip-dups-replay");
+    let src = c.dir.join("src");
+    let path = src.to_str().unwrap();
+    let index = c.dir.join("store/index.sqlite");
+    fs::write(src.join("lease.txt"), "lease").unwrap();
+    assert!(c.run(&["ingest", path]).status.success());
+    let before = fs::read(&index).unwrap();
+
+    // Simulate interruption after the second path and tag reached the log.
+    fs::write(src.join("copies/lease.txt"), "lease").unwrap();
+    assert!(c.run(&["ingest", "--tag", "Flat", path]).status.success());
+    fs::write(&index, &before).unwrap();
+    let out = c.run(&[
+        "ingest",
+        "--skip-dups",
+        "--dry-run",
+        "--rehash",
+        "--tag",
+        "flat",
+        path,
+    ]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("2 already in store; 0 unchanged"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("would tag 0 blob(s) \"Flat\"; 1 already had it"),
+        "{stderr}"
+    );
+    assert!(
+        fs::read(index).unwrap() == before,
+        "dry run changed the index"
+    );
+    assert_eq!(c.json(&["dups", "--json"]).0[0]["copies"], json!(2));
+}
+
+#[test]
 fn export_prints_json() {
     let c = Castle::new("json-export");
     let src = c.dir.join("src");

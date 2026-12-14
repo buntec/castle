@@ -189,8 +189,8 @@ pub fn note_stale(store: &Store) -> Result<()> {
     Ok(())
 }
 
-/// An in-memory index with just provenance and tombstones, replayed from the
-/// log: enough for `ingest --dry-run` when the real index is not current.
+/// Replay provenance, annotations and tombstones in memory for `ingest --dry-run`
+/// without analysing blobs or changing the index on disk.
 pub fn replay_minimal(store: &Store) -> Result<Connection> {
     let conn = db::memory()?;
     if !store.exists() {
@@ -199,6 +199,9 @@ pub fn replay_minimal(store: &Store) -> Result<Connection> {
     let replayed = replay(store)?;
     for (hash, sources) in &replayed.sources {
         add_sources(&conn, hash, sources)?;
+    }
+    for (hash, annotations) in &replayed.annotations {
+        db::put_annotations(&conn, hash, annotations)?;
     }
     for (hash, at) in &replayed.removed {
         db::mark_removed(&conn, hash, *at)?;

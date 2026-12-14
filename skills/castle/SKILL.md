@@ -98,6 +98,9 @@ castle find --mime application/pdf --no-text --hashes | castle ocr -
 - To tag a folder you ingest, prefer `castle ingest --tag T DIR` (repeatable):
   it tags exactly the files it handles, including those already stored or
   unchanged since an earlier ingest, where `find --path` may match more.
+- `castle ingest --skip-dups DIR` omits new paths for content already stored.
+  For identical new files, any one path can win. Skipped copies are hashed
+  again on later runs and still receive any `--tag`.
 - Exports never overwrite: clashing names get a number. They keep the
   original name and mtime. Add `--json` to see what was written where.
 - `export --folder DEVICE:PATH` writes a folder's whole tree (current

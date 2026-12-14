@@ -747,6 +747,21 @@ pub fn set_first_seen(conn: &Connection, hash: &str, at: i64) -> Result<()> {
     Ok(())
 }
 
+/// Whether the log records any source for this content. Also works on the
+/// in-memory index used for dry runs, which has no blob analysis.
+pub fn has_provenance(conn: &Connection, hash: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM provenance WHERE hash = ?1")?
+        .exists([hash])?)
+}
+
+/// Whether this path on this device has ever supplied this content.
+pub fn has_source(conn: &Connection, device: &str, raw: &[u8], hash: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM provenance WHERE device = ?1 AND raw = ?2 AND hash = ?3")?
+        .exists(params![device, raw, hash])?)
+}
+
 /// The most recent ingest of a source path (its exact bytes): (size, mtime
 /// in ns, hash).
 pub fn last_ingest(
@@ -1083,7 +1098,10 @@ pub mod tests {
 
         // Same path, new content: both are history; the latest ingest wins.
         let other = "cd".repeat(32);
+        assert!(!has_source(&conn, "d", b"/a/copy.jpg", &other).unwrap());
         add_provenance(&conn, &src("/a/copy.jpg", &other, 4, 5, 4)).unwrap();
+        assert!(has_source(&conn, "d", b"/a/copy.jpg", H).unwrap());
+        assert!(!has_source(&conn, "other", b"/a/copy.jpg", H).unwrap());
         assert_eq!(
             last_ingest(&conn, "d", b"/a/copy.jpg").unwrap(),
             Some((4, Some(5_000_000_000), other.clone()))
