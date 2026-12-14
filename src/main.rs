@@ -590,16 +590,18 @@ fn main() -> Result<()> {
     if let Cmd::Ingest {
         dry_run: true,
         skip_dups,
+        root_path,
         ..
-    } = cli.cmd
+    } = &cli.cmd
     {
         let store = Store::at(&root);
         let (_lock, mut conn) = if store.exists() {
             let store = Store::open(&root)?;
             let lock = store.lock_shared()?;
-            // A stale index could omit a source that a real --skip-dups run
-            // would refresh after rebuilding from the log.
-            let conn = read_index_or_replay(&store, skip_dups)?;
+            // Match the sources a real run would see after rebuilding. A stale
+            // index can change --skip-dups decisions or make --root-path
+            // preview a path the real run would skip as unchanged.
+            let conn = read_index_or_replay(&store, *skip_dups || root_path.is_some())?;
             (lock, conn)
         } else {
             // Refuse what a real ingest would refuse.

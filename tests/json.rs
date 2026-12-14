@@ -244,6 +244,35 @@ fn root_path_previews_and_records_the_same_source() {
 }
 
 #[test]
+fn root_path_preview_skips_an_unchanged_file_ahead_of_the_index() {
+    let c = Castle::new("root-path-replay");
+    let src = c.dir.join("src");
+    let path = src.to_str().unwrap();
+    let mut args = vec!["ingest", path, "--root-path", path, "--device", "old-disk"];
+    assert!(c.run(&args).status.success());
+    let index = c.dir.join("store/index.sqlite");
+    let before = fs::read(&index).unwrap();
+
+    // Simulate interruption between syncing the log and committing the index.
+    fs::write(src.join("note.txt"), "a note").unwrap();
+    assert!(c.run(&args).status.success());
+    fs::write(&index, &before).unwrap();
+    args.push("--dry-run");
+    let out = c.run(&args);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("0 files to process, 1 unchanged"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("would record"), "{stderr}");
+    assert!(
+        fs::read(index).unwrap() == before,
+        "dry run changed the index"
+    );
+}
+
+#[test]
 fn skip_dups_counts_copies_without_adding_duplicates() {
     let c = Castle::new("skip-dups");
     let src = c.dir.join("src");
