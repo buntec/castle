@@ -10,6 +10,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -182,15 +183,26 @@ enum Outcome {
     Removed(String),
 }
 
-/// Ingest and print a summary. Fails if any file could not be ingested; files
-/// that were stored stay stored.
-pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Options) -> Result<()> {
-    let s = ingest(store, conn, roots, opts)?;
-    let verb = if opts.dry_run {
-        "would store"
+/// Append the NUL-separated paths to the command-line arguments, byte for byte.
+pub fn read_paths(file: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
+    let bytes = if file.as_os_str() == "-" {
+        let mut bytes = Vec::new();
+        io::stdin()
+            .lock()
+            .read_to_end(&mut bytes)
+            .context("reading --paths-from stdin")?;
+        bytes
     } else {
-        "stored"
+        fs::read(file).with_context(|| format!("reading --paths-from {}", file.display()))?
     };
+    for entry in bytes.split(|&b| b == 0).filter(|entry| !entry.is_empty()) {
+        paths.push(PathBuf::from(source_path::os_string(entry)));
+    }
+    Ok(())
+}
+
+pub fn report_counts(s: &Summary, dry_run: bool) {
+    let verb = if dry_run { "would store" } else { "stored" };
     let paths = match s.skipped_dups {
         0 => String::new(),
         1 => " (1 path not recorded)".into(),
@@ -199,7 +211,7 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
     say!(
         "{}: {} files processed: {verb} {} new ({}), {} already in store{paths}; \
          {} unchanged since last ingest; {} previously removed; {} errors",
-        if opts.dry_run { "dry run" } else { "done" },
+        if dry_run { "dry run" } else { "done" },
         s.processed,
         s.new_blobs,
         crate::query::human_bytes(s.new_bytes as i64),
@@ -208,6 +220,13 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
         s.removed,
         s.errors
     );
+}
+
+/// Ingest and print a summary. Fails if any file could not be ingested; files
+/// that were stored stay stored.
+pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Options) -> Result<()> {
+    let s = ingest(store, conn, roots, opts)?;
+    report_counts(&s, opts.dry_run);
     if !s.tags.is_empty() {
         let tags: Vec<String> = s.tags.iter().map(|t| format!("{t:?}")).collect();
         let mut msg = format!(

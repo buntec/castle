@@ -60,6 +60,16 @@ XDG specification).
 
 - Copies files into the store without touching originals. On APFS, Btrfs, and
   XFS, same-volume copies use copy-on-write clones.
+- `--paths-from FILE` reads NUL-separated file and directory paths from
+  `FILE` or from stdin with `--paths-from -`. For example,
+  `find ./photos -type f -name '*.jpg' -print0 | castle ingest --paths-from -`.
+  Unlike `xargs -0`, which can split long lists into several commands, Castle
+  processes the whole list and any path arguments under one lock with one
+  progress bar and one summary.
+  - Relative paths start in the current directory. NUL separators preserve
+    newlines and non-UTF-8 bytes in names. The final NUL is optional.
+  - Castle ignores empty entries. With no paths in the list or on the command
+    line, it prints a note and a zero-file summary and succeeds.
 - `--root-path DIR` records source paths as if `DIR` were `/`. Castle still
   reads the paths you give it. For example,
   `castle ingest /Volumes/Old/home --root-path /Volumes/Old --device old-disk`
@@ -69,7 +79,7 @@ XDG specification).
     groups backup and local files at matching paths as versions and shows
     the last one ingested as current. Castle also compares those files when
     checking for changes.
-  - Castle resolves symlinks in `DIR` and each path argument. If any argument
+  - Castle resolves symlinks in `DIR` and each input path. If any path
     falls outside `DIR`, the command fails before ingesting any files.
   - Use `--dry-run` to preview the paths Castle would record. The preview
     quotes paths containing control characters and escapes those characters
