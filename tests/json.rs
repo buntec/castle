@@ -244,6 +244,31 @@ fn root_path_previews_and_records_the_same_source() {
 }
 
 #[test]
+fn root_path_preview_keeps_each_filename_on_one_line() {
+    let c = Castle::new("root-path-lines");
+    let src = c.dir.join("src");
+    let path = src.to_str().unwrap();
+    fs::write(src.join("line\nbreak\t.txt"), "a note").unwrap();
+    let out = c.run(&[
+        "ingest",
+        path,
+        "--root-path",
+        path,
+        "--device",
+        "old-disk",
+        "--dry-run",
+    ]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == r#"would record "/line\nbreak\t.txt""#),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn root_path_preview_skips_an_unchanged_file_ahead_of_the_index() {
     let c = Castle::new("root-path-replay");
     let src = c.dir.join("src");

@@ -71,7 +71,9 @@ XDG specification).
     checking for changes.
   - Castle resolves symlinks in `DIR` and each path argument. If any argument
     falls outside `DIR`, the command fails before ingesting any files.
-  - Use `--dry-run` to preview the paths Castle would record.
+  - Use `--dry-run` to preview the paths Castle would record. The preview
+    quotes paths containing control characters and escapes those characters
+    so each path fits on one line.
   - A file directly inside `DIR` is recorded as `/name`. If `DIR` is the file
     itself, its recorded path is `/`. Use `castle export HASH` for that file.
     `export --folder` skips it because there is no filename to recreate.

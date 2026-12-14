@@ -532,10 +532,13 @@ fn write_results(
                     if skip {
                         summary.skipped_dups += 1;
                     } else if let Some(path) = &c.rewritten {
-                        say!(
-                            "would record {}",
-                            source_path::text(&source_path::raw(path))
-                        );
+                        let text = source_path::text(&source_path::raw(path));
+                        // A filename can contain line breaks or terminal controls.
+                        if text.chars().any(char::is_control) {
+                            say!("would record {text:?}");
+                        } else {
+                            say!("would record {text}");
+                        }
                     }
                 }
                 Ok(outcome @ (Outcome::Stored(..) | Outcome::Known(_))) => 'file: {
