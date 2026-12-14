@@ -90,7 +90,7 @@ enum Cmd {
         /// Hash files even if the same path was ingested before with the same size and mtime
         #[arg(long)]
         rehash: bool,
-        /// Skip recording paths for content already in the store, including earlier in this run
+        /// Skip new paths for content already stored, including earlier in this run
         #[arg(long)]
         skip_dups: bool,
         /// Additional file or directory names to skip (repeatable)

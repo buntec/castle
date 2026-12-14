@@ -63,20 +63,23 @@ XDG specification).
 - Skips hashing a file when the same device and path were ingested before
   with the exact same size and nanosecond mtime, and its blob is still in the
   store. Pass `--rehash` to hash everything.
-- By default, Castle records each source path even when it already has the
-  content. Use `--skip-dups` to omit paths for duplicate content so the run adds
-  nothing to [`castle dups`](#show-stats-dups).
+- Use `--skip-dups` to omit new paths for content already stored so the run
+  adds nothing to [`castle dups`](#show-stats-dups).
+  - If Castle has recorded the same content at this path on this device,
+    it still updates the modification time. A later run can then skip hashing
+    the unchanged file.
   - For identical copies of new content, Castle records only the first path
     reported by a worker. Workers run in parallel, so any copy can win.
   - Castle hashes skipped copies again on later runs because it has no
     device and path record to check for changes. `--tag` still tags their
     content.
-  - The summary counts skipped copies as `already in store (paths not recorded)`,
-    including with `--dry-run`.
+  - The summary shows how many paths Castle skipped, including with
+    `--dry-run`, e.g. `3 already in store (2 paths not recorded)`.
 - Exits non-zero if any file fails, keeping successfully stored files so scripts
   can gate deleting originals on its exit status.
-- Once ingested, originals can be deleted. The store holds the content even
-  if you skipped recording duplicate paths.
+- Once ingested, originals can be deleted. The store holds the content and
+  the log records where it came from. By default the log includes every
+  source path. With `--skip-dups` it omits new paths for duplicate content.
 - Skips `.stfolder`, `.stversions`, `.stignore`, `.DS_Store`, and Syncthing temp
   files by default. Add more with `--exclude NAME`.
 - `--ocr` runs OCR on new scans as they arrive (see [OCR](metadata.md#ocr)).

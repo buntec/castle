@@ -166,19 +166,25 @@ fn skip_dups_counts_copies_without_adding_duplicates() {
     fs::write(src.join("copies/lease.txt"), "lease").unwrap();
     let path = src.to_str().unwrap();
 
-    for args in [
-        &["ingest", "--skip-dups", "--dry-run", path][..],
-        &["ingest", "--skip-dups", path],
-    ] {
+    let check = |args: &[&str], new: usize, known: usize| {
         let out = c.run(args);
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(out.status.success(), "{stderr}");
-        assert!(stderr.contains("1 new ("), "{stderr}");
+        assert!(stderr.contains(&format!("{new} new (")), "{stderr}");
         assert!(
-            stderr.contains("1 already in store (paths not recorded)"),
+            stderr.contains(&format!("{known} already in store (1 path not recorded)")),
             "{stderr}"
         );
-    }
+    };
+    check(&["ingest", "--skip-dups", "--dry-run", path], 1, 1);
+    check(&["ingest", "--skip-dups", path], 1, 1);
+    // Rehash both files. Only the path chosen on the first run is refreshed.
+    check(
+        &["ingest", "--skip-dups", "--rehash", "--dry-run", path],
+        0,
+        2,
+    );
+    check(&["ingest", "--skip-dups", "--rehash", path], 0, 2);
     assert_eq!(c.json(&["stats", "--json"]).0["sources"], json!(1));
     assert_eq!(c.json(&["dups", "--json"]).0, json!([]));
 

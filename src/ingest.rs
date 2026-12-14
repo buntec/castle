@@ -50,6 +50,14 @@ pub struct Options {
     pub tags: Vec<String>,
 }
 
+impl Options {
+    /// For known content, keep refreshing an existing source's size and mtime.
+    /// Only a new source would add a copy to `castle dups`.
+    fn skip_duplicate(&self, conn: &Connection, raw: &[u8], hash: &str) -> Result<bool> {
+        Ok(self.skip_dups && !db::has_source(conn, &self.device, raw, hash)?)
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Summary {
     /// Files hashed in this run.
@@ -62,6 +70,8 @@ pub struct Summary {
     pub new_bytes: u64,
     /// Files whose content the store already had.
     pub known: u64,
+    /// Of `known`, duplicate files whose paths were left out.
+    pub skipped_dups: u64,
     /// Files skipped because their content was removed from the store before.
     pub removed: u64,
     /// Files or directories that could not be read or stored.
@@ -103,6 +113,9 @@ fn progress_message(s: &Summary, dry_run: bool) -> String {
         s.new_blobs,
         crate::query::human_bytes(s.new_bytes as i64)
     );
+    if s.skipped_dups > 0 {
+        msg.push_str(&format!(", duplicates skipped: {}", s.skipped_dups));
+    }
     if s.errors > 0 {
         msg.push_str(&format!(", {} errors", s.errors));
     }
@@ -146,10 +159,10 @@ pub fn run(store: &Store, conn: &mut Connection, roots: &[PathBuf], opts: &Optio
     } else {
         "stored"
     };
-    let paths = if opts.skip_dups {
-        " (paths not recorded)"
-    } else {
-        ""
+    let paths = match s.skipped_dups {
+        0 => String::new(),
+        1 => " (1 path not recorded)".into(),
+        n => format!(" ({n} paths not recorded)"),
     };
     say!(
         "{}: {} files processed: {verb} {} new ({}), {} already in store{paths}; \
@@ -475,11 +488,17 @@ fn write_results(
                         summary.new_bytes += stat.size;
                     } else {
                         summary.known += 1;
+                        if opts.skip_dups {
+                            summary.skipped_dups += 1;
+                        }
                     }
                 }
                 Ok(Outcome::Known(hash)) if dry_run => {
                     tagger.tag(&tx, None, &hash)?.count(summary);
                     summary.known += 1;
+                    if opts.skip_duplicate(&tx, &source_path::raw(&c.path), &hash)? {
+                        summary.skipped_dups += 1;
+                    }
                 }
                 Ok(outcome @ (Outcome::Stored(..) | Outcome::Known(_))) => 'file: {
                     let (hash, analysis) = match outcome {
@@ -516,13 +535,16 @@ fn write_results(
                         },
                     };
                     let log = log.as_mut().expect("log is open unless dry run");
-                    if !opts.skip_dups || !indexed {
+                    let raw = source_path::raw(&c.path);
+                    if indexed && opts.skip_duplicate(&tx, &raw, &hash)? {
+                        summary.skipped_dups += 1;
+                    } else {
                         log_and_index(
                             &tx,
                             log,
                             &Ingested {
                                 device: &opts.device,
-                                raw: &source_path::raw(&c.path),
+                                raw: &raw,
                                 hash: &hash,
                                 size: stat.size,
                                 mtime_ns: stat.mtime_ns,
@@ -1131,6 +1153,31 @@ pub mod tests {
     }
 
     #[test]
+    fn skip_dups_refreshes_the_mtime_of_an_existing_source() {
+        let (dir, store, mut conn) = setup("ingest-skip-dups-mtime");
+        let paths = [dir.join("src/a/note.txt")];
+        ingest(&store, &mut conn, &paths, &opts()).unwrap();
+        let touched = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_mtime(&paths[0], touched);
+        let o = Options {
+            skip_dups: true,
+            ..opts()
+        };
+        let s = ingest(&store, &mut conn, &paths, &o).unwrap();
+        assert_eq!((s.known, s.skipped_dups), (1, 0));
+        assert_eq!(count(&conn, "SELECT count(*) FROM provenance"), 1);
+        let records = crate::log::read_all(&store).unwrap();
+        assert!(matches!(
+            records.as_slice(),
+            [Record::Ingest { path: first, .. }, Record::Ingest { path, mtime_ns, .. }]
+                if first == path && *mtime_ns == unix_nanos(touched)
+        ));
+
+        let s = ingest(&store, &mut conn, &paths, &o).unwrap();
+        assert_eq!((s.processed, s.unchanged), (0, 1));
+    }
+
+    #[test]
     fn skip_dups_leaves_new_paths_unrecorded_but_tags_the_content() {
         let (dir, store, mut conn) = setup("ingest-skip-dups");
         let original = dir.join("src/a/note.txt");
@@ -1143,6 +1190,7 @@ pub mod tests {
         };
         let s = ingest(&store, &mut conn, &copy, &o).unwrap();
         assert_eq!((s.new_blobs, s.known, s.errors), (0, 1, 0));
+        assert_eq!(s.skipped_dups, 1);
         assert_eq!(crate::log::read_all(&store).unwrap().len(), 1);
         assert_eq!(count(&conn, "SELECT count(*) FROM provenance"), 1);
 
