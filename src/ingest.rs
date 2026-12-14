@@ -1440,7 +1440,7 @@ pub mod tests {
         let hash = store::hash_file(&paths[0]).unwrap();
         let mut o = Options {
             skip_dups: true,
-            ..opts()
+            ..tagged(&["trip"])
         };
 
         // Interrupted before logging: one copy still needs a source record.
@@ -1451,6 +1451,7 @@ pub mod tests {
             (preview.new_blobs, preview.known, preview.skipped_dups),
             (1, 1, 1)
         );
+        assert_eq!((preview.tagged, preview.already_tagged), (1, 0));
         o.dry_run = false;
         assert_eq!(ingest(&store, &mut conn, &paths, &o).unwrap(), preview);
 
@@ -1463,9 +1464,27 @@ pub mod tests {
             (preview.new_blobs, preview.known, preview.skipped_dups),
             (0, 2, 0)
         );
+        assert_eq!((preview.tagged, preview.already_tagged), (0, 0));
         o.dry_run = false;
         assert_eq!(ingest(&store, &mut conn, &paths, &o).unwrap(), preview);
         assert!(store.has(&hash));
+
+        // With no index either, rebuilding omits the missing blob and its tags.
+        drop(conn);
+        fs::remove_file(store.blob_path(&hash)).unwrap();
+        fs::remove_file(store.index_path()).unwrap();
+        o.dry_run = true;
+        let mut replay = crate::read_index_or_replay(&store, true).unwrap();
+        let preview = ingest(&store, &mut replay, &paths, &o).unwrap();
+        assert_eq!(
+            (preview.new_blobs, preview.tagged, preview.already_tagged),
+            (1, 1, 0)
+        );
+        assert!(!store.index_path().exists());
+        crate::rebuild_if_needed(&store).unwrap();
+        let mut conn = db::open(&store.index_path()).unwrap();
+        o.dry_run = false;
+        assert_eq!(ingest(&store, &mut conn, &paths, &o).unwrap(), preview);
     }
 
     #[test]
