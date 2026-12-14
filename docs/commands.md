@@ -60,6 +60,26 @@ XDG specification).
 
 - Copies files into the store without touching originals. On APFS, Btrfs, and
   XFS, same-volume copies use copy-on-write clones.
+- `--root-path DIR` records source paths as if `DIR` were `/`. Castle still
+  reads the paths you give it. For example,
+  `castle ingest /Volumes/Old/home --root-path /Volumes/Old --device old-disk`
+  records `/Volumes/Old/home/note.txt` as `/home/note.txt` on `old-disk`.
+  - `--root-path` requires `--device NAME`, even with `--dry-run`. Give the
+    backup a distinct name. If you use this machine's hostname, Folders
+    groups backup and local files at matching paths as versions and shows
+    the last one ingested as current. Castle also compares those files when
+    checking for changes.
+  - Castle resolves symlinks in `DIR` and each path argument. If any argument
+    falls outside `DIR`, the command fails before ingesting any files.
+  - Use `--dry-run` to preview the paths Castle would record. The preview
+    quotes paths containing control characters and escapes those characters
+    so each path fits on one line.
+  - A file directly inside `DIR` is recorded as `/name`. If `DIR` is the file
+    itself, its recorded path is `/`. Use `castle export HASH` for that file.
+    `export --folder` skips it because there is no filename to recreate.
+    In Folders, open the file by clicking `/`. Only the folder has a checkbox
+    for that path, which selects everything under it.
+  - The unchanged-file and `--skip-dups` checks use the recorded path.
 - Skips hashing a file when the same device and path were ingested before
   with the exact same size and nanosecond mtime, and its blob is still in the
   store. Pass `--rehash` to hash everything.
@@ -472,7 +492,8 @@ castle export --folder laptop:/home/sam/Pictures --kind image --after 2019 -o ou
 - Collisions get numbered suffixes: a source path named like a generated version
   (`notes-v1.txt` becomes `notes-v1 (1).txt`), or a file colliding with a folder
   (the folder becomes `b (1)`). Names shorten to 255 bytes while keeping
-  numbers. Paths with `.` or `..` parts are skipped with a notice.
+  numbers. Castle skips paths with `.` or `..` parts and files recorded as
+  `/` with no filename to recreate, and reports how many it skipped.
 - All `find` filters apply (`--text QUERY`, `--path`, `--path-glob`, `--mime`,
   `--no-text`, `--kind`, `--after`, `--before`, `--tag`, `--near`, `--radius`).
   They test each path's current content (`--path` and `--path-glob` match the

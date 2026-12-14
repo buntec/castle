@@ -87,6 +87,11 @@ enum Cmd {
         /// Device name recorded with each source path [default: hostname]
         #[arg(long)]
         device: Option<String>,
+        /// Treat DIR as / when recording source paths. Requires --device.
+        /// Castle reads the paths you supply, which must resolve to DIR or below it.
+        /// For example, --root-path /Volumes/Old --device old-disk records /Volumes/Old/a as /a
+        #[arg(long, value_name = "DIR", requires = "device")]
+        root_path: Option<PathBuf>,
         /// Hash files even if the same path was ingested before with the same size and mtime
         #[arg(long)]
         rehash: bool,
@@ -585,16 +590,18 @@ fn main() -> Result<()> {
     if let Cmd::Ingest {
         dry_run: true,
         skip_dups,
+        root_path,
         ..
-    } = cli.cmd
+    } = &cli.cmd
     {
         let store = Store::at(&root);
         let (_lock, mut conn) = if store.exists() {
             let store = Store::open(&root)?;
             let lock = store.lock_shared()?;
-            // A stale index could omit a source that a real --skip-dups run
-            // would refresh after rebuilding from the log.
-            let conn = read_index_or_replay(&store, skip_dups)?;
+            // Match the sources a real run would see after rebuilding. A stale
+            // index can change --skip-dups decisions or make --root-path
+            // preview a path the real run would skip as unchanged.
+            let conn = read_index_or_replay(&store, *skip_dups || root_path.is_some())?;
             (lock, conn)
         } else {
             // Refuse what a real ingest would refuse.
@@ -987,6 +994,7 @@ fn run(
             paths,
             dry_run,
             device,
+            root_path,
             rehash,
             skip_dups,
             exclude,
@@ -997,6 +1005,7 @@ fn run(
         } => {
             let opts = ingest::Options {
                 device: device.unwrap_or_else(|| hostname.to_string()),
+                root_path,
                 rehash,
                 skip_dups,
                 exclude,

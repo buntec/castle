@@ -96,7 +96,9 @@ function contents(key: string, device: string, dir: string, loaded: Loaded | und
   // `path_hex`; no path holds NUL), so a file keeps its row, and whether it
   // is open, when its folder loads again. Two paths with the same text (a
   // byte that is not UTF-8, and its escape spelled out) get rows of their own.
-  listing.files.forEach(file => {
+  listing.files.forEach(entry => {
+    // A file ingested as its own --root-path has no basename.
+    const file = entry.path === '/' ? {...entry, name: '/'} : entry;
     const exact = file.path_hex != null ? `hex:${file.path_hex}` : `text:${file.path}`;
     const id = `file:${key}\u0000${exact}`;
     rows.push({
@@ -277,6 +279,8 @@ export function pickTarget(row: Row): {node: Node; label: string} | null {
         label: `${row.device}:${row.folder.path}`,
       };
     case 'file':
+      // A mark at / selects the entire folder, never just the file named /.
+      if (row.file.path === '/') return null;
       return {
         node: {device: row.device, path: pathHex(row.file)},
         label: `${row.device}:${row.file.path}`,

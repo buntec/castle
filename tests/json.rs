@@ -159,6 +159,145 @@ fn read_commands_print_json() {
 }
 
 #[test]
+fn root_path_requires_an_explicit_device_before_opening_the_store() {
+    let c = Castle::new("root-path-device");
+    let src = c.dir.join("src");
+    let path = src.to_str().unwrap();
+    for extra in [&[][..], &["--dry-run"], &["--device", " "]] {
+        let mut args = vec!["ingest", path, "--root-path", path];
+        args.extend_from_slice(extra);
+        let out = c.run(&args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(stderr.contains("--device"), "{stderr}");
+        assert!(!c.dir.join("store").exists());
+    }
+}
+
+#[test]
+fn root_path_previews_and_records_the_same_source() {
+    let c = Castle::new("root-path");
+    let src = c.dir.join("src");
+    let copies = src.join("copies");
+    fs::write(copies.join("note.txt"), "one note").unwrap();
+    let ingest = |extra: &[&str]| {
+        let mut args = vec![
+            "ingest",
+            copies.to_str().unwrap(),
+            "--root-path",
+            src.to_str().unwrap(),
+            "--device",
+            "old-disk",
+        ];
+        args.extend_from_slice(extra);
+        let out = c.run(&args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        stderr
+    };
+    let preview = ingest(&["--dry-run"]);
+    assert!(
+        preview
+            .lines()
+            .any(|l| l == "would record /copies/note.txt"),
+        "{preview}"
+    );
+    assert!(!preview.contains(src.to_str().unwrap()));
+    assert!(!c.dir.join("store").exists());
+
+    ingest(&[]);
+    let (found, _) = c.json(&["find", "--json"]);
+    let hit = &found["hits"][0];
+    assert_eq!(hit["paths"], json!(["/copies/note.txt"]));
+    let (blob, _) = c.json(&["show", hit["hash"].as_str().unwrap(), "--json"]);
+    assert_eq!(blob["sources"][0]["device"], "old-disk");
+    assert_eq!(blob["sources"][0]["path"], "/copies/note.txt");
+    assert_eq!(blob["text"], "one note");
+    let again = ingest(&[]);
+    assert!(
+        again.contains("0 files processed") && again.contains("1 unchanged"),
+        "{again}"
+    );
+
+    // --skip-dups still refreshes this source when rehashing.
+    let preview = ingest(&["--dry-run", "--rehash", "--skip-dups"]);
+    assert!(
+        preview.contains("would record /copies/note.txt"),
+        "{preview}"
+    );
+    let again = ingest(&["--rehash", "--skip-dups"]);
+    assert!(!again.contains("path not recorded"), "{again}");
+
+    // Nothing is recorded for removed content. Identify the file on disk.
+    let out = c.run(&["remove", "--yes", hit["hash"].as_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let file = copies.join("note.txt").canonicalize().unwrap();
+    let skip = format!("skip: {} (content ", file.display());
+    for report in [ingest(&["--dry-run"]), ingest(&[])] {
+        assert!(report.contains(&skip), "{report}");
+        assert!(!report.contains("would record"), "{report}");
+    }
+}
+
+#[test]
+fn root_path_preview_keeps_each_filename_on_one_line() {
+    let c = Castle::new("root-path-lines");
+    let src = c.dir.join("src");
+    let path = src.to_str().unwrap();
+    fs::write(src.join("line\nbreak\t.txt"), "a note").unwrap();
+    let out = c.run(&[
+        "ingest",
+        path,
+        "--root-path",
+        path,
+        "--device",
+        "old-disk",
+        "--dry-run",
+    ]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == r#"would record "/line\nbreak\t.txt""#),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn root_path_preview_skips_an_unchanged_file_ahead_of_the_index() {
+    let c = Castle::new("root-path-replay");
+    let src = c.dir.join("src");
+    let path = src.to_str().unwrap();
+    let mut args = vec!["ingest", path, "--root-path", path, "--device", "old-disk"];
+    assert!(c.run(&args).status.success());
+    let index = c.dir.join("store/index.sqlite");
+    let before = fs::read(&index).unwrap();
+
+    // Simulate interruption between syncing the log and committing the index.
+    fs::write(src.join("note.txt"), "a note").unwrap();
+    assert!(c.run(&args).status.success());
+    fs::write(&index, &before).unwrap();
+    args.push("--dry-run");
+    let out = c.run(&args);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("0 files to process, 1 unchanged"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("would record"), "{stderr}");
+    assert!(
+        fs::read(index).unwrap() == before,
+        "dry run changed the index"
+    );
+}
+
+#[test]
 fn skip_dups_counts_copies_without_adding_duplicates() {
     let c = Castle::new("skip-dups");
     let src = c.dir.join("src");

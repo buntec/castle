@@ -1204,7 +1204,7 @@ struct ZipSummary {
     name: String,
     files: u64,
     bytes: u64,
-    /// Paths left out: a part of them is `.` or `..`.
+    /// Paths left out because they lack a filename or contain `.` or `..` parts.
     skipped: u64,
 }
 
