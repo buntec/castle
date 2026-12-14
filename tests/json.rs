@@ -159,6 +159,58 @@ fn read_commands_print_json() {
 }
 
 #[test]
+fn root_path_previews_and_records_the_same_source() {
+    let c = Castle::new("root-path");
+    let src = c.dir.join("src");
+    let copies = src.join("copies");
+    fs::write(copies.join("note.txt"), "one note").unwrap();
+    let ingest = |extra: &[&str]| {
+        let mut args = vec![
+            "ingest",
+            copies.to_str().unwrap(),
+            "--root-path",
+            src.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        let out = c.run(&args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        stderr
+    };
+    let preview = ingest(&["--dry-run"]);
+    assert!(
+        preview
+            .lines()
+            .any(|l| l == "would record /copies/note.txt"),
+        "{preview}"
+    );
+    assert!(!preview.contains(src.to_str().unwrap()));
+    assert!(!c.dir.join("store").exists());
+
+    ingest(&[]);
+    let (found, _) = c.json(&["find", "--json"]);
+    let hit = &found["hits"][0];
+    assert_eq!(hit["paths"], json!(["/copies/note.txt"]));
+    let (blob, _) = c.json(&["show", hit["hash"].as_str().unwrap(), "--json"]);
+    assert_eq!(blob["sources"][0]["path"], "/copies/note.txt");
+    assert_eq!(blob["text"], "one note");
+    let again = ingest(&[]);
+    assert!(
+        again.contains("0 files processed") && again.contains("1 unchanged"),
+        "{again}"
+    );
+
+    // --skip-dups still refreshes this source when rehashing.
+    let preview = ingest(&["--dry-run", "--rehash", "--skip-dups"]);
+    assert!(
+        preview.contains("would record /copies/note.txt"),
+        "{preview}"
+    );
+    let again = ingest(&["--rehash", "--skip-dups"]);
+    assert!(!again.contains("path not recorded"), "{again}");
+}
+
+#[test]
 fn skip_dups_counts_copies_without_adding_duplicates() {
     let c = Castle::new("skip-dups");
     let src = c.dir.join("src");

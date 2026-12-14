@@ -630,7 +630,7 @@ pub fn run(store: &Store, conn: &Connection, args: Args) -> Result<()> {
     )?;
     if plan.skipped > 0 {
         say!(
-            "skipped {} paths with a `.` or `..` part, which cannot be recreated",
+            "skipped {} paths with no filename or a `.` or `..` part, which cannot be recreated",
             plan.skipped
         );
     }

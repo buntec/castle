@@ -38,6 +38,7 @@ const QUEUE: usize = if cfg!(test) { 2 } else { 256 };
 
 pub struct Options {
     pub device: String,
+    pub root_path: Option<PathBuf>,
     pub rehash: bool,
     pub skip_dups: bool,
     pub exclude: Vec<String>,
@@ -95,7 +96,34 @@ pub struct Summary {
 type Processed = (Outcome, Stat, bool);
 
 struct Candidate {
+    /// The real file to stat, hash and copy.
     path: PathBuf,
+    /// Only allocated with `--root-path`.
+    rewritten: Option<PathBuf>,
+}
+
+impl Candidate {
+    fn new(path: PathBuf, root_path: Option<&Path>) -> Result<Self> {
+        let rewritten = match root_path {
+            Some(dir) => Some(Path::new("/").join(below_root(&path, dir)?)),
+            None => None,
+        };
+        Ok(Self { path, rewritten })
+    }
+
+    fn recorded(&self) -> &Path {
+        self.rewritten.as_deref().unwrap_or(&self.path)
+    }
+}
+
+fn below_root<'a>(path: &'a Path, dir: &Path) -> Result<&'a Path> {
+    path.strip_prefix(dir).with_context(|| {
+        format!(
+            "{} is outside --root-path {}",
+            path.display(),
+            dir.display()
+        )
+    })
 }
 
 /// What `walk` found: files to hash, and the content of those skipped as
@@ -474,9 +502,10 @@ fn write_results(
                     summary.errors += 1;
                 }
                 Ok(Outcome::Removed(hash)) => {
+                    let path = if dry_run { c.recorded() } else { &c.path };
                     say!(
                         "skip: {} (content {} was removed from the store)",
-                        c.path.display(),
+                        path.display(),
                         &hash[..12]
                     );
                     summary.removed += 1;
@@ -490,19 +519,24 @@ fn write_results(
                     } else {
                         on_disk
                     };
-                    if known {
+                    let skip = if known {
                         summary.known += 1;
-                        if opts.skip_duplicate(&tx, &source_path::raw(&c.path), &hash)? {
-                            summary.skipped_dups += 1;
-                        }
+                        opts.skip_duplicate(&tx, &source_path::raw(c.recorded()), &hash)?
                     } else if seen_this_run.insert(hash) {
                         summary.new_blobs += 1;
                         summary.new_bytes += stat.size;
+                        false
                     } else {
                         summary.known += 1;
-                        if opts.skip_dups {
-                            summary.skipped_dups += 1;
-                        }
+                        opts.skip_dups
+                    };
+                    if skip {
+                        summary.skipped_dups += 1;
+                    } else if let Some(path) = &c.rewritten {
+                        say!(
+                            "would record {}",
+                            source_path::text(&source_path::raw(path))
+                        );
                     }
                 }
                 Ok(outcome @ (Outcome::Stored(..) | Outcome::Known(_))) => 'file: {
@@ -540,7 +574,7 @@ fn write_results(
                         },
                     };
                     let log = log.as_mut().expect("log is open unless dry run");
-                    let raw = source_path::raw(&c.path);
+                    let raw = source_path::raw(c.recorded());
                     if indexed && opts.skip_duplicate(&tx, &raw, &hash)? {
                         summary.skipped_dups += 1;
                     } else {
@@ -747,6 +781,28 @@ fn walk(
     keep_unchanged: bool,
     summary: &mut Summary,
 ) -> Result<Walked> {
+    // Resolve and check every argument before scanning, even excluded roots.
+    let root_path = opts
+        .root_path
+        .as_deref()
+        .map(|dir| {
+            dir.canonicalize()
+                .with_context(|| format!("resolving --root-path {}", dir.display()))
+        })
+        .transpose()?;
+    let roots = roots
+        .iter()
+        .map(|root| {
+            let root = root
+                .canonicalize()
+                .with_context(|| format!("resolving {}", root.display()))?;
+            if let Some(dir) = &root_path {
+                below_root(&root, dir)?;
+            }
+            Ok(root)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
     let store_root = store.root().to_path_buf();
     let excluded = |e: &DirEntry| {
         let name = e.file_name().to_string_lossy();
@@ -766,9 +822,6 @@ fn walk(
     // large tree and store, each `stat` can wait for the disk.
     let mut chunk = Vec::new();
     for root in roots {
-        let root = root
-            .canonicalize()
-            .with_context(|| format!("resolving {}", root.display()))?;
         if root.starts_with(&store_root) {
             say!("note: skipping {}: it is inside the store", root.display());
             continue;
@@ -808,7 +861,7 @@ fn walk(
                 continue;
             }
             scan.inc(1);
-            chunk.push(path);
+            chunk.push(Candidate::new(path, root_path.as_deref())?);
             if chunk.len() == SCAN_CHUNK {
                 check(store, conn, opts, &mut chunk, &mut walked, summary)?;
                 scan.set_message(|| format!(" ({} to process)", walked.candidates.len()));
@@ -829,15 +882,15 @@ fn check(
     store: &Store,
     conn: &Connection,
     opts: &Options,
-    chunk: &mut Vec<PathBuf>,
+    chunk: &mut Vec<Candidate>,
     walked: &mut Walked,
     summary: &mut Summary,
 ) -> Result<()> {
     // As walkdir reads it: not following a symbolic link.
     let stats: Vec<std::io::Result<Stat>> = chunk
         .par_iter()
-        .map(|path| {
-            fs::symlink_metadata(path).map(|md| Stat {
+        .map(|c| {
+            fs::symlink_metadata(&c.path).map(|md| Stat {
                 size: md.len(),
                 mtime_ns: md.modified().ok().and_then(unix_nanos),
             })
@@ -846,11 +899,11 @@ fn check(
     // The hash each file had when last ingested, if it has the same size and
     // mtime now; whether that content is still stored is checked below.
     let mut known = Vec::with_capacity(chunk.len());
-    for (path, stat) in chunk.iter().zip(stats) {
+    for (c, stat) in chunk.iter().zip(stats) {
         let stat = match stat {
             Ok(s) => s,
             Err(e) => {
-                say!("error: {}: {e}", path.display());
+                say!("error: {}: {e}", c.path.display());
                 summary.errors += 1;
                 known.push(Err(()));
                 continue;
@@ -859,14 +912,14 @@ fn check(
         known.push(Ok(if opts.rehash {
             None
         } else {
-            last_same(conn, &opts.device, path, stat)?
+            last_same(conn, &opts.device, c.recorded(), stat)?
         }));
     }
     let stored: Vec<bool> = known
         .par_iter()
         .map(|k| matches!(k, Ok(Some(hash)) if store.has(hash)))
         .collect();
-    for ((path, k), stored) in chunk.drain(..).zip(known).zip(stored) {
+    for ((c, k), stored) in chunk.drain(..).zip(known).zip(stored) {
         match k {
             Err(()) => {}
             Ok(Some(hash)) if stored => {
@@ -875,7 +928,7 @@ fn check(
                     unchanged.push(hash);
                 }
             }
-            Ok(_) => walked.candidates.push(Candidate { path }),
+            Ok(_) => walked.candidates.push(c),
         }
     }
     Ok(())
@@ -932,6 +985,7 @@ pub mod tests {
     pub fn opts() -> Options {
         Options {
             device: "test".into(),
+            root_path: None,
             rehash: false,
             skip_dups: false,
             exclude: vec![],
@@ -1006,6 +1060,84 @@ pub mod tests {
         };
         assert_eq!(counts, (300, 0));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn root_path_can_be_the_file_itself() {
+        let (dir, store, mut conn) = setup("ingest-root-file");
+        let file = dir.join("src/a/note.txt");
+        let o = Options {
+            root_path: Some(file.clone()),
+            ..opts()
+        };
+        ingest(&store, &mut conn, &[file], &o).unwrap();
+        assert!(matches!(
+            crate::log::read_all(&store).unwrap().as_slice(),
+            [Record::Ingest { path, path_hex: None, .. }] if path == "/"
+        ));
+        assert_eq!(
+            count(&conn, "SELECT count(*) FROM provenance WHERE path = '/'"),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_path_preserves_non_utf8_components() {
+        // Also runs on filesystems that cannot create these names.
+        let path = PathBuf::from(source_path::os_string(b"/disk-\xff/a/\xfe.txt"));
+        let dir = PathBuf::from(source_path::os_string(b"/disk-\xff"));
+        let other = PathBuf::from(source_path::os_string(b"/disk-\xfe"));
+        assert!(below_root(&path, &other).is_err());
+        let c = Candidate::new(path, Some(&dir)).unwrap();
+        assert_eq!(source_path::raw(c.recorded()), b"/a/\xfe.txt");
+        assert_eq!(
+            source_path::text_and_hex(c.recorded()),
+            (r"/a/\xFE.txt".into(), Some("2f612ffe2e747874".into()))
+        );
+    }
+
+    #[test]
+    fn root_path_rejects_sibling_before_ingesting_any_files() {
+        let (dir, store, mut conn) = setup("ingest-root-outside");
+        let foo = dir.join("foo");
+        let foobar = dir.join("foobar");
+        fs::create_dir(&foo).unwrap();
+        fs::write(foo.join("inside"), "inside").unwrap();
+        fs::write(&foobar, "outside").unwrap();
+        let o = Options {
+            root_path: Some(foo.clone()),
+            ..opts()
+        };
+        let err = ingest(&store, &mut conn, &[foo, foobar], &o).unwrap_err();
+        assert!(err.to_string().contains("outside --root-path"), "{err}");
+        assert!(store.list_blobs().unwrap().blobs.is_empty());
+        assert!(crate::log::read_all(&store).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_path_resolves_symlinks_on_both_sides() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, store, mut conn) = setup("ingest-root-symlink");
+        let alias = dir.join("alias");
+        symlink(dir.join("src/a"), &alias).unwrap();
+        let o = Options {
+            root_path: Some(alias.clone()),
+            ..opts()
+        };
+        let outside = alias.join("outside");
+        symlink(dir.join("src/b"), &outside).unwrap();
+        assert!(ingest(&store, &mut conn, &[outside], &o).is_err());
+        ingest(&store, &mut conn, &[dir.join("src/a")], &o).unwrap();
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM provenance WHERE path = '/note.txt'"
+            ),
+            1
+        );
     }
 
     #[test]
@@ -1399,14 +1531,12 @@ pub mod tests {
 
         let (tx, rx) = mpsc::sync_channel(4);
         tx.send((
-            Candidate { path: pdf },
+            Candidate::new(pdf, None).unwrap(),
             Ok((Outcome::Known(hash.clone()), stat, false)),
         ))
         .unwrap();
         tx.send((
-            Candidate {
-                path: dir.join("src/scan.pdf"),
-            },
+            Candidate::new(dir.join("src/scan.pdf"), None).unwrap(),
             Ok((
                 Outcome::Stored(hash.clone(), Box::new(stored_analysis)),
                 stat,
@@ -1477,7 +1607,8 @@ pub mod tests {
         let (tx, rx) = mpsc::sync_channel(4);
         for (name, errno) in [("a.jpg", libc::EDEADLK), ("b.jpg", libc::EIO)] {
             let path = dir.join("src").join(name);
-            tx.send((Candidate { path }, failed(errno))).unwrap();
+            tx.send((Candidate::new(path, None).unwrap(), failed(errno)))
+                .unwrap();
         }
         drop(tx);
 

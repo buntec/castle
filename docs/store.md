@@ -38,6 +38,8 @@ preserves exact bytes everywhere:
 | Index `provenance` | `path` (display text) and `raw` (exact bytes, part of primary key) |
 | `--json` / Web API | `path`, plus `path_hex` only when `path` is not exact ([details](commands.md#paths-that-are-not-utf-8)) |
 
+- [`ingest --root-path DIR`](commands.md#ingest) records paths with `DIR`
+  replaced by `/`, so a mounted backup can keep its original paths.
 - Skipping unchanged files, `verify`, and `export` all operate on exact bytes.
 - Legacy records from older builds store only a lossy `path` (`U+FFFD`);
   re-ingesting those files hashes them again and logs their exact path bytes.

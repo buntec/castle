@@ -98,6 +98,9 @@ castle find --mime application/pdf --no-text --hashes | castle ocr -
 - To tag a folder you ingest, prefer `castle ingest --tag T DIR` (repeatable):
   it tags exactly the files it handles, including those already stored or
   unchanged since an earlier ingest, where `find --path` may match more.
+- For a mounted backup, `castle ingest /mnt/old/home --root-path /mnt/old`
+  reads from the mount and records paths under `/home`. Add `--dry-run` to
+  preview them and use `--device` to distinguish disks with the same paths.
 - `castle ingest --skip-dups DIR` omits new paths for content already stored.
   For identical new files, any one path can win. Skipped copies are hashed
   again on later runs and still receive any `--tag`.

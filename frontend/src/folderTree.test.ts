@@ -117,6 +117,24 @@ test('rows show what is loaded, loading and failed', () => {
   walk(rows);
 });
 
+test('a file recorded as / has a label and cannot tick the entire folder', () => {
+  const root = {name: '/', dir: '2f', path: '/', files: 1, bytes: 1};
+  const file = {name: '', path: '/', versions: [version('a')]};
+  const listings = new Map([
+    [listingKey('disk', ''), done({folders: [root], files: [], more_files: 0})],
+    [listingKey('disk', '2f'), done({folders: [], files: [file], more_files: 0})],
+  ]);
+  const [device] = buildRows([{name: 'disk', files: 1, bytes: 1}], listings);
+  if (device.type !== 'device') throw new Error('missing device');
+  const [folder] = device.children;
+  if (folder.type !== 'folder') throw new Error('missing folder');
+  const [row] = folder.children;
+  if (row.type !== 'file') throw new Error('missing file');
+  expect(row.file.name).toBe('/');
+  expect(pickTarget(row)).toBeNull();
+  expect(pickTarget(folder)?.node.path).toBe('2f');
+});
+
 test('only open, shown folders that are not loaded or loading are loaded', () => {
   const laptop = listingKey('laptop', '');
   const phone = listingKey('phone', '');

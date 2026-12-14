@@ -87,6 +87,10 @@ enum Cmd {
         /// Device name recorded with each source path [default: hostname]
         #[arg(long)]
         device: Option<String>,
+        /// Treat DIR as / when recording source paths. Castle still reads the
+        /// paths you supply, which must all resolve to DIR or below it
+        #[arg(long, value_name = "DIR")]
+        root_path: Option<PathBuf>,
         /// Hash files even if the same path was ingested before with the same size and mtime
         #[arg(long)]
         rehash: bool,
@@ -987,6 +991,7 @@ fn run(
             paths,
             dry_run,
             device,
+            root_path,
             rehash,
             skip_dups,
             exclude,
@@ -997,6 +1002,7 @@ fn run(
         } => {
             let opts = ingest::Options {
                 device: device.unwrap_or_else(|| hostname.to_string()),
+                root_path,
                 rehash,
                 skip_dups,
                 exclude,
