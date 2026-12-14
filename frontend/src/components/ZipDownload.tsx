@@ -122,10 +122,10 @@ function ZipForm({
                 status="info"
                 title="Nothing to download"
                 description={
-                  hasAnyFilter(filters)
-                    ? 'No file here matches the search.'
-                    : summary.summary.skipped > 0
-                      ? 'Every path here has a “.” or “..” part.'
+                  summary.summary.skipped > 0
+                    ? 'None of the matching paths can be recreated in the zip.'
+                    : hasAnyFilter(filters)
+                      ? 'No file here matches the search.'
                       : 'No file is here any more.'
                 }
               />
@@ -151,8 +151,8 @@ function ZipForm({
             {summary.status === 'done' && summary.summary.skipped > 0 && (
               <Text type="supporting" color="secondary">
                 {summary.summary.skipped === 1
-                  ? '1 path with a “.” or “..” part is left out.'
-                  : `${count(summary.summary.skipped)} paths with a “.” or “..” part are left out.`}
+                  ? '1 path with no filename or a “.” or “..” part is left out.'
+                  : `${count(summary.summary.skipped)} paths with no filename or a “.” or “..” part are left out.`}
               </Text>
             )}
           </VStack>

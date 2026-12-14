@@ -307,7 +307,8 @@ content matches the filters).
 - Applies active search filters (matching paths bring all versions when
   *Include earlier versions* is checked).
 - Names, times, and compression match [`export --folder`](commands.md#--folder)
-  zips; skipped `.` / `..` paths are reported in the dialog.
+  zips. The dialog reports skipped paths with `.` or `..` parts and files
+  recorded as `/` that have no filename to recreate.
 - Streams the zip directly to the response without writing temp files on disk.
   The browser gets no total size and cannot resume an interrupted download.
 - Closing the tab or canceling the download stops server work. Stopping `serve`

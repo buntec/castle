@@ -57,7 +57,7 @@ pub struct Plan {
     /// Files, and their size together.
     pub files: u64,
     pub bytes: u64,
-    /// Paths left out because a part of them is `.` or `..`.
+    /// Paths left out because they lack a filename or contain `.` or `..` parts.
     pub skipped: u64,
 }
 
@@ -980,6 +980,28 @@ mod tests {
         );
         let p = make_plan(&conn, "d", b"/f/", b"f", &by_glob("now-*"), false, false).unwrap();
         assert_eq!(p.files, 0);
+    }
+
+    #[test]
+    fn a_file_recorded_as_slash_has_no_name_to_recreate() {
+        let conn = index(&[(b"/", "a", 10, 1), (b"/note.txt", "b", 20, 2)]);
+        for text_names in [false, true] {
+            let plan = make_plan(
+                &conn,
+                "d",
+                b"/",
+                b"d",
+                &Filter::default(),
+                false,
+                text_names,
+            )
+            .unwrap();
+            assert_eq!((plan.skipped, plan.files), (1, 1));
+            assert_eq!(
+                names(&plan),
+                [("d/".into(), None), ("d/note.txt".into(), None)]
+            );
+        }
     }
 
     #[test]

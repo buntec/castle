@@ -492,7 +492,8 @@ castle export --folder laptop:/home/sam/Pictures --kind image --after 2019 -o ou
 - Collisions get numbered suffixes: a source path named like a generated version
   (`notes-v1.txt` becomes `notes-v1 (1).txt`), or a file colliding with a folder
   (the folder becomes `b (1)`). Names shorten to 255 bytes while keeping
-  numbers. Paths with `.` or `..` parts are skipped with a notice.
+  numbers. Castle skips paths with `.` or `..` parts and files recorded as
+  `/` with no filename to recreate, and reports how many it skipped.
 - All `find` filters apply (`--text QUERY`, `--path`, `--path-glob`, `--mime`,
   `--no-text`, `--kind`, `--after`, `--before`, `--tag`, `--near`, `--radius`).
   They test each path's current content (`--path` and `--path-glob` match the

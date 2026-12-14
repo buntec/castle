@@ -463,7 +463,7 @@ export type ZipSummary = {
   name: string;
   files: number;
   bytes: number;
-  /** Paths left out: a part of them is `.` or `..`. */
+  /** Paths left out because they lack a filename or contain `.` or `..` parts. */
   skipped: number;
 };
 
