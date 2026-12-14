@@ -61,9 +61,14 @@ XDG specification).
 - Copies files into the store without touching originals. On APFS, Btrfs, and
   XFS, same-volume copies use copy-on-write clones.
 - `--root-path DIR` records source paths as if `DIR` were `/`. Castle still
-  reads the paths you give it. For example, `castle ingest /Volumes/Old/home
-  --root-path /Volumes/Old` records `/Volumes/Old/home/note.txt` as
-  `/home/note.txt`.
+  reads the paths you give it. For example,
+  `castle ingest /Volumes/Old/home --root-path /Volumes/Old --device old-disk`
+  records `/Volumes/Old/home/note.txt` as `/home/note.txt` on `old-disk`.
+  - `--root-path` requires `--device NAME`, even with `--dry-run`. Give the
+    backup a distinct name. If you use this machine's hostname, Folders
+    groups backup and local files at matching paths as versions and shows
+    the last one ingested as current. Castle also compares those files when
+    checking for changes.
   - Castle resolves symlinks in `DIR` and each path argument. If any argument
     falls outside `DIR`, the command fails before ingesting any files.
   - Use `--dry-run` to preview the paths Castle would record.
@@ -72,8 +77,7 @@ XDG specification).
     `export --folder` skips it because there is no filename to recreate.
     In Folders, open the file by clicking `/`. Only the folder has a checkbox
     for that path, which selects everything under it.
-  - Castle checks for unchanged files and duplicates using the recorded path.
-    Use `--device` to distinguish disks with the same paths.
+  - The unchanged-file and `--skip-dups` checks use the recorded path.
 - Skips hashing a file when the same device and path were ingested before
   with the exact same size and nanosecond mtime, and its blob is still in the
   store. Pass `--rehash` to hash everything.

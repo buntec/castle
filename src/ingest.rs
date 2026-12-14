@@ -117,7 +117,7 @@ impl Candidate {
 }
 
 fn below_root<'a>(path: &'a Path, dir: &Path) -> Result<&'a Path> {
-    path.strip_prefix(dir).with_context(|| {
+    path.strip_prefix(dir).ok().with_context(|| {
         format!(
             "{} is outside --root-path {}",
             path.display(),
@@ -502,10 +502,9 @@ fn write_results(
                     summary.errors += 1;
                 }
                 Ok(Outcome::Removed(hash)) => {
-                    let path = if dry_run { c.recorded() } else { &c.path };
                     say!(
                         "skip: {} (content {} was removed from the store)",
-                        path.display(),
+                        c.path.display(),
                         &hash[..12]
                     );
                     summary.removed += 1;
@@ -1097,6 +1096,39 @@ pub mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn root_path_logs_indexes_and_skips_non_utf8_files() {
+        let (dir, store, mut conn) = setup("ingest-root-non-utf8");
+        let disk = dir.join("src").join(source_path::os_string(b"disk-\xff"));
+        // APFS rejects these names. Always exercise the full test on Linux.
+        match fs::create_dir(&disk) {
+            Ok(()) => {}
+            Err(e) if cfg!(target_os = "linux") => panic!("creating {}: {e}", disk.display()),
+            Err(_) => return,
+        }
+        fs::write(disk.join(source_path::os_string(b"\xfe.txt")), "note").unwrap();
+        let o = Options {
+            root_path: Some(disk.clone()),
+            ..opts()
+        };
+        let roots = [disk];
+        ingest(&store, &mut conn, &roots, &o).unwrap();
+        let expected = b"/\xfe.txt";
+        assert!(matches!(
+            crate::log::read_all(&store).unwrap().as_slice(),
+            [Record::Ingest { path, path_hex: Some(hex), .. }]
+                if path == r"/\xFE.txt" && hex == &source_path::to_hex(expected)
+        ));
+        let raw: Vec<u8> = conn
+            .query_row("SELECT raw FROM provenance", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw, expected);
+
+        let again = ingest(&store, &mut conn, &roots, &o).unwrap();
+        assert_eq!((again.unchanged, again.processed), (1, 0));
+    }
+
     #[test]
     fn root_path_rejects_sibling_before_ingesting_any_files() {
         let (dir, store, mut conn) = setup("ingest-root-outside");
@@ -1111,6 +1143,7 @@ pub mod tests {
         };
         let err = ingest(&store, &mut conn, &[foo, foobar], &o).unwrap_err();
         assert!(err.to_string().contains("outside --root-path"), "{err}");
+        assert_eq!(err.chain().count(), 1);
         assert!(store.list_blobs().unwrap().blobs.is_empty());
         assert!(crate::log::read_all(&store).unwrap().is_empty());
     }

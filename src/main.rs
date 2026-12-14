@@ -87,9 +87,10 @@ enum Cmd {
         /// Device name recorded with each source path [default: hostname]
         #[arg(long)]
         device: Option<String>,
-        /// Treat DIR as / when recording source paths. Castle still reads the
-        /// paths you supply, which must all resolve to DIR or below it
-        #[arg(long, value_name = "DIR")]
+        /// Treat DIR as / when recording source paths. Requires --device.
+        /// Castle reads the paths you supply, which must resolve to DIR or below it.
+        /// For example, --root-path /Volumes/Old --device old-disk records /Volumes/Old/a as /a
+        #[arg(long, value_name = "DIR", requires = "device")]
         root_path: Option<PathBuf>,
         /// Hash files even if the same path was ingested before with the same size and mtime
         #[arg(long)]

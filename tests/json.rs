@@ -159,6 +159,22 @@ fn read_commands_print_json() {
 }
 
 #[test]
+fn root_path_requires_an_explicit_device_before_opening_the_store() {
+    let c = Castle::new("root-path-device");
+    let src = c.dir.join("src");
+    let path = src.to_str().unwrap();
+    for extra in [&[][..], &["--dry-run"], &["--device", " "]] {
+        let mut args = vec!["ingest", path, "--root-path", path];
+        args.extend_from_slice(extra);
+        let out = c.run(&args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(stderr.contains("--device"), "{stderr}");
+        assert!(!c.dir.join("store").exists());
+    }
+}
+
+#[test]
 fn root_path_previews_and_records_the_same_source() {
     let c = Castle::new("root-path");
     let src = c.dir.join("src");
@@ -170,6 +186,8 @@ fn root_path_previews_and_records_the_same_source() {
             copies.to_str().unwrap(),
             "--root-path",
             src.to_str().unwrap(),
+            "--device",
+            "old-disk",
         ];
         args.extend_from_slice(extra);
         let out = c.run(&args);
@@ -192,6 +210,7 @@ fn root_path_previews_and_records_the_same_source() {
     let hit = &found["hits"][0];
     assert_eq!(hit["paths"], json!(["/copies/note.txt"]));
     let (blob, _) = c.json(&["show", hit["hash"].as_str().unwrap(), "--json"]);
+    assert_eq!(blob["sources"][0]["device"], "old-disk");
     assert_eq!(blob["sources"][0]["path"], "/copies/note.txt");
     assert_eq!(blob["text"], "one note");
     let again = ingest(&[]);
@@ -208,6 +227,20 @@ fn root_path_previews_and_records_the_same_source() {
     );
     let again = ingest(&["--rehash", "--skip-dups"]);
     assert!(!again.contains("path not recorded"), "{again}");
+
+    // Nothing is recorded for removed content. Identify the file on disk.
+    let out = c.run(&["remove", "--yes", hit["hash"].as_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let file = copies.join("note.txt").canonicalize().unwrap();
+    let skip = format!("skip: {} (content ", file.display());
+    for report in [ingest(&["--dry-run"]), ingest(&[])] {
+        assert!(report.contains(&skip), "{report}");
+        assert!(!report.contains("would record"), "{report}");
+    }
 }
 
 #[test]
