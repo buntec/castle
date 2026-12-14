@@ -747,6 +747,14 @@ pub fn set_first_seen(conn: &Connection, hash: &str, at: i64) -> Result<()> {
     Ok(())
 }
 
+/// Whether the log records any source for this content. Also works on the
+/// in-memory index used for dry runs, which has no blob analysis.
+pub fn has_provenance(conn: &Connection, hash: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM provenance WHERE hash = ?1")?
+        .exists([hash])?)
+}
+
 /// Whether this path on this device has ever supplied this content.
 pub fn has_source(conn: &Connection, device: &str, raw: &[u8], hash: &str) -> Result<bool> {
     Ok(conn

@@ -144,8 +144,8 @@ enum Outcome {
     Stored(String, Box<Analysis>),
     /// The store already had it.
     Known(String),
-    /// Would be stored (dry run).
-    WouldStore(String),
+    /// Hashed without writing. The writer decides whether to record a path.
+    DryRun { hash: String, on_disk: bool },
     /// Content was removed before; skipped.
     Removed(String),
 }
@@ -481,9 +481,21 @@ fn write_results(
                     );
                     summary.removed += 1;
                 }
-                Ok(Outcome::WouldStore(hash)) => {
+                Ok(Outcome::DryRun { hash, on_disk }) => {
                     tagger.tag(&tx, None, &hash)?.count(summary);
-                    if seen_this_run.insert(hash) {
+                    // For --skip-dups predict the writer's decision even if a
+                    // crash left a blob unlogged or a logged blob went missing.
+                    let known = if opts.skip_dups {
+                        db::has_provenance(&tx, &hash)?
+                    } else {
+                        on_disk
+                    };
+                    if known {
+                        summary.known += 1;
+                        if opts.skip_duplicate(&tx, &source_path::raw(&c.path), &hash)? {
+                            summary.skipped_dups += 1;
+                        }
+                    } else if seen_this_run.insert(hash) {
                         summary.new_blobs += 1;
                         summary.new_bytes += stat.size;
                     } else {
@@ -491,13 +503,6 @@ fn write_results(
                         if opts.skip_dups {
                             summary.skipped_dups += 1;
                         }
-                    }
-                }
-                Ok(Outcome::Known(hash)) if dry_run => {
-                    tagger.tag(&tx, None, &hash)?.count(summary);
-                    summary.known += 1;
-                    if opts.skip_duplicate(&tx, &source_path::raw(&c.path), &hash)? {
-                        summary.skipped_dups += 1;
                     }
                 }
                 Ok(outcome @ (Outcome::Stored(..) | Outcome::Known(_))) => 'file: {
@@ -683,10 +688,13 @@ fn process(
     let hash = store::hash_file(src)?;
     let outcome = if removed.contains(&hash) {
         Outcome::Removed(hash)
+    } else if dry_run {
+        Outcome::DryRun {
+            on_disk: store.has(&hash),
+            hash,
+        }
     } else if store.has(&hash) {
         Outcome::Known(hash)
-    } else if dry_run {
-        Outcome::WouldStore(hash)
     } else {
         match store.put(src, &hash)? {
             // Analyse the stored copy: it is what the index describes from now on.
@@ -701,7 +709,7 @@ fn process(
     if Stat::of(src)? == before {
         return Ok((outcome, before, false));
     }
-    changed_meanwhile(store, src, outcome, dry_run)
+    changed_meanwhile(store, src, outcome)
 }
 
 /// The source changed while it was ingested. What is in the store is a version
@@ -709,20 +717,15 @@ fn process(
 /// with the stored file's size and no mtime, so the next ingest hashes the
 /// source again and picks up the new version. Without a stored version (dry
 /// run, removed content) it is simply an error.
-fn changed_meanwhile(
-    store: &Store,
-    src: &Path,
-    outcome: Outcome,
-    dry_run: bool,
-) -> Result<Processed> {
+fn changed_meanwhile(store: &Store, src: &Path, outcome: Outcome) -> Result<Processed> {
     let hash = match &outcome {
-        Outcome::Stored(h, _) | Outcome::Known(h) if !dry_run => h.clone(),
-        _ => bail!(
+        Outcome::Stored(h, _) | Outcome::Known(h) => h,
+        Outcome::DryRun { .. } | Outcome::Removed(_) => bail!(
             "{} changed while being ingested; ingest it again",
             src.display()
         ),
     };
-    let size = fs::metadata(store.blob_path(&hash))?.len();
+    let size = fs::metadata(store.blob_path(hash))?.len();
     Ok((
         outcome,
         Stat {
@@ -1206,6 +1209,41 @@ pub mod tests {
     }
 
     #[test]
+    fn skip_dups_preview_follows_logged_sources_when_blobs_and_log_differ() {
+        let (dir, store, mut conn) = setup("ingest-skip-dups-recovery");
+        let paths = [dir.join("src/a/note.txt"), dir.join("src/b/copy.txt")];
+        let hash = store::hash_file(&paths[0]).unwrap();
+        let mut o = Options {
+            skip_dups: true,
+            ..opts()
+        };
+
+        // Interrupted before logging: one copy still needs a source record.
+        store.put(&paths[0], &hash).unwrap();
+        o.dry_run = true;
+        let preview = ingest(&store, &mut conn, &paths, &o).unwrap();
+        assert_eq!(
+            (preview.new_blobs, preview.known, preview.skipped_dups),
+            (1, 1, 1)
+        );
+        o.dry_run = false;
+        assert_eq!(ingest(&store, &mut conn, &paths, &o).unwrap(), preview);
+
+        // The blob needs restoring, but neither path is new to this content.
+        ingest(&store, &mut conn, &paths, &opts()).unwrap();
+        fs::remove_file(store.blob_path(&hash)).unwrap();
+        o.dry_run = true;
+        let preview = ingest(&store, &mut conn, &paths, &o).unwrap();
+        assert_eq!(
+            (preview.new_blobs, preview.known, preview.skipped_dups),
+            (0, 2, 0)
+        );
+        o.dry_run = false;
+        assert_eq!(ingest(&store, &mut conn, &paths, &o).unwrap(), preview);
+        assert!(store.has(&hash));
+    }
+
+    #[test]
     fn dry_run_writes_nothing() {
         let (dir, store, mut conn) = setup("ingest-dry");
         let o = Options {
@@ -1245,12 +1283,16 @@ pub mod tests {
         let hash = store::hash_file(&src).unwrap();
         store.put(&src, &hash).unwrap();
         let (_, stat, changed) =
-            changed_meanwhile(&store, &src, Outcome::Known(hash.clone()), false).unwrap();
+            changed_meanwhile(&store, &src, Outcome::Known(hash.clone())).unwrap();
         assert!(changed);
         assert_eq!((stat.size, stat.mtime_ns), (19, None));
         // Nothing stored to log: an error.
-        assert!(changed_meanwhile(&store, &src, Outcome::WouldStore(hash.clone()), true).is_err());
-        assert!(changed_meanwhile(&store, &src, Outcome::Removed(hash), false).is_err());
+        let dry = Outcome::DryRun {
+            hash: hash.clone(),
+            on_disk: false,
+        };
+        assert!(changed_meanwhile(&store, &src, dry).is_err());
+        assert!(changed_meanwhile(&store, &src, Outcome::Removed(hash)).is_err());
     }
 
     #[test]
