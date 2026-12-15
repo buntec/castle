@@ -57,6 +57,8 @@ export type ResolvedSelection = {
 type BulkFile = Pick<Hit, 'hash' | 'size' | 'mime' | 'tags' | 'paths'>;
 
 type Props = {
+  /** Leaving this page cancels its unsubmitted dialogs, but keeps outcomes. */
+  selectionKey?: string;
   wholeGroups?: number;
   /** The selected files, in the order they are shown. */
   selected: BulkFile[];
@@ -181,6 +183,7 @@ function outcomeOf({action, tags, isReset, reply}: Done): Outcome {
  */
 export function BulkActions({
   selected,
+  selectionKey,
   wholeGroups,
   resolved,
   hasResults,
@@ -193,6 +196,7 @@ export function BulkActions({
   // The files an action changes, as selected when it was picked: a search
   // again (after an OCR job, say) must not change what its open dialog does.
   const [target, setTarget] = useState<BulkFile[]>([]);
+  const [targetKey, setTargetKey] = useState<string>();
   const [targetGroups, setTargetGroups] = useState<number>();
   const [context, setContext] = useState<SelectionContext | null>(null);
   // The action whose files the server is working out, and why it could not.
@@ -210,6 +214,9 @@ export function BulkActions({
     };
   }, [resolved?.resolve]);
   const [isSaving, setIsSaving] = useState(false);
+  useEffect(() => {
+    if (!isSaving && selectionKey !== targetKey) setAction(null);
+  }, [isSaving, selectionKey, targetKey]);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [undoError, setUndoError] = useState<string | null>(null);
   const [isUndoing, setIsUndoing] = useState(false);
@@ -274,6 +281,7 @@ export function BulkActions({
 
   const start = (a: Action) => {
     setResolveError(null);
+    setTargetKey(selectionKey);
     if (resolved == null) {
       setTarget(selected);
       setTargetGroups(wholeGroups);

@@ -155,6 +155,7 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
             {route != null && (
               <BulkActions
                 selected={selection.selected.map(p => ({...p, paths: p.sources.map(s => s.path)}))}
+                selectionKey={hash}
                 wholeGroups={selection.wholeGroups}
                 hasResults={!!page?.groups.length}
                 onClearSelection={clearPicked}

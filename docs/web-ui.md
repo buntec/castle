@@ -381,7 +381,8 @@ and [Similar photos](#duplicates).
 
 - In *Similar photos*, use the Grid controls for single files and ranges.
   A range stays within one group. The bar shows the selected count and size.
-  Changing pages, threshold or comparison mode clears the selection.
+  Changing pages, threshold or comparison mode clears the selection and
+  closes unsubmitted bulk dialogs.
   Refresh keeps only photos still shown.
 - Actions: **Add tags**, **Remove tags**, **Correct** (date, location, or
   undo corrections), **[OCR](#ocr)**, and **[Delete](#deleting-files)**.
