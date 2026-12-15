@@ -4,7 +4,7 @@ A content-addressed store for archiving personal files: photos, videos, PDFs,
 and documents. Single binary with a CLI, an embedded web UI, and a SQLite
 metadata index.
 
-**Status: early.** [Store format 1](store-format.md) is stable.
+[Store format 1](store-format.md) is stable.
 
 ## How it works
 
