@@ -1,6 +1,6 @@
 # castle
 
-[![CI](https://github.com/buntec/castle/actions/workflows/ci.yml/badge.svg)](https://github.com/buntec/castle/actions/workflows/ci.yml)
+[![CI](https://github.com/buntec/castle/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/buntec/castle/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Castle is a self-hosted, content-addressed archive for photos, videos, documents,
