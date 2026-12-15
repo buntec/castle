@@ -1604,25 +1604,17 @@ fn sources_of(conn: &Connection, hash: &str) -> Result<Vec<SourceRef>> {
     Ok(rows)
 }
 
-fn similar_photo(
-    conn: &Connection,
-    row: &(String, u64, i64),
-    to: u64,
-) -> Result<Option<SimilarPhoto>> {
-    let Some(mime) = conn
+fn similar_photo(conn: &Connection, row: &(String, u64, i64), to: u64) -> Result<SimilarPhoto> {
+    let mime = conn
         .prepare_cached("SELECT mime FROM blobs WHERE hash = ?1")?
-        .query_row([&row.0], |r| r.get(0))
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(SimilarPhoto {
+        .query_row([&row.0], |r| r.get(0))?;
+    Ok(SimilarPhoto {
         hash: row.0.clone(),
         size: row.2,
         mime,
         distance: phash::distance(row.1, to),
         sources: sources_of(conn, &row.0)?,
-    }))
+    })
 }
 
 /// Up to `limit` groups of photos whose perceptual hashes are within
@@ -1686,8 +1678,8 @@ impl PhotoGroups {
         }
     }
 
-    /// A chain can span most of the collection. Limit metadata lookups
-    /// even if photos have been removed since the snapshot was taken.
+    /// Call under the same lock as the read that matched these rows.
+    /// A chain can span most of the collection, so limit metadata lookups.
     pub fn page(
         &self,
         conn: &Connection,
@@ -1695,31 +1687,23 @@ impl PhotoGroups {
         limit: usize,
         photo_limit: usize,
     ) -> Result<SimilarPage> {
-        let mut total = self.groups.len();
         let mut groups = Vec::new();
         for g in self.groups.iter().skip(offset).take(limit) {
-            let mut photos = Vec::new();
-            let mut first = None;
-            let mut size = g.len();
-            for &i in g.iter().take(photo_limit) {
-                let row = &self.rows[i];
-                let Some(photo) = similar_photo(conn, row, first.unwrap_or(row.1))? else {
-                    size -= 1;
-                    continue;
-                };
-                first.get_or_insert(row.1);
-                photos.push(photo);
-            }
-            if photos.len() >= 2 {
-                groups.push(SimilarGroup {
-                    total: size,
-                    photos,
-                });
-            } else {
-                total -= 1;
-            }
+            let first = self.rows[g[0]].1;
+            let photos = g
+                .iter()
+                .take(photo_limit)
+                .map(|&i| similar_photo(conn, &self.rows[i], first))
+                .collect::<Result<_>>()?;
+            groups.push(SimilarGroup {
+                total: g.len(),
+                photos,
+            });
         }
-        Ok(SimilarPage { total, groups })
+        Ok(SimilarPage {
+            total: self.groups.len(),
+            groups,
+        })
     }
 }
 
@@ -1766,10 +1750,7 @@ pub fn similar_to(
             .then(a.0.cmp(&b.0))
     });
     close.truncate(limit);
-    close
-        .iter()
-        .filter_map(|r| similar_photo(conn, r, own).transpose())
-        .collect()
+    close.iter().map(|r| similar_photo(conn, r, own)).collect()
 }
 
 pub fn similar(conn: &Connection, threshold: u32, limit: usize) -> Result<()> {
@@ -2996,19 +2977,17 @@ mod tests {
                 .is_empty()
         );
 
-        // A removal between the snapshot and the web page lookup changes
-        // the reference photo, and a pair can lose its only match.
+        // Removing the bridge c disconnects d, and x leaves y alone.
         conn.execute(
             "DELETE FROM blobs WHERE hash IN (?,?)",
-            [hash_of("b"), hash_of("x")],
+            [hash_of("c"), hash_of("x")],
         )
         .unwrap();
-        let page = grouped.page(&conn, 0, 25, 40).unwrap();
+        let current = phashes(&conn).unwrap();
+        assert!(!grouped.matches(&current, 4));
+        let page = PhotoGroups::new(current, 4).page(&conn, 0, 25, 40).unwrap();
         assert_eq!(page.total, 1);
-        assert_eq!(page.groups.len(), 1);
-        assert_eq!(page.groups[0].total, 3);
-        assert_eq!(page.groups[0].photos[0].distance, 0);
-        assert_eq!(page.groups[0].photos[0].hash, hash_of("c"));
+        assert_eq!(names(&page.groups[0].photos), [('b', 0), ('a', 2)]);
     }
 
     #[test]

@@ -2506,25 +2506,54 @@ const PHOTOS_PER_GROUP: usize = 40;
 
 /// Wait asynchronously so disconnected waiters drop out. Once started,
 /// the blocking worker owns the guard even if its request is cancelled.
-async fn photo_groups(
+async fn similar_page(
     app: &Shared,
     threshold: u32,
-    group: impl FnOnce(query::PhotoRows, u32) -> query::PhotoGroups + Send + 'static,
-) -> Result<Arc<query::PhotoGroups>, ApiError> {
+    offset: usize,
+    group: impl Fn(query::PhotoRows, u32) -> query::PhotoGroups + Clone + Send + 'static,
+) -> Result<query::SimilarPage, ApiError> {
+    enum Lookup {
+        Page(query::SimilarPage),
+        Changed(query::PhotoRows),
+    }
+
     let mut cache = app.similar.clone().lock_owned().await;
-    let rows = with_index(app, |_, conn| Ok(query::phashes(conn)?)).await?;
-    // Compare the actual inputs so changes by other processes count too.
-    // Both comparison and grouping run after with_index releases its lock.
-    tokio::task::spawn_blocking(move || {
-        if let Some(groups) = cache.as_ref().filter(|g| g.matches(&rows, threshold)) {
-            return groups.clone();
-        }
-        let groups = Arc::new(group(rows, threshold));
-        *cache = Some(groups.clone());
-        groups
-    })
-    .await
-    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))
+    // Retry one concurrent change. If photos keep changing, let the
+    // browser retry instead of looping indefinitely during a long ingest.
+    for attempt in 0..=2 {
+        let cached = cache.clone();
+        let lookup = with_index(app, move |_, conn| {
+            let rows = query::phashes(conn)?;
+            // Validate and read metadata under one lock. Even one removal
+            // can break a chain, changing group membership and pagination.
+            if let Some(groups) = cached.filter(|g| g.matches(&rows, threshold)) {
+                return Ok(Lookup::Page(groups.page(
+                    conn,
+                    offset,
+                    GROUPS_PER_PAGE,
+                    PHOTOS_PER_GROUP,
+                )?));
+            }
+            Ok(Lookup::Changed(rows))
+        })
+        .await?;
+        let rows = match lookup {
+            Lookup::Page(page) => return Ok(page),
+            Lookup::Changed(_) if attempt == 2 => break,
+            Lookup::Changed(rows) => rows,
+        };
+        let group = group.clone();
+        cache = tokio::task::spawn_blocking(move || {
+            *cache = Some(Arc::new(group(rows, threshold)));
+            cache
+        })
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+    Err(ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Photos changed during grouping. Try again when the store has finished changing.",
+    ))
 }
 
 #[derive(Deserialize)]
@@ -2544,23 +2573,19 @@ async fn similar(
             "threshold must be between 0 and {MAX_THRESHOLD}"
         )));
     }
-    let groups = photo_groups(&app, threshold, query::PhotoGroups::new).await?;
-    let page = with_index(&app, move |_, conn| {
-        let mut page = groups.page(
-            conn,
-            q.offset.unwrap_or(0),
-            GROUPS_PER_PAGE,
-            PHOTOS_PER_GROUP,
-        )?;
-        // Only the first path is displayed. Details have the full list.
-        for group in &mut page.groups {
-            for photo in &mut group.photos {
-                photo.sources.truncate(1);
-            }
-        }
-        Ok(page)
-    })
+    let mut page = similar_page(
+        &app,
+        threshold,
+        q.offset.unwrap_or(0),
+        query::PhotoGroups::new,
+    )
     .await?;
+    // Only the first path is displayed. Details have the full list.
+    for group in &mut page.groups {
+        for photo in &mut group.photos {
+            photo.sources.truncate(1);
+        }
+    }
     Ok(axum::Json(page).into_response())
 }
 
@@ -3697,9 +3722,9 @@ mod tests {
     async fn similar_pages_share_unlocked_grouping_until_the_inputs_change() {
         let (_dir, store, conn) = crate::ingest::tests::setup("web-similar-pages");
         // One oversized group followed by 25 pairs at threshold zero.
-        for i in 0..91 {
+        for i in 0..92 {
             let hash = format!("{i:064x}");
-            let bits = if i < 41 { 0 } else { 1 + (i - 41) / 2 };
+            let bits = if i < 42 { 0 } else { 1 + (i - 42) / 2 };
             conn.execute(
                 "INSERT INTO blobs(hash,size,kind,first_seen) VALUES (?,1,'image',1)",
                 [&hash],
@@ -3727,16 +3752,23 @@ mod tests {
             "castle_session_1".into(),
         ));
         let root = state.root.clone();
-        let original = photo_groups(&state, 0, move |rows, threshold| {
+        let page = similar_page(&state, 0, 0, move |rows, threshold| {
             let store = Store::open(&root).unwrap();
             let _writer = store
                 .try_lock_exclusive()
                 .expect("grouping must allow writes");
+            // Remove a photo outside the preview limit while grouping.
+            // A page built from the stale rows would still count it.
+            let conn = db::open(&store.index_path()).unwrap();
+            conn.execute("DELETE FROM blobs WHERE hash = ?", [format!("{:064x}", 41)])
+                .unwrap();
             query::PhotoGroups::new(rows, threshold)
         })
         .await
         .ok()
         .unwrap();
+        assert_eq!(page.groups[0].total, 41);
+        let original = state.similar.lock().await.clone().unwrap();
         let app = router(state.clone());
         let c = Some("castle_session_1=secret");
         for (offset, expected) in [(0, 25), (25, 1)] {
@@ -3771,6 +3803,22 @@ mod tests {
         let (_, _, body) = call(&app, get("/api/dups/similar?threshold=0", c)).await;
         let page: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(page["total"], 25);
+
+        // Continuous changes cannot leave a request regrouping forever.
+        let root = state.root.clone();
+        let result = similar_page(&state, 1, 0, move |rows, threshold| {
+            let store = Store::open(&root).unwrap();
+            let _writer = store.try_lock_exclusive().unwrap();
+            let conn = db::open(&store.index_path()).unwrap();
+            conn.execute("UPDATE phash SET phash = phash + 1", [])
+                .unwrap();
+            query::PhotoGroups::new(rows, threshold)
+        })
+        .await;
+        assert_eq!(
+            result.err().unwrap().status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[tokio::test]
