@@ -52,6 +52,23 @@ running at login, see [In the background](#in-the-background).
 - If another Castle command holds the write lock, the UI reports that the store
   is busy instead of waiting; previews continue serving.
 
+## Duplicates
+
+- *Identical files* opens by default. It shows content ingested from several
+  paths, ordered by space saved.
+- Choose *Similar photos* to compare previews in groups, as in
+  `castle dups --similar`. The largest groups come first, with the largest
+  file first in each group. Each photo shows its size and the number of bits
+  that differ from the first photo's perceptual hash. Matches can form a
+  chain, so that distance can exceed the threshold.
+- Move *Similarity threshold* with the mouse or arrow keys (0–16, default 8).
+  Lower is stricter. Try 4 for resizes and re-encodes, or 10–12 for crops
+  and edits. Higher values can include unrelated photos and take longer to
+  search. The URL keeps the view, threshold and page.
+- Use *Next* and *Previous* to browse 25 groups at a time. Each group shows
+  up to 40 photos and reports how many were omitted. Select a photo to open
+  its details. [Deleting it](#deleting-files) refreshes the groups.
+
 ## Adding files
 
 Click **Add files** in the header, or drop files or folders anywhere on the

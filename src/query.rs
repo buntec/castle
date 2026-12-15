@@ -1623,6 +1623,34 @@ pub fn similar_of(
     threshold: u32,
     limit: usize,
 ) -> Result<Vec<Vec<SimilarPhoto>>> {
+    Ok(similar_page(conn, threshold, 0, limit, usize::MAX)?
+        .groups
+        .into_iter()
+        .map(|group| group.photos)
+        .collect())
+}
+
+#[derive(Serialize)]
+pub struct SimilarPage {
+    pub total: usize,
+    pub groups: Vec<SimilarGroup>,
+}
+
+#[derive(Serialize)]
+pub struct SimilarGroup {
+    pub total: usize,
+    pub photos: Vec<SimilarPhoto>,
+}
+
+/// Apply both limits before looking up paths and MIME types. A chain of
+/// matches can span most of the collection at a loose threshold.
+pub fn similar_page(
+    conn: &Connection,
+    threshold: u32,
+    offset: usize,
+    limit: usize,
+    photo_limit: usize,
+) -> Result<SimilarPage> {
     let rows = phashes(conn)?;
     let hashes: Vec<u64> = rows.iter().map(|r| r.1).collect();
     let mut groups = phash::groups(&hashes, threshold);
@@ -1636,16 +1664,25 @@ pub fn similar_of(
             .then(bytes(b).cmp(&bytes(a)))
             .then(rows[a[0]].0.cmp(&rows[b[0]].0))
     });
-    groups.truncate(limit);
-    groups
+    let total = groups.len();
+    let groups = groups
         .into_iter()
+        .skip(offset)
+        .take(limit)
         .map(|g| {
             let first = rows[g[0]].1;
-            g.iter()
+            let photos = g
+                .iter()
+                .take(photo_limit)
                 .map(|&i| similar_photo(conn, &rows[i], first))
-                .collect()
+                .collect::<Result<_>>()?;
+            Ok(SimilarGroup {
+                total: g.len(),
+                photos,
+            })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok(SimilarPage { total, groups })
 }
 
 /// Up to `limit` photos within `threshold` bits of the one with hash `hash`,
@@ -2893,6 +2930,14 @@ mod tests {
         );
         assert_eq!(groups[0][0].sources[0].path, "/p/b.jpg");
         assert_eq!(similar_of(&conn, 4, 1).unwrap().len(), 1);
+
+        let page = similar_page(&conn, 4, 0, 1, 2).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.groups.len(), 1);
+        assert_eq!(page.groups[0].total, 4);
+        assert_eq!(names(&page.groups[0].photos), got[0][..2]);
+        let next = similar_page(&conn, 4, 1, 1, 2).unwrap();
+        assert_eq!(names(&next.groups[0].photos), got[1]);
 
         // Closest first, then largest; never the photo itself.
         let close = similar_to(&conn, &hash_of("a"), 4, 10).unwrap();

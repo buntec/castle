@@ -513,6 +513,7 @@ fn router_for(app: Shared, side: Side) -> Router {
         .route("/stats", get(stats))
         .route("/info", get(info))
         .route("/dups", get(dups))
+        .route("/dups/similar", get(similar))
         .route("/ocr", get(ocr_list).post(ocr_start))
         .route("/ocr/languages", get(ocr_languages))
         .route("/ocr/cancel-waiting", post(ocr_cancel_waiting))
@@ -2497,6 +2498,37 @@ async fn info(State(app): State<Shared>) -> Result<Response, ApiError> {
 }
 
 #[derive(Deserialize)]
+struct SimilarQuery {
+    threshold: Option<u32>,
+    offset: Option<usize>,
+}
+
+async fn similar(
+    State(app): State<Shared>,
+    Query(q): Query<SimilarQuery>,
+) -> Result<Response, ApiError> {
+    use crate::phash::{DEFAULT_THRESHOLD, MAX_THRESHOLD};
+    let threshold = q.threshold.unwrap_or(DEFAULT_THRESHOLD);
+    if threshold > MAX_THRESHOLD {
+        return Err(bad_request(format!(
+            "threshold must be between 0 and {MAX_THRESHOLD}"
+        )));
+    }
+    let page = with_index(&app, move |_, conn| {
+        let mut page = query::similar_page(conn, threshold, q.offset.unwrap_or(0), 25, 40)?;
+        // Only the first path is displayed. Details have the full list.
+        for group in &mut page.groups {
+            for photo in &mut group.photos {
+                photo.sources.truncate(1);
+            }
+        }
+        Ok(page)
+    })
+    .await?;
+    Ok(axum::Json(page).into_response())
+}
+
+#[derive(Deserialize)]
 struct DupsQuery {
     limit: Option<usize>,
 }
@@ -3578,6 +3610,51 @@ mod tests {
         drop(rx);
         let e = std::io::Write::write_all(&mut w, &[0; ZIP_CHUNK]).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn similar_groups_require_sign_in_and_respect_threshold() {
+        let (dir, store, mut conn) = crate::ingest::tests::setup("web-similar");
+        crate::ingest::ingest(
+            &store,
+            &mut conn,
+            &[dir.join("src")],
+            &crate::ingest::tests::opts(),
+        )
+        .unwrap();
+        for (name, bits) in [("note.txt", 0), ("other.txt", 255)] {
+            let hash = crate::maintenance::tests::hash_of(&conn, name);
+            conn.execute(
+                "INSERT INTO phash VALUES (?, ?)",
+                rusqlite::params![hash, bits],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "web".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
+        let c = Some("castle_session_1=secret");
+        assert_eq!(
+            call(&app, get("/api/dups/similar", None)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        for (suffix, total) in [("", 1), ("?threshold=7", 0), ("?threshold=16", 1)] {
+            let (status, _, body) = call(&app, get(&format!("/api/dups/similar{suffix}"), c)).await;
+            assert_eq!(status, StatusCode::OK);
+            let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(page["total"], total);
+            if total == 1 {
+                assert_eq!(page["groups"][0]["photos"][1]["distance"], 8);
+            }
+        }
+        assert_eq!(
+            call(&app, get("/api/dups/similar?threshold=17", c)).await.0,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]
