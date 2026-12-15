@@ -60,8 +60,10 @@ running at login, see [In the background](#in-the-background).
   `castle dups --similar`. The largest groups come first, with the largest
   file first in each group. Each preview shows the file name,
   folder, size and the number of bits that differ from the first photo's
-  perceptual hash. Matches can form a chain, so that distance can exceed
-  the threshold.
+  perceptual hash. Tiles also show the date taken (including corrections),
+  whether the photo has a location or tags, and how many other paths it has.
+  Check each group before deleting. Burst shots can match, and a chain of
+  matches can put very different photos at opposite ends of a group.
 - Move *Similarity threshold* with the mouse or arrow keys (0–16, default 8).
   Lower is stricter. Try 4 for resizes and re-encodes, or 10–12 for crops
   and edits. Higher values can include unrelated photos and take longer to
@@ -70,8 +72,10 @@ running at login, see [In the background](#in-the-background).
   threshold or adding or deleting photos can require a new search. Only one
   grouping runs at a time, and you can edit the store while it runs.
 - Use *Next* and *Previous* to browse 25 groups at a time. Each group shows
-  up to 40 photos and reports how many were omitted. Select a photo to open
-  its details. [Deleting it](#deleting-files) refreshes the groups.
+  up to 40 photos and reports how many were omitted. Click a photo to open
+  its details. On the photo you want to keep, choose *Select others* to
+  uncheck it and check the other **shown** photos in that group. Other
+  groups keep their selections.
 
 ## Adding files
 
@@ -365,8 +369,8 @@ Extracts searchable text from scanned PDFs and photos of documents, as
 
 ## Changing many files at once
 
-Bulk actions work on files selected in List, Grid, Map-cluster, or
-[Folders](#selecting-folders) results:
+Bulk actions work in List, Grid, Map clusters, [Folders](#selecting-folders)
+and [Similar photos](#duplicates).
 
 | Selection | List | Grid | Folders |
 |-----------|------|------|---------|
@@ -375,6 +379,11 @@ Bulk actions work on files selected in List, Grid, Map-cluster, or
 | All visible | Header checkbox | *Select all* | - |
 | Folder or device | - | - | Checkbox: every file under it |
 
+- In *Similar photos*, use the Grid controls for single files and ranges.
+  A range stays within one group. The bar shows the selected count and size.
+  Changing pages, threshold or comparison mode clears the selection and
+  closes unsubmitted bulk dialogs.
+  Refresh keeps only photos still shown.
 - Actions: **Add tags**, **Remove tags**, **Correct** (date, location, or
   undo corrections), **[OCR](#ocr)**, and **[Delete](#deleting-files)**.
 - A new search clears the selection; only visible files stay selected (in
@@ -404,6 +413,11 @@ does ([what that means](store.md#remove)).
   forgets tags, corrections, and source paths on every device, blocks
   re-ingesting unless `ingest --allow-removed`, and reaches replicas on the
   next `replicate` but not earlier backups.
+- In *Similar photos*, the dialog warns how many groups would lose every
+  photo. Omitted photos still count as remaining. Deleting from the bar or
+  details refreshes the groups and returns to the last page if necessary.
+  Bulk deletion waits for refresh to finish. If a failed request may have
+  deleted some photos, review the refreshed groups before trying again.
 - From Folders view, it also lists the devices, folders and files ticked (up
   to 10) and how many were left out under them. Files also ingested from paths
   outside the selection get a warning with up to 10 of those paths, since

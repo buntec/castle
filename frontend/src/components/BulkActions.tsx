@@ -17,7 +17,7 @@ import type {BatchChange, BatchReply, Hit, RemoveReply} from '../api';
 import type {SelectionContext} from '../folderSelection';
 import {bytes, count} from '../format';
 import {useOcr} from '../ocr';
-import {removeAllowed} from '../remove';
+import {goneHashes, removeAllowed} from '../remove';
 import {distinctTags, tagNames} from '../tags';
 import {tagItem, tagSource} from '../tagSource';
 import {InfoCheckbox} from './InfoCheckbox';
@@ -54,9 +54,16 @@ export type ResolvedSelection = {
   resolve: (signal: AbortSignal) => Promise<{hits: Hit[]; context: SelectionContext}>;
 };
 
+type BulkFile = Pick<Hit, 'hash' | 'size' | 'mime' | 'tags' | 'paths'>;
+
 type Props = {
+  /** Leaving this page cancels its unsubmitted dialogs, but keeps outcomes. */
+  selectionKey?: string;
+  /** Group totals may change before the refresh finishes. */
+  isRefreshing?: boolean;
+  wholeGroups?: number;
   /** The selected files, in the order they are shown. */
-  selected: Hit[];
+  selected: BulkFile[];
   /** Instead of `selected`: a selection the server resolves. */
   resolved?: ResolvedSelection | null;
   /** Results are shown: the toolbar stays, so that picking moves nothing. */
@@ -178,6 +185,9 @@ function outcomeOf({action, tags, isReset, reply}: Done): Outcome {
  */
 export function BulkActions({
   selected,
+  selectionKey,
+  isRefreshing = false,
+  wholeGroups,
   resolved,
   hasResults,
   onClearSelection,
@@ -188,7 +198,9 @@ export function BulkActions({
   const [action, setAction] = useState<Action | null>(null);
   // The files an action changes, as selected when it was picked: a search
   // again (after an OCR job, say) must not change what its open dialog does.
-  const [target, setTarget] = useState<Hit[]>([]);
+  const [target, setTarget] = useState<BulkFile[]>([]);
+  const [targetKey, setTargetKey] = useState<string>();
+  const [targetGroups, setTargetGroups] = useState<number>();
   const [context, setContext] = useState<SelectionContext | null>(null);
   // The action whose files the server is working out, and why it could not.
   const [resolving, setResolving] = useState<Action | null>(null);
@@ -205,6 +217,9 @@ export function BulkActions({
     };
   }, [resolved?.resolve]);
   const [isSaving, setIsSaving] = useState(false);
+  useEffect(() => {
+    if (!isSaving && selectionKey !== targetKey) setAction(null);
+  }, [isSaving, selectionKey, targetKey]);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [undoError, setUndoError] = useState<string | null>(null);
   const [isUndoing, setIsUndoing] = useState(false);
@@ -262,13 +277,17 @@ export function BulkActions({
           : 'Tick folders or files to change many at once';
   else if (isTooMany)
     selectionText = `${files(n)} selected: at most ${count(MAX_FILES)} at once. Select fewer folders.`;
-  else
-    selectionText = `${files(n)} selected${paths != null && paths !== n ? ` (${count(paths)} paths)` : ''}`;
+  else {
+    const size = resolved == null ? ` · ${bytes(selected.reduce((sum, f) => sum + f.size, 0))}` : '';
+    selectionText = `${files(n)} selected${size}${paths != null && paths !== n ? ` (${count(paths)} paths)` : ''}`;
+  }
 
   const start = (a: Action) => {
     setResolveError(null);
+    setTargetKey(selectionKey);
     if (resolved == null) {
       setTarget(selected);
+      setTargetGroups(wholeGroups);
       setContext(null);
       setAction(a);
       return;
@@ -315,7 +334,7 @@ export function BulkActions({
           size="sm"
           variant="muted"
           startContent={
-            <HStack gap={1}>
+            <HStack gap={1} wrap="wrap">
               {ACTIONS.filter(
                 a => (hasOcr || a !== 'ocr') && (canRemove || a !== 'delete'),
               ).map(a => (
@@ -325,7 +344,10 @@ export function BulkActions({
                   size="sm"
                   variant={a === 'delete' ? 'destructive' : undefined}
                   // Not while an undo runs: its outcome would replace this one's.
-                  isDisabled={!canAct || isUndoing || (resolving != null && resolving !== a)}
+                  isDisabled={
+                    !canAct || isUndoing || (isRefreshing && a === 'delete') ||
+                    (resolving != null && resolving !== a)
+                  }
                   isLoading={resolving === a}
                   onClick={() => start(a)}
                 />
@@ -419,6 +441,7 @@ export function BulkActions({
         {action === 'delete' && (
           <RemoveForm
             files={target}
+            wholeGroups={targetGroups}
             selection={context ?? undefined}
             isSaving={isSaving}
             onSavingChange={setIsSaving}
@@ -427,7 +450,7 @@ export function BulkActions({
               setAction(null);
               setUndoError(null);
               setOutcome(removeOutcomeOf(reply));
-              onRemoved(reply.removed);
+              onRemoved(goneHashes(reply));
             }}
             onMaybeChanged={() => onRemoved([])}
             onSignedOut={onSignedOut}
@@ -457,7 +480,7 @@ export function BulkActions({
 
 type FormProps = {
   action: BatchAction;
-  selected: Hit[];
+  selected: BulkFile[];
   /** How many of them were also ingested from paths outside the selection. */
   elsewhere: number;
   isSaving: boolean;
@@ -476,7 +499,7 @@ const TITLES: Record<Action, string> = {
 };
 
 /** The tags the selected files have, with how many of them have each. */
-function selectionTags(selected: Hit[]): SearchSource<TagItem> {
+function selectionTags(selected: BulkFile[]): SearchSource<TagItem> {
   const counts = new Map<string, number>();
   for (const hit of selected) {
     for (const t of hit.tags) counts.set(t, (counts.get(t) ?? 0) + 1);

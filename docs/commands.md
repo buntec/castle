@@ -330,7 +330,8 @@ castle show 6d941b40 --json | jq .stored_at
   ingest), `taken_at`, `paths` (sorted), `paths_hex`, `tags`, `lat`, `lon`.
 - A source: `device`, `path`, `path_hex`.
 - A photo: `hash`, `size`, `mime`, `distance` (bits from the group's first),
-  `sources`.
+  `sources`, `path_count` (all source paths), `tags`, `taken_at` and
+  `has_location` (boolean). Date and location include corrections.
 - `show`:
   - `hash`, `size`, `kind`, `mime`, `first_seen`, `camera`, `tags`
   - `taken_at`, `taken_source`: `exif` (photos), `metadata` (videos' container,

@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useId, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useId, useMemo, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
@@ -46,6 +46,7 @@ import {
   SORT_KEYS,
 } from '../api';
 import type {Filters, FindReply, Hit, Kind, Sort, SortKey} from '../api';
+import {usePicks} from '../usePicks';
 import {BulkActions, MAX_FILES} from '../components/BulkActions';
 import type {ResolvedSelection} from '../components/BulkActions';
 import {DetailFrame} from '../components/DetailFrame';
@@ -116,30 +117,6 @@ type Props = {
 
 export type ResultView = 'list' | 'grid' | 'map' | 'folders';
 
-/**
- * Whether Shift was held for the latest click or key press. A checkbox's
- * change event does not say, so a range selection asks this instead.
- */
-function useShiftHeld(): React.RefObject<boolean> {
-  const held = useRef(false);
-  useEffect(() => {
-    const note = (e: PointerEvent | KeyboardEvent) => {
-      held.current = e.shiftKey;
-    };
-    const release = () => {
-      held.current = false;
-    };
-    const events = ['pointerdown', 'keydown', 'keyup'] as const;
-    events.forEach(e => window.addEventListener(e, note, true));
-    window.addEventListener('blur', release);
-    return () => {
-      events.forEach(e => window.removeEventListener(e, note, true));
-      window.removeEventListener('blur', release);
-    };
-  }, []);
-  return held;
-}
-
 const LIST_TIPS = headerTips<Hit>({taken: ['About Date', DATE_INFO]});
 
 export function SearchPage({
@@ -195,11 +172,7 @@ export function SearchPage({
   const error = failed != null && failed.filters === filters ? failed.error : null;
   const [isLoading, setIsLoading] = useState(false);
   const [retry, setRetry] = useState(0);
-  // Files picked for a change to many at once, and the last one picked or
-  // unpicked, where a Shift-click range starts.
-  const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set());
-  const [anchor, setAnchor] = useState<string | null>(null);
-  const isShiftHeld = useShiftHeld();
+  const {picked, setPicked, pickIn, clearPicked, setAnchor} = usePicks<Hit>();
   // Bumped when files changed, so that open details are loaded again.
   const [revision, setRevision] = useState(0);
 
@@ -216,10 +189,9 @@ export function SearchPage({
 
   // Another search: the picked files may not be in it.
   useEffect(() => {
-    setPicked(new Set());
-    setAnchor(null);
+    clearPicked();
     setFolderPicks(NO_PICKS);
-  }, [filters]);
+  }, [filters, clearPicked]);
   // The Folders view's selection is its own: it goes with the view.
   useEffect(() => {
     if (!isFolders) setFolderPicks(NO_PICKS);
@@ -450,38 +422,12 @@ export function SearchPage({
   const searchError = isFolders ? folderStatus.error : error;
   const globError = isGlobError(searchError) ? searchError : null;
 
-  // A Shift-click range runs through the files of the list clicked in: all
-  // results, or the files at one spot of the map, never files not shown.
-  const pickIn = useCallback(
-    (list: Hit[]) => (hit: Hit, isPicked: boolean) => {
-      const from = anchor == null ? -1 : list.findIndex(h => h.hash === anchor);
-      const to = list.findIndex(h => h.hash === hit.hash);
-      const range =
-        isShiftHeld.current && from >= 0 && to >= 0
-          ? list.slice(Math.min(from, to), Math.max(from, to) + 1)
-          : [hit];
-      setPicked(p => {
-        const next = new Set(p);
-        for (const h of range) {
-          if (isPicked) next.add(h.hash);
-          else next.delete(h.hash);
-        }
-        return next;
-      });
-      setAnchor(hit.hash);
-    },
-    [anchor, isShiftHeld],
-  );
   const pick = useMemo(() => pickIn(hits), [pickIn, hits]);
   const pickAtSpot = useMemo(() => pickIn(spot ?? []), [pickIn, spot]);
   const pickAll = (isPicked: boolean) => {
     setPicked(isPicked ? new Set(hits.map(h => h.hash)) : new Set());
     setAnchor(null);
   };
-  const clearPicked = useCallback(() => {
-    setPicked(new Set());
-    setAnchor(null);
-  }, []);
   // Files removed from the store: out of the details, the selection and the
   // files at one spot, and the results searched again.
   const removed = (hashes: string[]) => {

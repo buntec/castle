@@ -27,3 +27,37 @@ export function photoFolder(folder: string): string {
   const [name, parent] = splitPath(folder);
   return name && parent ? `${name} · ${parent}` : folder;
 }
+
+type Photo = {hash: string};
+type Group<T extends Photo = Photo> = {total: number; photos: T[]};
+
+export function selectOthers(picked: ReadonlySet<string>, photos: Photo[], keep: string) {
+  const next = new Set(picked);
+  for (const {hash} of photos) {
+    if (hash === keep) next.delete(hash);
+    else next.add(hash);
+  }
+  return next;
+}
+
+/** A pending regroup or failed refresh has no actionable photos. Keep the
+ * picks separately until a fresh page tells us which ones still apply. */
+export function photoSelection<T extends Photo>(groups: Group<T>[] | undefined, picked: ReadonlySet<string>) {
+  const selected: T[] = [];
+  let wholeGroups = 0;
+  for (const {photos, total} of groups ?? []) {
+    const matches = photos.filter(p => picked.has(p.hash));
+    selected.push(...matches);
+    if (matches.length === total) wholeGroups++;
+  }
+  return {selected, wholeGroups};
+}
+
+export function visiblePicks(picked: ReadonlySet<string>, groups: Group[]) {
+  const shown = new Set(groups.flatMap(g => g.photos.map(p => p.hash)));
+  return new Set([...picked].filter(hash => shown.has(hash)));
+}
+
+export function lastOffset(total: number) {
+  return Math.floor(Math.max(0, total - 1) / GROUPS_PER_PAGE) * GROUPS_PER_PAGE;
+}

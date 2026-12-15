@@ -7,6 +7,7 @@ import {Layout, LayoutPanel} from '@astryxdesign/core/Layout';
 import {ResizeHandle, useResizable} from '@astryxdesign/core/Resizable';
 import type {Blob} from '../api';
 import {useOcr} from '../ocr';
+import {goneHashes} from '../remove';
 import {BlobDetail} from './BlobDetail';
 import {RemoveForm} from './Remove';
 
@@ -131,8 +132,9 @@ export function DetailFrame({
             onSavingChange={setIsDeleting}
             onClose={() => setDeleting(null)}
             onDone={reply => {
-              if (reply.removed.includes(deleting.hash)) onSelect(null);
-              onRemoved?.(reply.removed);
+              const gone = goneHashes(reply);
+              if (gone.includes(deleting.hash)) onSelect(null);
+              onRemoved?.(gone);
               // Stays open to show what went wrong.
               if (reply.warning == null && reply.errors.length === 0) setDeleting(null);
             }}

@@ -1,6 +1,14 @@
 // Removing files from the store (`castle remove`) in the UI: whether it is
 // allowed, and what the user types to confirm it.
 
+import type {RemoveReply} from './api';
+
+/** A successful reply reports files removed now and files already missing.
+ * Both leave the selection and details, only the former count as deleted. */
+export function goneHashes(reply: RemoveReply): string[] {
+  return [...reply.removed, ...reply.errors.map(e => e.hash)];
+}
+
 /** For one file, this many characters of its name are typed to confirm. */
 export const NAME_CHARS = 4;
 

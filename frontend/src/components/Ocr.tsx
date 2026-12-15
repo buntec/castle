@@ -188,7 +188,7 @@ export function OcrForm({
   onDone,
   onSignedOut,
 }: {
-  selected: Hit[];
+  selected: Pick<Hit, 'hash' | 'mime'>[];
   /** Those (hashes) also ingested from paths outside the selection. */
   elsewhere?: ReadonlySet<string>;
   isSaving: boolean;
@@ -207,7 +207,7 @@ export function OcrForm({
   const languages = ocr?.languages ?? null;
   const asked = pdfs + (images ? photos : 0);
   // Only the files OCR is asked for: the others stay as they are.
-  const isAsked = (h: Hit) => h.mime === 'application/pdf' || (images && isOcrPhoto(h.mime));
+  const isAsked = (h: Pick<Hit, 'hash' | 'mime'>) => h.mime === 'application/pdf' || (images && isOcrPhoto(h.mime));
   const askedElsewhere =
     elsewhere == null ? 0 : selected.filter(h => isAsked(h) && elsewhere.has(h.hash)).length;
 

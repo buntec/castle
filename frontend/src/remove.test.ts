@@ -1,6 +1,6 @@
 import {readFileSync} from 'node:fs';
 import {expect, test} from 'bun:test';
-import {confirmation, isConfirmed, isWholeName, namePrefix, removeAllowed} from './remove';
+import {confirmation, goneHashes, isConfirmed, isWholeName, namePrefix, removeAllowed} from './remove';
 
 function docWith(content: string | null) {
   return {
@@ -58,4 +58,15 @@ test('a name is typed whole when it has no more characters than asked', () => {
   expect(isWholeName('\u{1F468}‍\u{1F469}‍\u{1F467}')).toBe(true);
   expect(isWholeName('\u{1F389}\u{1F38A}')).toBe(true);
   expect(isWholeName('été')).toBe(true);
+});
+
+test('selection cleanup includes files removed meanwhile without changing the deletion count', () => {
+  const reply = {
+    removed: ['a'],
+    errors: [{hash: 'b', error: 'no file b'}],
+    bytes: 100,
+    warning: null,
+  };
+  expect(goneHashes(reply)).toEqual(['a', 'b']);
+  expect(reply.removed).toEqual(['a']);
 });

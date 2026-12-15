@@ -100,6 +100,10 @@ export type SimilarPhoto = {
   hash: string;
   size: number;
   mime: string | null;
+  taken_at: string | null;
+  has_location: boolean;
+  tags: string[];
+  path_count: number;
   /** Bits in which the perceptual hashes differ, of 64. */
   distance: number;
   sources: SourceRef[];
