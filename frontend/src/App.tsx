@@ -41,6 +41,12 @@ function readSort(): Sort {
     : {key: known.value, isDescending: order === 'desc'};
 }
 
+// Only keep navigation fragments in state. Sign-in links carry secrets.
+function routeHash(): string {
+  const hash = window.location.hash;
+  return hash.startsWith('#/') ? hash : '#/';
+}
+
 function pageOf(hash: string): Page {
   if (hash.startsWith('#/stats')) return 'stats';
   if (hash.startsWith('#/dups')) return 'dups';
@@ -84,7 +90,8 @@ export function App({
           ? 'signed-out'
           : 'signing-in',
   );
-  const [page, setPage] = useState<Page>(() => pageOf(window.location.hash));
+  const [hash, setHash] = useState(routeHash);
+  const page = pageOf(hash);
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const [selected, setSelected] = useState<string | null>(null);
   const [view, setView] = useState<ResultView>(() => {
@@ -124,7 +131,7 @@ export function App({
     // Used up: a later sign-out must not offer it again.
     setPairCode(null);
     window.history.replaceState(null, '', '/#/');
-    setPage('search');
+    setHash('#/');
     setSession('ready');
   }, []);
 
@@ -148,7 +155,7 @@ export function App({
 
   useEffect(() => {
     const onHash = () => {
-      setPage(pageOf(window.location.hash));
+      setHash(routeHash());
       setSelected(null);
     };
     window.addEventListener('hashchange', onHash);
@@ -218,7 +225,7 @@ export function App({
       />
     );
   } else if (page === 'dups') {
-    body = <DupsPage selected={selected} onSelect={setSelected} onSignedOut={onSignedOut} />;
+    body = <DupsPage hash={hash} selected={selected} onSelect={setSelected} onSignedOut={onSignedOut} />;
   } else {
     body = (
       <SearchPage

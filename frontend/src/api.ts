@@ -921,3 +921,12 @@ export type Info = {
 export function info(signal?: AbortSignal): Promise<Info> {
   return get('/api/info', signal);
 }
+
+export type SimilarPage = {
+  total: number;
+  groups: {total: number; photos: SimilarPhoto[]}[];
+};
+
+export function similarGroups(threshold: number, offset: number, signal: AbortSignal): Promise<SimilarPage> {
+  return get(`/api/dups/similar?threshold=${threshold}&offset=${offset}`, signal);
+}
