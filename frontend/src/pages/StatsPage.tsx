@@ -3,7 +3,6 @@ import {Button} from '@astryxdesign/core/Button';
 import {Layout, LayoutContent, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {MetadataList, MetadataListItem} from '@astryxdesign/core/MetadataList';
-import {Section} from '@astryxdesign/core/Section';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {Table, pixel, proportional} from '@astryxdesign/core/Table';
 import type {TableColumn} from '@astryxdesign/core/Table';
@@ -81,78 +80,70 @@ export function StatsPage({onSignedOut, onShowKind, onShowMime, onShowWithoutTex
     const dupBytes = s.source_bytes - s.blob_bytes;
     body = (
       <VStack gap={6}>
-        <Section variant="transparent" padding={0}>
-          <VStack gap={3}>
-            <Heading level={2}>Storage</Heading>
-            <MetadataList>
-              <MetadataListItem label="Ingested files">
-                {count(s.sources)} · {bytes(s.source_bytes)}
-              </MetadataListItem>
-              <MetadataListItem label="Stored">
-                {count(s.blobs)} · {bytes(s.blob_bytes)}
-              </MetadataListItem>
-              <MetadataListItem label="Duplicates">
-                {count(s.sources - s.blobs)} · {bytes(dupBytes)} (
-                {percent(dupBytes, s.source_bytes)} of bytes)
-              </MetadataListItem>
-            </MetadataList>
-          </VStack>
-        </Section>
+        <VStack as="section" gap={3}>
+          <Heading level={2}>Storage</Heading>
+          <MetadataList>
+            <MetadataListItem label="Ingested files">
+              {count(s.sources)} · {bytes(s.source_bytes)}
+            </MetadataListItem>
+            <MetadataListItem label="Stored">
+              {count(s.blobs)} · {bytes(s.blob_bytes)}
+            </MetadataListItem>
+            <MetadataListItem label="Duplicates">
+              {count(s.sources - s.blobs)} · {bytes(dupBytes)} (
+              {percent(dupBytes, s.source_bytes)} of bytes)
+            </MetadataListItem>
+          </MetadataList>
+        </VStack>
 
-        <Section variant="transparent" padding={0}>
-          <VStack gap={3}>
-            <Heading level={2}>By kind</Heading>
-            <Table<Group> data={s.by_kind} columns={kindColumns} idKey="name" dividers="rows" />
-          </VStack>
-        </Section>
+        <VStack as="section" gap={3}>
+          <Heading level={2}>By kind</Heading>
+          <Table<Group> data={s.by_kind} columns={kindColumns} idKey="name" dividers="rows" />
+        </VStack>
 
-        <Section variant="transparent" padding={0}>
-          <VStack gap={3}>
-            <Heading level={2}>Metadata</Heading>
-            <MetadataList>
-              <MetadataListItem label="Photos with a capture time">
-                {count(s.images.with_time)} of {count(s.images.count)} (
-                {count(s.images.time_from_name)} from the file name)
-              </MetadataListItem>
-              <MetadataListItem label="Photos with a location">
-                {count(s.images.with_gps)} of {count(s.images.count)}
-              </MetadataListItem>
-              <MetadataListItem label="Videos with a capture time">
-                {count(s.videos.with_time)} of {count(s.videos.count)} (
-                {count(s.videos.time_from_name)} from the file name)
-              </MetadataListItem>
-              <MetadataListItem label="Videos with a location">
-                {count(s.videos.with_gps)} of {count(s.videos.count)}
-              </MetadataListItem>
-              <MetadataListItem label="Documents with text">
-                {count(s.documents_with_text)} of {count(s.documents)}
-                {s.documents > s.documents_with_text && (
-                  <>
-                    {' '}
-                    (<Link onClick={onShowWithoutText}>
-                      {count(s.documents - s.documents_with_text)} without
-                    </Link>
-                    )
-                  </>
-                )}
-              </MetadataListItem>
-              <MetadataListItem label="Documents with a date">
-                {count(s.documents_with_date)} of {count(s.documents)} (
-                {count(s.documents_date_from_name)} from the file name)
-              </MetadataListItem>
-              <MetadataListItem label="Text files indexed">
-                {count(s.texts_indexed)} of {count(s.texts)}
-              </MetadataListItem>
-            </MetadataList>
-          </VStack>
-        </Section>
+        <VStack as="section" gap={3}>
+          <Heading level={2}>Metadata</Heading>
+          <MetadataList>
+            <MetadataListItem label="Photos with a capture time">
+              {count(s.images.with_time)} of {count(s.images.count)} (
+              {count(s.images.time_from_name)} from the file name)
+            </MetadataListItem>
+            <MetadataListItem label="Photos with a location">
+              {count(s.images.with_gps)} of {count(s.images.count)}
+            </MetadataListItem>
+            <MetadataListItem label="Videos with a capture time">
+              {count(s.videos.with_time)} of {count(s.videos.count)} (
+              {count(s.videos.time_from_name)} from the file name)
+            </MetadataListItem>
+            <MetadataListItem label="Videos with a location">
+              {count(s.videos.with_gps)} of {count(s.videos.count)}
+            </MetadataListItem>
+            <MetadataListItem label="Documents with text">
+              {count(s.documents_with_text)} of {count(s.documents)}
+              {s.documents > s.documents_with_text && (
+                <>
+                  {' '}
+                  (<Link onClick={onShowWithoutText}>
+                    {count(s.documents - s.documents_with_text)} without
+                  </Link>
+                  )
+                </>
+              )}
+            </MetadataListItem>
+            <MetadataListItem label="Documents with a date">
+              {count(s.documents_with_date)} of {count(s.documents)} (
+              {count(s.documents_date_from_name)} from the file name)
+            </MetadataListItem>
+            <MetadataListItem label="Text files indexed">
+              {count(s.texts_indexed)} of {count(s.texts)}
+            </MetadataListItem>
+          </MetadataList>
+        </VStack>
 
-        <Section variant="transparent" padding={0}>
-          <VStack gap={3}>
-            <Heading level={2}>Largest types</Heading>
-            <Table<Group> data={s.top_types} columns={mimeColumns} idKey="name" dividers="rows" />
-          </VStack>
-        </Section>
+        <VStack as="section" gap={3}>
+          <Heading level={2}>Largest types</Heading>
+          <Table<Group> data={s.top_types} columns={mimeColumns} idKey="name" dividers="rows" />
+        </VStack>
       </VStack>
     );
   }
