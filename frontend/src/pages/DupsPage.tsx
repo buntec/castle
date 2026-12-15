@@ -344,7 +344,7 @@ function SimilarPhotos({
                   isPicked={isPicked}
                   onToggle={() => pick(photo, !isPicked)}
                   onOpen={() => onSelect(photo.hash)}>
-                  <VStack gap={1}>
+                  <VStack gap={1} height="100%">
                     <Preview hash={photo.hash} kind="image" mime={photo.mime} fit="contain" alt="" />
                     <HStack gap={1} vAlign="center">
                       <CheckboxInput
@@ -364,9 +364,11 @@ function SimilarPhotos({
                       </Text>
                     )}
                     <Text type="supporting" color="secondary" hasTabularNumbers>{detail}</Text>
-                    <Text type="supporting" color="secondary">
-                      {metadata}
-                    </Text>
+                    <StackItem size="fill">
+                      <Text type="supporting" color="secondary">
+                        {metadata}
+                      </Text>
+                    </StackItem>
                     <Button
                       label={`Select others, keeping ${path}`}
                       size="sm"
