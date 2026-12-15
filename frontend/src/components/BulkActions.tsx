@@ -17,7 +17,7 @@ import type {BatchChange, BatchReply, Hit, RemoveReply} from '../api';
 import type {SelectionContext} from '../folderSelection';
 import {bytes, count} from '../format';
 import {useOcr} from '../ocr';
-import {removeAllowed} from '../remove';
+import {goneHashes, removeAllowed} from '../remove';
 import {distinctTags, tagNames} from '../tags';
 import {tagItem, tagSource} from '../tagSource';
 import {InfoCheckbox} from './InfoCheckbox';
@@ -450,7 +450,7 @@ export function BulkActions({
               setAction(null);
               setUndoError(null);
               setOutcome(removeOutcomeOf(reply));
-              onRemoved(reply.removed);
+              onRemoved(goneHashes(reply));
             }}
             onMaybeChanged={() => onRemoved([])}
             onSignedOut={onSignedOut}
