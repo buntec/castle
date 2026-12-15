@@ -1,3 +1,4 @@
+import type {ReactNode} from 'react';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {ClickableCard} from '@astryxdesign/core/ClickableCard';
 import {Grid} from '@astryxdesign/core/Grid';
@@ -24,20 +25,12 @@ export function PhotoGrid({hits, onSelect, picked, onPick}: Props) {
         const [name] = splitPath(hit.paths[0] ?? hit.hash);
         const isPicked = picked.has(hit.hash);
         return (
-          <ClickableCard
+          <PickCard
             key={hit.hash}
             label={name}
-            variant={isPicked ? 'blue' : 'default'}
-            // Shift-click picks a range; it must not select text too, or the
-            // card ignores clicks while the selection lasts.
-            onMouseDown={e => {
-              if (e.shiftKey) e.preventDefault();
-            }}
-            onClick={e => {
-              if (e.shiftKey || e.metaKey || e.ctrlKey) onPick(hit, !isPicked);
-              else onSelect(hit.hash);
-            }}
-            padding={2}>
+            isPicked={isPicked}
+            onToggle={() => onPick(hit, !isPicked)}
+            onOpen={() => onSelect(hit.hash)}>
             <VStack gap={2}>
               {/* The card's label and caption name the file already. */}
               <Preview hash={hit.hash} kind={hit.kind} mime={hit.mime} alt="" />
@@ -61,9 +54,35 @@ export function PhotoGrid({hits, onSelect, picked, onPick}: Props) {
                 </StackItem>
               </HStack>
             </VStack>
-          </ClickableCard>
+          </PickCard>
         );
       })}
     </Grid>
+  );
+}
+
+export function PickCard({label, isPicked, onToggle, onOpen, children}: {
+  label: string;
+  isPicked: boolean;
+  onToggle: () => void;
+  onOpen: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <ClickableCard
+      label={label}
+      variant={isPicked ? 'blue' : 'default'}
+      // Shift-click picks a range; it must not select text too, or the
+      // card ignores clicks while the selection lasts.
+      onMouseDown={e => {
+        if (e.shiftKey) e.preventDefault();
+      }}
+      onClick={e => {
+        if (e.shiftKey || e.metaKey || e.ctrlKey) onToggle();
+        else onOpen();
+      }}
+      padding={2}>
+      {children}
+    </ClickableCard>
   );
 }

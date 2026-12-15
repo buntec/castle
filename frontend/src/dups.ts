@@ -27,3 +27,28 @@ export function photoFolder(folder: string): string {
   const [name, parent] = splitPath(folder);
   return name && parent ? `${name} · ${parent}` : folder;
 }
+
+type Photo = {hash: string};
+type Group = {total: number; photos: Photo[]};
+
+export function selectOthers(picked: ReadonlySet<string>, photos: Photo[], keep: string) {
+  const next = new Set(picked);
+  for (const {hash} of photos) {
+    if (hash === keep) next.delete(hash);
+    else next.add(hash);
+  }
+  return next;
+}
+
+export function wholeGroups(groups: Group[], picked: ReadonlySet<string>) {
+  return groups.filter(g => g.photos.filter(p => picked.has(p.hash)).length === g.total).length;
+}
+
+export function visiblePicks(picked: ReadonlySet<string>, groups: Group[]) {
+  const shown = new Set(groups.flatMap(g => g.photos.map(p => p.hash)));
+  return new Set([...picked].filter(hash => shown.has(hash)));
+}
+
+export function lastOffset(total: number) {
+  return Math.floor(Math.max(0, total - 1) / GROUPS_PER_PAGE) * GROUPS_PER_PAGE;
+}

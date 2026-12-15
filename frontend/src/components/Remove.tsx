@@ -32,6 +32,7 @@ type Props = {
   blob?: Blob;
   /** Selected in the Folders view: what was ticked, and the files also elsewhere. */
   selection?: SelectionContext;
+  wholeGroups?: number;
   isSaving: boolean;
   onSavingChange: (isSaving: boolean) => void;
   onClose: () => void;
@@ -70,6 +71,7 @@ export function RemoveForm({
   files: selected,
   blob: given,
   selection,
+  wholeGroups = 0,
   isSaving,
   onSavingChange,
   onClose,
@@ -288,6 +290,13 @@ export function RemoveForm({
       content={
         <LayoutContent>
           <VStack gap={3}>
+            {wholeGroups > 0 && (
+              <Banner
+                status="warning"
+                title={`${count(wholeGroups)} ${wholeGroups === 1 ? 'group' : 'groups'} would have no photo left`}
+                collapsible={false}
+              />
+            )}
             {scope}
             {n > 0 && what}
             {others}

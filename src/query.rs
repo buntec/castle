@@ -1573,6 +1573,11 @@ pub struct SimilarPhoto {
     pub hash: String,
     pub size: i64,
     pub mime: Option<String>,
+    pub taken_at: Option<String>,
+    pub has_location: bool,
+    pub tags: Vec<String>,
+    /// All sources, even when the grid requests just the first.
+    pub path_count: i64,
     /// Bits in which its perceptual hash differs from the first photo's of
     /// its group (or from the photo it is like).
     pub distance: u32,
@@ -1614,13 +1619,23 @@ fn similar_photo(
     to: u64,
     source_limit: i64,
 ) -> Result<SimilarPhoto> {
-    let mime = conn
-        .prepare_cached("SELECT mime FROM blobs WHERE hash = ?1")?
-        .query_row([&row.0], |r| r.get(0))?;
+    let (mime, taken_at, has_location, path_count) = conn
+        .prepare_cached(&format!(
+            "SELECT b.mime, {TAKEN}, {LAT} IS NOT NULL,
+                    (SELECT count(*) FROM provenance WHERE hash = b.hash)
+             FROM blobs b {MEDIA_JOIN} WHERE b.hash = ?1"
+        ))?
+        .query_row([&row.0], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
     Ok(SimilarPhoto {
         hash: row.0.clone(),
         size: row.2,
         mime,
+        taken_at,
+        has_location,
+        path_count,
+        tags: db::tags_of(conn, &row.0)?,
         distance: phash::distance(row.1, to),
         sources: sources_of(conn, &row.0, source_limit)?,
     })

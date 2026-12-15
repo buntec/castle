@@ -1,6 +1,6 @@
 import {useEffect, useMemo, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {ClickableCard} from '@astryxdesign/core/ClickableCard';
+import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Grid} from '@astryxdesign/core/Grid';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {
@@ -20,13 +20,26 @@ import {Table, pixel, proportional} from '@astryxdesign/core/Table';
 import type {TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {dups as fetchDups, similarGroups} from '../api';
-import type {Dup, SimilarPage} from '../api';
+import type {Dup, SimilarPage, SimilarPhoto} from '../api';
+import {BulkActions} from '../components/BulkActions';
+import {PickCard} from '../components/PhotoGrid';
 import {DetailFrame} from '../components/DetailFrame';
 import {LoadError} from '../components/LoadError';
 import {Preview} from '../components/Preview';
-import {GROUPS_PER_PAGE, MAX_THRESHOLD, photoFolder, similarHash, similarRoute} from '../dups';
-import {bytes, count, splitPath} from '../format';
+import {
+  GROUPS_PER_PAGE,
+  MAX_THRESHOLD,
+  lastOffset,
+  photoFolder,
+  selectOthers,
+  similarHash,
+  similarRoute,
+  visiblePicks,
+  wholeGroups,
+} from '../dups';
+import {bytes, count, splitPath, takenAt} from '../format';
 import {useLoad} from '../useLoad';
+import {usePicks} from '../usePicks';
 
 const LIMIT = 500;
 
@@ -60,6 +73,27 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
     }, 350);
     return () => window.clearTimeout(timer);
   }, [draft, threshold, hash]);
+
+  const {picked, setPicked, setAnchor, pickIn, clearPicked} = usePicks<SimilarPhoto>();
+  const [revision, setRevision] = useState(0);
+  const page = Array.isArray(data) ? null : data;
+  const offset = route?.offset;
+  useEffect(() => {
+    // useLoad hides the old page on navigation, but keeps it during a refresh.
+    setPicked(p => visiblePicks(p, page?.groups ?? []));
+    setAnchor(null);
+    if (page != null && offset != null && offset > lastOffset(page.total)) {
+      window.location.replace(similarHash(threshold, lastOffset(page.total)));
+    }
+  }, [page, offset, threshold, setPicked, setAnchor]);
+
+  const removed = (hashes: string[]) => {
+    const gone = new Set(hashes);
+    if (selected != null && gone.has(selected)) onSelect(null);
+    setPicked(p => new Set([...p].filter(h => !gone.has(h))));
+    setAnchor(null);
+    reload();
+  };
 
   const header = (
     <LayoutHeader hasDivider label="Duplicates">
@@ -118,13 +152,43 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
           ) : Array.isArray(data) ? (
             <IdenticalFiles data={data} onSelect={onSelect} />
           ) : route != null && (
-            <SimilarPhotos {...route} data={data} onSelect={onSelect} />
+            <VStack gap={3}>
+              <BulkActions
+                selected={data.groups.flatMap(g =>
+                  g.photos
+                    .filter(p => picked.has(p.hash))
+                    .map(p => ({...p, paths: p.sources.map(s => s.path)})),
+                )}
+                wholeGroups={wholeGroups(data.groups, picked)}
+                hasResults={data.groups.length > 0}
+                onClearSelection={clearPicked}
+                onChanged={hashes => {
+                  if (selected != null && hashes.includes(selected)) setRevision(r => r + 1);
+                  reload();
+                }}
+                onRemoved={removed}
+                onSignedOut={onSignedOut}
+              />
+              <SimilarPhotos
+                {...route}
+                data={data}
+                onSelect={onSelect}
+                picked={picked}
+                pickIn={pickIn}
+                onOthers={(photos, keep) => {
+                  setPicked(p => selectOthers(p, photos, keep));
+                  setAnchor(null);
+                }}
+              />
+            </VStack>
           )}
         </LayoutContent>
       }
       selected={selected}
       onSelect={onSelect}
-      onRemoved={reload}
+      revision={revision}
+      onChanged={route == null ? undefined : reload}
+      onRemoved={removed}
       onSignedOut={onSignedOut}
     />
   );
@@ -213,8 +277,14 @@ function IdenticalFiles({data, onSelect}: ResultsProps<Dup[]>) {
 }
 
 function SimilarPhotos({
-  threshold, offset, onSelect, data,
-}: ResultsProps<SimilarPage> & {threshold: number; offset: number}) {
+  threshold, offset, onSelect, data, picked, pickIn, onOthers,
+}: ResultsProps<SimilarPage> & {
+  threshold: number;
+  offset: number;
+  picked: ReadonlySet<string>;
+  pickIn: (photos: SimilarPhoto[]) => (photo: SimilarPhoto, value: boolean) => void;
+  onOthers: (photos: SimilarPhoto[], keep: string) => void;
+}) {
   if (data.total === 0) {
     return (
       <EmptyState
@@ -245,30 +315,55 @@ function SimilarPhotos({
         <VStack key={photos[0].hash} gap={2}>
           <Heading level={2}>{`Group ${count(offset + index + 1)} · ${count(total)} photos`}</Heading>
           {total > photos.length && (
-            <Text color="secondary">{`Showing the ${photos.length} largest files. ${count(total - photos.length)} omitted.`}</Text>
+            <Text color="secondary">{`Showing the ${photos.length} largest files. ${count(total - photos.length)} omitted. Select others applies only to the photos shown.`}</Text>
           )}
           <Grid columns={{minWidth: 156}} gap={2} width="100%">
             {photos.map(photo => {
               const path = photo.sources[0]?.path ?? photo.hash;
               const [name, folder] = splitPath(path);
               const detail = `${bytes(photo.size)} · ${photo.distance} ${photo.distance === 1 ? 'bit' : 'bits'} from first`;
+              const extra = photo.path_count - 1;
+              const metadata = [
+                photo.taken_at == null ? 'No date' : takenAt(photo.taken_at),
+                photo.has_location && 'Location',
+                photo.tags.length > 0 && 'Tagged',
+                extra > 0 && `+${count(extra)} ${extra === 1 ? 'path' : 'paths'}`,
+              ].filter(Boolean).join(' · ');
+              const isPicked = picked.has(photo.hash);
+              const pick = pickIn(photos);
               return (
-                <ClickableCard
+                <PickCard
                   key={photo.hash}
-                  label={`${path}, ${detail}`}
-                  onClick={() => onSelect(photo.hash)}
-                  padding={2}>
+                  label={`${path}, ${detail}, ${metadata}`}
+                  isPicked={isPicked}
+                  onToggle={() => pick(photo, !isPicked)}
+                  onOpen={() => onSelect(photo.hash)}>
                   <VStack gap={1}>
                     <Preview hash={photo.hash} kind="image" mime={photo.mime} fit="contain" alt="" />
-                    <Text maxLines={1}>{name}</Text>
+                    <HStack gap={1} vAlign="center">
+                      <CheckboxInput
+                        label={`Select ${path}`}
+                        isLabelHidden
+                        size="sm"
+                        value={isPicked}
+                        onChange={value => pick(photo, value)}
+                      />
+                      <StackItem size="fill">
+                        <Text maxLines={1}>{name}</Text>
+                      </StackItem>
+                    </HStack>
                     {folder && (
                       <Text type="supporting" color="secondary" maxLines={1}>
                         {photoFolder(folder)}
                       </Text>
                     )}
                     <Text type="supporting" color="secondary" hasTabularNumbers>{detail}</Text>
+                    <Text type="supporting" color="secondary">
+                      {metadata}
+                    </Text>
+                    <Button label="Select others" size="sm" onClick={() => onOthers(photos, photo.hash)} />
                   </VStack>
-                </ClickableCard>
+                </PickCard>
               );
             })}
           </Grid>

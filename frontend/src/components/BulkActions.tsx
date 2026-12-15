@@ -54,9 +54,12 @@ export type ResolvedSelection = {
   resolve: (signal: AbortSignal) => Promise<{hits: Hit[]; context: SelectionContext}>;
 };
 
+type BulkFile = Pick<Hit, 'hash' | 'size' | 'mime' | 'tags' | 'paths'>;
+
 type Props = {
+  wholeGroups?: number;
   /** The selected files, in the order they are shown. */
-  selected: Hit[];
+  selected: BulkFile[];
   /** Instead of `selected`: a selection the server resolves. */
   resolved?: ResolvedSelection | null;
   /** Results are shown: the toolbar stays, so that picking moves nothing. */
@@ -178,6 +181,7 @@ function outcomeOf({action, tags, isReset, reply}: Done): Outcome {
  */
 export function BulkActions({
   selected,
+  wholeGroups,
   resolved,
   hasResults,
   onClearSelection,
@@ -188,7 +192,8 @@ export function BulkActions({
   const [action, setAction] = useState<Action | null>(null);
   // The files an action changes, as selected when it was picked: a search
   // again (after an OCR job, say) must not change what its open dialog does.
-  const [target, setTarget] = useState<Hit[]>([]);
+  const [target, setTarget] = useState<BulkFile[]>([]);
+  const [targetGroups, setTargetGroups] = useState<number>();
   const [context, setContext] = useState<SelectionContext | null>(null);
   // The action whose files the server is working out, and why it could not.
   const [resolving, setResolving] = useState<Action | null>(null);
@@ -262,13 +267,16 @@ export function BulkActions({
           : 'Tick folders or files to change many at once';
   else if (isTooMany)
     selectionText = `${files(n)} selected: at most ${count(MAX_FILES)} at once. Select fewer folders.`;
-  else
-    selectionText = `${files(n)} selected${paths != null && paths !== n ? ` (${count(paths)} paths)` : ''}`;
+  else {
+    const size = resolved == null ? ` · ${bytes(selected.reduce((sum, f) => sum + f.size, 0))}` : '';
+    selectionText = `${files(n)} selected${size}${paths != null && paths !== n ? ` (${count(paths)} paths)` : ''}`;
+  }
 
   const start = (a: Action) => {
     setResolveError(null);
     if (resolved == null) {
       setTarget(selected);
+      setTargetGroups(wholeGroups);
       setContext(null);
       setAction(a);
       return;
@@ -315,7 +323,7 @@ export function BulkActions({
           size="sm"
           variant="muted"
           startContent={
-            <HStack gap={1}>
+            <HStack gap={1} wrap="wrap">
               {ACTIONS.filter(
                 a => (hasOcr || a !== 'ocr') && (canRemove || a !== 'delete'),
               ).map(a => (
@@ -419,6 +427,7 @@ export function BulkActions({
         {action === 'delete' && (
           <RemoveForm
             files={target}
+            wholeGroups={targetGroups}
             selection={context ?? undefined}
             isSaving={isSaving}
             onSavingChange={setIsSaving}
@@ -457,7 +466,7 @@ export function BulkActions({
 
 type FormProps = {
   action: BatchAction;
-  selected: Hit[];
+  selected: BulkFile[];
   /** How many of them were also ingested from paths outside the selection. */
   elsewhere: number;
   isSaving: boolean;
@@ -476,7 +485,7 @@ const TITLES: Record<Action, string> = {
 };
 
 /** The tags the selected files have, with how many of them have each. */
-function selectionTags(selected: Hit[]): SearchSource<TagItem> {
+function selectionTags(selected: BulkFile[]): SearchSource<TagItem> {
   const counts = new Map<string, number>();
   for (const hit of selected) {
     for (const t of hit.tags) counts.set(t, (counts.get(t) ?? 0) + 1);

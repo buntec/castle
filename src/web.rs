@@ -3763,6 +3763,22 @@ mod tests {
         .ok()
         .unwrap();
         assert_eq!(page.groups[0].total, 41);
+        // Metadata changes without invalidating the cached grouping.
+        let hash = &page.groups[0].photos[0].hash;
+        {
+            let _writer = store.try_lock_exclusive().unwrap();
+            let conn = db::open(&store.index_path()).unwrap();
+            conn.execute(
+                "INSERT INTO tags (hash, tag, tag_key) VALUES (?, 'Trip', 'trip')",
+                [hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO corrections (hash, taken_at, lat, lon) VALUES (?, '2019-06', 0, 0)",
+                [hash],
+            )
+            .unwrap();
+        }
         let original = state.similar.lock().await.clone().unwrap();
         let app = router(state.clone());
         let c = Some("castle_session_1=secret");
@@ -3783,7 +3799,14 @@ mod tests {
                 first["photos"].as_array().unwrap().len(),
                 if offset == 0 { 40 } else { 2 }
             );
-            assert_eq!(first["photos"][0]["sources"].as_array().unwrap().len(), 1);
+            let photo = &first["photos"][0];
+            assert_eq!(photo["sources"].as_array().unwrap().len(), 1);
+            assert_eq!(photo["path_count"], 2);
+            assert_eq!(photo["has_location"], offset == 0);
+            if offset == 0 {
+                assert_eq!(photo["taken_at"], "2019-06");
+                assert_eq!(photo["tags"], serde_json::json!(["Trip"]));
+            }
             assert!(Arc::ptr_eq(
                 &original,
                 state.similar.lock().await.as_ref().unwrap()
