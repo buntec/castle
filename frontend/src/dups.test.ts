@@ -6,7 +6,7 @@ import {
   similarHash,
   similarRoute,
   visiblePicks,
-  wholeGroups,
+  photoSelection,
 } from './dups';
 import {pickRange} from './usePicks';
 
@@ -62,13 +62,24 @@ test('refresh drops removed and hidden photos, leaving a page clears all picks',
 test('only whole groups count towards the deletion warning, including omitted photos', () => {
   const groups = [{total: 4, photos}, {total: 2, photos: pair}];
   const all = new Set(['a', 'b', 'c', 'd', 'x', 'y']);
-  expect(wholeGroups(groups, all)).toBe(2);
-  expect(wholeGroups(groups, new Set(['a', 'x']))).toBe(0);
-  expect(wholeGroups([{total: 5, photos}, groups[1]], all)).toBe(1);
+  expect(photoSelection(groups, all).wholeGroups).toBe(2);
+  expect(photoSelection(groups, new Set(['a', 'x'])).wholeGroups).toBe(0);
+  expect(photoSelection([{total: 5, photos}, groups[1]], all).wholeGroups).toBe(1);
 });
 
 test('the final group page moves back when the last group on it disappears', () => {
   expect(lastOffset(26)).toBe(25);
   expect(lastOffset(25)).toBe(0);
   expect(lastOffset(0)).toBe(0);
+});
+
+test('after a deletion only fresh group totals can authorize the next selection', () => {
+  const picked = new Set(['b', 'c', 'd']);
+  expect(photoSelection([{total: 4, photos}], picked).wholeGroups).toBe(0);
+  expect(photoSelection(undefined, picked)).toEqual({selected: [], wholeGroups: 0});
+  const remaining = photos.slice(1);
+  expect(photoSelection([{total: 3, photos: remaining}], picked)).toEqual({
+    selected: remaining,
+    wholeGroups: 1,
+  });
 });

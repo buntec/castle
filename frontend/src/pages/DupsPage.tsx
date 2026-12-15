@@ -35,7 +35,7 @@ import {
   similarHash,
   similarRoute,
   visiblePicks,
-  wholeGroups,
+  photoSelection,
 } from '../dups';
 import {bytes, count, splitPath, takenAt} from '../format';
 import {useLoad} from '../useLoad';
@@ -54,12 +54,15 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
   const threshold = route?.threshold;
   const [draft, setDraft] = useState<number | null>(null);
   const pending = draft != null;
+  // Removing a bridge can split a group. Hide stale tiles and counts until
+  // regrouping finishes, even when a failed delete may have removed files.
+  const [removal, setRemoval] = useState(0);
   const {data, error, reload, isLoading} = useLoad<Dup[] | SimilarPage>(
     signal => route == null
       ? fetchDups(LIMIT, signal)
       : similarGroups(route.threshold, route.offset, signal),
     onSignedOut,
-    pending ? null : hash,
+    pending ? null : `${hash}:${removal}`,
   );
 
   useEffect(() => setDraft(null), [hash]);
@@ -78,11 +81,13 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
   const [revision, setRevision] = useState(0);
   const page = Array.isArray(data) ? null : data;
   const offset = route?.offset;
+  const selection = photoSelection(page?.groups, picked);
+  useEffect(clearPicked, [hash, clearPicked]);
   useEffect(() => {
-    // useLoad hides the old page on navigation, but keeps it during a refresh.
-    setPicked(p => visiblePicks(p, page?.groups ?? []));
+    if (page == null || offset == null) return;
+    setPicked(p => visiblePicks(p, page.groups));
     setAnchor(null);
-    if (page != null && offset != null && offset > lastOffset(page.total)) {
+    if (offset > lastOffset(page.total)) {
       window.location.replace(similarHash(threshold, lastOffset(page.total)));
     }
   }, [page, offset, threshold, setPicked, setAnchor]);
@@ -92,7 +97,8 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
     if (selected != null && gone.has(selected)) onSelect(null);
     setPicked(p => new Set([...p].filter(h => !gone.has(h))));
     setAnchor(null);
-    reload();
+    if (route == null) reload();
+    else setRemoval(n => n + 1);
   };
 
   const header = (
@@ -145,22 +151,12 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
       header={header}
       content={
         <LayoutContent role="main" padding={4} label="Duplicates">
-          {error != null ? (
-            <LoadError error={error} onRetry={reload} />
-          ) : data == null ? (
-            <Skeleton height={240} />
-          ) : Array.isArray(data) ? (
-            <IdenticalFiles data={data} onSelect={onSelect} />
-          ) : route != null && (
-            <VStack gap={3}>
+          <VStack gap={3}>
+            {route != null && (
               <BulkActions
-                selected={data.groups.flatMap(g =>
-                  g.photos
-                    .filter(p => picked.has(p.hash))
-                    .map(p => ({...p, paths: p.sources.map(s => s.path)})),
-                )}
-                wholeGroups={wholeGroups(data.groups, picked)}
-                hasResults={data.groups.length > 0}
+                selected={selection.selected.map(p => ({...p, paths: p.sources.map(s => s.path)}))}
+                wholeGroups={selection.wholeGroups}
+                hasResults={!!page?.groups.length}
                 onClearSelection={clearPicked}
                 onChanged={hashes => {
                   if (selected != null && hashes.includes(selected)) setRevision(r => r + 1);
@@ -169,6 +165,14 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
                 onRemoved={removed}
                 onSignedOut={onSignedOut}
               />
+            )}
+            {error != null ? (
+              <LoadError error={error} onRetry={reload} />
+            ) : data == null ? (
+              <Skeleton height={240} />
+            ) : Array.isArray(data) ? (
+              <IdenticalFiles data={data} onSelect={onSelect} />
+            ) : route != null && (
               <SimilarPhotos
                 {...route}
                 data={data}
@@ -180,8 +184,8 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
                   setAnchor(null);
                 }}
               />
-            </VStack>
-          )}
+            )}
+          </VStack>
         </LayoutContent>
       }
       selected={selected}
@@ -361,7 +365,12 @@ function SimilarPhotos({
                     <Text type="supporting" color="secondary">
                       {metadata}
                     </Text>
-                    <Button label="Select others" size="sm" onClick={() => onOthers(photos, photo.hash)} />
+                    <Button
+                      label={`Select others, keeping ${path}`}
+                      size="sm"
+                      onClick={() => onOthers(photos, photo.hash)}>
+                      Select others
+                    </Button>
                   </VStack>
                 </PickCard>
               );

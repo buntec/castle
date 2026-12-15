@@ -2974,6 +2974,39 @@ mod tests {
         )
         .unwrap();
 
+        for name in ["b", "c"] {
+            conn.execute(
+                "INSERT INTO media (hash, taken_at, lat, lon) VALUES (?, '2021-08-04', 45, 10)",
+                [hash_of(name)],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO corrections (hash, taken_at, lat, lon) VALUES (?, '2020-06', 0, 0)",
+            [hash_of("b")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tags (hash, tag, tag_key) VALUES (?, 'Hike', 'hike')",
+            [hash_of("b")],
+        )
+        .unwrap();
+
+        // Both dups and show report the same effective metadata for b and c.
+        let check_metadata = |photos: &[SimilarPhoto]| {
+            let [b, c, ..] = photos else {
+                panic!("expected two matches")
+            };
+            assert_eq!(b.taken_at.as_deref(), Some("2020-06"));
+            assert!(b.has_location);
+            assert_eq!(b.tags, ["Hike"]);
+            assert_eq!(b.path_count, 2);
+            assert_eq!(c.taken_at.as_deref(), Some("2021-08-04"));
+            assert!(c.has_location);
+            assert!(c.tags.is_empty());
+            assert_eq!(c.path_count, 1);
+        };
+
         // Largest group first, largest photo first, distances from it (`d`
         // is in by way of `c`, though further from `b` than the threshold).
         let groups = similar_of(&conn, 4, 10).unwrap();
@@ -2985,6 +3018,7 @@ mod tests {
                 vec![('y', 0), ('x', 1)]
             ]
         );
+        check_metadata(&groups[0]);
         assert_eq!(groups[0][0].sources.len(), 2);
         assert_eq!(groups[0][0].sources[0].path, "/p/b.jpg");
         assert_eq!(similar_of(&conn, 4, 1).unwrap().len(), 1);
@@ -3003,6 +3037,7 @@ mod tests {
         // Closest first, then largest; never the photo itself.
         let close = similar_to(&conn, &hash_of("a"), 4, 10).unwrap();
         assert_eq!(names(&close), [('b', 2), ('c', 2)]);
+        check_metadata(&close);
         assert_eq!(close[0].sources.len(), 2);
         assert_eq!(close[0].mime.as_deref(), Some("image/jpeg"));
         assert_eq!(

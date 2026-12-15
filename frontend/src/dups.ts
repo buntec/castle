@@ -29,7 +29,7 @@ export function photoFolder(folder: string): string {
 }
 
 type Photo = {hash: string};
-type Group = {total: number; photos: Photo[]};
+type Group<T extends Photo = Photo> = {total: number; photos: T[]};
 
 export function selectOthers(picked: ReadonlySet<string>, photos: Photo[], keep: string) {
   const next = new Set(picked);
@@ -40,8 +40,17 @@ export function selectOthers(picked: ReadonlySet<string>, photos: Photo[], keep:
   return next;
 }
 
-export function wholeGroups(groups: Group[], picked: ReadonlySet<string>) {
-  return groups.filter(g => g.photos.filter(p => picked.has(p.hash)).length === g.total).length;
+/** A pending regroup or failed refresh has no actionable photos. Keep the
+ * picks separately until a fresh page tells us which ones still apply. */
+export function photoSelection<T extends Photo>(groups: Group<T>[] | undefined, picked: ReadonlySet<string>) {
+  const selected: T[] = [];
+  let wholeGroups = 0;
+  for (const {photos, total} of groups ?? []) {
+    const matches = photos.filter(p => picked.has(p.hash));
+    selected.push(...matches);
+    if (matches.length === total) wholeGroups++;
+  }
+  return {selected, wholeGroups};
 }
 
 export function visiblePicks(picked: ReadonlySet<string>, groups: Group[]) {
