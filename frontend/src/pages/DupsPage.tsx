@@ -259,7 +259,7 @@ function SimilarPhotos({
                   onClick={() => onSelect(photo.hash)}
                   padding={2}>
                   <VStack gap={1}>
-                    <Preview hash={photo.hash} kind="image" mime={photo.mime} alt="" />
+                    <Preview hash={photo.hash} kind="image" mime={photo.mime} fit="contain" alt="" />
                     <Text maxLines={1}>{name}</Text>
                     {folder && (
                       <Text type="supporting" color="secondary" maxLines={1}>

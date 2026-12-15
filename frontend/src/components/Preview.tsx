@@ -11,6 +11,8 @@ type Props = {
   mime: string | null;
   /** Empty when a name beside the preview already says what it shows. */
   alt: string;
+  /** Show the full frame when comparing crops. */
+  fit?: 'cover' | 'contain';
 };
 
 /**
@@ -18,11 +20,11 @@ type Props = {
  * the video, loaded only when it scrolls into view (each one is decoded on
  * the server), or the kind's icon for anything castle makes no preview of.
  */
-export function Preview({hash, kind, mime, alt}: Props) {
+export function Preview({hash, kind, mime, alt, fit = 'cover'}: Props) {
   const [failedHash, setFailedHash] = useState<string | null>(null);
   const showPhoto = hasThumbnail(mime) && failedHash !== hash;
   return (
-    <AspectRatio ratio={1} fit={showPhoto ? 'cover' : 'center'}>
+    <AspectRatio ratio={1} fit={showPhoto ? fit : 'center'}>
       {showPhoto ? (
         <img
           src={thumbnailUrl(hash)}
