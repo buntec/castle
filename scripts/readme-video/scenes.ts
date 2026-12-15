@@ -40,9 +40,12 @@ export async function scenes(demo: Demo) {
   await demo.pause(1200);
 
   // 2. Photos: the grid, a year on the timeline, a photo's details, a tag.
+  // The close button scrolled away with the panel's top: back up to it.
+  await demo.scrollTo(role('button', 'Close details'), left, 600, 300, 500);
   await demo.click(role('button', 'Close details'));
+  await demo.both((p) => p.getByRole('button', { name: 'Close details' }).waitFor({ state: 'detached' }));
   await demo.click(role('button', 'Clear all'));
-  await shows(demo, /^38 files$/);
+  await shows(demo, /^44 files$/);
   await demo.click(role('radio', 'Grid'));
   await demo.pause(900);
   const year = await demo.box((p) => p.locator('[role=slider]').getByText('2021', { exact: true }));
@@ -97,8 +100,47 @@ export async function scenes(demo: Demo) {
   await demo.both((p) => p.getByText('2021 Iceland', { exact: true }).waitFor({ state: 'visible' }));
   await demo.pause(700);
   await demo.click(expander('2023 Kyoto'));
+  await demo.pause(500);
+  await demo.scrollTo(exact('2023 Kyoto'), 700, 700, 560);
   await demo.pause(1500);
   await demo.calm();
+  await demo.pause(1200);
+
+  // 5. Statistics: what is stored and what deduplication saved, then the metadata found.
+  await demo.click(role('link', 'Statistics'));
+  await demo.box(role('heading', 'Storage'));
+  await demo.pause(2200);
+  await demo.scrollTo(role('heading', 'Metadata'), 1300, 600, 120);
   await demo.pause(1800);
-  assert.equal(demo.marks.length, 4);
+  await demo.calm();
+  await demo.pause(1200);
+
+  // 6. Duplicates: files ingested from several paths, then photos that only look alike.
+  await demo.click(role('link', 'Duplicates'));
+  await shows(demo, /^6 duplicated files$/);
+  await demo.pause(2200);
+  await demo.click(role('radio', 'Similar photos'));
+  await shows(demo, /^Groups 1–4 of 4$/);
+  await demo.pause(2400);
+  // A stricter threshold drops the looser matches.
+  const thumb = await demo.box(role('slider', 'Similarity threshold'));
+  const [x, y] = [thumb.x + thumb.width / 2, thumb.y + thumb.height / 2];
+  const left4 = await demo.pages[0].getByRole('slider', { name: 'Similarity threshold' }).evaluate((el) => {
+    // The thumb sits at 8 of 16, the middle of the track it is in: 4 is a quarter along.
+    const thumb = el.getBoundingClientRect();
+    let track = el.parentElement!;
+    while (track.getBoundingClientRect().width < 4 * thumb.width) track = track.parentElement!;
+    return track.getBoundingClientRect().width / 4;
+  });
+  await demo.drag(x, y, x - left4, y);
+  await demo.both((p) => p.waitForURL(/threshold=4$/));
+  await shows(demo, /^Groups 1–3 of 3$/);
+  await demo.pause(1600);
+  // Keep the original of a burst, select the rest: the bar offers what to do with them.
+  await demo.click((p) => p.getByRole('button', { name: /^Select others, keeping .*IMG_5521\.jpg$/ }));
+  await shows(demo, /3 (files )?selected/);
+  await demo.pause(2200);
+  await demo.calm();
+  await demo.pause(1800);
+  assert.equal(demo.marks.length, 6);
 }

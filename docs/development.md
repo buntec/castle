@@ -78,7 +78,8 @@ also needs `zip`).
 
 - Everything in it is made up: photos painted on a canvas with EXIF dates and
   places, PDFs printed by Chromium, a scan without text, an EPUB and two clips
-  (`samples.ts`), uploaded as device `laptop` under `/Users/sam`. Samples are
+  (`samples.ts`), plus identical copies and similar versions of some for the
+  Duplicates page, uploaded as device `laptop` under `/Users/sam`. Samples are
   cached in `target/readme-video-samples` (`READMEVIDEO_FRESH=1` remakes them).
 - `castle serve` runs on a temporary store with a made-up `HOME` and no
   config. Two pages, dark and light, go through the scenes (`scenes.ts`) in
@@ -89,7 +90,8 @@ also needs `zip`).
   `https://github.com/user-attachments/assets/…` link on its own line in the
   README.
 - The map scene's box assumes the samples and the 1440×900 viewport; the scene
-  checks the count it finds.
+  checks the count it finds. Other scenes check file, duplicate and group
+  counts too: update them in `scenes.ts` when the samples change.
 
 ## Place names
 
