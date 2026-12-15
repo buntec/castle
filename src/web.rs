@@ -124,6 +124,8 @@ struct App {
     cookie: String,
     /// Previews are made one per core at a time; a page asks for many at once.
     previews: Arc<tokio::sync::Semaphore>,
+    /// One grouping at a time, keeping the last result for other pages.
+    similar: Arc<tokio::sync::Mutex<Option<Arc<query::PhotoGroups>>>>,
     ocr: Arc<ocr_jobs::Queue>,
     ocr_langs: String,
     /// Languages tesseract has data for, asked once it can say.
@@ -156,6 +158,7 @@ impl App {
             token,
             cookie,
             previews: Arc::new(tokio::sync::Semaphore::new(cores)),
+            similar: Arc::default(),
             ocr_langs: crate::config::DEFAULT_OCR_LANG.to_string(),
             ocr_installed: std::sync::OnceLock::new(),
             ocr_on_ingest: false,
@@ -2497,6 +2500,33 @@ async fn info(State(app): State<Shared>) -> Result<Response, ApiError> {
     Ok(axum::Json(info).into_response())
 }
 
+// Keep in sync with GROUPS_PER_PAGE in frontend/src/dups.ts.
+const GROUPS_PER_PAGE: usize = 25;
+const PHOTOS_PER_GROUP: usize = 40;
+
+/// Wait asynchronously so disconnected waiters drop out. Once started,
+/// the blocking worker owns the guard even if its request is cancelled.
+async fn photo_groups(
+    app: &Shared,
+    threshold: u32,
+    group: impl FnOnce(query::PhotoRows, u32) -> query::PhotoGroups + Send + 'static,
+) -> Result<Arc<query::PhotoGroups>, ApiError> {
+    let mut cache = app.similar.clone().lock_owned().await;
+    let rows = with_index(app, |_, conn| Ok(query::phashes(conn)?)).await?;
+    // Compare the actual inputs so changes by other processes count too.
+    // Both comparison and grouping run after with_index releases its lock.
+    tokio::task::spawn_blocking(move || {
+        if let Some(groups) = cache.as_ref().filter(|g| g.matches(&rows, threshold)) {
+            return groups.clone();
+        }
+        let groups = Arc::new(group(rows, threshold));
+        *cache = Some(groups.clone());
+        groups
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
 #[derive(Deserialize)]
 struct SimilarQuery {
     threshold: Option<u32>,
@@ -2514,8 +2544,14 @@ async fn similar(
             "threshold must be between 0 and {MAX_THRESHOLD}"
         )));
     }
+    let groups = photo_groups(&app, threshold, query::PhotoGroups::new).await?;
     let page = with_index(&app, move |_, conn| {
-        let mut page = query::similar_page(conn, threshold, q.offset.unwrap_or(0), 25, 40)?;
+        let mut page = groups.page(
+            conn,
+            q.offset.unwrap_or(0),
+            GROUPS_PER_PAGE,
+            PHOTOS_PER_GROUP,
+        )?;
         // Only the first path is displayed. Details have the full list.
         for group in &mut page.groups {
             for photo in &mut group.photos {
@@ -3655,6 +3691,86 @@ mod tests {
             call(&app, get("/api/dups/similar?threshold=17", c)).await.0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test]
+    async fn similar_pages_share_unlocked_grouping_until_the_inputs_change() {
+        let (_dir, store, conn) = crate::ingest::tests::setup("web-similar-pages");
+        // One oversized group followed by 25 pairs at threshold zero.
+        for i in 0..91 {
+            let hash = format!("{i:064x}");
+            let bits = if i < 41 { 0 } else { 1 + (i - 41) / 2 };
+            conn.execute(
+                "INSERT INTO blobs(hash,size,kind,first_seen) VALUES (?,1,'image',1)",
+                [&hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO phash VALUES (?,?)",
+                rusqlite::params![hash, bits],
+            )
+            .unwrap();
+            for device in ["a", "b"] {
+                conn.execute(
+                    "INSERT INTO provenance(device,path,raw,hash,size,first_at,last_at,last_seq)
+                    VALUES (?1,?2,CAST(?2 AS BLOB),?2,1,1,1,1)",
+                    [device, &hash],
+                )
+                .unwrap();
+            }
+        }
+        drop(conn);
+        let state = Arc::new(App::new(
+            store.root().to_path_buf(),
+            "web".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        ));
+        let root = state.root.clone();
+        let original = photo_groups(&state, 0, move |rows, threshold| {
+            let store = Store::open(&root).unwrap();
+            let _writer = store
+                .try_lock_exclusive()
+                .expect("grouping must allow writes");
+            query::PhotoGroups::new(rows, threshold)
+        })
+        .await
+        .ok()
+        .unwrap();
+        let app = router(state.clone());
+        let c = Some("castle_session_1=secret");
+        for (offset, expected) in [(0, 25), (25, 1)] {
+            let (status, _, body) = call(
+                &app,
+                get(&format!("/api/dups/similar?threshold=0&offset={offset}"), c),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(page["total"], 26);
+            let groups = page["groups"].as_array().unwrap();
+            assert_eq!(groups.len(), expected);
+            let first = &groups[0];
+            assert_eq!(first["total"], if offset == 0 { 41 } else { 2 });
+            assert_eq!(
+                first["photos"].as_array().unwrap().len(),
+                if offset == 0 { 40 } else { 2 }
+            );
+            assert_eq!(first["photos"][0]["sources"].as_array().unwrap().len(), 1);
+            assert!(Arc::ptr_eq(
+                &original,
+                state.similar.lock().await.as_ref().unwrap()
+            ));
+        }
+        {
+            let _writer = store.try_lock_exclusive().unwrap();
+            let conn = db::open(&store.index_path()).unwrap();
+            conn.execute("DELETE FROM phash WHERE phash=25", [])
+                .unwrap();
+        }
+        let (_, _, body) = call(&app, get("/api/dups/similar?threshold=0", c)).await;
+        let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(page["total"], 25);
     }
 
     #[tokio::test]

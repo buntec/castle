@@ -1581,7 +1581,9 @@ pub struct SimilarPhoto {
 }
 
 /// Every photo with a perceptual hash: (hash, phash, size).
-fn phashes(conn: &Connection) -> Result<Vec<(String, u64, i64)>> {
+pub type PhotoRows = Vec<(String, u64, i64)>;
+
+pub fn phashes(conn: &Connection) -> Result<PhotoRows> {
     let mut stmt =
         conn.prepare("SELECT p.hash, p.phash, b.size FROM phash p JOIN blobs b USING (hash)")?;
     let rows = stmt
@@ -1602,17 +1604,25 @@ fn sources_of(conn: &Connection, hash: &str) -> Result<Vec<SourceRef>> {
     Ok(rows)
 }
 
-fn similar_photo(conn: &Connection, row: &(String, u64, i64), to: u64) -> Result<SimilarPhoto> {
-    let mime = conn
+fn similar_photo(
+    conn: &Connection,
+    row: &(String, u64, i64),
+    to: u64,
+) -> Result<Option<SimilarPhoto>> {
+    let Some(mime) = conn
         .prepare_cached("SELECT mime FROM blobs WHERE hash = ?1")?
-        .query_row([&row.0], |r| r.get(0))?;
-    Ok(SimilarPhoto {
+        .query_row([&row.0], |r| r.get(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(SimilarPhoto {
         hash: row.0.clone(),
         size: row.2,
         mime,
         distance: phash::distance(row.1, to),
         sources: sources_of(conn, &row.0)?,
-    })
+    }))
 }
 
 /// Up to `limit` groups of photos whose perceptual hashes are within
@@ -1623,7 +1633,8 @@ pub fn similar_of(
     threshold: u32,
     limit: usize,
 ) -> Result<Vec<Vec<SimilarPhoto>>> {
-    Ok(similar_page(conn, threshold, 0, limit, usize::MAX)?
+    Ok(PhotoGroups::new(phashes(conn)?, threshold)
+        .page(conn, 0, limit, usize::MAX)?
         .groups
         .into_iter()
         .map(|group| group.photos)
@@ -1642,47 +1653,74 @@ pub struct SimilarGroup {
     pub photos: Vec<SimilarPhoto>,
 }
 
-/// Apply both limits before looking up paths and MIME types. A chain of
-/// matches can span most of the collection at a loose threshold.
-pub fn similar_page(
-    conn: &Connection,
+/// The grouping depends only on these rows and the threshold. Paths and
+/// MIME types are always read from the current index.
+pub struct PhotoGroups {
+    rows: PhotoRows,
     threshold: u32,
-    offset: usize,
-    limit: usize,
-    photo_limit: usize,
-) -> Result<SimilarPage> {
-    let rows = phashes(conn)?;
-    let hashes: Vec<u64> = rows.iter().map(|r| r.1).collect();
-    let mut groups = phash::groups(&hashes, threshold);
-    for g in &mut groups {
-        g.sort_by(|&a, &b| rows[b].2.cmp(&rows[a].2).then(rows[a].0.cmp(&rows[b].0)));
+    groups: Vec<Vec<usize>>,
+}
+
+impl PhotoGroups {
+    pub fn matches(&self, rows: &PhotoRows, threshold: u32) -> bool {
+        self.threshold == threshold && self.rows == *rows
     }
-    groups.sort_by(|a, b| {
-        let bytes = |g: &[usize]| g.iter().map(|&i| rows[i].2).sum::<i64>();
-        b.len()
-            .cmp(&a.len())
-            .then(bytes(b).cmp(&bytes(a)))
-            .then(rows[a[0]].0.cmp(&rows[b[0]].0))
-    });
-    let total = groups.len();
-    let groups = groups
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .map(|g| {
-            let first = rows[g[0]].1;
-            let photos = g
-                .iter()
-                .take(photo_limit)
-                .map(|&i| similar_photo(conn, &rows[i], first))
-                .collect::<Result<_>>()?;
-            Ok(SimilarGroup {
-                total: g.len(),
-                photos,
-            })
-        })
-        .collect::<Result<_>>()?;
-    Ok(SimilarPage { total, groups })
+
+    pub fn new(rows: PhotoRows, threshold: u32) -> Self {
+        let hashes: Vec<u64> = rows.iter().map(|r| r.1).collect();
+        let mut groups = phash::groups(&hashes, threshold);
+        for g in &mut groups {
+            g.sort_by(|&a, &b| rows[b].2.cmp(&rows[a].2).then(rows[a].0.cmp(&rows[b].0)));
+        }
+        groups.sort_by(|a, b| {
+            let bytes = |g: &[usize]| g.iter().map(|&i| rows[i].2).sum::<i64>();
+            b.len()
+                .cmp(&a.len())
+                .then(bytes(b).cmp(&bytes(a)))
+                .then(rows[a[0]].0.cmp(&rows[b[0]].0))
+        });
+        Self {
+            rows,
+            threshold,
+            groups,
+        }
+    }
+
+    /// A chain can span most of the collection. Limit metadata lookups
+    /// even if photos have been removed since the snapshot was taken.
+    pub fn page(
+        &self,
+        conn: &Connection,
+        offset: usize,
+        limit: usize,
+        photo_limit: usize,
+    ) -> Result<SimilarPage> {
+        let mut total = self.groups.len();
+        let mut groups = Vec::new();
+        for g in self.groups.iter().skip(offset).take(limit) {
+            let mut photos = Vec::new();
+            let mut first = None;
+            let mut size = g.len();
+            for &i in g.iter().take(photo_limit) {
+                let row = &self.rows[i];
+                let Some(photo) = similar_photo(conn, row, first.unwrap_or(row.1))? else {
+                    size -= 1;
+                    continue;
+                };
+                first.get_or_insert(row.1);
+                photos.push(photo);
+            }
+            if photos.len() >= 2 {
+                groups.push(SimilarGroup {
+                    total: size,
+                    photos,
+                });
+            } else {
+                total -= 1;
+            }
+        }
+        Ok(SimilarPage { total, groups })
+    }
 }
 
 /// Up to `limit` photos within `threshold` bits of the one with hash `hash`,
@@ -1728,7 +1766,10 @@ pub fn similar_to(
             .then(a.0.cmp(&b.0))
     });
     close.truncate(limit);
-    close.iter().map(|r| similar_photo(conn, r, own)).collect()
+    close
+        .iter()
+        .filter_map(|r| similar_photo(conn, r, own).transpose())
+        .collect()
 }
 
 pub fn similar(conn: &Connection, threshold: u32, limit: usize) -> Result<()> {
@@ -2931,12 +2972,13 @@ mod tests {
         assert_eq!(groups[0][0].sources[0].path, "/p/b.jpg");
         assert_eq!(similar_of(&conn, 4, 1).unwrap().len(), 1);
 
-        let page = similar_page(&conn, 4, 0, 1, 2).unwrap();
+        let grouped = PhotoGroups::new(phashes(&conn).unwrap(), 4);
+        let page = grouped.page(&conn, 0, 1, 2).unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.groups.len(), 1);
         assert_eq!(page.groups[0].total, 4);
         assert_eq!(names(&page.groups[0].photos), got[0][..2]);
-        let next = similar_page(&conn, 4, 1, 1, 2).unwrap();
+        let next = grouped.page(&conn, 1, 1, 2).unwrap();
         assert_eq!(names(&next.groups[0].photos), got[1]);
 
         // Closest first, then largest; never the photo itself.
@@ -2953,6 +2995,20 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        // A removal between the snapshot and the web page lookup changes
+        // the reference photo, and a pair can lose its only match.
+        conn.execute(
+            "DELETE FROM blobs WHERE hash IN (?,?)",
+            [hash_of("b"), hash_of("x")],
+        )
+        .unwrap();
+        let page = grouped.page(&conn, 0, 25, 40).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.groups.len(), 1);
+        assert_eq!(page.groups[0].total, 3);
+        assert_eq!(page.groups[0].photos[0].distance, 0);
+        assert_eq!(page.groups[0].photos[0].hash, hash_of("c"));
     }
 
     #[test]
