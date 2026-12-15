@@ -1,3 +1,5 @@
+import {splitPath} from './format';
+
 export const DEFAULT_THRESHOLD = 8;
 export const MAX_THRESHOLD = 16;
 export const GROUPS_PER_PAGE = 25;
@@ -18,4 +20,10 @@ export function similarRoute(hash: string) {
     offset: Number.isSafeInteger(offset) && offset >= 0 && offset % GROUPS_PER_PAGE === 0
       ? offset : 0,
   };
+}
+
+/** Keep the nearest folder visible even when a long common prefix is clipped. */
+export function photoFolder(folder: string): string {
+  const [name, parent] = splitPath(folder);
+  return name && parent ? `${name} · ${parent}` : folder;
 }

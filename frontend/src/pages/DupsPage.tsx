@@ -20,11 +20,11 @@ import {Table, pixel, proportional} from '@astryxdesign/core/Table';
 import type {TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {dups as fetchDups, similarGroups} from '../api';
-import type {Dup} from '../api';
+import type {Dup, SimilarPage} from '../api';
 import {DetailFrame} from '../components/DetailFrame';
 import {LoadError} from '../components/LoadError';
 import {Preview} from '../components/Preview';
-import {GROUPS_PER_PAGE, MAX_THRESHOLD, similarHash, similarRoute} from '../dups';
+import {GROUPS_PER_PAGE, MAX_THRESHOLD, photoFolder, similarHash, similarRoute} from '../dups';
 import {bytes, count, splitPath} from '../format';
 import {useLoad} from '../useLoad';
 
@@ -40,12 +40,15 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
   const route = similarRoute(hash);
   const threshold = route?.threshold;
   const [draft, setDraft] = useState<number | null>(null);
-  const [revision, setRevision] = useState(0);
-  const reload = () => setRevision(n => n + 1);
   const pending = draft != null;
+  const {data, error, reload, isLoading} = useLoad<Dup[] | SimilarPage>(
+    signal => route == null
+      ? fetchDups(LIMIT, signal)
+      : similarGroups(route.threshold, route.offset, signal),
+    onSignedOut,
+    pending ? null : hash,
+  );
 
-  // Back and forward restore the slider. While dragging, unmount the old
-  // results so useLoad aborts their request and late replies cannot appear.
   useEffect(() => setDraft(null), [hash]);
   useEffect(() => {
     if (draft == null) return;
@@ -74,7 +77,7 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
                 />
               </HStack>
             </StackItem>
-            <Button label="Refresh" size="sm" isDisabled={pending} onClick={reload} />
+            <Button label="Refresh" size="sm" isDisabled={pending} isLoading={isLoading} onClick={reload} />
           </HStack>
           <SegmentedControl
             label="Compare"
@@ -108,15 +111,14 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
       header={header}
       content={
         <LayoutContent role="main" padding={4} label="Duplicates">
-          {pending ? <Skeleton height={240} /> : route == null ? (
-            <IdenticalFiles key={revision} onSelect={onSelect} onSignedOut={onSignedOut} />
-          ) : (
-            <SimilarPhotos
-              key={`${hash}:${revision}`}
-              {...route}
-              onSelect={onSelect}
-              onSignedOut={onSignedOut}
-            />
+          {error != null ? (
+            <LoadError error={error} onRetry={reload} />
+          ) : data == null ? (
+            <Skeleton height={240} />
+          ) : Array.isArray(data) ? (
+            <IdenticalFiles data={data} onSelect={onSelect} />
+          ) : route != null && (
+            <SimilarPhotos {...route} data={data} onSelect={onSelect} />
           )}
         </LayoutContent>
       }
@@ -128,14 +130,9 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
   );
 }
 
-type ResultsProps = Pick<Props, 'onSelect' | 'onSignedOut'>;
+type ResultsProps<T> = {data: T; onSelect: Props['onSelect']};
 
-function IdenticalFiles({onSelect, onSignedOut}: ResultsProps) {
-  const {data, error, reload} = useLoad(
-    signal => fetchDups(LIMIT, signal),
-    onSignedOut,
-  );
-
+function IdenticalFiles({data, onSelect}: ResultsProps<Dup[]>) {
   const columns = useMemo<TableColumn<Dup>[]>(
     () => [
       {
@@ -187,11 +184,7 @@ function IdenticalFiles({onSelect, onSignedOut}: ResultsProps) {
     [onSelect],
   );
 
-  if (error != null) {
-    return <LoadError error={error} onRetry={reload} />;
-  } else if (data == null) {
-    return <Skeleton height={240} />;
-  } else if (data.length === 0) {
+  if (data.length === 0) {
     return (
       <EmptyState
         title="No duplicates"
@@ -220,14 +213,8 @@ function IdenticalFiles({onSelect, onSignedOut}: ResultsProps) {
 }
 
 function SimilarPhotos({
-  threshold, offset, onSelect, onSignedOut,
-}: ResultsProps & {threshold: number; offset: number}) {
-  const {data, error, reload} = useLoad(
-    signal => similarGroups(threshold, offset, signal),
-    onSignedOut,
-  );
-  if (error != null) return <LoadError error={error} onRetry={reload} />;
-  if (data == null) return <Skeleton height={240} />;
+  threshold, offset, onSelect, data,
+}: ResultsProps<SimilarPage> & {threshold: number; offset: number}) {
   if (data.total === 0) {
     return (
       <EmptyState
@@ -242,15 +229,18 @@ function SimilarPhotos({
     return <Link href={similarHash(threshold)}>No groups on this page. Show the first page</Link>;
   }
   const end = offset + data.groups.length;
+  const pager = (
+    <HStack gap={2} vAlign="center">
+      <Text color="secondary">
+        {data.total === 1 ? '1 group' : `Groups ${count(offset + 1)}–${count(end)} of ${count(data.total)}`}
+      </Text>
+      {offset > 0 && <Link href={similarHash(threshold, offset - GROUPS_PER_PAGE)}>Previous</Link>}
+      {end < data.total && <Link href={similarHash(threshold, offset + GROUPS_PER_PAGE)}>Next</Link>}
+    </HStack>
+  );
   return (
     <VStack gap={4}>
-      <HStack gap={2} vAlign="center">
-        <Text color="secondary">
-          {data.total === 1 ? '1 group' : `Groups ${count(offset + 1)}–${count(end)} of ${count(data.total)}`}
-        </Text>
-        {offset > 0 && <Link href={similarHash(threshold, offset - GROUPS_PER_PAGE)}>Previous</Link>}
-        {end < data.total && <Link href={similarHash(threshold, end)}>Next</Link>}
-      </HStack>
+      {pager}
       {data.groups.map(({total, photos}, index) => (
         <VStack key={photos[0].hash} gap={2}>
           <Heading level={2}>{`Group ${count(offset + index + 1)} · ${count(total)} photos`}</Heading>
@@ -259,17 +249,23 @@ function SimilarPhotos({
           )}
           <Grid columns={{minWidth: 156}} gap={2} width="100%">
             {photos.map(photo => {
-              const [name] = splitPath(photo.sources[0]?.path ?? photo.hash);
+              const path = photo.sources[0]?.path ?? photo.hash;
+              const [name, folder] = splitPath(path);
               const detail = `${bytes(photo.size)} · ${photo.distance} ${photo.distance === 1 ? 'bit' : 'bits'} from first`;
               return (
                 <ClickableCard
                   key={photo.hash}
-                  label={`${name}, ${detail}`}
+                  label={`${path}, ${detail}`}
                   onClick={() => onSelect(photo.hash)}
                   padding={2}>
                   <VStack gap={1}>
                     <Preview hash={photo.hash} kind="image" mime={photo.mime} alt="" />
                     <Text maxLines={1}>{name}</Text>
+                    {folder && (
+                      <Text type="supporting" color="secondary" maxLines={1}>
+                        {photoFolder(folder)}
+                      </Text>
+                    )}
                     <Text type="supporting" color="secondary" hasTabularNumbers>{detail}</Text>
                   </VStack>
                 </ClickableCard>
@@ -278,6 +274,7 @@ function SimilarPhotos({
           </Grid>
         </VStack>
       ))}
+      {data.total > GROUPS_PER_PAGE && pager}
     </VStack>
   );
 }

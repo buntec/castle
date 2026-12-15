@@ -1,5 +1,5 @@
 import {expect, test} from 'bun:test';
-import {similarHash, similarRoute} from './dups';
+import {photoFolder, similarHash, similarRoute} from './dups';
 
 test('duplicates defaults to identical files, similar photos to eight bits', () => {
   expect(similarRoute('#/dups')).toBeNull();
@@ -17,4 +17,12 @@ test('invalid thresholds and page offsets fall back to defaults', () => {
     expect(similarRoute(`#/dups/similar?threshold=${value}&offset=${value}`))
       .toEqual({threshold: 8, offset: 0});
   }
+});
+
+test('folder labels distinguish copies under a long shared path', () => {
+  expect(photoFolder('/albums/trips/phone')).toBe('phone · /albums/trips');
+  expect(photoFolder('/albums/trips/export')).toBe('export · /albums/trips');
+  expect(photoFolder('/')).toBe('/');
+  expect(photoFolder('phone')).toBe('phone');
+  expect(photoFolder('')).toBe('');
 });
