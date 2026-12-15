@@ -2532,6 +2532,7 @@ async fn similar_page(
                     offset,
                     GROUPS_PER_PAGE,
                     PHOTOS_PER_GROUP,
+                    1, // Only the first path is displayed.
                 )?));
             }
             Ok(Lookup::Changed(rows))
@@ -2573,19 +2574,13 @@ async fn similar(
             "threshold must be between 0 and {MAX_THRESHOLD}"
         )));
     }
-    let mut page = similar_page(
+    let page = similar_page(
         &app,
         threshold,
         q.offset.unwrap_or(0),
         query::PhotoGroups::new,
     )
     .await?;
-    // Only the first path is displayed. Details have the full list.
-    for group in &mut page.groups {
-        for photo in &mut group.photos {
-            photo.sources.truncate(1);
-        }
-    }
     Ok(axum::Json(page).into_response())
 }
 

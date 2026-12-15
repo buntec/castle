@@ -1594,17 +1594,26 @@ pub fn phashes(conn: &Connection) -> Result<PhotoRows> {
     Ok(rows)
 }
 
-fn sources_of(conn: &Connection, hash: &str) -> Result<Vec<SourceRef>> {
+// SQLite treats a negative LIMIT as unlimited. The CLI and the details
+// panel keep all paths, while the comparison grid needs only the first.
+const ALL_SOURCES: i64 = -1;
+
+fn sources_of(conn: &Connection, hash: &str, limit: i64) -> Result<Vec<SourceRef>> {
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {SOURCE_COLUMNS} FROM provenance WHERE hash = ?1 ORDER BY device, path, raw"
+        "SELECT {SOURCE_COLUMNS} FROM provenance WHERE hash = ?1 ORDER BY device, path, raw LIMIT ?2"
     ))?;
     let rows = stmt
-        .query_map([hash], SourceRef::from_row)?
+        .query_map(params![hash, limit], SourceRef::from_row)?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
 
-fn similar_photo(conn: &Connection, row: &(String, u64, i64), to: u64) -> Result<SimilarPhoto> {
+fn similar_photo(
+    conn: &Connection,
+    row: &(String, u64, i64),
+    to: u64,
+    source_limit: i64,
+) -> Result<SimilarPhoto> {
     let mime = conn
         .prepare_cached("SELECT mime FROM blobs WHERE hash = ?1")?
         .query_row([&row.0], |r| r.get(0))?;
@@ -1613,7 +1622,7 @@ fn similar_photo(conn: &Connection, row: &(String, u64, i64), to: u64) -> Result
         size: row.2,
         mime,
         distance: phash::distance(row.1, to),
-        sources: sources_of(conn, &row.0)?,
+        sources: sources_of(conn, &row.0, source_limit)?,
     })
 }
 
@@ -1626,7 +1635,7 @@ pub fn similar_of(
     limit: usize,
 ) -> Result<Vec<Vec<SimilarPhoto>>> {
     Ok(PhotoGroups::new(phashes(conn)?, threshold)
-        .page(conn, 0, limit, usize::MAX)?
+        .page(conn, 0, limit, usize::MAX, ALL_SOURCES)?
         .groups
         .into_iter()
         .map(|group| group.photos)
@@ -1686,6 +1695,7 @@ impl PhotoGroups {
         offset: usize,
         limit: usize,
         photo_limit: usize,
+        source_limit: i64,
     ) -> Result<SimilarPage> {
         let mut groups = Vec::new();
         for g in self.groups.iter().skip(offset).take(limit) {
@@ -1693,7 +1703,7 @@ impl PhotoGroups {
             let photos = g
                 .iter()
                 .take(photo_limit)
-                .map(|&i| similar_photo(conn, &self.rows[i], first))
+                .map(|&i| similar_photo(conn, &self.rows[i], first, source_limit))
                 .collect::<Result<_>>()?;
             groups.push(SimilarGroup {
                 total: g.len(),
@@ -1750,7 +1760,10 @@ pub fn similar_to(
             .then(a.0.cmp(&b.0))
     });
     close.truncate(limit);
-    close.iter().map(|r| similar_photo(conn, r, own)).collect()
+    close
+        .iter()
+        .map(|r| similar_photo(conn, r, own, ALL_SOURCES))
+        .collect()
 }
 
 pub fn similar(conn: &Connection, threshold: u32, limit: usize) -> Result<()> {
@@ -2939,6 +2952,13 @@ mod tests {
                 .collect()
         };
 
+        conn.execute(
+            "INSERT INTO provenance(device,path,raw,hash,size,first_at,last_at,last_seq)
+             VALUES ('other','/copy.jpg',CAST('/copy.jpg' AS BLOB),?,300,1,1,1)",
+            [hash_of("b")],
+        )
+        .unwrap();
+
         // Largest group first, largest photo first, distances from it (`d`
         // is in by way of `c`, though further from `b` than the threshold).
         let groups = similar_of(&conn, 4, 10).unwrap();
@@ -2950,21 +2970,25 @@ mod tests {
                 vec![('y', 0), ('x', 1)]
             ]
         );
+        assert_eq!(groups[0][0].sources.len(), 2);
         assert_eq!(groups[0][0].sources[0].path, "/p/b.jpg");
         assert_eq!(similar_of(&conn, 4, 1).unwrap().len(), 1);
 
         let grouped = PhotoGroups::new(phashes(&conn).unwrap(), 4);
-        let page = grouped.page(&conn, 0, 1, 2).unwrap();
+        let page = grouped.page(&conn, 0, 1, 2, 1).unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.groups.len(), 1);
         assert_eq!(page.groups[0].total, 4);
         assert_eq!(names(&page.groups[0].photos), got[0][..2]);
-        let next = grouped.page(&conn, 1, 1, 2).unwrap();
+        assert_eq!(page.groups[0].photos[0].sources.len(), 1);
+        assert_eq!(page.groups[0].photos[0].sources[0].path, "/p/b.jpg");
+        let next = grouped.page(&conn, 1, 1, 2, 1).unwrap();
         assert_eq!(names(&next.groups[0].photos), got[1]);
 
         // Closest first, then largest; never the photo itself.
         let close = similar_to(&conn, &hash_of("a"), 4, 10).unwrap();
         assert_eq!(names(&close), [('b', 2), ('c', 2)]);
+        assert_eq!(close[0].sources.len(), 2);
         assert_eq!(close[0].mime.as_deref(), Some("image/jpeg"));
         assert_eq!(
             names(&similar_to(&conn, &hash_of("a"), 4, 1).unwrap()),
@@ -2985,7 +3009,9 @@ mod tests {
         .unwrap();
         let current = phashes(&conn).unwrap();
         assert!(!grouped.matches(&current, 4));
-        let page = PhotoGroups::new(current, 4).page(&conn, 0, 25, 40).unwrap();
+        let page = PhotoGroups::new(current, 4)
+            .page(&conn, 0, 25, 40, 1)
+            .unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(names(&page.groups[0].photos), [('b', 0), ('a', 2)]);
     }
