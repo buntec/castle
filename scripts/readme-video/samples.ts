@@ -89,6 +89,35 @@ const trips: Trip[] = [
   },
 ];
 
+/**
+ * Further versions of some photos, for the Duplicates page's *Similar
+ * photos*: the next frames of a burst, copies made smaller to share (without
+ * EXIF, as messengers leave them), and an edit cropped enough to match at the
+ * default threshold but not at a strict one. The frame is cut from the original: `x`, `y` and
+ * `size` are fractions of its width and height.
+ */
+type Version = { of: string; path: string; frame?: { x: number; y: number; size: number }; width: number; filter?: string; after?: number };
+
+const versions: Version[] = [
+  { of: '2025 New York/IMG_5521.jpg', path: '2025 New York/IMG_5522.jpg', frame: { x: 0.006, y: 0.004, size: 0.99 }, width: 1600, after: 1 },
+  { of: '2025 New York/IMG_5521.jpg', path: '2025 New York/IMG_5523.jpg', frame: { x: 0.01, y: 0.008, size: 0.985 }, width: 1600, after: 2 },
+  { of: '2025 New York/IMG_5521.jpg', path: 'Shared/New York skyline.jpg', width: 1024 },
+  { of: '2024 Cape Town/IMG_4126.jpg', path: 'Shared/Cape Town lake.jpg', width: 1024 },
+  { of: '2024 Cape Town/IMG_4126.jpg', path: 'Edited/IMG_4126 cropped.jpg', frame: { x: 0.05, y: 0.04, size: 0.92 }, width: 1472, filter: 'saturate(1.35) contrast(1.08)', after: 0 },
+  { of: '2019 Lisbon/IMG_0415.jpg', path: 'Shared/Lisbon coast.jpg', width: 1024 },
+];
+
+/** The same bytes at a second path: an old phone's backup and some downloads. */
+const copies: [from: string, to: string][] = [
+  ['Pictures/2021 Iceland/VID_1886.mp4', 'Backups/Old phone/DCIM/VID_1886.mp4'],
+  ['Pictures/2019 Lisbon/IMG_0412.jpg', 'Backups/Old phone/DCIM/IMG_0412.jpg'],
+  ['Pictures/2019 Lisbon/IMG_0415.jpg', 'Backups/Old phone/DCIM/IMG_0415.jpg'],
+  ['Pictures/2019 Lisbon/IMG_0418.jpg', 'Backups/Old phone/DCIM/IMG_0418.jpg'],
+  ['Pictures/2019 Lisbon/IMG_0418.jpg', 'Pictures/Favourites/IMG_0418.jpg'],
+  ['Documents/Taxes/2025-03-20 Tax return 2024.pdf', 'Downloads/Tax return 2024 (1).pdf'],
+  ['Documents/Receipts/2023-11-02 Laptop receipt.pdf', 'Downloads/receipt-88-41207.pdf'],
+];
+
 const pad = (n: number, w = 2) => String(n).padStart(w, '0');
 const exifTime = (d: Date) =>
   `${d.getUTCFullYear()}:${pad(d.getUTCMonth() + 1)}:${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
@@ -111,6 +140,8 @@ export async function makeSamples(browser: Browser, dir: string): Promise<Sample
   };
 
   const page = await browser.newPage();
+  // Each photo as painted, to make further versions of it.
+  const photos = new Map<string, { url: string; time: Date; exif: Omit<Parameters<typeof withExif>[1], 'taken'> }>();
   try {
     // Photos, and a video per trip from one of them.
     for (const [t, trip] of trips.entries()) {
@@ -128,16 +159,20 @@ export async function makeSamples(browser: Browser, dir: string): Promise<Sample
         const jpeg = Buffer.from(url.split(',')[1], 'base64');
         const [lat, lon] = trip.places[i % trip.places.length];
         const jitter = () => ((i * 7919 + t * 104729) % 1000) / 1e5;
-        const exif = withExif(jpeg, {
-          taken: exifTime(time),
-          lat: lat + jitter(),
-          lon: lon - jitter(),
-          make: 'Demo',
-          model: 'Cam 1',
-        });
-        const file = add(`Pictures/${trip.folder}/IMG_${pad(trip.first + 3 * i, 4)}.jpg`, exif, time);
+        const exif = { lat: lat + jitter(), lon: lon - jitter(), make: 'Demo', model: 'Cam 1' };
+        const name = `${trip.folder}/IMG_${pad(trip.first + 3 * i, 4)}.jpg`;
+        photos.set(name, { url, time, exif });
+        const file = add(`Pictures/${name}`, withExif(jpeg, { taken: exifTime(time), ...exif }), time);
         if (i === trip.video) await video(trip, i, time, lat, lon, file, add, dir);
       }
+    }
+    for (const v of versions) {
+      const photo = photos.get(v.of);
+      if (!photo) throw new Error(`no photo ${v.of}`);
+      const jpeg = Buffer.from((await page.evaluate(redraw, { url: photo.url, ...v })).split(',')[1], 'base64');
+      const time = new Date(photo.time.getTime() + (v.after ?? 0) * 1000);
+      // A version without `after` is a shared copy: no EXIF, so no date or place.
+      add(`Pictures/${v.path}`, v.after == null ? jpeg : withExif(jpeg, { taken: exifTime(time), ...photo.exif }), time);
     }
     for (const doc of documents) {
       await page.setContent(doc.html);
@@ -149,7 +184,28 @@ export async function makeSamples(browser: Browser, dir: string): Promise<Sample
     await page.close();
   }
   epub(dir, add);
+  for (const [from, to] of copies) {
+    const original = samples.find((s) => s.path === `${HOME}/${from}`);
+    if (!original) throw new Error(`no sample ${from}`);
+    add(to, readFileSync(original.file), new Date(original.modified));
+  }
   return samples;
+}
+
+/** Another version of a photo: part of it, scaled and filtered, as a JPEG. Runs in the browser. */
+async function redraw({ url, frame = { x: 0, y: 0, size: 1 }, width, filter = 'none' }: { url: string } & Pick<Version, 'frame' | 'width' | 'filter'>) {
+  const img = new Image();
+  img.src = url;
+  await img.decode();
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = Math.round((width * img.height) / img.width);
+  const c = canvas.getContext('2d')!;
+  c.filter = filter;
+  c.imageSmoothingQuality = 'high';
+  const { x, y, size } = frame;
+  c.drawImage(img, x * img.width, y * img.height, size * img.width, size * img.height, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.85);
 }
 
 /** A short clip from a photo, slowly zooming, with a camera's date and place. */

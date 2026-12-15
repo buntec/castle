@@ -9,7 +9,7 @@ and other personal files. One binary includes the CLI and an embedded web UI.
 **Status: early development.** The on-disk format is stable.
 [Store format 1](https://buntec.github.io/castle/store-format/)
 
-<https://github.com/user-attachments/assets/dfe01ac3-a4e8-4aea-978b-a7539f4f80c5>
+<https://github.com/user-attachments/assets/38f93d8d-cf26-4a72-8e0f-1c644aa25e36>
 
 ## Highlights
 
