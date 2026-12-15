@@ -71,7 +71,7 @@ export function RemoveForm({
   files: selected,
   blob: given,
   selection,
-  wholeGroups = 0,
+  wholeGroups,
   isSaving,
   onSavingChange,
   onClose,
@@ -93,6 +93,9 @@ export function RemoveForm({
   // One file's name and paths, for typing and listing.
   const [blob, setBlob] = useState<Blob | null>(given ?? null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  // A partial deletion can split a group. A retry needs a fresh selection
+  // and warning, even if the original confirmation is still typed.
+  const [needsReview, setNeedsReview] = useState(false);
   const [typed, setTyped] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<RemoveReply | null>(null);
@@ -115,7 +118,7 @@ export function RemoveForm({
 
   const isReady = one == null || blob != null;
   const expected = confirmation(n, blob?.name ?? null);
-  const confirmed = isReady && isConfirmed(typed, expected, one == null);
+  const confirmed = !needsReview && isReady && isConfirmed(typed, expected, one == null);
   const [it, its, itWas] = n === 1 ? ['it', 'its', 'it was'] : ['them', 'their', 'they were'];
   const total = targets.reduce((sum, f) => sum + f.size, 0);
 
@@ -140,6 +143,7 @@ export function RemoveForm({
         }
         setError(messageOf(e));
         if (!isUnchanged(e)) {
+          if (wholeGroups != null) setNeedsReview(true);
           ocr?.refresh();
           onMaybeChanged();
         }
@@ -290,7 +294,7 @@ export function RemoveForm({
       content={
         <LayoutContent>
           <VStack gap={3}>
-            {wholeGroups > 0 && (
+            {wholeGroups != null && wholeGroups > 0 && !needsReview && (
               <Banner
                 status="warning"
                 title={`${count(wholeGroups)} ${wholeGroups === 1 ? 'group' : 'groups'} would have no photo left`}
@@ -356,7 +360,7 @@ export function RemoveForm({
             {loadError != null && (
               <Banner status="error" title="Could not load this file" description={loadError} />
             )}
-            {isReady && n > 0 && (
+            {isReady && n > 0 && !needsReview && (
               <VStack gap={1}>
                 <Text>
                   {one != null
@@ -384,7 +388,13 @@ export function RemoveForm({
                 />
               </VStack>
             )}
-            {error != null && <Banner status="error" title="Delete failed" description={error} />}
+            {error != null && (
+              <Banner
+                status="error"
+                title="Delete failed"
+                description={needsReview ? `${error} Close this dialog and review the groups before retrying.` : error}
+              />
+            )}
           </VStack>
         </LayoutContent>
       }

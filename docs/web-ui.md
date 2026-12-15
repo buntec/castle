@@ -416,6 +416,8 @@ does ([what that means](store.md#remove)).
 - In *Similar photos*, the dialog warns how many groups would lose every
   photo. Omitted photos still count as remaining. Deleting from the bar or
   details refreshes the groups and returns to the last page if necessary.
+  Bulk deletion waits for refresh to finish. If a failed request may have
+  deleted some photos, review the refreshed groups before trying again.
 - From Folders view, it also lists the devices, folders and files ticked (up
   to 10) and how many were left out under them. Files also ingested from paths
   outside the selection get a warning with up to 10 of those paths, since

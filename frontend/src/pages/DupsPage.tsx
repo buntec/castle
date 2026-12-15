@@ -156,6 +156,7 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
               <BulkActions
                 selected={selection.selected.map(p => ({...p, paths: p.sources.map(s => s.path)}))}
                 selectionKey={hash}
+                isRefreshing={isLoading}
                 wholeGroups={selection.wholeGroups}
                 hasResults={!!page?.groups.length}
                 onClearSelection={clearPicked}

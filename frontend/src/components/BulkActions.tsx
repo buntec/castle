@@ -59,6 +59,8 @@ type BulkFile = Pick<Hit, 'hash' | 'size' | 'mime' | 'tags' | 'paths'>;
 type Props = {
   /** Leaving this page cancels its unsubmitted dialogs, but keeps outcomes. */
   selectionKey?: string;
+  /** Group totals may change before the refresh finishes. */
+  isRefreshing?: boolean;
   wholeGroups?: number;
   /** The selected files, in the order they are shown. */
   selected: BulkFile[];
@@ -184,6 +186,7 @@ function outcomeOf({action, tags, isReset, reply}: Done): Outcome {
 export function BulkActions({
   selected,
   selectionKey,
+  isRefreshing = false,
   wholeGroups,
   resolved,
   hasResults,
@@ -341,7 +344,10 @@ export function BulkActions({
                   size="sm"
                   variant={a === 'delete' ? 'destructive' : undefined}
                   // Not while an undo runs: its outcome would replace this one's.
-                  isDisabled={!canAct || isUndoing || (resolving != null && resolving !== a)}
+                  isDisabled={
+                    !canAct || isUndoing || (isRefreshing && a === 'delete') ||
+                    (resolving != null && resolving !== a)
+                  }
                   isLoading={resolving === a}
                   onClick={() => start(a)}
                 />
