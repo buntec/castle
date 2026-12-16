@@ -41,5 +41,8 @@ test('artist and album stay literal in search and folder download URLs', () => {
   expect(zip.searchParams.get('album')).toBe(expected.album);
   expect(hasAnyFilter({...NO_FILTERS, artist: 'Reed'})).toBe(true);
   expect(hasAnyFilter({...NO_FILTERS, album: 'Sky'})).toBe(true);
-  expect(filterParams({...NO_FILTERS, artist: ' ', album: ' '}, false).toString()).toBe('');
+  const blank = {...NO_FILTERS, artist: ' ', album: ' '};
+  expect(filterParams(blank, false).toString()).toBe('');
+  expect(hasAnyFilter(blank)).toBe(false);
+  expect(hasAnyFilter({...blank, tags: ['live']})).toBe(true);
 });

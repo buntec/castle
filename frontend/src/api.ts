@@ -247,10 +247,7 @@ export const NO_FILTERS: Filters = {
 /** Whether any filter narrows the search. `pathGlob` alone does not: it
  *  only says how `path` is read. */
 export function hasAnyFilter(f: Filters): boolean {
-  const {pathGlob: _, ...filters} = f;
-  return Object.values(filters).some(v =>
-    Array.isArray(v) ? v.length > 0 : v != null && v !== '' && v !== false,
-  );
+  return filterParams(f, false).size > 0;
 }
 
 /** What results are ordered by; results without the value come last. */
