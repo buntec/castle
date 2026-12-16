@@ -9,7 +9,7 @@ Common tasks live in the [`justfile`](../justfile); run `just` to list them.
 | `just try <dirs>` | Ingest into a repo-local `.dev/store` (never your real store) |
 | `just run <args>` | Run Castle against `.dev/store` |
 | `just serve` | Start the web UI for `.dev/store` |
-| `just seed` | Create `.dev/store` from the [README video](#readme-video) samples if missing. The first run takes about a minute and needs Chromium (installed automatically), `ffmpeg` and `zip`. |
+| `just seed` | Create `.dev/store` from the [README video](#readme-video) samples and dev-only audio if missing. The first run takes about a minute and needs Chromium (installed automatically), `ffmpeg` and `zip`. |
 | `just dev` | Seed the store if missing, then start the backend and Vite with hot reload. If seeding fails, start empty. Use `just try <dirs>` to add files or `just reset` to retry on the next run. |
 | `just check-frontend` | Type-check, test, and run `astryx doctor` on `frontend/` |
 | `just docs` | Serve the docs website locally with live reload |
@@ -18,6 +18,11 @@ Common tasks live in the [`justfile`](../justfile); run `just` to list them.
 | `just basemap` | Regenerate the web UI's offline world map |
 | `just reset` | Delete `.dev/` |
 | `just scale [N]` | Benchmark on a synthetic corpus ([Performance](performance.md)) |
+
+Seeding skips existing stores. To get new samples, run `just reset` (deletes
+`.dev/`), then `just seed` or `just dev`. The two tagged albums and a simulated
+voice memo use synthesized tones. Their cache in `target/dev-audio` survives
+resets and stays separate from the README video.
 
 Run `nix develop` for a shell with Rust, Bun, `just`, and all optional tools.
 Packaging and releases: [Installing](install.md).
