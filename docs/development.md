@@ -9,7 +9,8 @@ Common tasks live in the [`justfile`](../justfile); run `just` to list them.
 | `just try <dirs>` | Ingest into a repo-local `.dev/store` (never your real store) |
 | `just run <args>` | Run Castle against `.dev/store` |
 | `just serve` | Start the web UI for `.dev/store` |
-| `just dev` | Backend + Vite hot-reload dev server against `.dev/store` |
+| `just seed` | Create `.dev/store` from the [README video](#readme-video) samples if missing. The first run takes about a minute and needs Chromium (installed automatically), `ffmpeg` and `zip`. |
+| `just dev` | Seed the store if missing, then start the backend and Vite with hot reload. If seeding fails, start empty. Use `just try <dirs>` to add files or `just reset` to retry on the next run. |
 | `just check-frontend` | Type-check, test, and run `astryx doctor` on `frontend/` |
 | `just docs` | Serve the docs website locally with live reload |
 | `just docs-build` | Check, test, build the docs site, and verify links and anchors |
@@ -80,7 +81,8 @@ also needs `zip`).
   places, PDFs printed by Chromium, a scan without text, an EPUB and two clips
   (`samples.ts`), plus identical copies and similar versions of some for the
   Duplicates page, uploaded as device `laptop` under `/Users/sam`. Samples are
-  cached in `target/readme-video-samples` (`READMEVIDEO_FRESH=1` remakes them).
+  cached in `target/demo-samples` (`READMEVIDEO_FRESH=1` remakes them).
+  `just reset` keeps this cache, so seeding again needs no browser, `ffmpeg` or `zip`.
 - `castle serve` runs on a temporary store with a made-up `HOME` and no
   config. Two pages, dark and light, go through the scenes (`scenes.ts`) in
   step; the video wipes between them at each scene's end.

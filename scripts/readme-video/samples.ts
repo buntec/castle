@@ -3,7 +3,7 @@
  * all generated here. Nothing comes from this machine but the tools.
  */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { Browser } from 'playwright';
 import { withExif } from './exif';
@@ -132,9 +132,10 @@ function run(cmd: string, args: string[], cwd?: string) {
 export async function makeSamples(browser: Browser, dir: string): Promise<Sample[]> {
   const samples: Sample[] = [];
   const add = (rel: string, bytes: Buffer | string, modified: Date) => {
-    const file = path.join(dir, rel);
+    const file = path.join(dir, HOME, rel);
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, bytes);
+    utimesSync(file, modified, modified);
     samples.push({ file, path: `${HOME}/${rel}`, modified: modified.getTime() });
     return file;
   };
