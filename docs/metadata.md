@@ -86,7 +86,8 @@ and albums along with other indexed text. Audio tags alone still qualify for
 | `castle find --artist quill --album harb` | An artist containing “quill” and an album containing “harb” |
 
 `--artist` and `--album` ignore case and match literal substrings, including
-`%` and `_`. Each artist name is matched separately.
+`%` and `_`. Each artist name is matched separately. Accents can be stored
+as part of a letter or as a separate combining mark. Both forms match.
 
 | Tag format | Fields Castle reads when present |
 | --- | --- |

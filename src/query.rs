@@ -89,7 +89,7 @@ impl PathGlob {
 }
 
 /// Unicode default case folding, character by character, without context.
-pub(crate) fn fold(s: &str) -> String {
+fn fold(s: &str) -> String {
     use caseless::Caseless;
     s.chars().default_case_fold().collect()
 }
@@ -286,7 +286,9 @@ impl SortKey {
 /// What a search matches: the filters `find` and `export --folder` share.
 #[derive(clap::Args, Default)]
 pub struct FilterArgs {
-    /// Full-text query over text content (SQLite FTS5 syntax: `invoice AND 2021`, `"exact phrase"`)
+    /// Search text, titles, authors or artists, and albums using SQLite FTS5
+    /// syntax, e.g. `invoice AND 2021`, `"exact phrase"`, `title:lighthouse`,
+    /// `author:quill`, `album:harbour`
     pub text: Option<String>,
     /// Substring of a path the content was ingested from (literal, case-insensitive)
     #[arg(long)]
@@ -472,22 +474,23 @@ fn filter_sql(a: &FilterArgs) -> (String, Vec<Value>) {
         );
     }
     if let Some(artist) = &a.artist {
+        let key = crate::annotate::caseless_key(artist);
         // Match individual names, never JSON punctuation or a pair of artists.
         push(
             " AND b.hash IN (SELECT a.hash FROM audiometa a
-             WHERE instr(unicode_fold(a.album_artist), ?) > 0",
-            fold(artist),
+             WHERE instr(caseless_key(a.album_artist), ?) > 0",
+            key.clone(),
         );
         push(
             " OR EXISTS (SELECT 1 FROM json_each(a.artists) j
-              WHERE instr(unicode_fold(j.value), ?) > 0))",
-            fold(artist),
+              WHERE instr(caseless_key(j.value), ?) > 0))",
+            key,
         );
     }
     if let Some(album) = &a.album {
         push(
-            " AND b.hash IN (SELECT hash FROM audiometa WHERE instr(unicode_fold(album), ?) > 0)",
-            fold(album),
+            " AND b.hash IN (SELECT hash FROM audiometa WHERE instr(caseless_key(album), ?) > 0)",
+            crate::annotate::caseless_key(album),
         );
     }
     if let Some(p) = &a.path {
@@ -2095,6 +2098,48 @@ mod tests {
         f.kind = Some("document".into());
         assert!(found(&conn, f.into()).is_empty());
         assert!(found(&conn, filter(Some("Quill"), Some("XY")).into()).is_empty());
+    }
+
+    #[test]
+    fn audio_filters_match_composed_and_decomposed_accents_in_either_direction() {
+        let conn = index_with(&[
+            ("/a.mp3", "audio/mpeg", None),
+            ("/b.mp3", "audio/mpeg", None),
+        ]);
+        for (id, artist, band, album) in [
+            (1, "Zoë Märl", "Trío", "Café"),
+            (2, "Zoe\u{308} Ma\u{308}rl", "Tri\u{301}o", "Cafe\u{301}"),
+        ] {
+            let a = Analysis {
+                mime: Some("audio/mpeg".into()),
+                kind: "audio",
+                media: None,
+                text: None,
+                phash: None,
+                doc: None,
+                audio: Some(crate::audio::AudioMeta {
+                    artists: vec![artist.into()],
+                    album_artist: Some(band.into()),
+                    album: Some(album.into()),
+                    ..Default::default()
+                }),
+            };
+            db::put_blob(&conn, &format!("{id:064x}"), 1, &a, 1).unwrap();
+        }
+        for artist in ["ZOË", "ZOE\u{308}", "TRÍO", "TRI\u{301}O"] {
+            let f = FilterArgs {
+                artist: Some(artist.into()),
+                ..Default::default()
+            };
+            assert_eq!(found(&conn, f.into()), ["/a.mp3", "/b.mp3"], "{artist}");
+        }
+        for album in ["CAFÉ", "CAFE\u{301}"] {
+            let f = FilterArgs {
+                album: Some(album.into()),
+                ..Default::default()
+            };
+            assert_eq!(found(&conn, f.into()), ["/a.mp3", "/b.mp3"], "{album}");
+        }
     }
 
     #[test]

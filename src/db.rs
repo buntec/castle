@@ -500,14 +500,14 @@ fn prepare(conn: &Connection) -> Result<()> {
         |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase())),
     )?;
     conn.create_scalar_function(
-        "unicode_fold",
+        "caseless_key",
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
             Ok(ctx
                 .get::<Option<String>>(0)?
                 .as_deref()
-                .map(crate::query::fold))
+                .map(annotate::caseless_key))
         },
     )?;
     conn.create_scalar_function(
