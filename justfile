@@ -48,10 +48,19 @@ try +paths:
 serve *args:
     CASTLE_STORE='{{dev_store}}' XDG_DATA_HOME='{{dev_data}}' cargo run --release --quiet -- serve "$@"
 
+# Fill a missing dev store with demo samples (about a minute on first run)
+seed:
+    @bun scripts/readme-video/seed.ts
+
 # Develop the web UI with hot reload: the backend on :8072 for the dev store,
 # Vite on http://localhost:5173 (signed in by the link it opens)
 dev:
     #!/usr/bin/env sh
+    trap 'exit 130' INT
+    if ! bun scripts/readme-video/seed.ts; then
+        bun scripts/readme-video/seed.ts --empty || exit 1
+        echo 'Seeding failed. Starting empty. Use just try <dirs> to add files or just reset to retry seeding.' >&2
+    fi
     CASTLE_STORE='{{dev_store}}' XDG_DATA_HOME='{{dev_data}}' CASTLE_WEB_TOKEN=dev cargo run --quiet -- serve --no-open --port 8072 &
     trap 'kill $! 2>/dev/null' EXIT INT TERM
     cd frontend && bunx vite --open '/#token=dev'

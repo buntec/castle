@@ -14,12 +14,12 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { homedir, hostname, tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
-import { makeSamples, type Sample } from './samples';
+import { chromium, type BrowserContext, type Page } from 'playwright';
+import { cachedSamples } from './cache';
 import { scenes } from './scenes';
 import { startStack, upload } from './stack';
 
@@ -351,21 +351,6 @@ function encode(dir: string, lists: string[], marks: number[], length: number) {
   );
   const r = spawnSync('ffmpeg', args, { stdio: 'inherit' });
   assert.equal(r.status, 0, 'ffmpeg failed');
-}
-
-/**
- * The samples, made once into target/ (they take a minute) and reused:
- * READMEVIDEO_FRESH=1 makes them again.
- */
-async function cachedSamples(browser: Browser): Promise<Sample[]> {
-  const dir = path.join(repo, 'target', 'readme-video-samples');
-  const list = path.join(dir, 'samples.json');
-  if (!process.env.READMEVIDEO_FRESH && existsSync(list)) return JSON.parse(readFileSync(list, 'utf8'));
-  console.log('making samples');
-  rmSync(dir, { recursive: true, force: true });
-  const samples = await makeSamples(browser, dir);
-  writeFileSync(list, JSON.stringify(samples));
-  return samples;
 }
 
 async function main() {

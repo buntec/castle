@@ -75,7 +75,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/progress.rs`   | progress bars on stderr, `say!`                         |
 | `src/test_script.rs`| tests: write scripts they run (no ETXTBSY)             |
 | `frontend/`         | web UI; follow [`frontend/AGENTS.md`](frontend/AGENTS.md) |
-| `scripts/readme-video/` | `just readme-video`: the README's demo, from made-up files |
+| `scripts/readme-video/` | made-up samples for `just seed`, `just dev` and the README demo (`just readme-video`) |
 | `site/`             | docs website (Astro Starlight), rendered from `docs/`  |
 | `assets/`           | logo, devicons.io format: colour, dark-background and `currentColor` SVGs; favicons in `frontend/public/`, `site/public/` |
 | `skills/castle/`   | agent skill for users' agents; `tests/skill.rs` checks its flags |
