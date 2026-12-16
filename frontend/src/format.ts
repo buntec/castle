@@ -38,6 +38,7 @@ export function takenLabel(kind: string): string {
 const pad = (n: number) => String(n).padStart(2, '0');
 
 function duration(ms: number): string {
+  if (ms < 1000) return `${ms} ms`;
   const seconds = Math.floor(ms / 1000);
   const minutes = Math.floor(seconds / 60);
   const prefix = minutes < 60 ? minutes : `${Math.floor(minutes / 60)}:${pad(minutes % 60)}`;

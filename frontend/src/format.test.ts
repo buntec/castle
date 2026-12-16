@@ -81,6 +81,11 @@ test('partial audio details keep release precision and independent numbers and t
     .toEqual([['Track', '4'], ['Disc total', '2'], ['Released', '2018-05']]);
 });
 
+test('short audio clips keep a nonzero duration below one second', () => {
+  expect(audioDetails({...untagged, duration_ms: 375})).toEqual([['Duration', '375 ms']]);
+  expect(audioDetails({...untagged, duration_ms: 1000})).toEqual([['Duration', '0:01']]);
+});
+
 test('untagged audio can have just a duration or no details', () => {
   expect(audioDetails(untagged)).toEqual([['Duration', '1:05']]);
   expect(audioDetails(null)).toEqual([]);
