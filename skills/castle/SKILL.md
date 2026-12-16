@@ -58,8 +58,12 @@ groups, with no sign of more: pass `--limit` with a large number for all.
 | duplicates, look-alike photos | `castle dups --json`, `castle dups --similar --json` |
 
 - `TEXT` is SQLite FTS5 full-text syntax: `lease AND 2019`, `"exact phrase"`.
-  It also matches a book's (EPUB's, MOBI's, FB2's), comic's (CBZ, CBR) or Office document's title and authors; `title:WORD` and
-  `author:WORD` match only those. `show --json` gives them under `doc`.
+  It also matches book, comic and Office titles and authors, and audio
+  titles, artists and albums. Restrict it with `title:WORD`, `author:WORD`
+  (authors or artists) or `album:WORD`. See `doc` and `audio` in `show --json`.
+- `castle find --artist quill --album harbour` matches literal substrings
+  ignoring case. Any track artist or the album artist can match.
+  Metadata alone still counts as `--no-text`.
 - `--kind`: `image`, `video`, `audio`, `document`, `text`, `archive`, `other`.
   `--mime application/pdf --no-text` finds scans without text.
 - `--after` / `--before` take ISO prefixes (`2019`, `2019-06-14`).

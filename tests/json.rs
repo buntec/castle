@@ -57,18 +57,59 @@ impl Drop for Castle {
     }
 }
 
-#[test]
-fn show_audio_keeps_control_characters_out_of_the_terminal() {
-    let c = Castle::new("audio-show");
+fn mp3(title: &str, artist: &str, album: &str) -> Vec<u8> {
     let mut frame = vec![0; 417];
     frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
     let mut mp3 = frame.repeat(8);
     let mut tag = [0; 128];
     tag[..3].copy_from_slice(b"TAG");
-    let title = "Wind\x1b[31m";
-    tag[3..3 + title.len()].copy_from_slice(title.as_bytes());
+    for (start, value) in [(3, title), (33, artist), (63, album)] {
+        tag[start..start + value.len()].copy_from_slice(value.as_bytes());
+    }
     mp3.extend(tag);
-    fs::write(c.dir.join("src/song.mp3"), mp3).unwrap();
+    mp3
+}
+
+#[test]
+fn find_audio_by_title_artist_and_album() {
+    let c = Castle::new("audio-find");
+    fs::write(
+        c.dir.join("src/song.mp3"),
+        mp3("Lighthouse", "Ada Quill", "Harbour"),
+    )
+    .unwrap();
+    fs::write(
+        c.dir.join("src/other.mp3"),
+        mp3("Gulls", "Bea Reed", "Island"),
+    )
+    .unwrap();
+    assert!(c.run(&["ingest", "src"]).status.success());
+    for args in [
+        &["find", "--json", "lighthouse"][..],
+        &["find", "--json", "author:quill"],
+        &["find", "--json", "album:harbour"],
+        &[
+            "find",
+            "--json",
+            "--artist",
+            "QUIL",
+            "--album",
+            "har",
+            "--no-text",
+        ],
+    ] {
+        let (found, _) = c.json(args);
+        let hits = found["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{args:?}");
+        assert!(hits[0]["paths"][0].as_str().unwrap().ends_with("song.mp3"));
+    }
+}
+
+#[test]
+fn show_audio_keeps_control_characters_out_of_the_terminal() {
+    let c = Castle::new("audio-show");
+    let title = "Wind\x1b[31m";
+    fs::write(c.dir.join("src/song.mp3"), mp3(title, "", "")).unwrap();
     assert!(c.run(&["ingest", "src"]).status.success());
     let (found, _) = c.json(&["find", "--json"]);
     let hash = found["hits"][0]["hash"].as_str().unwrap();

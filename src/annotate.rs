@@ -75,11 +75,15 @@ pub fn is_plausible_tag(tag: &str) -> bool {
 }
 
 /// What tags are compared by: two tags are the same if their keys are.
-/// Unicode canonical caseless matching (NFC of the case folding of NFD), so
-/// that `Straße` and `STRASSE` are one tag, as are composed and decomposed
-/// accents.
 pub fn tag_key(tag: &str) -> String {
-    let decomposed: String = tag.nfd().collect();
+    caseless_key(tag)
+}
+
+/// Unicode canonical caseless matching for tags and audio names. NFC of the
+/// case folding of NFD equates `Straße` with `STRASSE` and composed accents
+/// with their decomposed forms.
+pub fn caseless_key(value: &str) -> String {
+    let decomposed: String = value.nfd().collect();
     caseless::default_case_fold_str(&decomposed).nfc().collect()
 }
 

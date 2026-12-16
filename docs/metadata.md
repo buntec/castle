@@ -74,6 +74,21 @@ lofty during ingest and reindex, so audio needs no external tools. Duration
 can be available even without tags. M4B audiobooks with the M4B brand are
 indexed as `audio/m4a`.
 
+`castle find lighthouse` searches audio titles, track artists, album artists
+and albums along with other indexed text. Audio tags alone still qualify for
+`--no-text`.
+
+| Search | Matches |
+| --- | --- |
+| `castle find title:lighthouse --kind audio` | The word “lighthouse” in a track title |
+| `castle find author:quill --kind audio` | The word “quill” in a track artist or the album artist |
+| `castle find album:harbour` | The word “harbour” in an album name |
+| `castle find --artist quill --album harb` | An artist containing “quill” and an album containing “harb” |
+
+`--artist` and `--album` ignore case and match literal substrings, including
+`%` and `_`. Each artist name is matched separately. Accents can be stored
+as part of a letter or as a separate combining mark. Both forms match.
+
 | Tag format | Fields Castle reads when present |
 | --- | --- |
 | ID3v2 (MP3, AAC, WAV, AIFF) | Title, artists, album, album artist, track and disc numbers and totals, release date, genres, composers, comment |

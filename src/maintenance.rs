@@ -869,7 +869,7 @@ pub mod tests {
             "SELECT hash FROM removed ORDER BY hash",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(taken_source, '') FROM media ORDER BY 1",
             "SELECT hash || ' ' || phash FROM phash ORDER BY 1",
-            "SELECT b.hash || ' ' || coalesce(t.body, '-') || ' ' || coalesce(t.title, '-') || ' ' || coalesce(t.author, '-') FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
+            "SELECT b.hash || ' ' || coalesce(t.body, '-') || ' ' || coalesce(t.title, '-') || ' ' || coalesce(t.author, '-') || ' ' || coalesce(t.album, '-') FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
             "SELECT hash || ' ' || coalesce(title, '') || ' ' || authors || ' ' || coalesce(language, '') || ' ' || coalesce(publisher, '') || ' ' || coalesce(published, '') || ' ' || coalesce(isbn, '') || ' ' || coalesce(identifier, '') || ' ' || subjects || ' ' || coalesce(description, '') || ' ' || coalesce(created, '') || ' ' || coalesce(modified, '') FROM docmeta ORDER BY 1",
             "SELECT json_array(hash, title, artists, album, album_artist, track, track_total, disc, disc_total, released, genres, composers, comment, duration_ms) FROM audiometa ORDER BY hash",
             "SELECT hash || ' ' || tag || ' ' || tag_key FROM tags ORDER BY 1",
@@ -1139,9 +1139,10 @@ pub mod tests {
 
     #[test]
     fn audio_dates_reindex_and_remove() {
-        use crate::audio::tests::mp3;
+        use crate::audio::tests::{flac, mp3};
         let (dir, store, mut conn) = setup("reindex-audio");
         let src = dir.join("src");
+        fs::write(src.join("song.flac"), flac()).unwrap();
         for (name, date) in [
             ("2020-01-02 day.mp3", "2019-06-14"),
             ("2020-01-02 year.mp3", "2019"),
@@ -1171,8 +1172,12 @@ pub mod tests {
         let before = snapshot(&conn);
         let (mut conn, _) = rebuild(&store, conn);
         assert_eq!(snapshot(&conn), before);
-        remove(&store, &mut conn, &[day], "test", true).unwrap();
+        let album = "SELECT count(*) FROM text_fts WHERE text_fts MATCH 'album:harbour'";
+        assert_eq!(count(&conn, album), 1);
+        let song = hash_of(&conn, "song.flac");
+        remove(&store, &mut conn, &[day, song], "test", true).unwrap();
         assert_eq!(count(&conn, "SELECT count(*) FROM audiometa"), 2);
+        assert_eq!(count(&conn, album), 0);
     }
 
     #[test]
