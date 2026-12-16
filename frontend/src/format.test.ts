@@ -66,6 +66,16 @@ test('audio details show ordered credits, positions and duration including hours
   ]);
 });
 
+test('audio details use singular labels for one artist, genre or composer', () => {
+  const audio = {...untagged, artists: ['Robin'], genres: ['Jazz'], composers: ['Orion']};
+  expect(audioDetails(audio)).toEqual([
+    ['Artist', 'Robin'],
+    ['Genre', 'Jazz'],
+    ['Composer', 'Orion'],
+    ['Duration', '1:05'],
+  ]);
+});
+
 test('partial audio details keep release precision and independent numbers and totals', () => {
   expect(audioDetails({...untagged, track: 4, disc_total: 2, released: '2018-05', duration_ms: null}))
     .toEqual([['Track', '4'], ['Disc total', '2'], ['Released', '2018-05']]);

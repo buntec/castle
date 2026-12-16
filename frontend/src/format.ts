@@ -57,14 +57,14 @@ export function audioDetails(audio: AudioMeta | null): [string, string][] {
   }
 
   add('Title', audio.title);
-  add('Artists', audio.artists.join('; '));
+  add(audio.artists.length === 1 ? 'Artist' : 'Artists', audio.artists.join('; '));
   add('Album', audio.album);
   add('Album artist', audio.album_artist);
   position('Track', audio.track, audio.track_total);
   position('Disc', audio.disc, audio.disc_total);
   add('Released', audio.released);
-  add('Genres', audio.genres.join(', '));
-  add('Composers', audio.composers.join('; '));
+  add(audio.genres.length === 1 ? 'Genre' : 'Genres', audio.genres.join(', '));
+  add(audio.composers.length === 1 ? 'Composer' : 'Composers', audio.composers.join('; '));
   add('Comment', audio.comment);
   if (audio.duration_ms != null) add('Duration', duration(audio.duration_ms));
   return rows;

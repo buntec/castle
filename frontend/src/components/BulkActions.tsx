@@ -606,7 +606,7 @@ function BulkForm({
         <TextInput
           label="Date"
           size="sm"
-          labelTooltip={`${DATE_INFO}: 2019-06-14 12:30, 2019-06-14, 2019-06 or 2019. Local time. Empty: left as it is.`}
+          labelTooltip={`2019-06-14 12:30, 2019-06-14, 2019-06 or 2019. Local time. Leave blank to keep the current date. ${DATE_INFO}.`}
           value={taken}
           onChange={setTaken}
           onEnter={save}

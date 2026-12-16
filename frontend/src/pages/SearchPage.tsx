@@ -107,7 +107,7 @@ type Props = {
   /** Whether the list shows a preview of each file. */
   hasThumbnails: boolean;
   onThumbnailsChange: (on: boolean) => void;
-  /** Whether the timeline of file dates shows above the results. */
+  /** Whether the timeline shows above the results. */
   hasTimeline: boolean;
   onTimelineChange: (on: boolean) => void;
   sort: Sort;
@@ -571,7 +571,7 @@ export function SearchPage({
               </StackItem>
               <InfoCheckbox
                 label="Without text"
-                info="Files without indexed body text, even if their metadata is searchable"
+                info="Files with no searchable text in their content, such as scans or music. Their titles and other metadata may still be searchable."
                 value={filters.noText}
                 onChange={v => set('noText', v)}
                 isDisabled={filters.text.trim() !== ''}

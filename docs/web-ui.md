@@ -17,10 +17,9 @@ running at login, see [In the background](#in-the-background).
 
 - Searches with all `find` filters plus a map bounding box, across four views:
   list, thumbnail grid, [map](#map), and [folders](#folders).
-- The list shows name, *Date* (when a photo or video was taken,
-  a [document date](metadata.md#documents) or an [audio date](metadata.md#audio)), *Added*, type, and size, with
-  clickable column headers to sort. A *Thumbnails* toggle adds row previews (off
-  by default to keep rows compact and skip preview loads).
+- The list shows name, *Date*, *Added*, type and size. Click a column header
+  to sort. A *Thumbnails* toggle adds row previews (off by default to keep
+  rows compact and skip preview loads).
 - *Artist* matches part of any track artist's name or the album artist's name.
   *Album* matches part of the album title. Both ignore case, treat punctuation
   literally and combine with each other and the other filters.
@@ -32,11 +31,11 @@ running at login, see [In the background](#in-the-background).
   (`*.jpg`, `*/2019/*.pdf`). An invalid pattern shows an error under the field.
 - Where files of mixed kinds are shown (list, folders, filters, timeline, bulk
   *Correct*), a file's date is called *Date*.
-- A file's details show its *Taken* time, or for documents and audio the *Date*, and
-  where it came from when that is the file name or a correction; for a book,
-  comic or Office document, its title, authors, publisher and the rest of its
-  metadata ([books](metadata.md#books-epub-mobi), [comics](metadata.md#comics-cbz-cbr),
-  [Office](metadata.md#office-documents)).
+- Details show *Taken* for photos and videos and *Date* for documents and
+  audio. They indicate when a date comes from the file name or a correction.
+- Details for books, comics and Office documents include the title, authors,
+  publisher and other metadata ([books](metadata.md#books-epub-mobi),
+  [comics](metadata.md#comics-cbz-cbr), [Office](metadata.md#office-documents)).
 - [Audio details](metadata.md#audio) show the title, artists, album, album
   artist, track and disc (such as *3 of 12*), release date, genres, composers,
   comment and duration when available. *Released* keeps the precision of the
@@ -217,9 +216,12 @@ version itself.
 
 ## Timeline
 
-Bars above the results show how many matching files have a date in each year,
-month, or day (photos and videos when taken, documents and audio by their file date).
-Counts include all matching pages. On the map they include only located files.
+Bars above the results count matching files by year, month or day across
+all pages. They use the same *Date* as the list, including corrections.
+For photos and videos this is when they were taken. For documents and audio
+it is the [document date](metadata.md#documents) or
+[release date](metadata.md#audio). A date can also come from the file name.
+On the map, only files with a location count.
 
 - The *Timeline* switch in the results toolbar shows or hides it (shown by
   default; the choice is [kept in this browser](#theme)). Hidden, it is not
