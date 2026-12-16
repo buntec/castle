@@ -1139,9 +1139,10 @@ pub mod tests {
 
     #[test]
     fn audio_dates_reindex_and_remove() {
-        use crate::audio::tests::mp3;
+        use crate::audio::tests::{flac, mp3};
         let (dir, store, mut conn) = setup("reindex-audio");
         let src = dir.join("src");
+        fs::write(src.join("song.flac"), flac()).unwrap();
         for (name, date) in [
             ("2020-01-02 day.mp3", "2019-06-14"),
             ("2020-01-02 year.mp3", "2019"),
@@ -1171,8 +1172,12 @@ pub mod tests {
         let before = snapshot(&conn);
         let (mut conn, _) = rebuild(&store, conn);
         assert_eq!(snapshot(&conn), before);
-        remove(&store, &mut conn, &[day], "test", true).unwrap();
+        let album = "SELECT count(*) FROM text_fts WHERE text_fts MATCH 'album:harbour'";
+        assert_eq!(count(&conn, album), 1);
+        let song = hash_of(&conn, "song.flac");
+        remove(&store, &mut conn, &[day, song], "test", true).unwrap();
         assert_eq!(count(&conn, "SELECT count(*) FROM audiometa"), 2);
+        assert_eq!(count(&conn, album), 0);
     }
 
     #[test]
