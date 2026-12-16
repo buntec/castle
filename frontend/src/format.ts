@@ -1,3 +1,5 @@
+import type {AudioMeta} from './api';
+
 const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
 
 /** Like castle's CLI: 512 B, 1.5 KiB. */
@@ -25,15 +27,48 @@ export function takenAt(iso: string | null): string {
 }
 
 /**
- * What a file's `taken_at` is called on its own: a document's date, a
- * photo's or video's capture time. Lists of mixed kinds say Date, with
+ * What a file's `taken_at` is called on its own: a document or audio file's
+ * date, a photo or video's capture time. Lists of mixed kinds say Date, with
  * `DATE_INFO` (`components/headerTips.tsx`) to explain it.
  */
 export function takenLabel(kind: string): string {
-  return kind === 'document' ? 'Date' : 'Taken';
+  return kind === 'document' || kind === 'audio' ? 'Date' : 'Taken';
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');
+
+function duration(ms: number): string {
+  const seconds = Math.floor(ms / 1000);
+  const minutes = Math.floor(seconds / 60);
+  const prefix = minutes < 60 ? minutes : `${Math.floor(minutes / 60)}:${pad(minutes % 60)}`;
+  return `${prefix}:${pad(seconds % 60)}`;
+}
+
+/** Rows for the details panel. A file can give a total without a position. */
+export function audioDetails(audio: AudioMeta | null): [string, string][] {
+  if (audio == null) return [];
+  const rows: [string, string][] = [];
+  function add(label: string, value: string | null) {
+    if (value) rows.push([label, value]);
+  }
+  function position(label: string, n: number | null, total: number | null) {
+    if (n != null) add(label, total == null ? String(n) : `${n} of ${total}`);
+    else if (total != null) add(`${label} total`, String(total));
+  }
+
+  add('Title', audio.title);
+  add('Artists', audio.artists.join('; '));
+  add('Album', audio.album);
+  add('Album artist', audio.album_artist);
+  position('Track', audio.track, audio.track_total);
+  position('Disc', audio.disc, audio.disc_total);
+  add('Released', audio.released);
+  add('Genres', audio.genres.join(', '));
+  add('Composers', audio.composers.join('; '));
+  add('Comment', audio.comment);
+  if (audio.duration_ms != null) add('Duration', duration(audio.duration_ms));
+  return rows;
+}
 
 /**
  * Unix seconds as local time, shaped like `takenAt`: 2019-06-14 12:30:00.

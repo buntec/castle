@@ -107,7 +107,7 @@ type Props = {
   /** Whether the list shows a preview of each file. */
   hasThumbnails: boolean;
   onThumbnailsChange: (on: boolean) => void;
-  /** Whether the timeline of capture dates shows above the results. */
+  /** Whether the timeline of file dates shows above the results. */
   hasTimeline: boolean;
   onTimelineChange: (on: boolean) => void;
   sort: Sort;
@@ -571,7 +571,7 @@ export function SearchPage({
               </StackItem>
               <InfoCheckbox
                 label="Without text"
-                info="Files with no searchable text, such as scans"
+                info="Files without indexed body text, even if their metadata is searchable"
                 value={filters.noText}
                 onChange={v => set('noText', v)}
                 isDisabled={filters.text.trim() !== ''}
@@ -630,6 +630,24 @@ export function SearchPage({
                 hasClear
                 width={160}
               />
+              <TextInput
+                label="Artist"
+                size="sm"
+                labelTooltip="Part of a track artist or album artist name. Not case-sensitive."
+                value={filters.artist}
+                onChange={v => set('artist', v)}
+                hasClear
+                width={160}
+              />
+              <TextInput
+                label="Album"
+                size="sm"
+                labelTooltip="Part of the album title. Not case-sensitive."
+                value={filters.album}
+                onChange={v => set('album', v)}
+                hasClear
+                width={160}
+              />
               <Tokenizer
                 label="Tags"
                 size="sm"
@@ -650,7 +668,7 @@ export function SearchPage({
               <TextInput
                 label="Date from"
                 size="sm"
-                labelTooltip="On or after this date: 2019, 2019-06 or 2019-06-01. When a photo or video was taken, or a document's date."
+                labelTooltip={`On or after this date: 2019, 2019-06 or 2019-06-01. ${DATE_INFO}.`}
                 value={filters.after}
                 onChange={v => set('after', v)}
                 hasClear
@@ -659,7 +677,7 @@ export function SearchPage({
               <TextInput
                 label="Date before"
                 size="sm"
-                labelTooltip="Before this date: 2019, 2019-07 or 2019-07-01. When a photo or video was taken, or a document's date."
+                labelTooltip={`Before this date: 2019, 2019-07 or 2019-07-01. ${DATE_INFO}.`}
                 value={filters.before}
                 onChange={v => set('before', v)}
                 hasClear

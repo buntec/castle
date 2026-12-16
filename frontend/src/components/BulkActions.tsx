@@ -20,6 +20,7 @@ import {useOcr} from '../ocr';
 import {goneHashes, removeAllowed} from '../remove';
 import {distinctTags, tagNames} from '../tags';
 import {tagItem, tagSource} from '../tagSource';
+import {DATE_INFO} from './headerTips';
 import {InfoCheckbox} from './InfoCheckbox';
 import {OcrForm} from './Ocr';
 import type {OcrOutcome} from './Ocr';
@@ -605,7 +606,7 @@ function BulkForm({
         <TextInput
           label="Date"
           size="sm"
-          labelTooltip="When a photo or video was taken, or a document's date: 2019-06-14 12:30, 2019-06-14, 2019-06 or 2019. Local time. Empty: left as it is."
+          labelTooltip={`${DATE_INFO}: 2019-06-14 12:30, 2019-06-14, 2019-06 or 2019. Local time. Empty: left as it is.`}
           value={taken}
           onChange={setTaken}
           onEnter={save}

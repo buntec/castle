@@ -2,7 +2,8 @@ import {InfoTip} from '@astryxdesign/core/InfoTip';
 import type {TablePlugin} from '@astryxdesign/core/Table';
 
 /** What a Date column, of files of mixed kinds, shows. */
-export const DATE_INFO = "When a photo or video was taken, or a document's date";
+export const DATE_INFO =
+  "When a photo or video was taken, a document's date, or an audio file's release date or date from its file name";
 
 /**
  * A table plugin that puts an InfoTip after the headers of the columns in

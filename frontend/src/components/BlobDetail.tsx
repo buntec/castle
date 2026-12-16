@@ -20,7 +20,7 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {Download, ExternalLink, Trash2, X as CloseIcon} from 'lucide-react';
 import {blob as fetchBlob, contentUrl, hasThumbnail, SignedOut, thumbnailUrl} from '../api';
 import type {Blob} from '../api';
-import {bytes, splitPath, takenAt, takenLabel, unixDate} from '../format';
+import {audioDetails, bytes, splitPath, takenAt, takenLabel, unixDate} from '../format';
 import {removeAllowed} from '../remove';
 import {CorrectionForm, TagEditor} from './Annotations';
 import {OcrSection} from './Ocr';
@@ -285,6 +285,9 @@ export function BlobDetail({
             {blob.camera != null && (
               <MetadataListItem label="Camera">{blob.camera}</MetadataListItem>
             )}
+            {audioDetails(blob.audio).map(([label, value]) => (
+              <MetadataListItem key={label} label={label}>{value}</MetadataListItem>
+            ))}
             {doc?.title != null && <MetadataListItem label="Title">{doc.title}</MetadataListItem>}
             {doc != null && doc.authors.length > 0 && (
               <MetadataListItem label={doc.authors.length === 1 ? 'Author' : 'Authors'}>

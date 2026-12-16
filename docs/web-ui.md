@@ -17,20 +17,31 @@ running at login, see [In the background](#in-the-background).
 
 - Searches with all `find` filters plus a map bounding box, across four views:
   list, thumbnail grid, [map](#map), and [folders](#folders).
-- The list shows name, *Date* (when a photo or video was taken, or a
-  document's [date](metadata.md#documents)), *Added*, type, and size, with
+- The list shows name, *Date* (when a photo or video was taken,
+  a [document date](metadata.md#documents) or an [audio date](metadata.md#audio)), *Added*, type, and size, with
   clickable column headers to sort. A *Thumbnails* toggle adds row previews (off
   by default to keep rows compact and skip preview loads).
+- *Artist* matches part of any track artist's name or the album artist's name.
+  *Album* matches part of the album title. Both ignore case, treat punctuation
+  literally and combine with each other and the other filters.
+- Text search includes audio titles, artists and albums. Try `title:rain`,
+  `author:robin` or `album:sky`. Audio with only metadata still matches
+  *Without text*.
 - The *Glob* switch next to *Path contains* makes it *Path matches*: a glob
   the whole path must match, as [`find --path-glob`](commands.md#--path-glob)
   (`*.jpg`, `*/2019/*.pdf`). An invalid pattern shows an error under the field.
 - Where files of mixed kinds are shown (list, folders, filters, timeline, bulk
   *Correct*), a file's date is called *Date*.
-- A file's details show its *Taken* time, or for a document its *Date*, and
+- A file's details show its *Taken* time, or for documents and audio the *Date*, and
   where it came from when that is the file name or a correction; for a book,
   comic or Office document, its title, authors, publisher and the rest of its
   metadata ([books](metadata.md#books-epub-mobi), [comics](metadata.md#comics-cbz-cbr),
   [Office](metadata.md#office-documents)).
+- [Audio details](metadata.md#audio) show the title, artists, album, album
+  artist, track and disc (such as *3 of 12*), release date, genres, composers,
+  comment and duration when available. *Released* keeps the precision of the
+  tag. A full release date sets *Date*. With only a year or month, or no
+  release date, *Date* can come from the file name.
 - *Added* is when the content was first ingested (since its last `remove`) in
   browser local time, matching `find --sort added`. (In [Folders](#folders),
   *Added* is per source path.)
@@ -207,9 +218,8 @@ version itself.
 ## Timeline
 
 Bars above the results show how many matching files have a date in each year,
-month, or day (photos and videos when taken, documents by their
-[date](metadata.md#documents); counting all matches, not just the visible
-page; on the map, only located files).
+month, or day (photos and videos when taken, documents and audio by their file date).
+Counts include all matching pages. On the map they include only located files.
 
 - The *Timeline* switch in the results toolbar shows or hides it (shown by
   default; the choice is [kept in this browser](#theme)). Hidden, it is not
