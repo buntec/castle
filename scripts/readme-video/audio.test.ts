@@ -10,9 +10,12 @@ test.skipIf(!Bun.which('ffmpeg'))('audio cache preserves FLAC credits and refres
   try {
     delete process.env.READMEVIDEO_FRESH;
     const dir = path.join(root, 'audio');
-    cachedAudio(dir);
+    const generated = cachedAudio(dir);
     const files = [...new Bun.Glob('Users/sam/**/*').scanSync({ cwd: dir, onlyFiles: true })];
     expect(files).toHaveLength(7);
+    expect(generated.toSorted()).toEqual(files.map(file => path.join(dir, file)).sort());
+    writeFileSync(path.join(dir, 'Users/sam/notes.txt'), 'unrelated');
+    expect(cachedAudio(dir)).toEqual(generated);
     const duet = path.join(dir, files.find(file => file.endsWith('02 Encre à flot.flac'))!);
     const bytes = readFileSync(duet);
     expect(bytes.includes('ARTIST=Rémi Pluvier')).toBe(true);

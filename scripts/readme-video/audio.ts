@@ -84,13 +84,14 @@ function manifest(dir: string) {
 }
 
 export function cachedAudio(dir = audioDir) {
+  const files = clips.map(({ file }) => path.join(dir, file));
   const list = path.join(dir, 'clips.json');
   if (
     !process.env.READMEVIDEO_FRESH &&
     lstatSync(list, { throwIfNoEntry: false })?.isFile() &&
-    clips.every(({ file }) => lstatSync(path.join(dir, file), { throwIfNoEntry: false })?.isFile()) &&
+    files.every(file => lstatSync(file, { throwIfNoEntry: false })?.isFile()) &&
     readFileSync(list, 'utf8') === manifest(dir)
-  ) return;
+  ) return files;
 
   const tmp = dir + '.tmp';
   rmSync(tmp, { recursive: true, force: true });
@@ -98,4 +99,5 @@ export function cachedAudio(dir = audioDir) {
   writeFileSync(path.join(tmp, 'clips.json'), manifest(tmp));
   rmSync(dir, { recursive: true, force: true });
   renameSync(tmp, dir);
+  return files;
 }

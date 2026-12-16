@@ -24,8 +24,8 @@ export function storeExists(dir: string): boolean {
   return false;
 }
 
-function ingest(tmp: string, source: string, root?: string) {
-  const args = ['run', '--quiet', '--', '--store', tmp, 'ingest', source, '--device', DEVICE, '--no-ocr'];
+function ingest(tmp: string, sources: string[], root?: string) {
+  const args = ['run', '--quiet', '--', '--store', tmp, 'ingest', ...sources, '--device', DEVICE, '--no-ocr'];
   if (root) args.push('--root-path', root);
   const result = spawnSync('cargo', args, { cwd: repo, stdio: 'inherit' });
   if (result.status !== 0) throw new Error('Creating the dev store failed');
@@ -39,11 +39,13 @@ async function seed(empty: boolean) {
     if (empty) {
       const source = path.join(staging, 'empty');
       mkdirSync(source, { recursive: true });
-      ingest(tmp, source);
+      ingest(tmp, [source]);
     } else {
-      await cachedSamples();
-      cachedAudio();
-      for (const root of [sampleDir, audioDir]) ingest(tmp, path.join(root, 'Users'), root);
+      // Only ingest the generated files, even if the cache contains other files.
+      const samples = await cachedSamples();
+      const audio = cachedAudio();
+      ingest(tmp, samples.map(sample => sample.file), sampleDir);
+      ingest(tmp, audio, audioDir);
     }
     renameSync(tmp, store);
   } finally {
