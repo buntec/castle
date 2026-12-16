@@ -1,5 +1,6 @@
 // Dev store only. The README video uploads the separate demo-samples tree.
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { HOME } from './samples';
@@ -75,21 +76,26 @@ function makeClip(file: string, tags: Clip['tags'], index: number) {
 }
 
 // Bump the version when makeClip changes how it encodes the same inputs.
-const manifest = JSON.stringify({ version: 1, clips });
+function manifest(dir: string) {
+  const hashes = clips.map(({ file }) =>
+    createHash('sha256').update(readFileSync(path.join(dir, file))).digest('hex'),
+  );
+  return JSON.stringify({ version: 1, clips, hashes });
+}
 
 export function cachedAudio(dir = audioDir) {
   const list = path.join(dir, 'clips.json');
   if (
     !process.env.READMEVIDEO_FRESH &&
     lstatSync(list, { throwIfNoEntry: false })?.isFile() &&
-    readFileSync(list, 'utf8') === manifest &&
-    clips.every(({ file }) => lstatSync(path.join(dir, file), { throwIfNoEntry: false })?.isFile())
+    clips.every(({ file }) => lstatSync(path.join(dir, file), { throwIfNoEntry: false })?.isFile()) &&
+    readFileSync(list, 'utf8') === manifest(dir)
   ) return;
 
   const tmp = dir + '.tmp';
   rmSync(tmp, { recursive: true, force: true });
   clips.forEach(({ file, tags }, i) => makeClip(path.join(tmp, file), tags, i));
-  writeFileSync(path.join(tmp, 'clips.json'), manifest);
+  writeFileSync(path.join(tmp, 'clips.json'), manifest(tmp));
   rmSync(dir, { recursive: true, force: true });
   renameSync(tmp, dir);
 }

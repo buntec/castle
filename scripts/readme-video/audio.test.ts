@@ -25,6 +25,11 @@ test.skipIf(!Bun.which('ffmpeg'))('audio cache preserves FLAC credits and refres
     cachedAudio(dir);
     expect(readFileSync(duet)).toEqual(bytes);
 
+    // An interrupted copy can leave every path present but lose the tags.
+    writeFileSync(duet, bytes.subarray(0, 120));
+    cachedAudio(dir);
+    expect(readFileSync(duet)).toEqual(bytes);
+
     const list = path.join(dir, 'clips.json');
     const manifest = readFileSync(list, 'utf8');
     const stale = JSON.parse(manifest);
