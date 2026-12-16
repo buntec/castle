@@ -9,7 +9,7 @@ Common tasks live in the [`justfile`](../justfile); run `just` to list them.
 | `just try <dirs>` | Ingest into a repo-local `.dev/store` (never your real store) |
 | `just run <args>` | Run Castle against `.dev/store` |
 | `just serve` | Start the web UI for `.dev/store` |
-| `just seed` | Create `.dev/store` from the [README video](#readme-video) samples if missing. The first run takes about a minute and needs Chromium (installed automatically), `ffmpeg` and `zip`. |
+| `just seed` | Create `.dev/store` from the [README video](#readme-video) samples and dev-only audio if missing. The first run takes about a minute and needs Chromium (installed automatically), `ffmpeg` and `zip`. |
 | `just dev` | Seed the store if missing, then start the backend and Vite with hot reload. If seeding fails, start empty. Use `just try <dirs>` to add files or `just reset` to retry on the next run. |
 | `just check-frontend` | Type-check, test, and run `astryx doctor` on `frontend/` |
 | `just docs` | Serve the docs website locally with live reload |
@@ -18,6 +18,15 @@ Common tasks live in the [`justfile`](../justfile); run `just` to list them.
 | `just basemap` | Regenerate the web UI's offline world map |
 | `just reset` | Delete `.dev/` |
 | `just scale [N]` | Benchmark on a synthetic corpus ([Performance](performance.md)) |
+
+Seeding skips existing stores. To get new samples, run `just reset` (deletes
+`.dev/`), then `just seed` or `just dev`. The two tagged albums and a simulated
+voice memo use synthesized tones. Their cache in `target/dev-audio` survives
+resets and stays separate from the README video. If you already have the video
+samples, the first seed with audio needs only `ffmpeg` to generate the clips.
+
+Once both caches are current, seeding needs no browser, `ffmpeg` or `zip`.
+To regenerate both sets, run `just reset` followed by `READMEVIDEO_FRESH=1 just seed`.
 
 Run `nix develop` for a shell with Rust, Bun, `just`, and all optional tools.
 Packaging and releases: [Installing](install.md).
@@ -82,7 +91,7 @@ also needs `zip`).
   (`samples.ts`), plus identical copies and similar versions of some for the
   Duplicates page, uploaded as device `laptop` under `/Users/sam`. Samples are
   cached in `target/demo-samples` (`READMEVIDEO_FRESH=1` remakes them).
-  `just reset` keeps this cache, so seeding again needs no browser, `ffmpeg` or `zip`.
+  `just reset` keeps this cache.
 - `castle serve` runs on a temporary store with a made-up `HOME` and no
   config. Two pages, dark and light, go through the scenes (`scenes.ts`) in
   step; the video wipes between them at each scene's end.
