@@ -869,7 +869,7 @@ pub mod tests {
             "SELECT hash FROM removed ORDER BY hash",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(taken_source, '') FROM media ORDER BY 1",
             "SELECT hash || ' ' || phash FROM phash ORDER BY 1",
-            "SELECT b.hash || ' ' || coalesce(t.body, '-') || ' ' || coalesce(t.title, '-') || ' ' || coalesce(t.author, '-') FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
+            "SELECT b.hash || ' ' || coalesce(t.body, '-') || ' ' || coalesce(t.title, '-') || ' ' || coalesce(t.author, '-') || ' ' || coalesce(t.album, '-') FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
             "SELECT hash || ' ' || coalesce(title, '') || ' ' || authors || ' ' || coalesce(language, '') || ' ' || coalesce(publisher, '') || ' ' || coalesce(published, '') || ' ' || coalesce(isbn, '') || ' ' || coalesce(identifier, '') || ' ' || subjects || ' ' || coalesce(description, '') || ' ' || coalesce(created, '') || ' ' || coalesce(modified, '') FROM docmeta ORDER BY 1",
             "SELECT json_array(hash, title, artists, album, album_artist, track, track_total, disc, disc_total, released, genres, composers, comment, duration_ms) FROM audiometa ORDER BY hash",
             "SELECT hash || ' ' || tag || ' ' || tag_key FROM tags ORDER BY 1",

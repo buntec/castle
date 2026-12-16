@@ -247,5 +247,5 @@ How `castle replicate TO` copies what `TO` lacks (see
 | `audiometa` | [Audio tags and duration](metadata.md#audio), including title, artists, album, track and release date |
 | `tags` | Active tags per blob, replayed from the log |
 | `corrections` | Manual capture time and location overrides from the log |
-| `text_fts` | SQLite FTS5 index over text, PDFs, DjVu, EPUBs, MOBIs, FictionBooks, comics' summaries, Office documents, and OCRed photos (first 1 MiB per blob), plus books', comics' and Office documents' titles and authors |
+| `text_fts` | SQLite FTS5 index over text, PDFs, DjVu, EPUBs, MOBIs, FictionBooks, comics' summaries, Office documents, and OCRed photos (first 1 MiB per blob), plus books', comics' and Office documents' titles and authors, and audio titles, artists and albums |
 | `log_state` | Highest applied log sequence number (behind log triggers rebuild) |

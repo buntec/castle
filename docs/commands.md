@@ -154,15 +154,23 @@ Filters combine with logical AND:
 
 | Filter | Matches |
 |--------|---------|
-| `TEXT` | Full text using [SQLite FTS5 syntax](https://sqlite.org/fts5.html#full_text_query_syntax): `lease AND 2019`, `"exact phrase"`; also a book's, comic's or Office document's title and authors, alone with `title:WORD`, `author:WORD` ([books](metadata.md#books-epub-mobi), [comics](metadata.md#comics-cbz-cbr), [Office](metadata.md#office-documents)) |
+| `TEXT` | Full text using [SQLite FTS5 syntax](https://sqlite.org/fts5.html#full_text_query_syntax), e.g. `lease AND 2019` or `"exact phrase"`. Includes titles (`title:WORD`), authors and artists (`author:WORD`), and albums (`album:WORD`) |
+| `--artist NAME` | Any track artist or the album artist containing `NAME` (literal substring, case-insensitive) |
+| `--album NAME` | Album name containing `NAME` (literal substring, case-insensitive) |
 | `--path S` | Source path containing `S` (literal substring, case-insensitive) |
 | `--path-glob G` | Source path matching the glob `G` as a whole (case-insensitive; see [below](#--path-glob)) |
 | `--kind K` | `image`, `video`, `audio`, `document`, `text`, `archive`, `other` |
 | `--mime P` | MIME type prefix: `image/`, `application/pdf` |
-| `--no-text` | Files with no indexed text (e.g. scans) |
+| `--no-text` | Files with no indexed body text, even if they have searchable metadata |
 | `--after` / `--before` | Capture time, [document date](metadata.md#documents) or [audio date](metadata.md#audio) as an ISO prefix: `2019`, `2019-06`, `2019-06-01` |
 | `--tag T` | Files with tag `T` (repeatable; must match all) |
 | `--near P` / `--radius KM` | Files within `KM` (default 5) of a place name or `LAT,LON` |
+
+Searchable metadata comes from [books](metadata.md#books-epub-mobi),
+[comics](metadata.md#comics-cbz-cbr), [Office documents](metadata.md#office-documents)
+and [audio](metadata.md#audio). For example, `castle find author:quill` can
+find both books and recordings. Use `castle find --artist quill --album harbour`
+to narrow the search to recordings.
 
 Output formats: a table (default), `--paths` (stored blob paths), `--hashes`
 (full hashes for piping into `castle tag`/`untag`/`ocr`), `--json`
@@ -518,7 +526,8 @@ castle export --folder laptop:/home/sam/Pictures --kind image --after 2019 -o ou
   numbers. Castle skips paths with `.` or `..` parts and files recorded as
   `/` with no filename to recreate, and reports how many it skipped.
 - All `find` filters apply (`--text QUERY`, `--path`, `--path-glob`, `--mime`,
-  `--no-text`, `--kind`, `--after`, `--before`, `--tag`, `--near`, `--radius`).
+  `--artist`, `--album`, `--no-text`, `--kind`, `--after`, `--before`, `--tag`,
+  `--near`, `--radius`).
   They test each path's current content (`--path` and `--path-glob` match the
   path itself); with
   `--all-versions`, a matching path brings all its versions.

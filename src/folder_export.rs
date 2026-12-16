@@ -683,11 +683,13 @@ pub fn run(store: &Store, conn: &Connection, args: Args) -> Result<()> {
 pub struct FolderFilters(pub FilterArgs);
 
 /// The ids of the filters' arguments.
-const FILTER_IDS: [&str; 11] = [
+const FILTER_IDS: [&str; 13] = [
     "text",
     "path",
     "path_glob",
     "mime",
+    "artist",
+    "album",
     "no_text",
     "kind",
     "after",

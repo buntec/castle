@@ -103,6 +103,17 @@ fn read_from(mut reader: impl Read + Seek + std::panic::UnwindSafe) -> Option<Au
 }
 
 impl AudioMeta {
+    /// The full-text author column includes the album artist once.
+    pub fn artists_joined(&self) -> Option<String> {
+        let mut names = self.artists.iter().map(String::as_str).collect::<Vec<_>>();
+        if let Some(artist) = &self.album_artist
+            && !self.artists.contains(artist)
+        {
+            names.push(artist);
+        }
+        (!names.is_empty()).then(|| names.join("; "))
+    }
+
     /// Earlier tags win, including the whole list for a repeated field.
     fn fill(&mut self, tag: &Tag) {
         use ItemKey::*;
@@ -376,6 +387,7 @@ pub mod tests {
     fn comments(cover: bool) -> Vec<u8> {
         let fields = [
             "TITLE=Light",
+            "ALBUM=Harbour",
             "TRACKNUMBER= 3 / 10 ",
             "DISCNUMBER=2/ 5",
             "ARTIST=Ada",
@@ -403,7 +415,7 @@ pub mod tests {
         out
     }
 
-    fn flac() -> Vec<u8> {
+    pub fn flac() -> Vec<u8> {
         flac_with_comments(comments(false))
     }
 

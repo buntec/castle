@@ -89,7 +89,7 @@ impl PathGlob {
 }
 
 /// Unicode default case folding, character by character, without context.
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     use caseless::Caseless;
     s.chars().default_case_fold().collect()
 }
@@ -298,6 +298,12 @@ pub struct FilterArgs {
     /// MIME type prefix, e.g. `image/`, `application/pdf`
     #[arg(long)]
     pub mime: Option<String>,
+    /// Substring of any track artist or the album artist (literal, case-insensitive)
+    #[arg(long, value_name = "NAME")]
+    pub artist: Option<String>,
+    /// Substring of the album name (literal, case-insensitive)
+    #[arg(long, value_name = "NAME")]
+    pub album: Option<String>,
     /// Only content without indexed text, e.g. scans: `--mime application/pdf --no-text`
     #[arg(long, conflicts_with = "text")]
     pub no_text: bool,
@@ -461,8 +467,27 @@ fn filter_sql(a: &FilterArgs) -> (String, Vec<Value>) {
 
     if let Some(q) = &a.text {
         push(
-            " AND b.id IN (SELECT rowid FROM text_fts WHERE text_fts MATCH ?)",
+            " AND b.id IN (SELECT rowid FROM text_fts WHERE text_fts MATCH fts_query(?))",
             q.clone(),
+        );
+    }
+    if let Some(artist) = &a.artist {
+        // Match individual names, never JSON punctuation or a pair of artists.
+        push(
+            " AND b.hash IN (SELECT a.hash FROM audiometa a
+             WHERE instr(unicode_fold(a.album_artist), ?) > 0",
+            fold(artist),
+        );
+        push(
+            " OR EXISTS (SELECT 1 FROM json_each(a.artists) j
+              WHERE instr(unicode_fold(j.value), ?) > 0))",
+            fold(artist),
+        );
+    }
+    if let Some(album) = &a.album {
+        push(
+            " AND b.hash IN (SELECT hash FROM audiometa WHERE instr(unicode_fold(album), ?) > 0)",
+            fold(album),
         );
     }
     if let Some(p) = &a.path {
@@ -660,6 +685,8 @@ impl FilterArgs {
     pub fn filters_content(&self) -> bool {
         self.text.is_some()
             || self.no_text
+            || self.artist.is_some()
+            || self.album.is_some()
             || self.mime.is_some()
             || self.kind.is_some()
             || self.after.is_some()
@@ -1984,6 +2011,90 @@ mod tests {
             .into_iter()
             .map(|h| h.paths[0].clone())
             .collect()
+    }
+
+    #[test]
+    fn audio_searches_titles_artists_and_albums_without_counting_tags_as_text() {
+        let conn = index_with(&[
+            ("/song.mp3", "audio/mpeg", None),
+            ("/other.mp3", "audio/mpeg", None),
+        ]);
+        let hash = format!("{:064x}", 1);
+        let mut a = Analysis {
+            mime: Some("audio/mpeg".into()),
+            kind: "audio",
+            media: None,
+            text: None,
+            phash: None,
+            doc: None,
+            audio: Some(crate::audio::AudioMeta {
+                title: Some("Lighthouse".into()),
+                artists: vec!["Ada Quill".into(), "Straße 50%_".into()],
+                album_artist: Some("The Chorus".into()),
+                album: Some("HÄFEN_% Harbour".into()),
+                ..Default::default()
+            }),
+        };
+        db::put_blob(&conn, &hash, 1, &a, 1).unwrap();
+        a.audio = Some(crate::audio::AudioMeta {
+            album: Some("HäfenXY Harbour".into()),
+            ..Default::default()
+        });
+        db::put_blob(&conn, &format!("{:064x}", 2), 1, &a, 1).unwrap();
+        let text = |q: &str| {
+            found(
+                &conn,
+                FilterArgs {
+                    text: Some(q.into()),
+                    ..Default::default()
+                }
+                .into(),
+            )
+        };
+        for q in [
+            "lighthouse",
+            "title:lighthouse",
+            "author:quill",
+            "author:straße",
+            "author:chorus",
+            "album:harbour AND quill",
+        ] {
+            assert_eq!(text(q), ["/song.mp3"], "{q}");
+        }
+        assert_eq!(text("album:harbour"), ["/other.mp3", "/song.mp3"]);
+        assert!(text("album:lighthouse OR title:quill OR body:harbour").is_empty());
+        assert!(!db::has_text(&conn, &hash).unwrap());
+        db::set_text(&conn, &hash, Some("fox")).unwrap();
+        assert_eq!(text("fox AND album:harbour"), ["/song.mp3"]);
+        db::set_text(&conn, &hash, None).unwrap();
+        assert_eq!(
+            text("title:lighthouse AND author:quill AND album:harbour"),
+            ["/song.mp3"]
+        );
+
+        let filter = |artist: Option<&str>, album: Option<&str>| FilterArgs {
+            artist: artist.map(Into::into),
+            album: album.map(Into::into),
+            ..Default::default()
+        };
+        for artist in ["uil", "RASSE 50%_", "CHOR"] {
+            let f = filter(Some(artist), None);
+            assert!(f.filters_content());
+            assert_eq!(found(&conn, f.into()), ["/song.mp3"]);
+        }
+        for artist in ["A_a", "Q%ll", "Quill; Straße", r#"",""#] {
+            assert!(found(&conn, filter(Some(artist), None).into()).is_empty());
+        }
+        let mut f = filter(None, Some("äfen_%"));
+        assert!(f.filters_content());
+        assert_eq!(matching_hashes(&conn, &f).unwrap(), HashSet::from([hash]));
+        f.artist = Some("Chorus".into());
+        f.no_text = true;
+        f.kind = Some("audio".into());
+        assert_eq!(matching_hashes(&conn, &f).unwrap().len(), 1);
+        f.kind = Some("document".into());
+        assert!(found(&conn, f.into()).is_empty());
+        assert!(found(&conn, filter(Some("Quill"), Some("XY")).into()).is_empty());
     }
 
     #[test]

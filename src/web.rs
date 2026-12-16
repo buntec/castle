@@ -987,6 +987,8 @@ struct FindQuery {
     path: Option<String>,
     /// A glob a path must match as a whole (`--path-glob`).
     path_glob: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
     mime: Option<String>,
     kind: Option<String>,
     /// Only blobs without indexed text.
@@ -1072,6 +1074,8 @@ impl FindQuery {
                 text,
                 no_text: self.no_text,
                 path: given(self.path),
+                artist: given(self.artist),
+                album: given(self.album),
                 path_glob,
                 mime: given(self.mime),
                 kind,
@@ -3837,6 +3841,43 @@ mod tests {
             result.err().unwrap().status,
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test]
+    async fn audio_filters_apply_to_web_search_and_folders() {
+        let (dir, store, mut conn) = crate::ingest::tests::setup("web-audio");
+        std::fs::write(dir.join("src/song.flac"), crate::audio::tests::flac()).unwrap();
+        crate::ingest::ingest(
+            &store,
+            &mut conn,
+            &[dir.join("src")],
+            &crate::ingest::tests::opts(),
+        )
+        .unwrap();
+        drop(conn);
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "test".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
+        let c = Some("castle_session_1=secret");
+        for (params, expected) in [
+            ("artist=bea&album=HAR&text=album:harbour", 1),
+            ("artist=band&album=other", 0),
+            ("artist=other&album=har", 0),
+        ] {
+            let (status, _, body) = call(&app, get(&format!("/api/find?{params}"), c)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(reply["hits"].as_array().unwrap().len(), expected, "{body}");
+        }
+        for params in ["artist=band", "album=har"] {
+            let (status, _, body) = call(&app, get(&format!("/api/folders?{params}"), c)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(reply["devices"][0]["files"], 1, "{body}");
+        }
     }
 
     #[tokio::test]

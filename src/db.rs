@@ -48,7 +48,8 @@ use crate::store;
 ///     and their types told from their entries (templates, macro-enabled).
 /// 22: audio tags, duration and dates. Bump for lofty upgrades that
 /// change extraction results.
-const SCHEMA_VERSION: i64 = 22;
+/// 23: audio titles, artists and albums in `text_fts`.
+const SCHEMA_VERSION: i64 = 23;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -75,7 +76,8 @@ const SCHEMA_VERSION: i64 = 22;
 /// 20: the same tables, before `docmeta.created` and `.modified` (a view
 ///     stands in; 17 to 19 lack them too).
 /// 21: before audio metadata (an empty table stands in).
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
+/// 22: audio metadata, before audio full-text search and `text_fts.album`.
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -208,9 +210,8 @@ INSERT OR IGNORE INTO log_state (id, applied_seq) VALUES (1, 0);
 
 -- rowid = blobs.id. Always address rows by rowid: filtering an FTS5 table on any
 -- other column is a full scan. `body` is the extracted text (NULL: none);
--- `title` and `author` a document's own (`docmeta`), so a search finds
--- books by them too (`title:word`, `author:word` for just those).
-CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(body, title, author);
+-- titles and authors include audio titles and artists. Only audio has albums.
+CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(body, title, author, album);
 -- Deleting a row removes its words from the full-text index at once, rather
 -- than marking them deleted until segments are merged.
 INSERT INTO text_fts (text_fts, rank) VALUES ('secure-delete', 1);
@@ -425,14 +426,89 @@ pub fn memory() -> Result<Connection> {
     create(Path::new(":memory:"))
 }
 
+/// FTS5 rejects a column filter for a missing column. On older indexes,
+/// exclude all available columns instead, so other terms in an OR still
+/// work. Skip quoted phrases, which can contain literal colons.
+fn older_fts_query(query: &str, version: i64) -> String {
+    use std::sync::LazyLock;
+    static FILTER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        // A column name, a brace-delimited list of names, or a quoted phrase.
+        regex::Regex::new(
+            r#"(?x)
+            (-\s*)? ( \{[a-zA-Z_"\s]+\} | "[a-zA-Z_]+" | \b[a-zA-Z_]+ ) \s* :
+            | "(?:""|[^"])*"
+            "#,
+        )
+        .unwrap()
+    });
+    let columns = if version < 17 {
+        "body"
+    } else {
+        "body title author"
+    };
+    FILTER
+        .replace_all(query, |m: &regex::Captures| {
+            let Some(names) = m.get(2) else {
+                return m[0].to_owned();
+            };
+            let names = names.as_str().trim_matches(['{', '}']);
+            let mut keep: Vec<_> = names.split_ascii_whitespace().collect();
+            let count = keep.len();
+            keep.retain(
+                |name| match name.trim_matches('"').to_ascii_lowercase().as_str() {
+                    "album" => false,
+                    "title" | "author" => version >= 17,
+                    _ => true,
+                },
+            );
+            if keep.len() == count {
+                return m[0].to_owned();
+            }
+            let negated = m.get(1).is_some();
+            if keep.is_empty() {
+                let sign = if negated { "" } else { "-" };
+                format!("{sign}{{{columns}}}:")
+            } else {
+                let sign = if negated { "-" } else { "" };
+                format!("{sign}{{{}}}:", keep.join(" "))
+            }
+        })
+        .into_owned()
+}
+
 /// Per-connection setup: lock timeout and SQL functions used by queries.
 fn prepare(conn: &Connection) -> Result<()> {
     conn.busy_timeout(Duration::from_secs(30))?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    conn.create_scalar_function(
+        "fts_query",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        move |ctx| {
+            let q = ctx.get::<String>(0)?;
+            Ok(if version < 23 {
+                older_fts_query(&q, version)
+            } else {
+                q
+            })
+        },
+    )?;
     conn.create_scalar_function(
         "unicode_lower",
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase())),
+    )?;
+    conn.create_scalar_function(
+        "unicode_fold",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(ctx
+                .get::<Option<String>>(0)?
+                .as_deref()
+                .map(crate::query::fold))
+        },
     )?;
     conn.create_scalar_function(
         "name_key",
@@ -547,11 +623,19 @@ pub fn put_blob(conn: &Connection, hash: &str, size: u64, a: &Analysis, at: i64)
         .execute([hash])?;
     if let Some(audio) = &a.audio {
         write_audiometa(conn, hash, audio)?;
+        let author = audio.artists_joined();
+        return write_fts(
+            conn,
+            id,
+            a.text.as_deref(),
+            audio.title.as_deref(),
+            author.as_deref(),
+            audio.album.as_deref(),
+        );
     }
-
     let title = a.doc.as_ref().and_then(|d| d.title.as_deref());
     let author = a.doc.as_ref().and_then(DocMeta::authors_joined);
-    write_fts(conn, id, a.text.as_deref(), title, author.as_deref())
+    write_fts(conn, id, a.text.as_deref(), title, author.as_deref(), None)
 }
 
 /// The full-text row of blob `id`: replaced, or deleted if it has nothing.
@@ -561,14 +645,15 @@ fn write_fts(
     body: Option<&str>,
     title: Option<&str>,
     author: Option<&str>,
+    album: Option<&str>,
 ) -> Result<()> {
     conn.prepare_cached("DELETE FROM text_fts WHERE rowid = ?1")?
         .execute([id])?;
-    if body.is_some() || title.is_some() || author.is_some() {
+    if body.is_some() || title.is_some() || author.is_some() || album.is_some() {
         conn.prepare_cached(
-            "INSERT INTO text_fts (rowid, body, title, author) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO text_fts (rowid, body, title, author, album) VALUES (?1, ?2, ?3, ?4, ?5)",
         )?
-        .execute(params![id, body, title, author])?;
+        .execute(params![id, body, title, author, album])?;
     }
     Ok(())
 }
@@ -688,13 +773,20 @@ pub fn set_text(conn: &Connection, hash: &str, text: Option<&str>) -> Result<()>
     let Some(id) = id else {
         bail!("blob {} is not in the index", &hash[..12.min(hash.len())]);
     };
-    // The title and author stay.
-    let (title, author): (Option<String>, Option<String>) = conn
-        .prepare_cached("SELECT title, author FROM text_fts WHERE rowid = ?1")?
-        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+    // Keep metadata when adding or clearing OCR text.
+    let (title, author, album): (Option<String>, Option<String>, Option<String>) = conn
+        .prepare_cached("SELECT title, author, album FROM text_fts WHERE rowid = ?1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?
         .unwrap_or_default();
-    write_fts(conn, id, text, title.as_deref(), author.as_deref())
+    write_fts(
+        conn,
+        id,
+        text,
+        title.as_deref(),
+        author.as_deref(),
+        album.as_deref(),
+    )
 }
 
 /// Whether the index has text for a blob.
@@ -1504,6 +1596,15 @@ pub mod tests {
         let conn = open_read_only(&path).unwrap();
         let info = crate::query::blob_info(&conn, H, 100).unwrap();
         assert_eq!((info.doc, info.text.as_deref()), (None, Some("fox")));
+        let filter = crate::query::FilterArgs {
+            text: Some("album:fox OR title:fox OR body:fox".into()),
+            ..Default::default()
+        };
+        assert!(
+            crate::query::matching_hashes(&conn, &filter)
+                .unwrap()
+                .contains(H)
+        );
         let a = crate::query::FindArgs {
             filter: crate::query::FilterArgs {
                 no_text: true,
@@ -1514,6 +1615,68 @@ pub mod tests {
         assert!(crate::query::search(&conn, &a).unwrap().0.is_empty());
         drop(conn);
         assert_eq!(state(&path).unwrap(), State::Stale, "nothing was written");
+    }
+
+    #[test]
+    fn version_22_searches_existing_text_and_audio_tags_read_only() {
+        use crate::query::{FilterArgs, matching_hashes};
+        let dir = crate::store::tests::temp_dir("db-v22");
+        let path = dir.join("index.sqlite");
+        let conn = create(&path).unwrap();
+        let mut a = analysis("audio/mpeg", None);
+        a.audio = Some(AudioMeta {
+            artists: vec!["Ada".into()],
+            album: Some("Harbour".into()),
+            ..Default::default()
+        });
+        put_blob(&conn, H, 3, &a, 1).unwrap();
+        let book = "b".repeat(64);
+        put_blob(&conn, &book, 3, &epub(None, Some("fox album:harbour")), 1).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE text_fts RENAME TO newer;
+             CREATE VIRTUAL TABLE text_fts USING fts5(body, title, author);
+             INSERT INTO text_fts(rowid, body, title, author)
+             SELECT rowid, body, title, author FROM newer WHERE body IS NOT NULL;
+             DROP TABLE newer;
+             PRAGMA user_version = 22;",
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(state(&path).unwrap(), State::Stale);
+        let conn = open_read_only(&path).unwrap();
+        let text = |q: &str| {
+            matching_hashes(
+                &conn,
+                &FilterArgs {
+                    text: Some(q.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        for q in [
+            "fox",
+            "author:quill",
+            "album:fox OR author:quill",
+            "{album body}:fox",
+            r#"{"ALBUM" "body"}:fox"#,
+            r#""album:harbour""#,
+            "-album:fox",
+        ] {
+            assert_eq!(text(q), HashSet::from([book.clone()]), "{q}");
+        }
+        assert!(text("album:harbour").is_empty());
+        let filter = FilterArgs {
+            artist: Some("ada".into()),
+            album: Some("HARBOUR".into()),
+            no_text: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            matching_hashes(&conn, &filter).unwrap(),
+            HashSet::from([H.to_owned()])
+        );
+        assert_eq!(state(&path).unwrap(), State::Stale);
     }
 
     #[test]
@@ -1533,6 +1696,16 @@ pub mod tests {
                 .is_none()
         );
         assert!(!conn.table_exists(Some("main"), "audiometa").unwrap());
+        let filter = crate::query::FilterArgs {
+            artist: Some("Ada".into()),
+            album: Some("Harbour".into()),
+            ..Default::default()
+        };
+        assert!(
+            crate::query::matching_hashes(&conn, &filter)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(state(&path).unwrap(), State::Stale);
     }
 
