@@ -92,7 +92,9 @@ indexed as `audio/m4a`.
   parsing fails, Castle tries again for duration alone.
 - To bound work on untrusted files, Castle skips tag extraction when ID3v2
   exceeds 2,048 frames, 256 KiB of non-picture payloads or 32 MiB overall.
-  Duration and filename dates can still be available.
+  Duration and filename dates can still be available. APE tags have the
+  same limits on items, text and total bytes. Oversized APE tags prevent
+  reading duration too.
 - Castle prefers a release date, then a recording date or year. A full day
   (`2019-06-14`) sets the file date. A year (`2019`) or month (`2019-06`)
   stays in the tags and leaves room for a [filename date](#dates-from-filenames).

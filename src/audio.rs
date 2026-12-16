@@ -1,6 +1,6 @@
 //! Audio tags and duration, from the bytes alone.
 
-mod id3;
+mod limits;
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
@@ -42,7 +42,7 @@ fn read_from(mut reader: impl Read + Seek + std::panic::UnwindSafe) -> Option<Au
         // on each ingest/reindex worker and discard unmapped items.
         apply_global_options(
             GlobalOptions::new()
-                .allocation_limit(id3::MAX_TAG)
+                .allocation_limit(limits::MAX_TAG)
                 .preserve_format_specific_items(false),
         );
         let ty = Probe::new(&mut reader)
@@ -61,7 +61,10 @@ fn read_from(mut reader: impl Read + Seek + std::panic::UnwindSafe) -> Option<Au
             FileType::Opus | FileType::Vorbis | FileType::Speex => false,
             _ => true,
         };
-        let tags = id3::within_limits(&mut reader, ty).unwrap_or(false);
+        if !limits::can_parse(&mut reader, ty).ok()? {
+            return None;
+        }
+        let tags = limits::read_tags(&mut reader, ty).unwrap_or(false);
         let mut parse = |tags| {
             reader.rewind().ok()?;
             // Do not search junk for an ID3 tag outside the checked region.
@@ -246,13 +249,44 @@ pub mod tests {
     }
 
     #[test]
+    fn ape_text_is_bounded_before_splitting_values() {
+        fn with_ape(text: &[u8], id3v1: bool) -> Option<AudioMeta> {
+            let mut data = frames();
+            let start = data.len();
+            data.extend((text.len() as u32).to_le_bytes());
+            data.extend(b"\0\0\0\0Artist\0");
+            data.extend(text);
+            let size = (data.len() - start + 32) as u32;
+            data.extend(b"APETAGEX");
+            data.extend(2000u32.to_le_bytes());
+            data.extend(size.to_le_bytes());
+            data.extend(1u32.to_le_bytes());
+            data.extend([0; 12]);
+            if id3v1 {
+                data.extend(b"TAG");
+                data.extend([0; 125]);
+            }
+            read_from(Cursor::new(data))
+        }
+
+        for id3v1 in [false, true] {
+            assert_eq!(
+                with_ape(b"Ada\0Bea", id3v1).unwrap().artists,
+                ["Ada", "Bea"]
+            );
+            let large = with_ape(&b"a\0".repeat(limits::MAX_TEXT), id3v1);
+            assert!(large.is_none());
+        }
+    }
+
+    #[test]
     fn bound_id3_before_parsing() {
         let mut many = Vec::new();
-        for i in 0..id3::MAX_FRAMES {
+        for i in 0..limits::MAX_FRAMES {
             many.extend(frame(b"TXXX", 0, format!("\0{i}\0x").as_bytes()));
         }
         let mut text = vec![0];
-        text.extend(b"a\0".repeat(id3::MAX_TEXT / 2));
+        text.extend(b"a\0".repeat(limits::MAX_TEXT / 2));
         let large = frame(b"TIT2", 0, &text);
         let chapter = frame(b"CHAP", 0, &[&[0; 17][..], &many].concat());
         for extra in [large, many, chapter] {
@@ -267,7 +301,7 @@ pub mod tests {
                 (FileType::Aiff, len.to_be_bytes()),
             ] {
                 let data = [&[0; 12][..], b"id3 ", &size, &tag].concat();
-                assert!(!id3::within_limits(&mut Cursor::new(data), ty).unwrap());
+                assert!(!limits::read_tags(&mut Cursor::new(data), ty).unwrap());
             }
         }
         let body = [

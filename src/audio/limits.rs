@@ -1,4 +1,4 @@
-//! Bound ID3v2 work before lofty inserts frames (quadratic for many
+//! Bound tag work before lofty inserts frames (quadratic for many
 //! distinct frames) or expands NUL-separated text into individual items.
 
 use std::io::{self, Read, Seek, SeekFrom};
@@ -23,7 +23,19 @@ fn bytes<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
     Ok(b)
 }
 
-pub fn within_limits(reader: &mut (impl Read + Seek), ty: FileType) -> io::Result<bool> {
+/// Lofty still processes APE footers with read_tags(false), and can
+/// miscompute the duration by subtracting the tag length twice.
+pub fn can_parse(reader: &mut (impl Read + Seek), ty: FileType) -> io::Result<bool> {
+    match ty {
+        FileType::Mpeg | FileType::Ape | FileType::WavPack | FileType::Mpc => {
+            ape_footer(reader, ty)
+        }
+        _ => Ok(true),
+    }
+}
+
+pub fn read_tags(reader: &mut (impl Read + Seek), ty: FileType) -> io::Result<bool> {
+    reader.rewind()?;
     let mut budget = Budget::default();
     match ty {
         FileType::Wav | FileType::Aiff => {
@@ -191,4 +203,65 @@ impl Budget {
 fn skip_id(reader: &mut impl Read) -> io::Result<()> {
     while bytes::<1>(reader)? != [0] {}
     Ok(())
+}
+
+/// APEv2 can follow MPEG frames as well as Monkey's Audio. Like ID3,
+/// each NUL-separated text value becomes a separate allocation in lofty.
+fn ape_footer(reader: &mut (impl Read + Seek), ty: FileType) -> io::Result<bool> {
+    let mut end = reader.seek(SeekFrom::End(0))?;
+    // The footer precedes ID3v1. "APETAGEX" itself also contains "TAG".
+    if end >= 131 {
+        reader.seek(SeekFrom::End(-131))?;
+        let marker = bytes::<8>(reader)?;
+        if &marker != b"APETAGEX" && &marker[3..6] == b"TAG" {
+            end -= 128;
+        }
+    }
+    if end < 32 {
+        return Ok(true);
+    }
+    reader.seek(SeekFrom::Start(end - 32))?;
+    let mut footer = bytes::<32>(reader)?;
+    // MPEG may also have Lyrics3 between APE and ID3v1.
+    if ty == FileType::Mpeg && matches!(&footer[23..], b"LYRICSEND" | b"LYRICS200") {
+        let start = end.saturating_sub(1_000_014);
+        reader.seek(SeekFrom::Start(start))?;
+        let mut tail = vec![0; (end - start) as usize];
+        reader.read_exact(&mut tail)?;
+        let Some(pos) = memchr::memmem::rfind(&tail, b"LYRICSBEGIN") else {
+            return Ok(false);
+        };
+        end = start + pos as u64;
+        if end < 32 {
+            return Ok(true);
+        }
+        reader.seek(SeekFrom::Start(end - 32))?;
+        footer = bytes(reader)?;
+    }
+    if &footer[..8] != b"APETAGEX" {
+        return Ok(true);
+    }
+    let size = u32::from_le_bytes(footer[12..16].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(footer[16..20].try_into().unwrap()) as usize;
+    if !(32..=MAX_TAG).contains(&size) || size as u64 > end || count > MAX_FRAMES {
+        return Ok(false);
+    }
+    reader.seek(SeekFrom::Start(end - size as u64))?;
+    let mut items = reader.take((size - 32) as u64);
+    let mut text = 0;
+    for _ in 0..count {
+        let len = u32::from_le_bytes(bytes(&mut items)?);
+        let flags = u32::from_le_bytes(bytes(&mut items)?);
+        // The key is NUL terminated and at most 255 bytes.
+        let mut key = (&mut items).take(256);
+        skip_id(&mut key)?;
+        if (flags >> 1) & 3 == 0 {
+            text += u64::from(len);
+        }
+        if text > MAX_TEXT as u64 || u64::from(len) > items.limit() {
+            return Ok(false);
+        }
+        io::copy(&mut (&mut items).take(u64::from(len)), &mut io::sink())?;
+    }
+    Ok(true)
 }
