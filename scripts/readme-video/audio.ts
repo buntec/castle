@@ -74,12 +74,22 @@ function makeClip(file: string, tags: Clip['tags'], index: number) {
   utimesSync(file, modified, modified);
 }
 
+// Bump the version when makeClip changes how it encodes the same inputs.
+const manifest = JSON.stringify({ version: 1, clips });
+
 export function cachedAudio(dir = audioDir) {
-  if (clips.every(({ file }) => lstatSync(path.join(dir, file), { throwIfNoEntry: false })?.isFile())) return;
+  const list = path.join(dir, 'clips.json');
+  if (
+    !process.env.READMEVIDEO_FRESH &&
+    lstatSync(list, { throwIfNoEntry: false })?.isFile() &&
+    readFileSync(list, 'utf8') === manifest &&
+    clips.every(({ file }) => lstatSync(path.join(dir, file), { throwIfNoEntry: false })?.isFile())
+  ) return;
 
   const tmp = dir + '.tmp';
   rmSync(tmp, { recursive: true, force: true });
   clips.forEach(({ file, tags }, i) => makeClip(path.join(tmp, file), tags, i));
+  writeFileSync(path.join(tmp, 'clips.json'), manifest);
   rmSync(dir, { recursive: true, force: true });
   renameSync(tmp, dir);
 }

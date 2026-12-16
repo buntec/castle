@@ -1,12 +1,14 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { cachedAudio } from './audio';
 
-test.skipIf(!Bun.which('ffmpeg'))('audio cache preserves FLAC credits and rebuilds missing clips', () => {
+test.skipIf(!Bun.which('ffmpeg'))('audio cache preserves FLAC credits and refreshes stale or missing clips', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'castle-audio-'));
+  const fresh = process.env.READMEVIDEO_FRESH;
   try {
+    delete process.env.READMEVIDEO_FRESH;
     const dir = path.join(root, 'audio');
     cachedAudio(dir);
     const files = [...new Bun.Glob('Users/sam/**/*').scanSync({ cwd: dir, onlyFiles: true })];
@@ -22,7 +24,24 @@ test.skipIf(!Bun.which('ffmpeg'))('audio cache preserves FLAC credits and rebuil
     rmSync(duet);
     cachedAudio(dir);
     expect(readFileSync(duet)).toEqual(bytes);
+
+    const list = path.join(dir, 'clips.json');
+    const manifest = readFileSync(list, 'utf8');
+    const stale = JSON.parse(manifest);
+    stale.clips[0].tags.genre = 'Old genre';
+    writeFileSync(list, JSON.stringify(stale));
+    utimesSync(duet, 100, 100);
+    cachedAudio(dir);
+    expect(readFileSync(list, 'utf8')).toBe(manifest);
+    expect(statSync(duet).mtimeMs).not.toBe(100000);
+
+    utimesSync(duet, 100, 100);
+    process.env.READMEVIDEO_FRESH = '1';
+    cachedAudio(dir);
+    expect(statSync(duet).mtimeMs).not.toBe(100000);
   } finally {
+    if (fresh === undefined) delete process.env.READMEVIDEO_FRESH;
+    else process.env.READMEVIDEO_FRESH = fresh;
     rmSync(root, { recursive: true, force: true });
   }
 });
