@@ -1240,8 +1240,38 @@ mod tests {
     }
 
     #[test]
+    fn all_search_filters_require_folder_on_export() {
+        use clap::{Args as _, Parser};
+        let filters = FilterArgs::augment_args(clap::Command::new("filters"));
+        let ids: HashSet<_> = filters
+            .get_arguments()
+            .map(|a| a.get_id().as_str())
+            .collect();
+        assert_eq!(ids, HashSet::from(FILTER_IDS));
+
+        for flag in ["--artist", "--album"] {
+            let err = crate::Cli::try_parse_from(["castle", "export", "abcdef", flag, "name"])
+                .err()
+                .expect("a filter requires --folder");
+            assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+            assert!(err.to_string().contains("--folder"), "{err}");
+            crate::Cli::try_parse_from([
+                "castle",
+                "export",
+                "--folder",
+                "test:/music",
+                flag,
+                "name",
+            ])
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn search_filters_narrow_the_export() {
         let (dir, store, mut conn) = setup("folder-filters");
+        let song = crate::audio::tests::flac();
+        fs::write(dir.join("src/b/song.flac"), &song).unwrap();
         fs::write(dir.join("src/b/scan"), b"%PDF-1.4\n%%EOF\n").unwrap();
         ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
         let out = dir.join("text");
@@ -1269,6 +1299,13 @@ mod tests {
         run(&store, &conn, a).unwrap();
         assert_eq!(tree(&out).len(), 1);
         assert!(out.join("b/scan").is_file(), "the name is kept as it was");
+        let out = dir.join("music");
+        let mut a = args(folder(&conn, "/b"), &out);
+        a.filter.artist = Some("Bea".into());
+        a.filter.album = Some("Harbour".into());
+        run(&store, &conn, a).unwrap();
+        assert_eq!(listing(&out.join("b")), ["song.flac"]);
+        assert_eq!(fs::read(out.join("b/song.flac")).unwrap(), song);
         // Nothing matches: nothing is written.
         let out = dir.join("none");
         let mut a = args(folder(&conn, "/b"), &out.join("x.zip"));
