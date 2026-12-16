@@ -61,7 +61,7 @@ export type Blob = {
   mime: string | null;
   first_seen: number;
   taken_at: string | null;
-  /** exif, metadata (videos, PDFs), filename or corrected (set by hand). */
+  /** exif, metadata (videos, audio, documents), filename or corrected (set by hand). */
   taken_source: string | null;
   lat: number | null;
   lon: number | null;
@@ -75,6 +75,7 @@ export type Blob = {
   sources: SourceRef[];
   /** What a document or book says about itself (EPUB, MOBI, FB2 metadata). */
   doc: DocMeta | null;
+  audio: AudioMeta | null;
   text: string | null;
   text_truncated: boolean;
   /** The name export gives it, as text: bytes that are not UTF-8 as `\xNN`. */
@@ -107,6 +108,22 @@ export type SimilarPhoto = {
   /** Bits in which the perceptual hashes differ, of 64. */
   distance: number;
   sources: SourceRef[];
+};
+
+export type AudioMeta = {
+  title: string | null;
+  artists: string[];
+  album: string | null;
+  album_artist: string | null;
+  track: number | null;
+  track_total: number | null;
+  disc: number | null;
+  disc_total: number | null;
+  released: string | null;
+  genres: string[];
+  composers: string[];
+  comment: string | null;
+  duration_ms: number | null;
 };
 
 export type DocMeta = {
@@ -195,6 +212,8 @@ export type Filters = {
   /** Whether `path` is a glob (`path_glob`), not a literal (`path`). */
   pathGlob: boolean;
   mime: string;
+  artist: string;
+  album: string;
   kind: Kind | null;
   /** Only files without indexed text, such as scanned PDFs. */
   noText: boolean;
@@ -213,6 +232,8 @@ export const NO_FILTERS: Filters = {
   path: '',
   pathGlob: false,
   mime: '',
+  artist: '',
+  album: '',
   kind: null,
   noText: false,
   after: '',
@@ -226,10 +247,7 @@ export const NO_FILTERS: Filters = {
 /** Whether any filter narrows the search. `pathGlob` alone does not: it
  *  only says how `path` is read. */
 export function hasAnyFilter(f: Filters): boolean {
-  const {pathGlob: _, ...filters} = f;
-  return Object.values(filters).some(v =>
-    Array.isArray(v) ? v.length > 0 : v != null && v !== '' && v !== false,
-  );
+  return filterParams(f, false).size > 0;
 }
 
 /** What results are ordered by; results without the value come last. */

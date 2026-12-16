@@ -1,5 +1,5 @@
 import {expect, test} from 'bun:test';
-import {ApiError, filterParams, hasAnyFilter, isGlobError, NO_FILTERS} from './api';
+import {ApiError, filterParams, folderZipUrl, hasAnyFilter, isGlobError, NO_FILTERS} from './api';
 
 test('the path is sent as a literal, or as a glob with the toggle on', () => {
   const path = {...NO_FILTERS, path: ' 2019/ '};
@@ -30,4 +30,19 @@ test("a glob error is the server's refusal of the pattern", () => {
   expect(isGlobError(new ApiError(400, 'fts5: syntax error near "AND"'))).toBe(false);
   expect(isGlobError(new ApiError(503, glob))).toBe(false);
   expect(isGlobError(null)).toBe(false);
+});
+
+test('artist and album stay literal in search and folder download URLs', () => {
+  const filters = {...NO_FILTERS, artist: ' Sage, Reed ', album: ' Sun & Sky 100%_ ', noText: true};
+  const expected = {artist: 'Sage, Reed', album: 'Sun & Sky 100%_', no_text: 'true'};
+  expect(Object.fromEntries(filterParams(filters, false))).toEqual(expected);
+  const zip = new URL(folderZipUrl(filters, 'desk', 'music', false), 'http://localhost');
+  expect(zip.searchParams.get('artist')).toBe(expected.artist);
+  expect(zip.searchParams.get('album')).toBe(expected.album);
+  expect(hasAnyFilter({...NO_FILTERS, artist: 'Reed'})).toBe(true);
+  expect(hasAnyFilter({...NO_FILTERS, album: 'Sky'})).toBe(true);
+  const blank = {...NO_FILTERS, artist: ' ', album: ' '};
+  expect(filterParams(blank, false).toString()).toBe('');
+  expect(hasAnyFilter(blank)).toBe(false);
+  expect(hasAnyFilter({...blank, tags: ['live']})).toBe(true);
 });
