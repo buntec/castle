@@ -107,6 +107,7 @@ fn read_commands_print_json() {
 
     // show: the API's details, with where the blob is stored.
     let (blob, _) = c.json(&["show", &hash[..8], "--json"]);
+    assert_eq!(blob.get("audio"), Some(&serde_json::Value::Null));
     assert_eq!(blob["hash"], json!(hash));
     assert_eq!(blob["text"], json!("the lease for the flat\n"));
     assert_eq!(blob["text_truncated"], json!(false));

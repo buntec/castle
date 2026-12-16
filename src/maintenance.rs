@@ -871,6 +871,7 @@ pub mod tests {
             "SELECT hash || ' ' || phash FROM phash ORDER BY 1",
             "SELECT b.hash || ' ' || coalesce(t.body, '-') || ' ' || coalesce(t.title, '-') || ' ' || coalesce(t.author, '-') FROM text_fts t JOIN blobs b ON b.id = t.rowid ORDER BY 1",
             "SELECT hash || ' ' || coalesce(title, '') || ' ' || authors || ' ' || coalesce(language, '') || ' ' || coalesce(publisher, '') || ' ' || coalesce(published, '') || ' ' || coalesce(isbn, '') || ' ' || coalesce(identifier, '') || ' ' || subjects || ' ' || coalesce(description, '') || ' ' || coalesce(created, '') || ' ' || coalesce(modified, '') FROM docmeta ORDER BY 1",
+            "SELECT json_array(hash, title, artists, album, album_artist, track, track_total, disc, disc_total, released, genres, composers, comment, duration_ms) FROM audiometa ORDER BY hash",
             "SELECT hash || ' ' || tag || ' ' || tag_key FROM tags ORDER BY 1",
             "SELECT hash || ' ' || coalesce(taken_at, '') || ' ' || coalesce(lat, '') || ' ' || coalesce(lon, '') FROM corrections ORDER BY 1",
         ] {
@@ -1118,6 +1119,44 @@ pub mod tests {
         let conn = db::open(&store.index_path()).unwrap();
         assert_eq!(snapshot(&conn), before);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn audio_dates_reindex_and_remove() {
+        use crate::audio::tests::mp3;
+        let (dir, store, mut conn) = setup("reindex-audio");
+        let src = dir.join("src");
+        for (name, date) in [
+            ("2020-01-02 day.mp3", "2019-06-14"),
+            ("2020-01-02 year.mp3", "2019"),
+            ("month.mp3", "2019-06"),
+        ] {
+            fs::write(src.join(name), mp3(4, date)).unwrap();
+        }
+        ingest(&store, &mut conn, &[src], &opts()).unwrap();
+        let day = hash_of(&conn, "day.mp3");
+        let year = hash_of(&conn, "year.mp3");
+        let month = hash_of(&conn, "month.mp3");
+        let show = |hash: &str| {
+            serde_json::to_value(crate::query::blob_info(&conn, hash, 0).unwrap()).unwrap()
+        };
+        let a = show(&day);
+        assert_eq!(a["taken_at"], "2019-06-14");
+        assert_eq!(a["taken_source"], "metadata");
+        assert_eq!(a["audio"]["artists"], serde_json::json!(["Ada", "Bea"]));
+        assert_eq!(a["audio"]["track_total"], 10);
+        let a = show(&year);
+        assert_eq!(a["audio"]["released"], "2019");
+        assert_eq!(a["taken_at"], "2020-01-02");
+        assert_eq!(a["taken_source"], "filename");
+        let a = show(&month);
+        assert_eq!(a["audio"]["released"], "2019-06");
+        assert!(a["taken_at"].is_null());
+        let before = snapshot(&conn);
+        let (mut conn, _) = rebuild(&store, conn);
+        assert_eq!(snapshot(&conn), before);
+        remove(&store, &mut conn, &[day], "test", true).unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM audiometa"), 2);
     }
 
     #[test]

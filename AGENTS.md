@@ -45,6 +45,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/remote.rs`     | `replicate HOST:PATH`: over SSH, stdio protocol         |
 | `src/backup.rs`     | `backup`, `restore` with restic; `locked`               |
 | `src/extract.rs`    | type sniffing, metadata, text: a pure function of bytes |
+| `src/audio.rs`      | audio tags and duration via lofty |
 | `src/raw.rs`        | camera RAW types and where their EXIF is                |
 | `src/epub.rs`       | EPUB text (spine order) and Dublin Core metadata        |
 | `src/mobi.rs`       | MOBI/AZW/AZW3 (PalmDB): text records, EXTH metadata     |

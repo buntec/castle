@@ -67,6 +67,31 @@ new metadata (`castle reindex --ocr` for scanned PDFs).
   container's `creation_time` is used as UTC (shown with `Z`), though some
   cameras write local time there.
 
+## Audio
+
+`castle show` reads the indexed tags and duration of audio files. Castle uses
+lofty during ingest and reindex, so audio needs no external tools. Duration
+can be available even without tags. M4B audiobooks with the M4B brand are
+indexed as `audio/m4a`.
+
+| Tag format | Fields Castle reads when present |
+| --- | --- |
+| ID3v2 (MP3, AAC, WAV, AIFF) | Title, artists, album, album artist, track and disc numbers and totals, release date, genres, composers, comment |
+| ID3v1 (MP3) | Title, artist, album, year, genre, comment and, in v1.1, track number |
+| Vorbis comments (FLAC, Ogg Vorbis, Opus) | Same fields as ID3v2, including repeated artists, genres and composers |
+| MP4 iTunes tags (M4A, M4B) | Same fields as ID3v2, including track and disc totals |
+| APEv2 (APE, MP3) | Same fields as ID3v2 |
+| WAV INFO | Title, artist, album, track number and total, date, genre, composer, comment |
+| AIFF text | Title, artist, annotation (comment) |
+
+- The format's primary tag takes precedence. Other tags fill missing fields.
+  Castle keeps up to 100 distinct entries per list and 1,000 characters per
+  value. It skips cover art and compressed ID3 frames.
+- Castle prefers a release date, then a recording date or year. A full day
+  (`2019-06-14`) sets the file date. A year (`2019`) or month (`2019-06`)
+  stays in the tags and leaves room for a [filename date](#dates-from-filenames).
+- Unsupported or unreadable audio can still be stored and dated by filename.
+
 ## Documents
 
 Documents get a date, so they work with `find --after`/`--before`,
@@ -296,7 +321,7 @@ binary formats (`.doc`, `.xls`, `.ppt`) get no text or metadata.
 
 ## Dates from filenames
 
-Photos and videos without a capture time in their metadata, and
+Photos and videos without a capture time, [audio](#audio) without a release day, and
 [documents](#documents) without a publication day in theirs (all but some
 EPUBs, MOBIs, FictionBooks and comics), get dates parsed from source filenames such as
 `IMG_20150614_123045.jpg`, `VID_20150614_123045.mp4` or

@@ -160,7 +160,7 @@ Filters combine with logical AND:
 | `--kind K` | `image`, `video`, `audio`, `document`, `text`, `archive`, `other` |
 | `--mime P` | MIME type prefix: `image/`, `application/pdf` |
 | `--no-text` | Files with no indexed text (e.g. scans) |
-| `--after` / `--before` | Capture time (a document's [date](metadata.md#documents)) as an ISO prefix: `2019`, `2019-06`, `2019-06-01` |
+| `--after` / `--before` | Capture time, [document date](metadata.md#documents) or [audio date](metadata.md#audio) as an ISO prefix: `2019`, `2019-06`, `2019-06-01` |
 | `--tag T` | Files with tag `T` (repeatable; must match all) |
 | `--near P` / `--radius KM` | Files within `KM` (default 5) of a place name or `LAT,LON` |
 
@@ -336,10 +336,16 @@ castle show 6d941b40 --json | jq .stored_at
   - `hash`, `size`, `kind`, `mime`, `first_seen`, `camera`, `tags`
   - `taken_at`, `taken_source`: `exif` (photos), `metadata` (videos' container,
     PDFs' Info dictionary, ebooks' and comics' publication date, Office
-    documents' creation date), `filename`, or `corrected`
+    documents' creation date, audio release day), `filename`, or `corrected`
   - `lat`, `lon`, `location_corrected`, `found` (original metadata when
     corrected)
   - `sources`, `similar` (up to 12 photos)
+  - `audio` contains [audio metadata](metadata.md#audio) or is `null` when
+    none is available. Fields are `title`, `artists` (list), `album`,
+    `album_artist`, `track`, `track_total`, `disc`, `disc_total`, `released`,
+    `genres` (list), `composers` (list), `comment` and `duration_ms` (milliseconds).
+    A full release day sets `taken_at` ahead of the filename. A year or month
+    alone stays in `released` and the first dated filename supplies `taken_at`.
   - `doc`: what a book or document says about itself
     ([EPUB, MOBI](metadata.md#books-epub-mobi), [FB2](metadata.md#fictionbook-fb2),
     [comic](metadata.md#comics-cbz-cbr), [Office](metadata.md#office-documents)),
