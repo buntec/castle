@@ -435,12 +435,18 @@ fn older_fts_query(query: &str, version: i64) -> String {
         // A column name, a brace-delimited list of names, or a quoted phrase.
         regex::Regex::new(
             r#"(?x)
-            (-\s*)? ( \{[a-zA-Z_"\s]+\} | "[a-zA-Z_]+" | \b[a-zA-Z_]+ ) \s* :
+            (-\s*)?
+            ( \{(?:[a-zA-Z_\s]|"(?:""|[^"])*")+\} | "[a-zA-Z_]+" | \b[a-zA-Z_]+ )
+            \s* :
             | "(?:""|[^"])*"
             "#,
         )
         .unwrap()
     });
+    // FTS5 allows a quoted name next to a bare one without a space.
+    // A doubled quote stays inside its name, as in a quoted phrase.
+    static NAME: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#""(?:""|[^"])*"|[a-zA-Z_]+"#).unwrap());
     let columns = if version < 17 {
         "body"
     } else {
@@ -451,16 +457,19 @@ fn older_fts_query(query: &str, version: i64) -> String {
             let Some(names) = m.get(2) else {
                 return m[0].to_owned();
             };
-            let names = names.as_str().trim_matches(['{', '}']);
-            let mut keep: Vec<_> = names.split_ascii_whitespace().collect();
+            let mut keep: Vec<_> = NAME.find_iter(names.as_str()).map(|n| n.as_str()).collect();
             let count = keep.len();
-            keep.retain(
-                |name| match name.trim_matches('"').to_ascii_lowercase().as_str() {
+            keep.retain(|name| {
+                let name = name
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(name);
+                match name.to_ascii_lowercase().as_str() {
                     "album" => false,
                     "title" | "author" => version >= 17,
                     _ => true,
-                },
-            );
+                }
+            });
             if keep.len() == count {
                 return m[0].to_owned();
             }
@@ -1660,12 +1669,21 @@ pub mod tests {
             "album:fox OR author:quill",
             "{album body}:fox",
             r#"{"ALBUM" "body"}:fox"#,
+            r#"{body"album"}:fox"#,
+            r#"{"album"body}:fox"#,
             r#""album:harbour""#,
             "-album:fox",
         ] {
             assert_eq!(text(q), HashSet::from([book.clone()]), "{q}");
         }
         assert!(text("album:harbour").is_empty());
+        assert!(text(r#"-{body"album"}:fox"#).is_empty());
+        // A literal quote inside an unknown column name must still be an error.
+        let bad = FilterArgs {
+            text: Some(r#"{"body""album"}:fox"#.into()),
+            ..Default::default()
+        };
+        assert!(matching_hashes(&conn, &bad).is_err());
         let filter = FilterArgs {
             artist: Some("ada".into()),
             album: Some("HARBOUR".into()),
