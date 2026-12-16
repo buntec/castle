@@ -7,6 +7,7 @@ use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
 use lofty::config::{GlobalOptions, ParseOptions, ParsingMode, apply_global_options};
+use lofty::file::FileType;
 use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::Tag;
@@ -48,6 +49,18 @@ fn read_from(mut reader: impl Read + Seek + std::panic::UnwindSafe) -> Option<Au
             .guess_file_type()
             .ok()?
             .file_type()?;
+        // Keep Vorbis number pairs intact until both sides are trimmed.
+        // FLAC can also start with ID3v2.3, which needs date conversion.
+        let conversions = match ty {
+            FileType::Flac => {
+                let mut marker = [0; 3];
+                reader.read_exact(&mut marker).ok()?;
+                reader.rewind().ok()?;
+                &marker == b"ID3"
+            }
+            FileType::Opus | FileType::Vorbis | FileType::Speex => false,
+            _ => true,
+        };
         let tags = id3::within_limits(&mut reader, ty).unwrap_or(false);
         let mut parse = |tags| {
             reader.rewind().ok()?;
@@ -56,6 +69,7 @@ fn read_from(mut reader: impl Read + Seek + std::panic::UnwindSafe) -> Option<Au
                 .read_cover_art(false)
                 .parsing_mode(ParsingMode::Relaxed)
                 .max_junk_bytes(0)
+                .implicit_conversions(conversions)
                 .read_tags(tags);
             Probe::with_file_type(&mut reader, ty)
                 .options(options)
@@ -89,9 +103,14 @@ impl AudioMeta {
     /// Earlier tags win, including the whole list for a repeated field.
     fn fill(&mut self, tag: &Tag) {
         use ItemKey::*;
-        let number = |key| {
-            tag.get_strings(key)
-                .find_map(|s| s.trim().parse::<u32>().ok())
+        let number = |s: &str| s.trim().parse::<u32>().ok();
+        let fill_pair = |current: &mut Option<u32>, total: &mut Option<u32>, key, total_key| {
+            *total = total.or_else(|| tag.get_strings(total_key).find_map(number));
+            for value in tag.get_strings(key) {
+                let (n, count) = value.split_once('/').unwrap_or((value, ""));
+                *current = current.or_else(|| number(n));
+                *total = total.or_else(|| number(count));
+            }
         };
         let first = |key| tag.get_strings(key).find_map(field);
         let fill_list = |list: &mut Vec<String>, key| {
@@ -109,10 +128,13 @@ impl AudioMeta {
             .album_artist
             .take()
             .or_else(|| first(AlbumArtist).or_else(|| first(AlbumArtists)));
-        self.track = self.track.or_else(|| number(TrackNumber));
-        self.track_total = self.track_total.or_else(|| number(TrackTotal));
-        self.disc = self.disc.or_else(|| number(DiscNumber));
-        self.disc_total = self.disc_total.or_else(|| number(DiscTotal));
+        fill_pair(
+            &mut self.track,
+            &mut self.track_total,
+            TrackNumber,
+            TrackTotal,
+        );
+        fill_pair(&mut self.disc, &mut self.disc_total, DiscNumber, DiscTotal);
         self.released = self.released.take().or_else(|| {
             [ReleaseDate, RecordingDate, Year]
                 .into_iter()
@@ -225,7 +247,6 @@ pub mod tests {
 
     #[test]
     fn bound_id3_before_parsing() {
-        use lofty::file::FileType;
         let mut many = Vec::new();
         for i in 0..id3::MAX_FRAMES {
             many.extend(frame(b"TXXX", 0, format!("\0{i}\0x").as_bytes()));
@@ -321,6 +342,8 @@ pub mod tests {
     fn comments(cover: bool) -> Vec<u8> {
         let fields = [
             "TITLE=Light",
+            "TRACKNUMBER= 3 / 10 ",
+            "DISCNUMBER=2/ 5",
             "ARTIST=Ada",
             "ARTIST= Bea ",
             "GENRE=Jazz",
@@ -396,6 +419,8 @@ pub mod tests {
         for (name, bytes) in [("flac-tags", flac()), ("opus-tags", opus(false))] {
             let a = parse(name, &bytes).unwrap();
             assert_eq!(a.artists, ["Ada", "Bea"]);
+            assert_eq!((a.track, a.track_total), (Some(3), Some(10)));
+            assert_eq!((a.disc, a.disc_total), (Some(2), Some(5)));
             assert_eq!(a.genres, ["Jazz", "Pop"]);
             assert_eq!(a.composers, ["Cal"]);
             assert_eq!(a.album_artist.as_deref(), Some("Band"));
