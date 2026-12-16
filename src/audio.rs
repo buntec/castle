@@ -1,10 +1,12 @@
 //! Audio tags and duration, from the bytes alone.
 
+mod id3;
+
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
-use lofty::config::{GlobalOptions, ParseOptions, apply_global_options};
+use lofty::config::{GlobalOptions, ParseOptions, ParsingMode, apply_global_options};
 use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::Tag;
@@ -30,21 +32,41 @@ pub struct AudioMeta {
 }
 
 pub fn read(path: &Path) -> Option<AudioMeta> {
-    std::panic::catch_unwind(|| {
+    read_from(BufReader::new(File::open(path).ok()?))
+}
+
+fn read_from(mut reader: impl Read + Seek + std::panic::UnwindSafe) -> Option<AudioMeta> {
+    std::panic::catch_unwind(move || {
         // Lofty's settings are thread-local. Bound individual tag allocations
         // on each ingest/reindex worker and discard unmapped items.
         apply_global_options(
             GlobalOptions::new()
-                .allocation_limit(4 * 1024 * 1024)
+                .allocation_limit(id3::MAX_TAG)
                 .preserve_format_specific_items(false),
         );
-        let reader = BufReader::new(File::open(path).ok()?);
-        let file = Probe::new(reader)
-            .options(ParseOptions::new().read_cover_art(false))
+        let ty = Probe::new(&mut reader)
             .guess_file_type()
             .ok()?
-            .read()
-            .ok()?;
+            .file_type()?;
+        let tags = id3::within_limits(&mut reader, ty).unwrap_or(false);
+        let mut parse = |tags| {
+            reader.rewind().ok()?;
+            // Do not search junk for an ID3 tag outside the checked region.
+            let options = ParseOptions::new()
+                .read_cover_art(false)
+                .parsing_mode(ParsingMode::Relaxed)
+                .max_junk_bytes(0)
+                .read_tags(tags);
+            Probe::with_file_type(&mut reader, ty)
+                .options(options)
+                .read()
+                .ok()
+        };
+        let file = if tags {
+            parse(true).or_else(|| parse(false))?
+        } else {
+            parse(false)?
+        };
         let mut meta = AudioMeta::default();
         let primary = file.primary_tag_type();
         for tag in file
@@ -98,7 +120,12 @@ impl AudioMeta {
         });
         fill_list(&mut self.genres, Genre);
         fill_list(&mut self.composers, Composer);
-        self.comment = self.comment.take().or_else(|| first(Comment));
+        // Named COMM frames include iTunes normalization and gapless data.
+        self.comment = self.comment.take().or_else(|| {
+            tag.get_items(Comment)
+                .filter(|i| i.description().is_empty())
+                .find_map(|i| field(i.value().text()?))
+        });
     }
 }
 
@@ -106,6 +133,8 @@ impl AudioMeta {
 pub mod tests {
     use super::*;
     use crate::extract::{kind_of, sniff};
+    use lofty::id3::v2::util::synchsafe::SynchsafeInteger;
+    use std::io::Cursor;
 
     fn parse(name: &str, data: &[u8]) -> Option<AudioMeta> {
         assert_eq!(kind_of(sniff(data).as_deref()), "audio");
@@ -143,6 +172,91 @@ pub mod tests {
         frame.repeat(8)
     }
 
+    fn frame(id: &[u8; 4], flags: u16, data: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend((data.len() as u32).to_be_bytes());
+        out.extend(flags.to_be_bytes());
+        out.extend(data);
+        out
+    }
+
+    fn id3_tag(version: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = b"ID3".to_vec();
+        out.extend([version, 0, 0]);
+        out.extend((body.len() as u32).synch().unwrap().to_be_bytes());
+        out.extend(body);
+        out
+    }
+
+    fn tagged(body: &[u8]) -> AudioMeta {
+        read_from(Cursor::new([id3_tag(3, body), frames()].concat())).unwrap()
+    }
+
+    #[test]
+    fn technical_comments_are_not_displayed() {
+        let mut body = frame(b"COMM", 0, b"\0engiTunNORM\x0000000A2C 00000B1F");
+        assert_eq!(tagged(&body).comment, None);
+        body.extend(frame(b"COMM", 0, b"\0eng\0Live"));
+        assert_eq!(tagged(&body).comment.as_deref(), Some("Live"));
+    }
+
+    #[test]
+    fn recover_bad_frames_or_at_least_duration() {
+        for bad in [frame(b"TDRC", 0, b"\0invalid"), frame(b"COMM", 0, b"\0")] {
+            let body = [
+                frame(b"TIT2", 0, b"\0Night"),
+                bad,
+                frame(b"TPE1", 0, b"\0Ada"),
+            ]
+            .concat();
+            let a = read_from(Cursor::new([id3_tag(4, &body), frames()].concat())).unwrap();
+            assert_eq!(a.title.as_deref(), Some("Night"));
+            assert_eq!(a.artists, ["Ada"]);
+            assert_eq!(a.released, None);
+        }
+        for bad in [
+            frame(b"TPE1", 0, b"\xffAda"),
+            frame(b"TPE1", 0x80, b"\0\0\0\x04data"),
+        ] {
+            let a = tagged(&[frame(b"TIT2", 0, b"\0Night"), bad].concat());
+            assert!(a.duration_ms.is_some());
+        }
+    }
+
+    #[test]
+    fn bound_id3_before_parsing() {
+        use lofty::file::FileType;
+        let mut many = Vec::new();
+        for i in 0..id3::MAX_FRAMES {
+            many.extend(frame(b"TXXX", 0, format!("\0{i}\0x").as_bytes()));
+        }
+        let mut text = vec![0];
+        text.extend(b"a\0".repeat(id3::MAX_TEXT / 2));
+        let large = frame(b"TIT2", 0, &text);
+        let chapter = frame(b"CHAP", 0, &[&[0; 17][..], &many].concat());
+        for extra in [large, many, chapter] {
+            let body = [frame(b"TPE1", 0, b"\0Ada"), extra].concat();
+            let a = tagged(&body);
+            assert!(a.artists.is_empty() && a.title.is_none());
+            assert!(a.duration_ms.is_some());
+            let tag = id3_tag(3, &body);
+            let len = tag.len() as u32;
+            for (ty, size) in [
+                (FileType::Wav, len.to_le_bytes()),
+                (FileType::Aiff, len.to_be_bytes()),
+            ] {
+                let data = [&[0; 12][..], b"id3 ", &size, &tag].concat();
+                assert!(!id3::within_limits(&mut Cursor::new(data), ty).unwrap());
+            }
+        }
+        let body = [
+            frame(b"TIT2", 0, b"\0Night"),
+            frame(b"APIC", 0, &vec![0; 5 << 20]),
+        ]
+        .concat();
+        assert_eq!(tagged(&body).title.as_deref(), Some("Night"));
+    }
+
     pub fn mp3(version: u8, date: &str) -> Vec<u8> {
         let mut body = Vec::new();
         for (id, value) in [
@@ -158,12 +272,7 @@ pub mod tests {
             body.extend([0, 0, 0]);
             body.extend(value.as_bytes());
         }
-        assert!(body.len() < 128);
-        let mut out = b"ID3".to_vec();
-        out.extend([version, 0, 0, 0, 0, 0, body.len() as u8]);
-        out.extend(body);
-        out.extend(frames());
-        out
+        [id3_tag(version, &body), frames()].concat()
     }
 
     #[test]
@@ -209,7 +318,7 @@ pub mod tests {
         assert!(parse("bad-id3", b"ID3\x04\0\0\x7f\x7f\x7f\x7fgarbage").is_none());
     }
 
-    fn comments() -> Vec<u8> {
+    fn comments(cover: bool) -> Vec<u8> {
         let fields = [
             "TITLE=Light",
             "ARTIST=Ada",
@@ -222,38 +331,69 @@ pub mod tests {
             "DATE=2019-06",
         ];
         let mut out = 0u32.to_le_bytes().to_vec();
-        out.extend((fields.len() as u32).to_le_bytes());
+        out.extend((fields.len() as u32 + u32::from(cover)).to_le_bytes());
         for field in fields {
             out.extend((field.len() as u32).to_le_bytes());
             out.extend(field.as_bytes());
         }
+        if cover {
+            let key = b"METADATA_BLOCK_PICTURE=";
+            let len = 7 << 20;
+            out.extend(((key.len() + len) as u32).to_le_bytes());
+            out.extend(key);
+            out.resize(out.len() + len, b'A');
+        }
         out
     }
 
-    #[test]
-    fn flac_and_opus() {
+    fn flac() -> Vec<u8> {
         let mut flac = b"fLaC\0\0\0\x22".to_vec();
         let mut info = [0u8; 34];
         info[10..18].copy_from_slice(&((44100u64 << 44) | (15 << 36) | 44100).to_be_bytes());
         flac.extend(info);
-        flac.extend([0x84, 0, 0, comments().len() as u8]);
-        flac.extend(comments());
+        flac.extend([0x84, 0, 0, comments(false).len() as u8]);
+        flac.extend(comments(false));
 
-        // One packet per Ogg page, then the end of the stream.
+        flac
+    }
+
+    fn opus(cover: bool) -> Vec<u8> {
         let mut opus = Vec::new();
-        let mut page = |seq: u32, flags, samples: u64, packet: &[u8]| {
-            opus.extend(b"OggS");
-            opus.extend([0, flags]);
-            opus.extend(samples.to_le_bytes());
-            opus.extend(1u32.to_le_bytes());
-            opus.extend(seq.to_le_bytes());
-            opus.extend([0, 0, 0, 0, 1, packet.len() as u8]);
-            opus.extend(packet);
+        let mut seq = 0u32;
+        let mut packet = |mut flags, samples: u64, mut data: &[u8]| {
+            // A page holds up to 255 segments of 255 bytes each.
+            loop {
+                let full = (data.len() / 255).min(255);
+                let last = full < 255;
+                let n = if last { data.len() } else { full * 255 };
+                opus.extend(b"OggS");
+                opus.extend([0, flags]);
+                opus.extend(if last { samples } else { u64::MAX }.to_le_bytes());
+                opus.extend(1u32.to_le_bytes());
+                opus.extend(seq.to_le_bytes());
+                seq += 1;
+                opus.extend([0, 0, 0, 0, full as u8 + u8::from(last)]);
+                opus.extend(std::iter::repeat_n(255, full));
+                if last {
+                    opus.push((n % 255) as u8);
+                }
+                opus.extend(&data[..n]);
+                if last {
+                    break;
+                }
+                data = &data[n..];
+                flags = 1;
+            }
         };
-        page(0, 2, 0, b"OpusHead\x01\x01\0\0\x80\xbb\0\0\0\0\0");
-        page(1, 0, 0, &[&b"OpusTags"[..], &comments()].concat());
-        page(2, 4, 48000, &[0xf8, 0xff, 0xfe]);
-        for (name, bytes) in [("flac-tags", flac), ("opus-tags", opus)] {
+        packet(2, 0, b"OpusHead\x01\x01\0\0\x80\xbb\0\0\0\0\0");
+        packet(0, 0, &[&b"OpusTags"[..], &comments(cover)].concat());
+        packet(4, 48000, &[0xf8, 0xff, 0xfe]);
+        opus
+    }
+
+    #[test]
+    fn flac_and_opus() {
+        for (name, bytes) in [("flac-tags", flac()), ("opus-tags", opus(false))] {
             let a = parse(name, &bytes).unwrap();
             assert_eq!(a.artists, ["Ada", "Bea"]);
             assert_eq!(a.genres, ["Jazz", "Pop"]);
@@ -265,8 +405,7 @@ pub mod tests {
         }
     }
 
-    #[test]
-    fn m4a_and_audiobooks() {
+    fn m4a(brand: &str, cover: bool) -> Vec<u8> {
         fn atom(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
             let mut out = (data.len() as u32 + 8).to_be_bytes().to_vec();
             out.extend(id);
@@ -282,21 +421,49 @@ pub mod tests {
             atom(b"hdlr", b"\0\0\0\0\0\0\0\0soun\0\0\0\0\0\0\0\0\0\0\0\0"),
         ]
         .concat();
-        let title = atom(b"\xa9nam", &atom(b"data", b"\0\0\0\x01\0\0\0\0Sunrise"));
+        let mut title = atom(b"\xa9nam", &atom(b"data", b"\0\0\0\x01\0\0\0\0Sunrise"));
+        if cover {
+            let mut image = b"\0\0\0\x0d\0\0\0\0".to_vec();
+            image.resize(5 << 20, 0);
+            title.extend(atom(b"covr", &atom(b"data", &image)));
+        }
         let meta = atom(b"meta", &[vec![0; 4], atom(b"ilst", &title)].concat());
         let moov = atom(
             b"moov",
             &[atom(b"trak", &atom(b"mdia", &mdia)), atom(b"udta", &meta)].concat(),
         );
+        [
+            atom(b"ftyp", format!("{brand}\0\0\0\0isom").as_bytes()),
+            moov,
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn m4a_and_audiobooks() {
         for brand in ["M4A ", "M4B "] {
-            let bytes = [
-                atom(b"ftyp", format!("{brand}\0\0\0\0isom").as_bytes()),
-                moov.clone(),
-            ]
-            .concat();
-            let a = parse(brand.trim(), &bytes).unwrap();
+            let a = parse(brand.trim(), &m4a(brand, false)).unwrap();
             assert_eq!(a.title.as_deref(), Some("Sunrise"));
             assert_eq!(a.duration_ms, Some(2300));
+        }
+    }
+
+    #[test]
+    fn large_covers_leave_tags_and_duration() {
+        let a = read_from(Cursor::new(m4a("M4A ", true))).unwrap();
+        assert_eq!(a.title.as_deref(), Some("Sunrise"));
+        assert_eq!(a.duration_ms, Some(2300));
+        let a = read_from(Cursor::new(opus(true))).unwrap();
+        assert_eq!(a.title.as_deref(), Some("Light"));
+        assert_eq!(a.duration_ms, Some(1000));
+    }
+
+    #[test]
+    fn truncated_at_every_byte() {
+        for file in [mp3(4, "2019"), flac(), opus(false), m4a("M4A ", false)] {
+            for end in 0..file.len() {
+                let _ = read_from(Cursor::new(&file[..end]));
+            }
         }
     }
 }

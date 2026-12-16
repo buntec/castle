@@ -1,0 +1,194 @@
+//! Bound ID3v2 work before lofty inserts frames (quadratic for many
+//! distinct frames) or expands NUL-separated text into individual items.
+
+use std::io::{self, Read, Seek, SeekFrom};
+
+use lofty::file::FileType;
+use lofty::id3::v2::util::synchsafe::{SynchsafeInteger, UnsynchronizedStream};
+
+pub const MAX_TAG: usize = 32 * 1024 * 1024;
+pub const MAX_TEXT: usize = 256 * 1024;
+pub const MAX_FRAMES: usize = 2048;
+
+#[derive(Default)]
+struct Budget {
+    frames: usize,
+    bytes: usize,
+    total: usize,
+}
+
+fn bytes<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
+    let mut b = [0; N];
+    reader.read_exact(&mut b)?;
+    Ok(b)
+}
+
+pub fn within_limits(reader: &mut (impl Read + Seek), ty: FileType) -> io::Result<bool> {
+    let mut budget = Budget::default();
+    match ty {
+        FileType::Wav | FileType::Aiff => {
+            // RIFF and AIFF chunks have opposite byte orders. Seek past
+            // sample data, and count all ID3 chunks against one budget.
+            let end = reader.seek(SeekFrom::End(0))?;
+            let mut pos = 12;
+            while pos + 8 <= end {
+                reader.seek(SeekFrom::Start(pos))?;
+                let id = bytes::<4>(reader)?;
+                let size = if ty == FileType::Wav {
+                    u32::from_le_bytes(bytes(reader)?)
+                } else {
+                    u32::from_be_bytes(bytes(reader)?)
+                };
+                pos += 8 + u64::from(size);
+                if matches!(&id, b"id3 " | b"ID3 ")
+                    && (size as usize > MAX_TAG || !budget.tag(reader, size as usize)?)
+                {
+                    return Ok(false);
+                }
+                if size % 2 == 1 && pos < end {
+                    reader.seek(SeekFrom::Start(pos))?;
+                    // Ambiguous chunk alignment. Don't risk checking a
+                    // different set of chunks than lofty will read.
+                    if bytes::<1>(reader)? != [0] {
+                        return Ok(false);
+                    }
+                    pos += 1;
+                }
+            }
+            Ok(true)
+        }
+        FileType::Dsf => {
+            reader.seek(SeekFrom::Start(20))?;
+            let offset = u64::from_le_bytes(bytes(reader)?);
+            if offset == 0 {
+                return Ok(true);
+            }
+            reader.seek(SeekFrom::Start(offset))?;
+            budget.tag(reader, MAX_TAG)
+        }
+        FileType::Mpeg | FileType::Aac | FileType::Flac | FileType::Ape | FileType::Mpc => {
+            let mut start = 0;
+            // MPEG and AAC readers skip leading zero padding.
+            if matches!(ty, FileType::Mpeg | FileType::Aac) {
+                while bytes::<1>(reader)? == [0] {
+                    start += 1;
+                }
+            }
+            reader.seek(SeekFrom::Start(start))?;
+            let id = bytes::<4>(reader)?;
+            if &id[..3] != b"ID3" {
+                // A leading APE tag could hide another ID3 header.
+                return Ok(&id != b"APET");
+            }
+            reader.seek(SeekFrom::Start(start))?;
+            if !budget.tag(reader, MAX_TAG)? {
+                return Ok(false);
+            }
+            // Lofty merges consecutive tags. Only allow the one we checked.
+            reader.seek(SeekFrom::Start(start + budget.total as u64))?;
+            let next = bytes::<4>(reader)?;
+            Ok(&next[..3] != b"ID3" && &next != b"APET")
+        }
+        FileType::Dff => Ok(false),
+        _ => Ok(true),
+    }
+}
+
+impl Budget {
+    fn tag(&mut self, reader: &mut impl Read, available: usize) -> io::Result<bool> {
+        let h = bytes::<10>(reader)?;
+        let version = h[3];
+        let flags = h[5];
+        let size = u32::from_be_bytes(h[6..].try_into().unwrap()).unsynch() as usize;
+        // Lofty 0.26 consumes the v2.3 extended size word separately
+        // from the declared body. Its unsynchronized extended header can
+        // buffer ahead by an unknown amount, so don't guess the boundary.
+        let ext3 = version == 3 && flags & 0x40 != 0;
+        if ext3 && flags & 0x80 != 0 {
+            return Ok(false);
+        }
+        let body_size = size + if ext3 { 4 } else { 0 };
+        let footer = version >= 3 && flags & 0x10 != 0;
+        let total = body_size + 10 + if footer { 10 } else { 0 };
+        self.total += total;
+        if &h[..3] != b"ID3"
+            || !(2..=4).contains(&version)
+            || total > available
+            || self.total > MAX_TAG
+        {
+            return Ok(false);
+        }
+        let mut body = reader.take(body_size as u64);
+        if version < 4 && flags & 0x80 != 0 {
+            // Older versions escape the entire body, including frame headers.
+            self.frames(&mut UnsynchronizedStream::new(body), version, flags, false)
+        } else {
+            self.frames(&mut body, version, flags, false)
+        }
+    }
+
+    fn frames(
+        &mut self,
+        mut reader: &mut dyn Read,
+        version: u8,
+        flags: u8,
+        nested: bool,
+    ) -> io::Result<bool> {
+        if flags & 0x40 != 0 {
+            let len = u32::from_be_bytes(bytes(&mut reader)?);
+            let extra = match version {
+                3 if matches!(len, 6 | 10) => len,
+                4 if (6..=15).contains(&len.unsynch()) => len.unsynch() - 4,
+                _ => return Ok(false),
+            };
+            io::copy(&mut reader.take(u64::from(extra)), &mut io::sink())?;
+        }
+        let mut h = [0; 10];
+        let header = if version == 2 { 6 } else { 10 };
+        while reader.read_exact(&mut h[..header]).is_ok() && h[0] != 0 {
+            let (picture, size) = if version == 2 {
+                (&h[..3] == b"PIC", u32::from_be_bytes([0, h[3], h[4], h[5]]))
+            } else {
+                let n = u32::from_be_bytes(h[4..8].try_into().unwrap());
+                (
+                    &h[..4] == b"APIC",
+                    if version == 4 { n.unsynch() } else { n },
+                )
+            };
+            self.frames += 1;
+            if !picture && !nested {
+                self.bytes += size as usize;
+            }
+            if self.frames > MAX_FRAMES || self.bytes > MAX_TEXT {
+                return Ok(false);
+            }
+            let mut payload = reader.take(u64::from(size));
+            if version >= 3 && matches!(&h[..4], b"CHAP" | b"CTOC") {
+                // Chapter payloads can themselves contain frames. Count
+                // these too, allowing one level with plain frame headers.
+                if nested || h[9] != 0 || (version == 4 && flags & 0x80 != 0) {
+                    return Ok(false);
+                }
+                skip_id(&mut payload)?;
+                if &h[..4] == b"CHAP" {
+                    bytes::<16>(&mut payload)?; // start/end times and offsets
+                } else {
+                    let [_, entries] = bytes(&mut payload)?;
+                    for _ in 0..entries {
+                        skip_id(&mut payload)?;
+                    }
+                }
+                if !self.frames(&mut payload, version, 0, true)? {
+                    return Ok(false);
+                }
+            }
+            io::copy(&mut payload, &mut io::sink())?;
+        }
+        Ok(true)
+    }
+}
+
+fn skip_id(reader: &mut impl Read) -> io::Result<()> {
+    while bytes::<1>(reader)? != [0] {}
+    Ok(())
+}

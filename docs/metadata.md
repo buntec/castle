@@ -86,7 +86,13 @@ indexed as `audio/m4a`.
 
 - The format's primary tag takes precedence. Other tags fill missing fields.
   Castle keeps up to 100 distinct entries per list and 1,000 characters per
-  value. It skips cover art and compressed ID3 frames.
+  value. Castle ignores cover art and named ID3 comments such as iTunNORM.
+- Castle tries to recover usable fields from damaged tags. Compressed ID3
+  frames are unsupported and can prevent reading the entire tag. If tag
+  parsing fails, Castle tries again for duration alone.
+- To bound work on untrusted files, Castle skips tag extraction when ID3v2
+  exceeds 2,048 frames, 256 KiB of non-picture payloads or 32 MiB overall.
+  Duration and filename dates can still be available.
 - Castle prefers a release date, then a recording date or year. A full day
   (`2019-06-14`) sets the file date. A year (`2019`) or month (`2019-06`)
   stays in the tags and leaves room for a [filename date](#dates-from-filenames).

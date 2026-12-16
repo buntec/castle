@@ -241,9 +241,10 @@ How `castle replicate TO` copies what `TO` lacks (see
 | `blobs` | One row per live blob: hash, size, sniffed MIME type, kind |
 | `provenance` | Every `(device, path)` source: size, mtime, ingest timestamp |
 | `removed` | Tombstones for removed hashes |
-| `media` | Capture time, GPS, and camera from EXIF (photos) and `ffprobe` (videos); documents' dates from `pdfinfo` (PDFs), ebook, comic and Office metadata, and filenames |
+| `media` | Capture time, GPS and camera from EXIF (photos) and `ffprobe` (videos), audio release days, document dates from `pdfinfo` (PDFs) and ebook, comic and Office metadata, and dates from filenames |
 | `phash` | 64-bit perceptual hashes of photos for `dups --similar` |
 | `docmeta` | What documents say about themselves: title, authors, publisher, publication date, ISBN, creation date, … ([EPUB, MOBI](metadata.md#books-epub-mobi), [FB2](metadata.md#fictionbook-fb2), [comics](metadata.md#comics-cbz-cbr), [Office](metadata.md#office-documents)) |
+| `audiometa` | [Audio tags and duration](metadata.md#audio), including title, artists, album, track and release date |
 | `tags` | Active tags per blob, replayed from the log |
 | `corrections` | Manual capture time and location overrides from the log |
 | `text_fts` | SQLite FTS5 index over text, PDFs, DjVu, EPUBs, MOBIs, FictionBooks, comics' summaries, Office documents, and OCRed photos (first 1 MiB per blob), plus books', comics' and Office documents' titles and authors |

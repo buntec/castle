@@ -1122,6 +1122,22 @@ pub mod tests {
     }
 
     #[test]
+    fn corrupt_audio_is_stored_and_dated_by_name() {
+        let (dir, store, mut conn) = setup("damaged-audio");
+        let file = dir.join("2021-03-04 recording.flac");
+        fs::write(&file, b"fLaC\0\0").unwrap();
+        let summary = ingest(&store, &mut conn, &[file], &opts()).unwrap();
+        assert_eq!((summary.new_blobs, summary.errors), (1, 0));
+        let hash = hash_of(&conn, "recording.flac");
+        assert!(store.has(&hash));
+        assert!(db::audiometa_of(&conn, &hash).unwrap().is_none());
+        let info = crate::query::blob_info(&conn, &hash, 0).unwrap();
+        assert_eq!(info.kind, "audio");
+        assert_eq!(info.taken_at.as_deref(), Some("2021-03-04"));
+        assert_eq!(info.taken_source.as_deref(), Some("filename"));
+    }
+
+    #[test]
     fn audio_dates_reindex_and_remove() {
         use crate::audio::tests::mp3;
         let (dir, store, mut conn) = setup("reindex-audio");

@@ -763,12 +763,12 @@ pub fn add_provenance(conn: &Connection, s: &Source) -> Result<()> {
     Ok(())
 }
 
-/// Give undated audio, photos and videos, or a document, the date
-/// found in a source filename. For a document, a date in a name someone
-/// chose beats the PDF's own `CreationDate` (often when it was scanned or
-/// exported) and an Office document's creation date; for photos, videos and audio the file's metadata wins, and so does a
-/// book's publication date (`docmeta.published`), which its publisher set. Either way the
-/// first dated name (in log order) wins over later ones. Taken from the
+/// Give a photo, video or audio file without a date of its own, or a
+/// document, the date found in a source filename. A filename date beats
+/// a PDF's CreationDate (often when it was scanned or exported) and an
+/// Office document's creation date. A book's publication day, an audio
+/// release day or a photo or video's capture time takes precedence over
+/// the filename. The first dated name in log order wins. Read from the
 /// path's exact bytes, not its text, whose `\xNN` escapes could run into a
 /// date; split on both separators, so a log from one platform gives the
 /// same dates on another.
