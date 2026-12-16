@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { Browser } from 'playwright';
 import { makeSamples, type Sample } from './samples';
@@ -16,9 +16,26 @@ async function launchBrowser() {
   return chromium.launch({ channel: 'chromium' });
 }
 
+// A cache can be moved with the checkout or partially cleaned. Resolve files
+// here so recording and CLI ingest both read the same complete sample tree.
+export function readSamples(dir: string): Sample[] | undefined {
+  const list = path.join(dir, 'samples.json');
+  if (!existsSync(list)) return;
+  const samples: Sample[] = JSON.parse(readFileSync(list, 'utf8'));
+  if (!samples.length) return;
+  for (const sample of samples) {
+    sample.file = path.join(dir, sample.path);
+    if (!lstatSync(sample.file, { throwIfNoEntry: false })?.isFile()) return;
+  }
+  return samples;
+}
+
 export async function cachedSamples(browser?: Browser): Promise<Sample[]> {
   const list = path.join(sampleDir, 'samples.json');
-  if (!process.env.READMEVIDEO_FRESH && existsSync(list)) return JSON.parse(readFileSync(list, 'utf8'));
+  if (!process.env.READMEVIDEO_FRESH) {
+    const cached = readSamples(sampleDir);
+    if (cached) return cached;
+  }
 
   console.log('Making demo samples for the first run (about a minute)…');
   for (const tool of ['ffmpeg', 'zip']) {
