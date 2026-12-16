@@ -1360,7 +1360,8 @@ pub fn show(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
             ),
         ] {
             if let Some(v) = value {
-                println!("{label:<13}{v}");
+                // Tags can contain terminal escape sequences.
+                println!("{label:<13}{}", v.replace(char::is_control, "�"));
             }
         }
     }
