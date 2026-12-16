@@ -68,8 +68,13 @@ impl DocMeta {
 /// A field's text, whitespace collapsed, cut to `MAX_FIELD` characters;
 /// None if empty.
 pub fn field(s: &str) -> Option<String> {
-    let t: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let t: String = t.chars().take(MAX_FIELD).collect();
+    // Stop at the cap even for a tag with millions of short words.
+    let t: String = s
+        .split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
+        .take(MAX_FIELD)
+        .collect();
     (!t.is_empty()).then_some(t)
 }
 

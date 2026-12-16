@@ -21,6 +21,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 
 use crate::annotate::{self, Annotations};
+use crate::audio::AudioMeta;
 use crate::books::DocMeta;
 use crate::extract::{self, Analysis, Media};
 use crate::log::{Correction, Location, Record};
@@ -45,7 +46,9 @@ use crate::store;
 /// 20: comics (CBZ, CBR) typed as such, with their ComicInfo.xml metadata.
 /// 21: Office documents' text and metadata (`docmeta.created`, `.modified`),
 ///     and their types told from their entries (templates, macro-enabled).
-const SCHEMA_VERSION: i64 = 21;
+/// 22: audio tags, duration and dates. Bump for lofty upgrades that
+/// change extraction results.
+const SCHEMA_VERSION: i64 = 22;
 
 /// Older versions with the same tables, or a subset of them, which this castle
 /// can still read: a read-only copy of the store is used as it is
@@ -71,7 +74,8 @@ const SCHEMA_VERSION: i64 = 21;
 /// 19: the same tables, before comics were told from other archives.
 /// 20: the same tables, before `docmeta.created` and `.modified` (a view
 ///     stands in; 17 to 19 lack them too).
-const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+/// 21: before audio metadata (an empty table stands in).
+const READABLE_OLDER: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
 
 /// Tables added since the oldest readable version (both in version 9), which
 /// a stale index without them gets as empty temporary tables (`open_read_only`).
@@ -153,6 +157,24 @@ CREATE TABLE IF NOT EXISTS docmeta (
     description  TEXT,
     created      TEXT,                 -- same form as media.taken_at
     modified     TEXT                  -- same form as media.taken_at
+);
+
+-- Embedded audio metadata. Lists are JSON arrays of strings.
+CREATE TABLE IF NOT EXISTS audiometa (
+    hash TEXT PRIMARY KEY,
+    title TEXT,
+    artists TEXT NOT NULL,
+    album TEXT,
+    album_artist TEXT,
+    track INTEGER,
+    track_total INTEGER,
+    disc INTEGER,
+    disc_total INTEGER,
+    released TEXT,
+    genres TEXT NOT NULL,
+    composers TEXT NOT NULL,
+    comment TEXT,
+    duration_ms INTEGER
 );
 
 -- Tags, from the log. One row per blob and tag key (the tag in lowercase).
@@ -329,6 +351,13 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
     )?;
     if !has_phash {
         conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS phash (hash TEXT, phash INTEGER);")?;
+    }
+    if !conn.table_exists(Some("main"), "audiometa")? {
+        conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS audiometa (hash, title, artists,
+            album, album_artist, track, track_total, disc, disc_total, released, genres,
+            composers, comment, duration_ms);",
+        )?;
     }
     // Before version 17, there was no document metadata.
     let has_docmeta: bool = conn.query_row(
@@ -514,6 +543,12 @@ pub fn put_blob(conn: &Connection, hash: &str, size: u64, a: &Analysis, at: i64)
         write_docmeta(conn, hash, d)?;
     }
 
+    conn.prepare_cached("DELETE FROM audiometa WHERE hash = ?1")?
+        .execute([hash])?;
+    if let Some(audio) = &a.audio {
+        write_audiometa(conn, hash, audio)?;
+    }
+
     let title = a.doc.as_ref().and_then(|d| d.title.as_deref());
     let author = a.doc.as_ref().and_then(DocMeta::authors_joined);
     write_fts(conn, id, a.text.as_deref(), title, author.as_deref())
@@ -536,6 +571,62 @@ fn write_fts(
         .execute(params![id, body, title, author])?;
     }
     Ok(())
+}
+
+fn list(s: Option<String>) -> Vec<String> {
+    s.and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_audiometa(conn: &Connection, hash: &str, a: &AudioMeta) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO audiometa (hash, title, artists, album, album_artist, track, track_total,
+            disc, disc_total, released, genres, composers, comment, duration_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+    )?
+    .execute(params![
+        hash,
+        a.title,
+        serde_json::to_string(&a.artists)?,
+        a.album,
+        a.album_artist,
+        a.track,
+        a.track_total,
+        a.disc,
+        a.disc_total,
+        a.released,
+        serde_json::to_string(&a.genres)?,
+        serde_json::to_string(&a.composers)?,
+        a.comment,
+        a.duration_ms
+    ])?;
+    Ok(())
+}
+
+pub fn audiometa_of(conn: &Connection, hash: &str) -> Result<Option<AudioMeta>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT title, artists, album, album_artist, track, track_total, disc, disc_total,
+            released, genres, composers, comment, duration_ms FROM audiometa WHERE hash = ?1",
+        )?
+        .query_row([hash], |r| {
+            Ok(AudioMeta {
+                title: r.get(0)?,
+                artists: list(r.get(1)?),
+                album: r.get(2)?,
+                album_artist: r.get(3)?,
+                track: r.get(4)?,
+                track_total: r.get(5)?,
+                disc: r.get(6)?,
+                disc_total: r.get(7)?,
+                released: r.get(8)?,
+                genres: list(r.get(9)?),
+                composers: list(r.get(10)?),
+                comment: r.get(11)?,
+                duration_ms: r.get(12)?,
+            })
+        })
+        .optional()?)
 }
 
 fn write_docmeta(conn: &Connection, hash: &str, d: &DocMeta) -> Result<()> {
@@ -563,10 +654,6 @@ fn write_docmeta(conn: &Connection, hash: &str, d: &DocMeta) -> Result<()> {
 
 /// What the index says a document says about itself, if anything.
 pub fn docmeta_of(conn: &Connection, hash: &str) -> Result<Option<DocMeta>> {
-    let list = |s: Option<String>| -> Vec<String> {
-        s.and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    };
     Ok(conn
         .prepare_cached(
             "SELECT title, authors, language, publisher, published, isbn, identifier,
@@ -676,12 +763,12 @@ pub fn add_provenance(conn: &Connection, s: &Source) -> Result<()> {
     Ok(())
 }
 
-/// Give a photo or video without a capture time, or a document, the date
-/// found in a source filename. For a document, a date in a name someone
-/// chose beats the PDF's own `CreationDate` (often when it was scanned or
-/// exported) and an Office document's creation date; for photos and videos the file's metadata wins, and so does a
-/// book's publication date (`docmeta.published`), which its publisher set. Either way the
-/// first dated name (in log order) wins over later ones. Taken from the
+/// Give a photo, video or audio file without a date of its own, or a
+/// document, the date found in a source filename. A filename date beats
+/// a PDF's CreationDate (often when it was scanned or exported) and an
+/// Office document's creation date. A book's publication day, an audio
+/// release day or a photo or video's capture time takes precedence over
+/// the filename. The first dated name in log order wins. Read from the
 /// path's exact bytes, not its text, whose `\xNN` escapes could run into a
 /// date; split on both separators, so a log from one platform gives the
 /// same dates on another.
@@ -691,7 +778,7 @@ pub fn fill_date_from_name(conn: &Connection, hash: &str, raw: &[u8]) -> Result<
         .query_row([hash], |r| r.get(0))
         .optional()?;
     let document = match kind.as_deref() {
-        Some("image" | "video") => false,
+        Some("image" | "video" | "audio") => false,
         Some("document") => true,
         _ => return Ok(()),
     };
@@ -833,6 +920,7 @@ pub fn remove_blob(conn: &Connection, hash: &str, at: i64) -> Result<()> {
         "media",
         "phash",
         "docmeta",
+        "audiometa",
         "tags",
         "corrections",
         "provenance",
@@ -1047,6 +1135,7 @@ pub mod tests {
             text: text.map(Into::into),
             phash: None,
             doc: None,
+            audio: None,
         }
     }
 
@@ -1138,6 +1227,7 @@ pub mod tests {
             "media",
             "phash",
             "docmeta",
+            "audiometa",
             "text_fts",
         ] {
             assert_eq!(count(&conn, &format!("SELECT count(*) FROM {t}")), 0, "{t}");
@@ -1424,6 +1514,26 @@ pub mod tests {
         assert!(crate::query::search(&conn, &a).unwrap().0.is_empty());
         drop(conn);
         assert_eq!(state(&path).unwrap(), State::Stale, "nothing was written");
+    }
+
+    #[test]
+    fn an_index_from_before_audio_opens_read_only() {
+        let dir = crate::store::tests::temp_dir("db-v21");
+        let path = dir.join("index.sqlite");
+        let conn = create(&path).unwrap();
+        put_blob(&conn, H, 3, &analysis("audio/mpeg", None), 1).unwrap();
+        conn.execute_batch("DROP TABLE audiometa; PRAGMA user_version = 21;")
+            .unwrap();
+        drop(conn);
+        let conn = open_read_only(&path).unwrap();
+        assert!(
+            crate::query::blob_info(&conn, H, 0)
+                .unwrap()
+                .audio
+                .is_none()
+        );
+        assert!(!conn.table_exists(Some("main"), "audiometa").unwrap());
+        assert_eq!(state(&path).unwrap(), State::Stale);
     }
 
     #[test]

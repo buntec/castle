@@ -2,6 +2,7 @@
 mod progress;
 mod annotate;
 mod archive;
+mod audio;
 mod backup;
 mod books;
 mod comic;

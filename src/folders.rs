@@ -773,6 +773,7 @@ mod tests {
             text: None,
             phash: None,
             doc: None,
+            audio: None,
         };
         if !db::has_blob(conn, &hash).unwrap() {
             db::put_blob(conn, &hash, content.len() as u64, &a, seq as i64).unwrap();
@@ -1362,6 +1363,7 @@ mod tests {
                     text: None,
                     phash: None,
                     doc: None,
+                    audio: None,
                 };
                 db::put_blob(&conn, &hash, content.len() as u64, &a, at).unwrap();
             }

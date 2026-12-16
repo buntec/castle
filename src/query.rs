@@ -1111,6 +1111,7 @@ pub struct BlobInfo {
     pub sources: Vec<SourceRef>,
     /// What a document or book says about itself (EPUB, FB2 metadata).
     pub doc: Option<crate::books::DocMeta>,
+    pub audio: Option<crate::audio::AudioMeta>,
     /// The start of the extracted text, at most the requested length.
     pub text: Option<String>,
     /// Whether the extracted text goes on after `text`.
@@ -1192,6 +1193,7 @@ pub fn blob_info(conn: &Connection, prefix: &str, text_chars: usize) -> Result<B
         .optional()?
         .flatten();
     let doc = db::docmeta_of(conn, &hash)?;
+    let audio = db::audiometa_of(conn, &hash)?;
     let (text, text_truncated) = match body {
         Some(body) => {
             let text: String = body.chars().take(text_chars).collect();
@@ -1217,6 +1219,7 @@ pub fn blob_info(conn: &Connection, prefix: &str, text_chars: usize) -> Result<B
         tags: ann.tags,
         sources,
         doc,
+        audio,
         text,
         text_truncated,
     })
@@ -1331,6 +1334,35 @@ pub fn show(store: &Store, conn: &Connection, prefix: &str) -> Result<()> {
             let short: String = desc.chars().take(300).collect();
             let more = if short.len() < desc.len() { "…" } else { "" };
             println!("description:\n{short}{more}");
+        }
+    }
+
+    if let Some(a) = &b.audio {
+        let list = |v: &[String]| (!v.is_empty()).then(|| v.join("; "));
+        let number = |n: Option<u32>| n.map(|n| n.to_string());
+        for (label, value) in [
+            ("title", a.title.clone()),
+            ("artist", list(&a.artists)),
+            ("album", a.album.clone()),
+            ("album artist", a.album_artist.clone()),
+            ("track", number(a.track)),
+            ("track total", number(a.track_total)),
+            ("disc", number(a.disc)),
+            ("disc total", number(a.disc_total)),
+            ("released", a.released.clone()),
+            ("genre", list(&a.genres)),
+            ("composer", list(&a.composers)),
+            ("comment", a.comment.clone()),
+            (
+                "duration",
+                a.duration_ms
+                    .map(|ms| format!("{}.{:03} s", ms / 1000, ms % 1000)),
+            ),
+        ] {
+            if let Some(v) = value {
+                // Tags can contain terminal escape sequences.
+                println!("{label:<13}{}", v.replace(char::is_control, "�"));
+            }
         }
     }
 
@@ -1902,6 +1934,7 @@ mod tests {
                 text: None,
                 phash: None,
                 doc: None,
+                audio: None,
             };
             db::put_blob(&conn, &hash, 1, &a, 1).unwrap();
             db::add_provenance(
@@ -1965,6 +1998,7 @@ mod tests {
             media: None,
             text: text.map(Into::into),
             phash: None,
+            audio: None,
             doc: Some(crate::books::DocMeta {
                 title: Some(title.into()),
                 authors: vec![author.into()],
@@ -2219,6 +2253,7 @@ mod tests {
             text: None,
             phash: None,
             doc: None,
+            audio: None,
         };
         db::put_blob(&conn, &hash, 1, &a, 1).unwrap();
         db::add_provenance(
@@ -2941,6 +2976,7 @@ mod tests {
                 text: None,
                 phash: Some(p),
                 doc: None,
+                audio: None,
             };
             let hash = hash_of(name);
             db::put_blob(&conn, &hash, size, &a, 1).unwrap();

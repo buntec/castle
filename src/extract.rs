@@ -33,6 +33,7 @@ pub struct Analysis {
     pub phash: Option<u64>,
     /// What a document or book says about itself: title, authors, …
     pub doc: Option<DocMeta>,
+    pub audio: Option<crate::audio::AudioMeta>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -135,14 +136,20 @@ fn analyze_file(path: &Path, scanned: impl FnOnce(&str) -> Option<String>) -> Re
         .and_then(|b| Some(b.as_ref()?.meta.clone()))
         .filter(|m| !m.is_empty());
 
+    let audio = if kind == "audio" {
+        crate::audio::read(path)
+    } else {
+        None
+    };
     let media = match kind {
         "image" => read_exif(path, mime.as_deref()),
         "video" => video::read(path),
         _ if mime.as_deref() == Some("application/pdf") => pdf_created(path),
-        // A book's publication day, else an Office document's creation.
+        // Publication or release day, or an Office document's creation.
         _ => doc
             .as_ref()
             .and_then(|d| d.date().or(d.created.clone()))
+            .or_else(|| audio.as_ref()?.released.clone().filter(|d| d.len() == 10))
             .map(|d| Media {
                 taken_at: Some(d),
                 taken_source: Some("metadata"),
@@ -167,6 +174,7 @@ fn analyze_file(path: &Path, scanned: impl FnOnce(&str) -> Option<String>) -> Re
         text,
         phash,
         doc,
+        audio,
     })
 }
 
@@ -246,6 +254,10 @@ pub fn sniff(head: &[u8]) -> Option<String> {
     // starts with `MZ` or `BC` for a Windows program or LLVM bitcode.
     if head.get(60..68) == Some(b"BOOKMOBI") {
         return Some(MOBI.to_string());
+    }
+    // infer recognizes the M4A brand but misses M4B audiobooks.
+    if head.get(4..12) == Some(b"ftypM4B ") {
+        return Some("audio/m4a".to_string());
     }
     if let Some(t) = infer::get(head) {
         return Some(t.mime_type().to_string());

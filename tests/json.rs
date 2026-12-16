@@ -58,6 +58,30 @@ impl Drop for Castle {
 }
 
 #[test]
+fn show_audio_keeps_control_characters_out_of_the_terminal() {
+    let c = Castle::new("audio-show");
+    let mut frame = vec![0; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+    let mut mp3 = frame.repeat(8);
+    let mut tag = [0; 128];
+    tag[..3].copy_from_slice(b"TAG");
+    let title = "Wind\x1b[31m";
+    tag[3..3 + title.len()].copy_from_slice(title.as_bytes());
+    mp3.extend(tag);
+    fs::write(c.dir.join("src/song.mp3"), mp3).unwrap();
+    assert!(c.run(&["ingest", "src"]).status.success());
+    let (found, _) = c.json(&["find", "--json"]);
+    let hash = found["hits"][0]["hash"].as_str().unwrap();
+    let (blob, _) = c.json(&["show", hash, "--json"]);
+    assert_eq!(blob["audio"]["title"], title);
+    let out = c.run(&["show", hash]);
+    assert!(out.status.success());
+    let shown = String::from_utf8(out.stdout).unwrap();
+    assert!(shown.contains("Wind�[31m"));
+    assert!(!shown.contains('\x1b'));
+}
+
+#[test]
 fn read_commands_print_json() {
     let c = Castle::new("json");
     let src = c.dir.join("src");
@@ -107,6 +131,7 @@ fn read_commands_print_json() {
 
     // show: the API's details, with where the blob is stored.
     let (blob, _) = c.json(&["show", &hash[..8], "--json"]);
+    assert_eq!(blob.get("audio"), Some(&serde_json::Value::Null));
     assert_eq!(blob["hash"], json!(hash));
     assert_eq!(blob["text"], json!("the lease for the flat\n"));
     assert_eq!(blob["text_truncated"], json!(false));
