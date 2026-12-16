@@ -23,13 +23,17 @@ fn bytes<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
     Ok(b)
 }
 
-/// Lofty still processes APE footers with read_tags(false), and can
-/// miscompute the duration by subtracting the tag length twice.
+/// Some containers buffer header packets even with read_tags(false).
+/// Lofty also processes APE footers in this mode and can subtract the
+/// tag length twice when computing duration.
 pub fn can_parse(reader: &mut (impl Read + Seek), ty: FileType) -> io::Result<bool> {
     match ty {
         FileType::Mpeg | FileType::Ape | FileType::WavPack | FileType::Mpc => {
             ape_footer(reader, ty)
         }
+        FileType::Opus => ogg_headers(reader, 2, 8),
+        FileType::Vorbis => ogg_headers(reader, 3, 7),
+        FileType::Speex => ogg_headers(reader, 2, 0),
         _ => Ok(true),
     }
 }
@@ -88,17 +92,32 @@ pub fn read_tags(reader: &mut (impl Read + Seek), ty: FileType) -> io::Result<bo
             }
             reader.seek(SeekFrom::Start(start))?;
             let id = bytes::<4>(reader)?;
+            if &id == b"fLaC" {
+                return flac_comments(reader);
+            }
             if &id[..3] != b"ID3" {
                 // A leading APE tag could hide another ID3 header.
                 return Ok(&id != b"APET");
             }
             reader.seek(SeekFrom::Start(start))?;
+            if ty == FileType::Flac {
+                // Lofty's FLAC reader consumes extended ID3 headers
+                // separately, so the next block boundary is ambiguous.
+                let header = bytes::<6>(reader)?;
+                if header[5] & 0x40 != 0 {
+                    return Ok(false);
+                }
+                reader.rewind()?;
+            }
             if !budget.tag(reader, MAX_TAG)? {
                 return Ok(false);
             }
             // Lofty merges consecutive tags. Only allow the one we checked.
             reader.seek(SeekFrom::Start(start + budget.total as u64))?;
             let next = bytes::<4>(reader)?;
+            if ty == FileType::Flac {
+                return Ok(&next == b"fLaC" && flac_comments(reader)?);
+            }
             Ok(&next[..3] != b"ID3" && &next != b"APET")
         }
         FileType::Dff => Ok(false),
@@ -264,4 +283,89 @@ fn ape_footer(reader: &mut (impl Read + Seek), ty: FileType) -> io::Result<bool>
         io::copy(&mut (&mut items).take(u64::from(len)), &mut io::sink())?;
     }
     Ok(true)
+}
+
+// Lofty reserves space for all declared comments before reading them.
+// The count follows a length-prefixed vendor name. Only keep a bounded
+// prefix, even if a comment contains a large base64-encoded picture.
+const COMMENT_PREFIX: usize = 64 * 1024;
+
+fn comments_fit(prefix: &[u8]) -> bool {
+    let mut r = prefix;
+    let Ok(len) = bytes(&mut r) else { return false };
+    let vendor = u32::from_le_bytes(len) as usize;
+    r.get(vendor..)
+        .and_then(|mut tail| bytes(&mut tail).ok())
+        .is_some_and(|n| u32::from_le_bytes(n) as usize <= MAX_FRAMES)
+}
+
+fn flac_comments(reader: &mut (impl Read + Seek)) -> io::Result<bool> {
+    loop {
+        let [kind, a, b, c] = bytes(reader)?;
+        let len = u32::from_be_bytes([0, a, b, c]) as usize;
+        if kind & 0x7f == 4 {
+            let mut prefix = vec![0; len.min(COMMENT_PREFIX)];
+            reader.read_exact(&mut prefix)?;
+            if !comments_fit(&prefix) {
+                return Ok(false);
+            }
+            reader.seek_relative((len - prefix.len()) as i64)?;
+        } else {
+            reader.seek_relative(len as i64)?;
+        }
+        if kind & 0x80 != 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Bound the packets ogg_pager buffers, including packets spanning pages.
+/// The second packet contains Vorbis comments after a codec signature.
+fn ogg_headers(
+    reader: &mut (impl Read + Seek),
+    packets: usize,
+    signature: usize,
+) -> io::Result<bool> {
+    let mut packet = 0;
+    let mut total = 0;
+    let mut prefix = Vec::new();
+    let mut segments = [0; 255];
+    loop {
+        let page = bytes::<27>(reader)?;
+        let count = page[26] as usize;
+        if &page[..4] != b"OggS" || count == 0 {
+            return Ok(false);
+        }
+        reader.read_exact(&mut segments[..count])?;
+        total += 27 + count;
+        let mut skip = 0;
+        for &len in &segments[..count] {
+            total += len as usize;
+            if total > MAX_TAG {
+                return Ok(false);
+            }
+            let take = if packet == 1 {
+                (COMMENT_PREFIX + signature - prefix.len()).min(len as usize)
+            } else {
+                0
+            };
+            if take > 0 {
+                if skip > 0 {
+                    reader.seek_relative(skip)?;
+                    skip = 0;
+                }
+                let start = prefix.len();
+                prefix.resize(start + take, 0);
+                reader.read_exact(&mut prefix[start..])?;
+            }
+            skip += len as i64 - take as i64;
+            if len != 255 {
+                packet += 1;
+                if packet == packets {
+                    return Ok(prefix.get(signature..).is_some_and(comments_fit));
+                }
+            }
+        }
+        reader.seek_relative(skip)?;
+    }
 }

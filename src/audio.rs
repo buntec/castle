@@ -404,17 +404,26 @@ pub mod tests {
     }
 
     fn flac() -> Vec<u8> {
+        flac_with_comments(comments(false))
+    }
+
+    fn flac_with_comments(fields: Vec<u8>) -> Vec<u8> {
         let mut flac = b"fLaC\0\0\0\x22".to_vec();
         let mut info = [0u8; 34];
         info[10..18].copy_from_slice(&((44100u64 << 44) | (15 << 36) | 44100).to_be_bytes());
         flac.extend(info);
-        flac.extend([0x84, 0, 0, comments(false).len() as u8]);
-        flac.extend(comments(false));
+        flac.push(0x84);
+        flac.extend(&(fields.len() as u32).to_be_bytes()[1..]);
+        flac.extend(fields);
 
         flac
     }
 
     fn opus(cover: bool) -> Vec<u8> {
+        opus_with_comments(comments(cover))
+    }
+
+    fn opus_with_comments(fields: Vec<u8>) -> Vec<u8> {
         let mut opus = Vec::new();
         let mut seq = 0u32;
         let mut packet = |mut flags, samples: u64, mut data: &[u8]| {
@@ -443,7 +452,7 @@ pub mod tests {
             }
         };
         packet(2, 0, b"OpusHead\x01\x01\0\0\x80\xbb\0\0\0\0\0");
-        packet(0, 0, &[&b"OpusTags"[..], &comments(cover)].concat());
+        packet(0, 0, &[&b"OpusTags"[..], &fields].concat());
         packet(4, 48000, &[0xf8, 0xff, 0xfe]);
         opus
     }
@@ -515,6 +524,18 @@ pub mod tests {
         let a = read_from(Cursor::new(opus(true))).unwrap();
         assert_eq!(a.title.as_deref(), Some("Light"));
         assert_eq!(a.duration_ms, Some(1000));
+    }
+
+    #[test]
+    fn bound_vorbis_comments_before_allocation() {
+        let mut comments = vec![0; 4];
+        let count = limits::MAX_FRAMES + 1;
+        comments.extend((count as u32).to_le_bytes());
+        comments.extend(b"\x07\0\0\0TITLE=Z".repeat(count));
+        let flac = read_from(Cursor::new(flac_with_comments(comments.clone()))).unwrap();
+        assert!(flac.title.is_none());
+        assert_eq!(flac.duration_ms, Some(1000));
+        assert!(read_from(Cursor::new(opus_with_comments(comments))).is_none());
     }
 
     #[test]

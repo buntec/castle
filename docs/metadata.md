@@ -95,6 +95,9 @@ indexed as `audio/m4a`.
   Duration and filename dates can still be available. APE tags have the
   same limits on items, text and total bytes. Oversized APE tags prevent
   reading duration too.
+- Castle checks for at most 2,048 Vorbis comments, with the vendor name
+  and count fitting in 64 KiB. Ogg header packets must fit in 32 MiB,
+  including page headers. Castle skips oversized Ogg headers entirely.
 - Castle prefers a release date, then a recording date or year. A full day
   (`2019-06-14`) sets the file date. A year (`2019`) or month (`2019-06`)
   stays in the tags and leaves room for a [filename date](#dates-from-filenames).
