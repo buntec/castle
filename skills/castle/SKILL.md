@@ -32,7 +32,7 @@ of the installed version.
 - `remove` deletes content for good and scrubs it from the log. It cannot be
   undone, and `replicate` carries the removal to other stores. You have no
   terminal, so it needs `--yes`: pass it only after that confirmation.
-- Do not run `reindex`, `serve`, `service`, `locked`, `backup`, `restore` or
+- Do not run `reindex`, `mount`, `serve`, `service`, `locked`, `backup`, `restore` or
   `config init` unless asked. Never touch files inside the store directory: export copies instead.
 - Never send file contents, names or paths to outside services (web search,
   APIs, issue trackers). `--near` resolves places offline.
@@ -86,7 +86,10 @@ castle mount DIR 'invoice AND 2021' --path-glob '*.pdf'
 ```
 
 - Use an existing empty directory outside the store. Requires fuse3.
-  The command stays in the foreground until Ctrl-C.
+  Run the command in the background and keep its PID. Wait for
+  `mounted read-only at` on stderr before browsing. If the process exits
+  first, report the error.
+- To unmount, send SIGTERM to that process or run `fusermount3 -u DIR`.
 - Browse by device and source path. Search text and `find` filters are optional.
   `--path` and `--path-glob` test each path itself. Other filters test its
   latest content. Only matching files and their folders appear.
