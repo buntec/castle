@@ -596,6 +596,45 @@ mod tests {
     }
 
     #[test]
+    fn shared_hash_prefixes_keep_their_names_when_source_order_changes() {
+        let conn = db::memory().unwrap();
+        for (device, digit) in [("first", "b"), ("last", "a")] {
+            add(&conn, device, b"/doc.txt", digit, 1);
+            let hash = format!("12345678{}", digit.repeat(56));
+            conn.execute(
+                "UPDATE provenance SET hash = ?1 WHERE device = ?2",
+                (&hash, device),
+            )
+            .unwrap();
+            tag(&conn, &hash, "Work");
+        }
+        let refresh = |old: Option<&Tree>| {
+            build(&conn, &view("tags"))
+                .unwrap()
+                .finish(&test_store(), old)
+        };
+        let first = refresh(None);
+        let short = lookup(&first, b"Work/doc~12345678.txt");
+        let long = lookup(&first, b"Work/doc~12345678b.txt");
+        conn.execute(
+            "UPDATE provenance SET device = 'before' WHERE device = 'last'",
+            [],
+        )
+        .unwrap();
+        let reversed = refresh(Some(&first));
+        assert_eq!(lookup(&reversed, b"Work/doc~12345678.txt"), short);
+        assert_eq!(lookup(&reversed, b"Work/doc~12345678b.txt"), long);
+
+        conn.execute("DELETE FROM tags WHERE hash LIKE '12345678b%'", [])
+            .unwrap();
+        let single = refresh(Some(&reversed));
+        assert_eq!(single.nodes.len(), 3);
+        lookup(&single, b"Work/doc.txt");
+        conn.execute("DELETE FROM tags", []).unwrap();
+        assert_eq!(refresh(Some(&single)).nodes.len(), 1);
+    }
+
+    #[test]
     fn thousands_of_clashes_reserve_literal_names_and_suffix_every_copy() {
         let conn = db::memory().unwrap();
         let tx = conn.unchecked_transaction().unwrap();
