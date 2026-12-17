@@ -234,8 +234,19 @@ mod linux {
         fs::write(dir.join("src/empty"), "updated").unwrap();
         fs::write(dir.join("src/later"), "later").unwrap();
         ingest(dir);
+        // The name exists throughout. Exercise cached opens and stats even
+        // between the tree swap and the kernel processing invalidations.
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < LIMIT, "replacement did not appear");
+            let bytes = fs::read(&replaced).unwrap();
+            let current = inode(&replaced);
+            if bytes == b"updated" && current != original {
+                break;
+            }
+            assert!(bytes.is_empty() || bytes == b"updated");
+        }
         eventually(|| root.join("later").is_file());
-        eventually(|| fs::read(&replaced).is_ok_and(|b| b == b"updated"));
         assert_ne!(inode(&replaced), original);
         assert_eq!(inode(&path), unchanged);
         assert_eq!(inode(&root), folder);

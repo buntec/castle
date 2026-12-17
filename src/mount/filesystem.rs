@@ -85,6 +85,9 @@ impl Filesystem {
     }
 }
 
+// A cached name can point at a retired inode until invalidation reaches
+// Linux. ESTALE makes it retry the lookup, which can find a replacement.
+// Only a missing name (or missing blob) means ENOENT.
 impl fuser::Filesystem for Filesystem {
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let tree = self.tree.get();
@@ -113,7 +116,7 @@ impl fuser::Filesystem for Filesystem {
             .map(|blob| blob.attr);
         match held {
             Some(attr) => reply.attr(&TTL, &attr),
-            None => reply.error(Errno::ENOENT),
+            None => reply.error(Errno::ESTALE),
         }
     }
 
@@ -123,7 +126,7 @@ impl fuser::Filesystem for Filesystem {
         match tree.nodes.get(&ino.0).map(|node| &node.kind) {
             Some(Kind::Directory(_)) => {}
             Some(_) => return reply.error(Errno::ENOTDIR),
-            None => return reply.error(Errno::ENOENT),
+            None => return reply.error(Errno::ESTALE),
         }
         let mut handles = self.handles.lock().unwrap();
         handles.next += 1;
@@ -186,7 +189,7 @@ impl fuser::Filesystem for Filesystem {
         }
         let tree = self.tree.get();
         let Some(node) = tree.nodes.get(&ino.0) else {
-            return reply.error(Errno::ENOENT);
+            return reply.error(Errno::ESTALE);
         };
         let Kind::File { hash, size } = &node.kind else {
             return reply.error(Errno::EISDIR);
