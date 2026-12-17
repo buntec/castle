@@ -32,7 +32,7 @@ of the installed version.
 - `remove` deletes content for good and scrubs it from the log. It cannot be
   undone, and `replicate` carries the removal to other stores. You have no
   terminal, so it needs `--yes`: pass it only after that confirmation.
-- Do not run `reindex`, `serve`, `service`, `locked`, `backup`, `restore` or
+- Do not run `reindex`, `mount`, `serve`, `service`, `locked`, `backup`, `restore` or
   `config init` unless asked. Never touch files inside the store directory: export copies instead.
 - Never send file contents, names or paths to outside services (web search,
   APIs, issue trackers). `--near` resolves places offline.
@@ -77,6 +77,24 @@ groups, with no sign of more: pass `--limit` with a large number for all.
   absolute: `notes.txt` matches nothing, `*/notes.txt` any file of that name.
 - Filters combine; all must match. Details:
   https://buntec.github.io/castle/commands/#find
+
+## Browse a read-only mount on Linux
+
+```sh
+castle mount DIR --kind image --tag travel --after 2019
+castle mount DIR 'invoice AND 2021' --path-glob '*.pdf'
+```
+
+- Use an existing empty directory outside the store. Requires fuse3.
+  Run the command in the background and keep its PID. Wait for
+  `mounted read-only at` on stderr before browsing. If the process exits
+  first, report the error.
+- To unmount, send SIGTERM to that process or run `fusermount3 -u DIR`.
+- Browse by device and source path. Search text and `find` filters are optional.
+  `--path` and `--path-glob` test each path itself. Other filters test its
+  latest content. Only matching files and their folders appear.
+- An empty result still mounts. Changes such as tagging update the listing.
+  Other apps may cache copies that `castle remove` cannot erase.
 
 ## Acting on files
 

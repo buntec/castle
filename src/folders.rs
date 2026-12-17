@@ -768,7 +768,7 @@ fn versions(conn: &Connection, device: &str, raw: &[u8]) -> Result<Vec<Version>>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::extract::Analysis;
 
@@ -822,7 +822,7 @@ mod tests {
         list(conn, device, d.as_bytes(), filter, 0).unwrap()
     }
 
-    fn fixture() -> Connection {
+    pub(crate) fn fixture() -> Connection {
         let conn = db::memory().unwrap();
         let mut seq = 0;
         let mut add_ = |dev: &str, path: &str, content: &str, mime: &str| {

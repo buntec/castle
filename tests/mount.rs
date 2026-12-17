@@ -76,6 +76,26 @@ mod linux {
         fs::create_dir(dir.join("src")).unwrap();
         fs::write(dir.join("src/file"), "text").unwrap();
         ingest(&dir);
+        let out = castle(&dir)
+            .args([
+                "mount",
+                "absent",
+                "invoice AND",
+                "--near",
+                "Paris",
+                "--radius",
+                "12",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("near Paris, Île-de-France, France ("),
+            "{out:?}"
+        );
+        assert!(stderr.contains("within 12 km"), "{out:?}");
+        assert!(stderr.contains("fts5"), "{out:?}");
         symlink("store/tmp", dir.join("alias")).unwrap();
         for (path, expected) in [
             ("absent", "existing directory"),
@@ -288,8 +308,7 @@ mod linux {
         assert_eq!(bytes, expected);
     }
 
-    #[test]
-    fn read_only_refresh_and_shutdown() {
+    fn fuse_available() -> bool {
         if !Path::new("/dev/fuse").exists()
             || !Command::new("fusermount3")
                 .arg("-V")
@@ -300,6 +319,83 @@ mod linux {
                 std::env::var_os("CI").is_none(),
                 "Linux CI needs /dev/fuse and fuse3"
             );
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    fn tagging_changes_filtered_mount() {
+        if !fuse_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("castle-filter-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mount = dir.join("mnt");
+        fs::create_dir(&mount).unwrap();
+        fs::create_dir_all(dir.join("src/docs")).unwrap();
+        fs::write(dir.join("src/docs/note.txt"), "invoice").unwrap();
+        fs::write(dir.join("src/docs/other.txt"), "letter").unwrap();
+        // Same tagged content as note.txt, outside the requested folder.
+        fs::write(dir.join("src/copy.txt"), "invoice").unwrap();
+        ingest(&dir);
+        let log = dir.join("mount.log");
+        let mut process = Process(
+            castle(&dir)
+                .args([
+                    "mount",
+                    "mnt",
+                    "invoice",
+                    "--tag",
+                    "travel",
+                    "--path-glob",
+                    "*/docs/*",
+                ])
+                .stderr(File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        eventually(|| {
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("mounted read-only")
+        });
+        assert!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("no matching files")
+        );
+        let empty = || fs::read_dir(&mount).unwrap().next().is_none();
+        assert!(empty());
+        let hashes = castle(&dir).args(["find", "--hashes"]).output().unwrap();
+        let hashes = String::from_utf8(hashes.stdout).unwrap();
+        assert_eq!(hashes.lines().count(), 2);
+        let change = |op| {
+            Process(
+                castle(&dir)
+                    .args([op, "travel"])
+                    .args(hashes.lines())
+                    .spawn()
+                    .unwrap(),
+            )
+            .success()
+        };
+        change("tag");
+        let note = mount.join("box/docs/note.txt");
+        eventually(|| note.exists());
+        assert_eq!(fs::read_to_string(note).unwrap(), "invoice");
+        assert!(!mount.join("box/docs/other.txt").exists());
+        assert!(!mount.join("box/copy.txt").exists());
+        change("untag");
+        eventually(empty);
+        process.signal(libc::SIGTERM);
+        process.success();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_only_refresh_and_shutdown() {
+        if !fuse_available() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("castle-mount-{}", std::process::id()));

@@ -611,9 +611,7 @@ pub struct Args {
 }
 
 pub fn run(store: &Store, conn: &Connection, args: Args) -> Result<()> {
-    if let Some(at) = args.filter.near.filter(|at| at.place.is_some()) {
-        say!("near {at}, within {} km", args.filter.radius);
-    }
+    args.filter.report_near_place();
     let (device, prefix) = resolve_folder(conn, &args.folder)?;
     let format = Format::of(&args.to);
     let text_names = format.is_some_and(Format::text_names);

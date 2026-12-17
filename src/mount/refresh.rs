@@ -13,7 +13,8 @@ use rusqlite::Connection;
 
 use super::tree::{self, Kind, Tree};
 use crate::{
-    db, folders, log,
+    db, log,
+    query::FilterArgs,
     store::{Busy, INDEX_REBUILDING, Store},
 };
 
@@ -80,9 +81,9 @@ pub struct Snapshot {
 impl Snapshot {
     // Take the initial stamp under the same lock as the query, so a write
     // during mount setup is visible on the first poll.
-    pub fn build(store: &Store, conn: &Connection) -> Result<Self> {
+    pub fn build(store: &Store, conn: &Connection, filter: &FilterArgs) -> Result<Self> {
         Ok(Self {
-            builder: tree::folders(conn, &folders::Filter::default())?,
+            builder: tree::build(conn, filter)?,
             stamp: Stamp::read(store)?,
         })
     }
@@ -92,6 +93,7 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(30);
 
 struct Watch {
+    filter: FilterArgs,
     last_good: Option<Stamp>,
     failed: Option<(Stamp, Instant)>,
 }
@@ -129,7 +131,7 @@ impl Watch {
         if !self.needs_scan(&stamp) {
             return Ok(None);
         }
-        match scan(store, &stamp) {
+        match scan(store, &stamp, &self.filter) {
             Ok(builder) => Ok(Some(Snapshot { builder, stamp })),
             Err(e) => {
                 self.failed = Some((stamp, Instant::now()));
@@ -139,7 +141,7 @@ impl Watch {
     }
 }
 
-fn scan(store: &Store, stamp: &Stamp) -> Result<tree::Builder> {
+fn scan(store: &Store, stamp: &Stamp, filter: &FilterArgs) -> Result<tree::Builder> {
     let store = Store::open(store.root())?;
     ensure!(
         !stamp.rebuilding,
@@ -162,7 +164,7 @@ fn scan(store: &Store, stamp: &Stamp) -> Result<tree::Builder> {
             bail!("index is from another version of castle. Run castle reindex with this version")
         }
     };
-    tree::folders(&conn, &folders::Filter::default())
+    tree::build(&conn, filter)
 }
 
 // Dropping the sender stops polling. As with the session thread, a forced
@@ -171,6 +173,7 @@ pub(super) fn start(
     store: Arc<Store>,
     current: Current,
     stamp: Stamp,
+    filter: FilterArgs,
     notify: Notifier,
 ) -> io::Result<mpsc::Sender<()>> {
     let (stop, rx) = mpsc::channel();
@@ -178,6 +181,7 @@ pub(super) fn start(
         .name("mount-refresh".into())
         .spawn(move || {
             let mut watch = Watch {
+                filter,
                 last_good: Some(stamp),
                 failed: None,
             };
@@ -248,6 +252,7 @@ mod tests {
         let store = Store::open_or_create(&dir).unwrap();
         let marker = dir.join(INDEX_REBUILDING);
         let mut watch = Watch {
+            filter: FilterArgs::default(),
             last_good: Some(Stamp::read(&store).unwrap()),
             failed: None,
         };
