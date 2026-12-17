@@ -92,15 +92,23 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(30);
 
 struct Watch {
-    published: Stamp,
+    last_good: Option<Stamp>,
     failed: Option<(Stamp, Instant)>,
 }
 
 impl Watch {
+    fn warn(&mut self, error: anyhow::Error) {
+        // Revalidate after an error even if the original stamp returns
+        // (e.g. the swap marker disappears without an index replacement).
+        if self.last_good.take().is_some() {
+            say!("cannot refresh mount, keeping previous tree: {error:#}");
+        }
+    }
+
     fn needs_scan(&self, stamp: &Stamp) -> bool {
         // A damaged log can make even checking the index expensive. A
         // repair that changes the stamp bypasses the retry delay.
-        stamp != &self.published
+        self.last_good.as_ref() != Some(stamp)
             && !self
                 .failed
                 .as_ref()
@@ -170,10 +178,9 @@ pub(super) fn start(
         .name("mount-refresh".into())
         .spawn(move || {
             let mut watch = Watch {
-                published: stamp,
+                last_good: Some(stamp),
                 failed: None,
             };
-            let mut warned = false;
             let mut delay = INTERVAL;
             while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(delay) {
                 let started = Instant::now();
@@ -181,10 +188,7 @@ pub(super) fn start(
                 match watch.poll(&store) {
                     Ok(None) => continue, // idle or busy
                     Err(e) => {
-                        if !warned {
-                            say!("cannot refresh mount, keeping previous tree: {e:#}");
-                            warned = true;
-                        }
+                        watch.warn(e);
                     }
                     Ok(Some(snapshot)) => {
                         // poll has closed SQLite and released the store lock.
@@ -192,9 +196,8 @@ pub(super) fn start(
                         let new = Arc::new(snapshot.builder.finish(Some(&old)));
                         *current.0.write().unwrap() = new.clone();
                         invalidate(&notify, &old, &new);
-                        watch.published = snapshot.stamp;
+                        watch.last_good = Some(snapshot.stamp);
                         watch.failed = None;
-                        warned = false;
                     }
                 }
                 // Bound the duty cycle even during a stream of web uploads
@@ -232,5 +235,28 @@ fn invalidate(notify: &Notifier, old: &Tree, new: &Tree) {
     }
     if let Some(e) = error {
         say!("could not invalidate mount cache: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_swap_marker_rechecks_the_unchanged_index() {
+        let dir = crate::store::tests::temp_dir("mount-swap");
+        let store = Store::open_or_create(&dir).unwrap();
+        let marker = dir.join(INDEX_REBUILDING);
+        let mut watch = Watch {
+            last_good: Some(Stamp::read(&store).unwrap()),
+            failed: None,
+        };
+        assert!(watch.poll(&store).unwrap().is_none());
+        fs::write(&marker, b"").unwrap();
+        let error = watch.poll(&store).err().unwrap();
+        watch.warn(error);
+        assert!(watch.poll(&store).unwrap().is_none());
+        fs::remove_file(marker).unwrap();
+        assert!(watch.poll(&store).unwrap().is_some());
     }
 }
