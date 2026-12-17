@@ -77,7 +77,8 @@ mod linux {
             unsafe { libc::geteuid() } == 0 || tools::find_in_path("fusermount3").is_some(),
             "missing fusermount3: install fuse3"
         );
-        let Snapshot { tree, stamp } = snapshot;
+        let Snapshot { builder, stamp } = snapshot;
+        let tree = builder.finish(None);
         if tree.skipped > 0 {
             say!("skipped {} unsafe or empty source paths", tree.skipped);
         }

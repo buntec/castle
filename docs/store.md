@@ -46,14 +46,18 @@ preserves exact bytes everywhere:
 
 ## Read-only mounts
 
-[`castle mount`](commands.md#mount) builds an in-memory tree from the index
-under the shared lock. It closes SQLite and releases the lock before serving
-FUSE requests. About once a second a background thread checks file metadata
-for changes to the index or device logs. On change, it tries the shared lock,
-skipping a busy store. It opens the index afresh (including after `reindex`),
-builds a replacement tree and releases the lock before swapping trees. Reads
-continue throughout. An open directory keeps its listing until closed.
+[`castle mount`](commands.md#mount) reads paths from the index under a
+shared lock. It closes SQLite and releases the lock before assigning names
+and inode numbers. Filesystem requests continue using the previous tree
+until the new one is ready. An open directory keeps its listing until closed.
 
+- A background thread checks the index and device logs for changes. On change
+  it tries the shared lock, skipping a busy store, and opens the index afresh
+  (including after `reindex`).
+- Checks are normally a second apart. After a refresh attempt Castle waits
+  at least ten times as long as the attempt took. If reading the index or log
+  fails, it waits at least 30 seconds before retrying the same files. A change
+  to those files bypasses the 30-second delay.
 - Device folders use the same names as folder exports. Linux preserves raw
   source names, including non-UTF-8 bytes. Each directory is a separate level.
   Paths containing `.` or `..` components are skipped and counted.

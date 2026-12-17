@@ -80,7 +80,7 @@ struct Directory {
     newest: Option<i64>,
 }
 
-struct Builder {
+pub(super) struct Builder {
     // Parents precede children. Even arbitrarily deep log paths need no recursion.
     dirs: Vec<Directory>,
     skipped: usize,
@@ -123,7 +123,7 @@ impl Builder {
         });
     }
 
-    fn finish(self, old: Option<&Tree>) -> Tree {
+    pub(super) fn finish(self, old: Option<&Tree>) -> Tree {
         let mut next = old.map_or(ROOT + 1, |t| t.next);
         let mut nodes = HashMap::new();
         let mut ids = vec![(ROOT, ROOT); self.dirs.len()];
@@ -232,7 +232,9 @@ fn disambiguate(children: &BTreeMap<Vec<u8>, u64>, name: &[u8], hash: &str, file
     unreachable!()
 }
 
-pub fn folders(conn: &Connection, filter: &folders::Filter, old: Option<&Tree>) -> Result<Tree> {
+/// Collect the selected paths under the store lock. Naming and inode
+/// allocation in Builder::finish need only this in-memory data.
+pub(super) fn folders(conn: &Connection, filter: &folders::Filter) -> Result<Builder> {
     let mut builder = Builder {
         dirs: vec![Directory::default()],
         skipped: 0,
@@ -245,7 +247,7 @@ pub fn folders(conn: &Connection, filter: &folders::Filter, old: Option<&Tree>) 
         }
         Ok(())
     })?;
-    Ok(builder.finish(old))
+    Ok(builder)
 }
 
 #[cfg(test)]
@@ -270,7 +272,11 @@ mod tests {
     #[test]
     fn current_versions_and_inode_lifetimes() {
         let conn = db::memory().unwrap();
-        let build = |old: Option<&Tree>| folders(&conn, &folders::Filter::default(), old).unwrap();
+        let build = |old: Option<&Tree>| {
+            folders(&conn, &folders::Filter::default())
+                .unwrap()
+                .finish(old)
+        };
         add(&conn, "a/b", b"/docs/a", "f", 1);
         add(&conn, "a/b", b"/docs/a", "a", 2);
         add(&conn, "other", b"/docs/a", "a", 1);
@@ -310,7 +316,9 @@ mod tests {
             ["a".repeat(64)],
         )
         .unwrap();
-        let tree = folders(&conn, &folders::Filter::default(), None).unwrap();
+        let tree = folders(&conn, &folders::Filter::default())
+            .unwrap()
+            .finish(None);
         let file = &tree.nodes[&lookup(&tree, b"box/doc")];
         assert_eq!(file.mtime_ns, Some(123));
         assert!(matches!(file.kind, Kind::File { size: 42, .. }));
@@ -318,13 +326,17 @@ mod tests {
             blobs: Some(["b".repeat(64)].into()),
             ..Default::default()
         };
-        assert_eq!(folders(&conn, &filter, None).unwrap().nodes.len(), 1);
+        assert_eq!(folders(&conn, &filter).unwrap().finish(None).nodes.len(), 1);
     }
 
     #[test]
     fn literal_device_names_survive_new_clashes() {
         let conn = db::memory().unwrap();
-        let build = |old: Option<&Tree>| folders(&conn, &folders::Filter::default(), old).unwrap();
+        let build = |old: Option<&Tree>| {
+            folders(&conn, &folders::Filter::default())
+                .unwrap()
+                .finish(old)
+        };
         add(&conn, "a_b", b"/original", "a", 1);
         add(&conn, "_", b"/original", "b", 1);
         let first = build(None);
@@ -361,7 +373,9 @@ mod tests {
             "e",
             2,
         );
-        let tree = folders(&conn, &folders::Filter::default(), None).unwrap();
+        let tree = folders(&conn, &folders::Filter::default())
+            .unwrap()
+            .finish(None);
         assert_eq!(tree.skipped, 2);
         lookup(&tree, b"dev/a.txt/\xff");
         lookup(&tree, b"dev/a~aaaaaaaaa.txt");

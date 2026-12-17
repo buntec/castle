@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::Path;
 use std::sync::{Arc, RwLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
 use fuser::{INodeNo, Notifier};
@@ -73,7 +73,7 @@ impl Stamp {
 }
 
 pub struct Snapshot {
-    pub(super) tree: Tree,
+    pub(super) builder: tree::Builder,
     pub(super) stamp: Stamp,
 }
 
@@ -82,26 +82,56 @@ impl Snapshot {
     // during mount setup is visible on the first poll.
     pub fn build(store: &Store, conn: &Connection) -> Result<Self> {
         Ok(Self {
-            tree: tree::folders(conn, &folders::Filter::default(), None)?,
+            builder: tree::folders(conn, &folders::Filter::default())?,
             stamp: Stamp::read(store)?,
         })
     }
 }
 
-fn poll(store: &Store, previous: &Stamp, old: &Tree) -> Result<Option<Snapshot>> {
-    // Avoid even a brief shared lock on idle polls. Recheck changes
-    // (and transient errors during a rename) with the writer excluded.
-    if Stamp::read(store).is_ok_and(|stamp| stamp == *previous) {
-        return Ok(None);
+const INTERVAL: Duration = Duration::from_secs(1);
+const RETRY: Duration = Duration::from_secs(30);
+
+struct Watch {
+    published: Stamp,
+    failed: Option<(Stamp, Instant)>,
+}
+
+impl Watch {
+    fn needs_scan(&self, stamp: &Stamp) -> bool {
+        // A damaged log can make even checking the index expensive. A
+        // repair that changes the stamp bypasses the retry delay.
+        stamp != &self.published
+            && !self
+                .failed
+                .as_ref()
+                .is_some_and(|(bad, since)| stamp == bad && since.elapsed() < RETRY)
     }
-    let _lock = match store.try_lock_shared() {
-        Err(e) if e.is::<Busy>() => return Ok(None),
-        other => other?,
-    };
-    let stamp = Stamp::read(store)?;
-    if stamp == *previous {
-        return Ok(None);
+
+    fn poll(&mut self, store: &Store) -> Result<Option<Snapshot>> {
+        // Avoid even a brief shared lock on idle polls. Recheck changes
+        // (and transient errors during a rename) with the writer excluded.
+        if Stamp::read(store).is_ok_and(|stamp| !self.needs_scan(&stamp)) {
+            return Ok(None);
+        }
+        let _lock = match store.try_lock_shared() {
+            Err(e) if e.is::<Busy>() => return Ok(None),
+            other => other?,
+        };
+        let stamp = Stamp::read(store)?;
+        if !self.needs_scan(&stamp) {
+            return Ok(None);
+        }
+        match scan(store, &stamp) {
+            Ok(builder) => Ok(Some(Snapshot { builder, stamp })),
+            Err(e) => {
+                self.failed = Some((stamp, Instant::now()));
+                Err(e)
+            }
+        }
     }
+}
+
+fn scan(store: &Store, stamp: &Stamp) -> Result<tree::Builder> {
     let store = Store::open(store.root())?;
     ensure!(
         !stamp.rebuilding,
@@ -124,8 +154,7 @@ fn poll(store: &Store, previous: &Stamp, old: &Tree) -> Result<Option<Snapshot>>
             bail!("index is from another version of castle. Run castle reindex with this version")
         }
     };
-    let tree = tree::folders(&conn, &folders::Filter::default(), Some(old))?;
-    Ok(Some(Snapshot { tree, stamp }))
+    tree::folders(&conn, &folders::Filter::default())
 }
 
 // Dropping the sender stops polling. As with the session thread, a forced
@@ -133,19 +162,24 @@ fn poll(store: &Store, previous: &Stamp, old: &Tree) -> Result<Option<Snapshot>>
 pub(super) fn start(
     store: Arc<Store>,
     current: Current,
-    mut stamp: Stamp,
+    stamp: Stamp,
     notify: Notifier,
 ) -> io::Result<mpsc::Sender<()>> {
     let (stop, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("mount-refresh".into())
         .spawn(move || {
+            let mut watch = Watch {
+                published: stamp,
+                failed: None,
+            };
             let mut warned = false;
-            while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(1))
-            {
-                let old = current.get();
-                match poll(&store, &stamp, &old) {
-                    Ok(None) => continue,
+            let mut delay = INTERVAL;
+            while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(delay) {
+                let started = Instant::now();
+                delay = INTERVAL;
+                match watch.poll(&store) {
+                    Ok(None) => continue, // idle or busy
                     Err(e) => {
                         if !warned {
                             say!("cannot refresh mount, keeping previous tree: {e:#}");
@@ -153,13 +187,19 @@ pub(super) fn start(
                         }
                     }
                     Ok(Some(snapshot)) => {
-                        warned = false;
-                        stamp = snapshot.stamp;
-                        let new = Arc::new(snapshot.tree);
+                        // poll has closed SQLite and released the store lock.
+                        let old = current.get();
+                        let new = Arc::new(snapshot.builder.finish(Some(&old)));
                         *current.0.write().unwrap() = new.clone();
                         invalidate(&notify, &old, &new);
+                        watch.published = snapshot.stamp;
+                        watch.failed = None;
+                        warned = false;
                     }
                 }
+                // Bound the duty cycle even during a stream of web uploads
+                // or OCR results. Include invalidation and dropping the old tree.
+                delay = INTERVAL.max(started.elapsed() * 10);
             }
         })?;
     Ok(stop)

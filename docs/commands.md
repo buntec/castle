@@ -571,8 +571,10 @@ castle mount ~/archive
 - Browse by device, then source path, as in Folders. Each path shows its
   latest content. See [the naming rules](store.md#read-only-mounts).
 - Only the mounting user can browse the tree. It is read-only. Changes from
-  other commands and `castle serve` appear automatically. Castle checks about
-  once a second and keeps the previous listing while a writer is busy.
+  other commands and `castle serve` appear automatically. Castle normally
+  checks once a second and keeps the previous listing while a writer is busy.
+  After a slow refresh it waits longer to leave time for other commands.
+  See [refresh timing](store.md#read-only-mounts).
 - After `castle remove`, new opens of the removed content fail immediately.
   Programs that already have the file open can finish reading it.
 - If the index falls behind the log or becomes incompatible, the mount warns
@@ -592,7 +594,7 @@ castle mount ~/archive
 
 - Mutating commands (`ingest`, `remove`, `reindex`, `tag`, `untag`, `correct`)
   take an exclusive lock.
-- `mount` takes a shared lock when building or refreshing the tree.
+- `mount` takes a shared lock while reading the index.
   Background checks skip a busy store. Filesystem requests take no store lock.
 - `ocr` takes a shared lock to inspect targets, releases it while Tesseract
   runs, and takes the exclusive lock to save each result.
