@@ -32,6 +32,10 @@ mod linux {
     }
 
     impl Process {
+        fn signal(&self, sig: i32) {
+            assert_eq!(unsafe { libc::kill(self.0.id() as i32, sig) }, 0);
+        }
+
         fn success(&mut self) {
             assert!(
                 self.0
@@ -184,34 +188,88 @@ mod linux {
             .unwrap();
         drop(file);
         ingest(&dir);
-        for signal in [Some(libc::SIGINT), Some(libc::SIGTERM), None] {
-            let mut process = Process(castle(&dir).args(["mount", "mnt"]).spawn().unwrap());
+        let log = dir.join("mount.log");
+        let start_mount = || {
+            let mut process = Process(
+                castle(&dir)
+                    .args(["mount", "mnt"])
+                    .stderr(File::create(&log).unwrap())
+                    .spawn()
+                    .unwrap(),
+            );
             let start = Instant::now();
             while !mount.join("box").is_dir() {
                 assert!(
                     process.0.try_wait().unwrap().is_none() && start.elapsed() < LIMIT,
-                    "mount failed to start"
+                    "mount failed to start: {}",
+                    fs::read_to_string(&log).unwrap()
                 );
                 thread::sleep(Duration::from_millis(20));
             }
+            process
+        };
+        let unmount = || {
+            Process(
+                Command::new("fusermount3")
+                    .arg("-u")
+                    .arg(&mount)
+                    .spawn()
+                    .unwrap(),
+            )
+            .success();
+        };
+        for signal in [
+            Some(libc::SIGINT),
+            Some(libc::SIGTERM),
+            Some(libc::SIGHUP),
+            None,
+        ] {
+            let mut process = start_mount();
             if signal == Some(libc::SIGINT) {
                 check_files(&dir);
             }
             if let Some(sig) = signal {
-                assert_eq!(unsafe { libc::kill(process.0.id() as i32, sig) }, 0);
+                process.signal(sig);
             } else {
-                Process(
-                    Command::new("fusermount3")
-                        .arg("-u")
-                        .arg(&mount)
-                        .spawn()
-                        .unwrap(),
-                )
-                .success();
+                unmount();
             }
             process.success();
             assert!(mount.read_dir().unwrap().next().is_none());
         }
+
+        // Lazy unmount keeps serving open handles until they close or the
+        // user explicitly asks to quit again.
+        let mut process = start_mount();
+        let mut held = File::open(mount.join("box/later")).unwrap();
+        process.signal(libc::SIGTERM);
+        let start = Instant::now();
+        while !fs::read_to_string(&log).unwrap().contains("Ctrl-C again") {
+            assert!(
+                process.0.try_wait().unwrap().is_none() && start.elapsed() < LIMIT,
+                "missing shutdown advice: {}",
+                fs::read_to_string(&log).unwrap()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mount.read_dir().unwrap().next().is_none());
+        let mut contents = String::new();
+        held.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "later");
+        process.signal(libc::SIGINT);
+        process.success();
+        drop(held);
+
+        let mut process = start_mount();
+        process.signal(libc::SIGKILL);
+        assert!(!process.0.wait().unwrap().success());
+        let retry = castle(&dir).args(["mount", "mnt"]).output().unwrap();
+        unmount();
+        assert!(!retry.status.success());
+        let message = String::from_utf8_lossy(&retry.stderr);
+        assert!(
+            message.contains("earlier mount") && message.contains("fusermount3 -u mnt"),
+            "{message}"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -128,6 +128,9 @@ impl Builder {
         for (i, dir) in self.dirs.into_iter().enumerate() {
             let (id, parent) = ids[i];
             let mut children = BTreeMap::new();
+            // Reserve literal directory names before sanitized or shortened
+            // names, even if the latter sort first (e.g. a/b before a_b).
+            let mut renamed = Vec::new();
             for (raw, index) in dir.dirs {
                 let name = if id == ROOT {
                     folder_export::device_root(std::str::from_utf8(&raw).expect("device is text"))
@@ -139,9 +142,18 @@ impl Builder {
                 } else {
                     name
                 };
-                let mut shown = export::with_suffix(&name, b"", false);
+                let shown = export::with_suffix(&name, b"", false);
+                if shown != raw {
+                    renamed.push((raw, index, shown));
+                    continue;
+                }
+                let child = allocate(old, &mut next, id, &shown, None);
+                ids[index] = (child, id);
+                children.insert(shown, child);
+            }
+            for (raw, index, mut shown) in renamed {
                 if children.contains_key(&shown) {
-                    shown = disambiguate(&children, &name, &blake3::hash(&raw).to_hex(), false);
+                    shown = disambiguate(&children, &shown, &blake3::hash(&raw).to_hex(), false);
                 }
                 let child = allocate(old, &mut next, id, &shown, None);
                 ids[index] = (child, id);
@@ -300,6 +312,29 @@ mod tests {
             .unwrap();
         let third = build(Some(&second));
         assert!(lookup(&third, b"a_b/docs/a") >= second.next);
+    }
+
+    #[test]
+    fn literal_device_names_survive_new_clashes() {
+        let conn = db::memory().unwrap();
+        let build = |old: Option<&Tree>| folders(&conn, &folders::Filter::default(), old).unwrap();
+        add(&conn, "a_b", b"/original", "a", 1);
+        add(&conn, "_", b"/original", "b", 1);
+        let first = build(None);
+        for device in ["a/b", ".", ""] {
+            add(&conn, device, b"/new", "c", 2);
+        }
+        let second = build(Some(&first));
+        for name in ["a_b", "_", "a_b/original", "_/original"] {
+            assert_eq!(
+                lookup(&first, name.as_bytes()),
+                lookup(&second, name.as_bytes())
+            );
+        }
+        for (device, base) in [("a/b", "a_b"), (".", "_"), ("", "_")] {
+            let hash = blake3::hash(device.as_bytes()).to_hex();
+            lookup(&second, format!("{base}~{}/new", &hash[..8]).as_bytes());
+        }
     }
 
     #[test]

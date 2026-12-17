@@ -10,6 +10,7 @@ pub use linux::run;
 #[cfg(target_os = "linux")]
 mod linux {
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use anyhow::{Context, Result, ensure};
     use fuser::{Config, MountOption, Session, SessionACL};
@@ -19,14 +20,24 @@ mod linux {
     use crate::{store::Store, tools};
 
     fn destination(store: &Store, path: &Path) -> Result<PathBuf> {
-        let dir = path.canonicalize().with_context(|| {
-            format!(
-                "mount point {} must be an existing directory",
-                path.display()
-            )
-        })?;
+        let explain = |err: std::io::Error| {
+            let message = if err.raw_os_error() == Some(libc::ENOTCONN) {
+                format!(
+                    "an earlier mount is still at {}. Run fusermount3 -u {}",
+                    path.display(),
+                    path.display()
+                )
+            } else {
+                format!(
+                    "mount point {} must be an existing directory",
+                    path.display()
+                )
+            };
+            anyhow::Error::new(err).context(message)
+        };
+        let dir = path.canonicalize().map_err(explain)?;
         ensure!(
-            dir.is_dir(),
+            dir.metadata().map_err(explain)?.is_dir(),
             "mount point {} is not a directory",
             dir.display()
         );
@@ -35,7 +46,12 @@ mod linux {
             "mount point must be outside the store"
         );
         ensure!(
-            dir.read_dir()?.next().transpose()?.is_none(),
+            dir.read_dir()
+                .map_err(explain)?
+                .next()
+                .transpose()
+                .map_err(explain)?
+                .is_none(),
             "mount point {} must be empty",
             dir.display()
         );
@@ -58,6 +74,7 @@ mod linux {
         }
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
         let mut config = Config::default();
         config.acl = SessionACL::Owner;
         config.mount_options = vec![
@@ -77,17 +94,38 @@ mod linux {
                 )
             })?;
         let mut unmount = session.unmount_callable();
-        let mut serving = tokio::task::spawn_blocking(move || session.run());
+        // Linux detaches lazily. A reader can keep run() alive indefinitely.
+        // A plain thread lets a second signal exit without the runtime waiting
+        // for a blocking task during shutdown.
+        let (done, mut serving) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(session.run());
+        });
+        let mut detached = false;
         say!("mounted read-only at {} (Ctrl-C to unmount)", dir.display());
         loop {
             tokio::select! {
                 result = &mut serving => return Ok(result??),
                 _ = interrupt.recv() => {},
                 _ = terminate.recv() => {},
+                _ = hangup.recv() => {},
+            }
+            if detached {
+                return Ok(());
             }
             if let Err(err) = unmount.unmount() {
                 say!("could not unmount {}: {err}", dir.display());
+                continue;
             }
+            detached = true;
+            if let Ok(result) = tokio::time::timeout(Duration::from_millis(500), &mut serving).await
+            {
+                return Ok(result??);
+            }
+            say!(
+                "{} is unmounted but files or directories are still open. Press Ctrl-C again or send SIGTERM to quit anyway.",
+                dir.display()
+            );
         }
     }
 }

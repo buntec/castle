@@ -574,8 +574,12 @@ castle mount ~/archive
   a snapshot, so remount to see changes. Other Castle commands can run while
   mounted. A removed blob can no longer be opened.
 - Leave the command running in the foreground. Press Ctrl-C or send SIGTERM
-  to unmount. From another terminal, or after a crash, use
-  `fusermount3 -u ~/archive`.
+  to unmount. Closing the terminal (SIGHUP) also unmounts the folder.
+- If another program still has a file or directory open, the mount disappears
+  but Castle keeps serving that program until it closes the handle. Press
+  Ctrl-C again or send SIGTERM again to quit immediately. Further reads may fail.
+- From another terminal, or to clear a disconnected mount after a crash,
+  run `fusermount3 -u ~/archive` before mounting again.
 - **Privacy:** editors, thumbnailers, search indexers and backup tools may
   keep their own copies. `castle remove` cannot erase those copies.
 
