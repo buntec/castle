@@ -330,8 +330,9 @@ mod linux {
             return;
         }
         let dir = std::env::temp_dir().join(format!("castle-filter-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
         let mount = dir.join("mnt");
-        fs::create_dir_all(&mount).unwrap();
+        fs::create_dir(&mount).unwrap();
         fs::create_dir_all(dir.join("src/docs")).unwrap();
         fs::write(dir.join("src/docs/note.txt"), "invoice").unwrap();
         fs::write(dir.join("src/other.txt"), "letter").unwrap();
