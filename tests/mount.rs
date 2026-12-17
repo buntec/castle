@@ -335,12 +335,22 @@ mod linux {
         fs::create_dir(&mount).unwrap();
         fs::create_dir_all(dir.join("src/docs")).unwrap();
         fs::write(dir.join("src/docs/note.txt"), "invoice").unwrap();
-        fs::write(dir.join("src/other.txt"), "letter").unwrap();
+        fs::write(dir.join("src/docs/other.txt"), "letter").unwrap();
+        // Same tagged content as note.txt, outside the requested folder.
+        fs::write(dir.join("src/copy.txt"), "invoice").unwrap();
         ingest(&dir);
         let log = dir.join("mount.log");
         let mut process = Process(
             castle(&dir)
-                .args(["mount", "mnt", "invoice", "--tag", "travel"])
+                .args([
+                    "mount",
+                    "mnt",
+                    "invoice",
+                    "--tag",
+                    "travel",
+                    "--path-glob",
+                    "*/docs/*",
+                ])
                 .stderr(File::create(&log).unwrap())
                 .spawn()
                 .unwrap(),
@@ -374,7 +384,8 @@ mod linux {
         let note = mount.join("box/docs/note.txt");
         eventually(|| note.exists());
         assert_eq!(fs::read_to_string(note).unwrap(), "invoice");
-        assert!(!mount.join("box/other.txt").exists());
+        assert!(!mount.join("box/docs/other.txt").exists());
+        assert!(!mount.join("box/copy.txt").exists());
         change("untag");
         eventually(empty);
         process.signal(libc::SIGTERM);
