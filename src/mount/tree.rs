@@ -1,6 +1,7 @@
 //! Snapshot indexed by inode. Layouts supply paths, the builder assigns names
 //! and inode numbers. No open database, store lock or filesystem protocol here.
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
@@ -15,16 +16,27 @@ pub struct Tree {
     next: u64,
 }
 
+#[derive(PartialEq)]
 pub struct Node {
     pub parent: u64,
     pub mtime_ns: Option<i64>,
     pub kind: Kind,
 }
 
+#[derive(PartialEq)]
 pub enum Kind {
     // Sorted for binary search and stable, directly indexable readdir offsets.
-    Directory(Vec<(Vec<u8>, u64)>),
+    Directory(Arc<[Entry]>),
     File { hash: String, size: u64 },
+}
+
+// Self-contained so a directory handle can share just this listing
+// across refreshes without retaining the tree or any blob hashes.
+#[derive(PartialEq)]
+pub struct Entry {
+    pub name: Box<[u8]>,
+    pub id: u64,
+    pub is_dir: bool,
 }
 
 impl Node {
@@ -33,9 +45,9 @@ impl Node {
             return None;
         };
         let i = entries
-            .binary_search_by(|(n, _)| n.as_slice().cmp(name))
+            .binary_search_by(|entry| entry.name.as_ref().cmp(name))
             .ok()?;
-        Some(entries[i].1)
+        Some(entries[i].id)
     }
 }
 
@@ -78,7 +90,7 @@ struct Directory {
     newest: Option<i64>,
 }
 
-struct Builder {
+pub(super) struct Builder {
     // Parents precede children. Even arbitrarily deep log paths need no recursion.
     dirs: Vec<Directory>,
     skipped: usize,
@@ -121,7 +133,7 @@ impl Builder {
         });
     }
 
-    fn finish(self, old: Option<&Tree>) -> Tree {
+    pub(super) fn finish(self, old: Option<&Tree>) -> Tree {
         let mut next = old.map_or(ROOT + 1, |t| t.next);
         let mut nodes = HashMap::new();
         let mut ids = vec![(ROOT, ROOT); self.dirs.len()];
@@ -149,7 +161,7 @@ impl Builder {
                 }
                 let child = allocate(old, &mut next, id, &shown, None);
                 ids[index] = (child, id);
-                children.insert(shown, child);
+                children.insert(shown, (child, true));
             }
             for (raw, index, mut shown) in renamed {
                 if children.contains_key(&shown) {
@@ -157,7 +169,7 @@ impl Builder {
                 }
                 let child = allocate(old, &mut next, id, &shown, None);
                 ids[index] = (child, id);
-                children.insert(shown, child);
+                children.insert(shown, (child, true));
             }
             // Reserve plain names before assigning any suffixes.
             let mut clashes = Vec::new();
@@ -178,7 +190,16 @@ impl Builder {
                 Node {
                     parent,
                     mtime_ns: dir.newest,
-                    kind: Kind::Directory(children.into_iter().collect()),
+                    kind: Kind::Directory(
+                        children
+                            .into_iter()
+                            .map(|(name, (id, is_dir))| Entry {
+                                name: name.into_boxed_slice(),
+                                id,
+                                is_dir,
+                            })
+                            .collect(),
+                    ),
                 },
             );
         }
@@ -194,13 +215,13 @@ fn insert_file(
     old: Option<&Tree>,
     next: &mut u64,
     nodes: &mut HashMap<u64, Node>,
-    children: &mut BTreeMap<Vec<u8>, u64>,
+    children: &mut BTreeMap<Vec<u8>, (u64, bool)>,
     parent: u64,
     name: Vec<u8>,
     file: File,
 ) {
     let id = allocate(old, next, parent, &name, Some(&file.hash));
-    children.insert(name, id);
+    children.insert(name, (id, false));
     nodes.insert(
         id,
         Node {
@@ -214,7 +235,12 @@ fn insert_file(
     );
 }
 
-fn disambiguate(children: &BTreeMap<Vec<u8>, u64>, name: &[u8], hash: &str, file: bool) -> Vec<u8> {
+fn disambiguate(
+    children: &BTreeMap<Vec<u8>, (u64, bool)>,
+    name: &[u8],
+    hash: &str,
+    file: bool,
+) -> Vec<u8> {
     // Even the full hash can already be a literal name.
     for n in 8.. {
         let suffix = if n <= hash.len() {
@@ -230,7 +256,9 @@ fn disambiguate(children: &BTreeMap<Vec<u8>, u64>, name: &[u8], hash: &str, file
     unreachable!()
 }
 
-pub fn folders(conn: &Connection, filter: &folders::Filter, old: Option<&Tree>) -> Result<Tree> {
+/// Collect the selected paths under the store lock. Naming and inode
+/// allocation in Builder::finish need only this in-memory data.
+pub(super) fn folders(conn: &Connection, filter: &folders::Filter) -> Result<Builder> {
     let mut builder = Builder {
         dirs: vec![Directory::default()],
         skipped: 0,
@@ -243,7 +271,7 @@ pub fn folders(conn: &Connection, filter: &folders::Filter, old: Option<&Tree>) 
         }
         Ok(())
     })?;
-    Ok(builder.finish(old))
+    Ok(builder)
 }
 
 #[cfg(test)]
@@ -268,7 +296,11 @@ mod tests {
     #[test]
     fn current_versions_and_inode_lifetimes() {
         let conn = db::memory().unwrap();
-        let build = |old: Option<&Tree>| folders(&conn, &folders::Filter::default(), old).unwrap();
+        let build = |old: Option<&Tree>| {
+            folders(&conn, &folders::Filter::default())
+                .unwrap()
+                .finish(old)
+        };
         add(&conn, "a/b", b"/docs/a", "f", 1);
         add(&conn, "a/b", b"/docs/a", "a", 2);
         add(&conn, "other", b"/docs/a", "a", 1);
@@ -308,7 +340,9 @@ mod tests {
             ["a".repeat(64)],
         )
         .unwrap();
-        let tree = folders(&conn, &folders::Filter::default(), None).unwrap();
+        let tree = folders(&conn, &folders::Filter::default())
+            .unwrap()
+            .finish(None);
         let file = &tree.nodes[&lookup(&tree, b"box/doc")];
         assert_eq!(file.mtime_ns, Some(123));
         assert!(matches!(file.kind, Kind::File { size: 42, .. }));
@@ -316,13 +350,17 @@ mod tests {
             blobs: Some(["b".repeat(64)].into()),
             ..Default::default()
         };
-        assert_eq!(folders(&conn, &filter, None).unwrap().nodes.len(), 1);
+        assert_eq!(folders(&conn, &filter).unwrap().finish(None).nodes.len(), 1);
     }
 
     #[test]
     fn literal_device_names_survive_new_clashes() {
         let conn = db::memory().unwrap();
-        let build = |old: Option<&Tree>| folders(&conn, &folders::Filter::default(), old).unwrap();
+        let build = |old: Option<&Tree>| {
+            folders(&conn, &folders::Filter::default())
+                .unwrap()
+                .finish(old)
+        };
         add(&conn, "a_b", b"/original", "a", 1);
         add(&conn, "_", b"/original", "b", 1);
         let first = build(None);
@@ -359,7 +397,9 @@ mod tests {
             "e",
             2,
         );
-        let tree = folders(&conn, &folders::Filter::default(), None).unwrap();
+        let tree = folders(&conn, &folders::Filter::default())
+            .unwrap()
+            .finish(None);
         assert_eq!(tree.skipped, 2);
         lookup(&tree, b"dev/a.txt/\xff");
         lookup(&tree, b"dev/a~aaaaaaaaa.txt");

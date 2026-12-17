@@ -12,7 +12,8 @@ use fuser::{
     OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
 };
 
-use super::tree::{Kind, Node, Tree};
+use super::refresh::Current;
+use super::tree::{Entry, Kind, Node};
 use crate::store::Store;
 
 const TTL: Duration = Duration::from_secs(1);
@@ -20,17 +21,24 @@ const TTL: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct Handles {
     next: u64,
+    dirs: HashMap<FileHandle, Arc<OpenDir>>,
     files: HashMap<FileHandle, Arc<OpenBlob>>,
+}
+
+struct OpenDir {
+    attr: FileAttr,
+    parent: INodeNo,
+    entries: Arc<[Entry]>,
 }
 
 struct OpenBlob {
     file: File,
-    size: u64,
+    attr: FileAttr,
 }
 
 pub struct Filesystem {
-    store: Store,
-    tree: Tree,
+    store: Arc<Store>,
+    tree: Current,
     handles: Mutex<Handles>,
 }
 
@@ -74,7 +82,7 @@ fn attr(ino: INodeNo, node: &Node) -> FileAttr {
 }
 
 impl Filesystem {
-    pub fn new(store: Store, tree: Tree) -> Self {
+    pub fn new(store: Arc<Store>, tree: Current) -> Self {
         Self {
             store,
             tree,
@@ -83,60 +91,102 @@ impl Filesystem {
     }
 }
 
+// A cached name can point at a retired inode until invalidation reaches
+// Linux. ESTALE makes it retry the lookup, which can find a replacement.
+// Only a missing name (or missing blob) means ENOENT.
 impl fuser::Filesystem for Filesystem {
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        match self
-            .tree
+        let tree = self.tree.get();
+        match tree
             .nodes
             .get(&parent.0)
             .and_then(|p| p.child(name.as_bytes()))
         {
-            Some(id) => reply.entry(
-                &TTL,
-                &attr(INodeNo(id), &self.tree.nodes[&id]),
-                Generation(0),
-            ),
+            Some(id) => reply.entry(&TTL, &attr(INodeNo(id), &tree.nodes[&id]), Generation(0)),
             None => reply.error(Errno::ENOENT),
         }
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        match self.tree.nodes.get(&ino.0) {
-            Some(node) => reply.attr(&TTL, &attr(ino, node)),
-            None => reply.error(Errno::ENOENT),
+        if let Some(node) = self.tree.get().nodes.get(&ino.0) {
+            return reply.attr(&TTL, &attr(ino, node));
         }
+        // Linux can request attributes without a handle even for fstat.
+        let handles = self.handles.lock().unwrap();
+        let held = handles
+            .files
+            .values()
+            .map(|blob| blob.attr)
+            .chain(handles.dirs.values().map(|dir| dir.attr))
+            .find(|attr| attr.ino == ino);
+        drop(handles);
+        match held {
+            Some(attr) => reply.attr(&TTL, &attr),
+            None => reply.error(Errno::ESTALE),
+        }
+    }
+
+    fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
+        // Keep offsets meaningful across multiple readdir calls.
+        let tree = self.tree.get();
+        let Some(node) = tree.nodes.get(&ino.0) else {
+            return reply.error(Errno::ESTALE);
+        };
+        let Kind::Directory(entries) = &node.kind else {
+            return reply.error(Errno::ENOTDIR);
+        };
+        let dir = Arc::new(OpenDir {
+            attr: attr(ino, node),
+            parent: INodeNo(node.parent),
+            entries: entries.clone(),
+        });
+        let mut handles = self.handles.lock().unwrap();
+        handles.next += 1;
+        let fh = FileHandle(handles.next);
+        handles.dirs.insert(fh, dir);
+        drop(handles);
+        reply.opened(fh, FopenFlags::empty());
+    }
+
+    fn releasedir(&self, _: &Request, _: INodeNo, fh: FileHandle, _: OpenFlags, reply: ReplyEmpty) {
+        let dir = self.handles.lock().unwrap().dirs.remove(&fh);
+        drop(dir);
+        reply.ok();
     }
 
     fn readdir(
         &self,
         _: &Request,
         ino: INodeNo,
-        _: FileHandle,
+        fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let Some(node) = self.tree.nodes.get(&ino.0) else {
-            return reply.error(Errno::ENOENT);
-        };
-        let Kind::Directory(entries) = &node.kind else {
-            return reply.error(Errno::ENOTDIR);
+        let dir = self.handles.lock().unwrap().dirs.get(&fh).cloned();
+        let Some(dir) = dir else {
+            return reply.error(Errno::EBADF);
         };
         if offset == 0 && reply.add(ino, 1, FileType::Directory, ".") {
             return reply.ok();
         }
-        if offset <= 1 && reply.add(INodeNo(node.parent), 2, FileType::Directory, "..") {
+        if offset <= 1 && reply.add(dir.parent, 2, FileType::Directory, "..") {
             return reply.ok();
         }
-        for (i, (name, id)) in entries
+        for (i, entry) in dir
+            .entries
             .iter()
             .enumerate()
             .skip(offset.saturating_sub(2) as usize)
         {
             if reply.add(
-                INodeNo(*id),
+                INodeNo(entry.id),
                 i as u64 + 3,
-                file_type(&self.tree.nodes[id]),
-                OsStr::from_bytes(name),
+                if entry.is_dir {
+                    FileType::Directory
+                } else {
+                    FileType::RegularFile
+                },
+                OsStr::from_bytes(&entry.name),
             ) {
                 break;
             }
@@ -148,8 +198,9 @@ impl fuser::Filesystem for Filesystem {
         if flags.acc_mode() != OpenAccMode::O_RDONLY || flags.0 & libc::O_TRUNC != 0 {
             return reply.error(Errno::EROFS);
         }
-        let Some(node) = self.tree.nodes.get(&ino.0) else {
-            return reply.error(Errno::ENOENT);
+        let tree = self.tree.get();
+        let Some(node) = tree.nodes.get(&ino.0) else {
+            return reply.error(Errno::ESTALE);
         };
         let Kind::File { hash, size } = &node.kind else {
             return reply.error(Errno::EISDIR);
@@ -167,9 +218,13 @@ impl fuser::Filesystem for Filesystem {
         let mut handles = self.handles.lock().unwrap();
         handles.next += 1;
         let fh = FileHandle(handles.next);
-        handles
-            .files
-            .insert(fh, Arc::new(OpenBlob { file, size: *size }));
+        handles.files.insert(
+            fh,
+            Arc::new(OpenBlob {
+                file,
+                attr: attr(ino, node),
+            }),
+        );
         drop(handles);
         reply.opened(fh, FopenFlags::FOPEN_KEEP_CACHE);
     }
@@ -190,7 +245,7 @@ impl fuser::Filesystem for Filesystem {
             return reply.error(Errno::EBADF);
         };
         // FUSE treats a short reply as EOF. Only the indexed end is EOF.
-        let len = blob.size.saturating_sub(offset).min(u64::from(size));
+        let len = blob.attr.size.saturating_sub(offset).min(u64::from(size));
         let mut data = vec![0; len as usize];
         match blob.file.read_exact_at(&mut data, offset) {
             Ok(()) => reply.data(&data),

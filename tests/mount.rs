@@ -13,8 +13,9 @@ fn unsupported_before_opening_a_store() {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::fs::{self, File};
-    use std::io::{Read, Seek, SeekFrom};
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
     use std::process::{Child, Command};
     use std::thread;
@@ -92,6 +93,95 @@ mod linux {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn eventually(condition: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !condition() {
+            assert!(start.elapsed() < LIMIT, "mount did not refresh");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn cached(file: &File) -> bool {
+        // Inspect the first page without faulting it back in.
+        unsafe {
+            let addr = libc::mmap(
+                std::ptr::null_mut(),
+                1,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            );
+            assert_ne!(addr, libc::MAP_FAILED);
+            let mut resident = 0;
+            assert_eq!(libc::mincore(addr, 1, &mut resident), 0);
+            assert_eq!(libc::munmap(addr, 1), 0);
+            resident & 1 != 0
+        }
+    }
+
+    fn check_reindex(dir: &Path) {
+        let root = dir.join("mnt/box");
+        let warnings = || {
+            fs::read_to_string(dir.join("mount.log"))
+                .unwrap()
+                .matches("cannot refresh mount")
+                .count()
+        };
+        let lock = File::open(dir.join("store/lock")).unwrap();
+        lock.lock().unwrap();
+        // Simulate an interrupted ingest. Only the log changes.
+        let log = dir.join("store/log/box.jsonl");
+        let records = fs::read_to_string(&log).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_str(records.lines().last().unwrap()).unwrap();
+        record["seq"] = (record["seq"].as_u64().unwrap() + 1).into();
+        record["path"] = "replayed".into();
+        writeln!(File::options().append(true).open(log).unwrap(), "{record}").unwrap();
+        thread::sleep(Duration::from_millis(1250));
+        assert_eq!(warnings(), 0);
+        assert!(!root.join("replayed").exists());
+        Process(
+            Command::new("cat")
+                .arg(root.join("later"))
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+        .success();
+        lock.unlock().unwrap();
+
+        eventually(|| warnings() == 1);
+        thread::sleep(Duration::from_millis(1250));
+        assert_eq!(warnings(), 1);
+        assert!(
+            fs::read_to_string(dir.join("mount.log"))
+                .unwrap()
+                .contains("behind the log")
+        );
+        assert!(!root.join("replayed").exists());
+        let index = dir.join("store/index.sqlite");
+        let inode = index.metadata().unwrap().ino();
+        Process(castle(dir).arg("reindex").spawn().unwrap()).success();
+        assert_ne!(index.metadata().unwrap().ino(), inode);
+        eventually(|| root.join("replayed").is_file());
+
+        lock.lock().unwrap();
+        rusqlite::Connection::open(index)
+            .unwrap()
+            .pragma_update(None, "user_version", 999)
+            .unwrap();
+        lock.unlock().unwrap();
+        eventually(|| warnings() == 2);
+        assert!(
+            fs::read_to_string(dir.join("mount.log"))
+                .unwrap()
+                .contains("another version")
+        );
+        assert_eq!(fs::read(root.join("later")).unwrap(), b"later");
+        Process(castle(dir).arg("reindex").spawn().unwrap()).success();
+    }
+
     fn check_files(dir: &Path) {
         let root = dir.join("mnt/box");
         let path = root.join("docs/data");
@@ -135,12 +225,46 @@ mod linux {
         ] {
             assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EROFS));
         }
+        let inode = |p: &Path| p.metadata().unwrap().ino();
+        let unchanged = inode(&path);
+        let folder = inode(&root);
+        let replaced = root.join("empty");
+        let original = inode(&replaced);
+        let mut empty = File::open(&replaced).unwrap();
+        fs::write(dir.join("src/empty"), "updated").unwrap();
         fs::write(dir.join("src/later"), "later").unwrap();
         ingest(dir);
-        assert!(!root.join("later").exists());
+        // The name exists throughout. Exercise cached opens and stats even
+        // between the tree swap and the kernel processing invalidations.
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < LIMIT, "replacement did not appear");
+            let bytes = fs::read(&replaced).unwrap();
+            let current = inode(&replaced);
+            if bytes == b"updated" && current != original {
+                break;
+            }
+            assert!(bytes.is_empty() || bytes == b"updated");
+        }
+        eventually(|| root.join("later").is_file());
+        assert_ne!(inode(&replaced), original);
+        assert_eq!(inode(&path), unchanged);
+        assert_eq!(inode(&root), folder);
+        assert_eq!(empty.read(&mut [0]).unwrap(), 0);
+        check_reindex(dir);
+
+        // Removing the last child retires the directory too. Its open
+        // descriptors must still support fstat and the original listing.
+        let docs = root.join("docs");
+        let docs_ino = inode(&docs);
+        let directory = File::open(&docs).unwrap();
+        let mut listing = fs::read_dir(&docs).unwrap();
 
         // Even with warm kernel pages, a new open must consult the store.
         let mut held = File::open(&path).unwrap();
+        held.read_exact(&mut [0]).unwrap();
+        held.rewind().unwrap();
+        assert!(cached(&held));
         let hash = blake3::hash(&expected).to_hex();
         Process(
             castle(dir)
@@ -153,13 +277,19 @@ mod linux {
             File::open(&path).unwrap_err().kind(),
             std::io::ErrorKind::NotFound
         );
+        eventually(|| !path.exists() && !cached(&held));
+        eventually(|| !docs.exists());
+        assert_eq!(directory.metadata().unwrap().ino(), docs_ino);
+        assert_eq!(listing.next().unwrap().unwrap().file_name(), "data");
+        assert!(listing.next().is_none());
+        assert_eq!(held.metadata().unwrap().ino(), unchanged);
         let mut bytes = Vec::new();
         held.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, expected);
     }
 
     #[test]
-    fn read_only_snapshot_and_shutdown() {
+    fn read_only_refresh_and_shutdown() {
         if !Path::new("/dev/fuse").exists()
             || !Command::new("fusermount3")
                 .arg("-V")

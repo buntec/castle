@@ -46,10 +46,18 @@ preserves exact bytes everywhere:
 
 ## Read-only mounts
 
-[`castle mount`](commands.md#mount) builds an in-memory tree from the index
-under the shared lock. It closes SQLite and releases the lock before serving
-FUSE requests. The tree stays fixed for the session.
+[`castle mount`](commands.md#mount) reads paths from the index under a
+shared lock. It closes SQLite and releases the lock before assigning names
+and inode numbers. Filesystem requests continue using the previous tree
+until the new one is ready. An open directory keeps its listing until closed.
 
+- A background thread checks the index and device logs for changes. On change
+  it tries the shared lock, skipping a busy store, and opens the index afresh
+  (including after `reindex`).
+- Checks are normally a second apart. After a refresh attempt Castle waits
+  at least ten times as long as the attempt took. If reading the index or log
+  fails, it waits at least 30 seconds before retrying the same files. A change
+  to those files bypasses the 30-second delay.
 - Device folders use the same names as folder exports. Linux preserves raw
   source names, including non-UTF-8 bytes. Each directory is a separate level.
   Paths containing `.` or `..` components are skipped and counted.
@@ -60,7 +68,10 @@ FUSE requests. The tree stays fixed for the session.
 - File sizes and modification times come from the index. A directory gets the
   newest modification time below it. Directory entries are sorted by name.
 - Each file inode identifies one path and hash, so the kernel can cache its
-  immutable bytes. Each open checks the blob's size against the index. A size
+  immutable bytes. Unchanged paths keep their inode numbers. New content at
+  a path gets a new number. Refresh invalidates changed directory entries and
+  attributes and evicts cached pages for retired inodes.
+- Each open checks the blob's size against the index. A size
   mismatch or an unexpected end of file gives an I/O error. Use
   [`verify --full`](#verify) to check hashes. After removal a new open fails,
   though an existing handle can keep reading until closed.
