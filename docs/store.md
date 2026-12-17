@@ -60,8 +60,10 @@ FUSE requests. The tree stays fixed for the session.
 - File sizes and modification times come from the index. A directory gets the
   newest modification time below it. Directory entries are sorted by name.
 - Each file inode identifies one path and hash, so the kernel can cache its
-  immutable bytes. Each open still opens the blob. After removal a new open
-  fails, though an existing handle can keep reading until closed.
+  immutable bytes. Each open checks the blob's size against the index. A size
+  mismatch or an unexpected end of file gives an I/O error. Use
+  [`verify --full`](#verify) to check hashes. After removal a new open fails,
+  though an existing handle can keep reading until closed.
 - Castle writes no previews or copies through the mount. Programs reading
   it may save copies elsewhere, beyond the reach of `castle remove`.
 

@@ -20,7 +20,12 @@ const TTL: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct Handles {
     next: u64,
-    files: HashMap<FileHandle, Arc<File>>,
+    files: HashMap<FileHandle, Arc<OpenBlob>>,
+}
+
+struct OpenBlob {
+    file: File,
+    size: u64,
 }
 
 pub struct Filesystem {
@@ -146,17 +151,25 @@ impl fuser::Filesystem for Filesystem {
         let Some(node) = self.tree.nodes.get(&ino.0) else {
             return reply.error(Errno::ENOENT);
         };
-        let Kind::File { hash, .. } = &node.kind else {
+        let Kind::File { hash, size } = &node.kind else {
             return reply.error(Errno::EISDIR);
         };
         let file = match File::open(self.store.blob_path(hash)) {
             Ok(f) => f,
             Err(e) => return reply.error(e.into()),
         };
+        // Even a cached inode needs a valid backing file on each new open.
+        match file.metadata() {
+            Ok(meta) if meta.is_file() && meta.len() == *size => {}
+            Ok(_) => return reply.error(Errno::EIO),
+            Err(e) => return reply.error(e.into()),
+        }
         let mut handles = self.handles.lock().unwrap();
         handles.next += 1;
         let fh = FileHandle(handles.next);
-        handles.files.insert(fh, Arc::new(file));
+        handles
+            .files
+            .insert(fh, Arc::new(OpenBlob { file, size: *size }));
         drop(handles);
         reply.opened(fh, FopenFlags::FOPEN_KEEP_CACHE);
     }
@@ -172,21 +185,17 @@ impl fuser::Filesystem for Filesystem {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let file = self.handles.lock().unwrap().files.get(&fh).cloned();
-        let Some(file) = file else {
+        let blob = self.handles.lock().unwrap().files.get(&fh).cloned();
+        let Some(blob) = blob else {
             return reply.error(Errno::EBADF);
         };
-        let mut data = vec![0; size as usize];
-        let mut total = 0;
-        while total < data.len() {
-            match file.read_at(&mut data[total..], offset + total as u64) {
-                Ok(0) => break,
-                Ok(n) => total += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return reply.error(e.into()),
-            }
+        // FUSE treats a short reply as EOF. Only the indexed end is EOF.
+        let len = blob.size.saturating_sub(offset).min(u64::from(size));
+        let mut data = vec![0; len as usize];
+        match blob.file.read_exact_at(&mut data, offset) {
+            Ok(()) => reply.data(&data),
+            Err(e) => reply.error(e.into()),
         }
-        reply.data(&data[..total]);
     }
 
     fn release(

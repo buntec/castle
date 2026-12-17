@@ -259,7 +259,31 @@ mod linux {
         process.success();
         drop(held);
 
+        // A damaged blob must not silently turn into a successful short copy.
         let mut process = start_mount();
+        let path = mount.join("box/later");
+        let mut reader = File::open(&path).unwrap();
+        let hash = blake3::hash(b"later").to_hex();
+        let blob = dir
+            .join("store/blobs")
+            .join(&hash[..2])
+            .join(&hash[2..4])
+            .join(hash.as_str());
+        fs::set_permissions(&blob, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(blob, b"la").unwrap();
+        assert_eq!(
+            reader
+                .read_to_end(&mut Vec::new())
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EIO)
+        );
+        assert_eq!(
+            File::open(&path).unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
+        drop(reader);
+
         process.signal(libc::SIGKILL);
         assert!(!process.0.wait().unwrap().success());
         let retry = castle(&dir).args(["mount", "mnt"]).output().unwrap();
