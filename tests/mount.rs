@@ -253,6 +253,13 @@ mod linux {
         assert_eq!(empty.read(&mut [0]).unwrap(), 0);
         check_reindex(dir);
 
+        // Removing the last child retires the directory too. Its open
+        // descriptors must still support fstat and the original listing.
+        let docs = root.join("docs");
+        let docs_ino = inode(&docs);
+        let directory = File::open(&docs).unwrap();
+        let mut listing = fs::read_dir(&docs).unwrap();
+
         // Even with warm kernel pages, a new open must consult the store.
         let mut held = File::open(&path).unwrap();
         held.read_exact(&mut [0]).unwrap();
@@ -271,6 +278,10 @@ mod linux {
             std::io::ErrorKind::NotFound
         );
         eventually(|| !path.exists() && !cached(&held));
+        eventually(|| !docs.exists());
+        assert_eq!(directory.metadata().unwrap().ino(), docs_ino);
+        assert_eq!(listing.next().unwrap().unwrap().file_name(), "data");
+        assert!(listing.next().is_none());
         assert_eq!(held.metadata().unwrap().ino(), unchanged);
         let mut bytes = Vec::new();
         held.read_to_end(&mut bytes).unwrap();

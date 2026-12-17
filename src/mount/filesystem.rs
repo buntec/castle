@@ -21,8 +21,13 @@ const TTL: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct Handles {
     next: u64,
-    dirs: HashMap<FileHandle, Arc<Tree>>,
+    dirs: HashMap<FileHandle, Arc<OpenDir>>,
     files: HashMap<FileHandle, Arc<OpenBlob>>,
+}
+
+struct OpenDir {
+    attr: FileAttr,
+    tree: Arc<Tree>,
 }
 
 struct OpenBlob {
@@ -106,14 +111,14 @@ impl fuser::Filesystem for Filesystem {
             return reply.attr(&TTL, &attr(ino, node));
         }
         // Linux can request attributes without a handle even for fstat.
-        let held = self
-            .handles
-            .lock()
-            .unwrap()
+        let handles = self.handles.lock().unwrap();
+        let held = handles
             .files
             .values()
-            .find(|blob| blob.attr.ino == ino)
-            .map(|blob| blob.attr);
+            .map(|blob| blob.attr)
+            .chain(handles.dirs.values().map(|dir| dir.attr))
+            .find(|attr| attr.ino == ino);
+        drop(handles);
         match held {
             Some(attr) => reply.attr(&TTL, &attr),
             None => reply.error(Errno::ESTALE),
@@ -123,22 +128,27 @@ impl fuser::Filesystem for Filesystem {
     fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
         // Keep offsets meaningful across multiple readdir calls.
         let tree = self.tree.get();
-        match tree.nodes.get(&ino.0).map(|node| &node.kind) {
-            Some(Kind::Directory(_)) => {}
-            Some(_) => return reply.error(Errno::ENOTDIR),
-            None => return reply.error(Errno::ESTALE),
+        let Some(node) = tree.nodes.get(&ino.0) else {
+            return reply.error(Errno::ESTALE);
+        };
+        if !matches!(node.kind, Kind::Directory(_)) {
+            return reply.error(Errno::ENOTDIR);
         }
+        let dir = Arc::new(OpenDir {
+            attr: attr(ino, node),
+            tree,
+        });
         let mut handles = self.handles.lock().unwrap();
         handles.next += 1;
         let fh = FileHandle(handles.next);
-        handles.dirs.insert(fh, tree);
+        handles.dirs.insert(fh, dir);
         drop(handles);
         reply.opened(fh, FopenFlags::empty());
     }
 
     fn releasedir(&self, _: &Request, _: INodeNo, fh: FileHandle, _: OpenFlags, reply: ReplyEmpty) {
-        let tree = self.handles.lock().unwrap().dirs.remove(&fh);
-        drop(tree);
+        let dir = self.handles.lock().unwrap().dirs.remove(&fh);
+        drop(dir);
         reply.ok();
     }
 
@@ -150,10 +160,11 @@ impl fuser::Filesystem for Filesystem {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let tree = self.handles.lock().unwrap().dirs.get(&fh).cloned();
-        let Some(tree) = tree else {
+        let dir = self.handles.lock().unwrap().dirs.get(&fh).cloned();
+        let Some(dir) = dir else {
             return reply.error(Errno::EBADF);
         };
+        let tree = &dir.tree;
         let Some(node) = tree.nodes.get(&ino.0) else {
             return reply.error(Errno::ENOENT);
         };
