@@ -394,6 +394,84 @@ mod linux {
     }
 
     #[test]
+    fn listed_tag_folders_fill_and_empty_while_mounted() {
+        if !fuse_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("castle-tags-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mount = dir.join("mnt");
+        fs::create_dir(&mount).unwrap();
+        fs::create_dir_all(dir.join("src/docs")).unwrap();
+        fs::write(dir.join("src/docs/note.txt"), "invoice").unwrap();
+        fs::write(dir.join("src/other.txt"), "letter").unwrap();
+        ingest(&dir);
+        let change = |op: &str, tag: &str| {
+            Process(
+                castle(&dir)
+                    .args([
+                        op,
+                        tag,
+                        &blake3::hash(b"invoice").to_hex(),
+                        &blake3::hash(b"letter").to_hex(),
+                    ])
+                    .spawn()
+                    .unwrap(),
+            )
+            .success()
+        };
+        change("tag", "family");
+        change("tag", "taxes");
+        let log = dir.join("mount.log");
+        let mut process = Process(
+            castle(&dir)
+                .args([
+                    "mount",
+                    "mnt",
+                    "--layout",
+                    "tags=Taxes,Travel",
+                    "--tag",
+                    "family",
+                    "--path-glob",
+                    "*/docs/*",
+                ])
+                .stderr(File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        eventually(|| {
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("mounted read-only")
+        });
+        assert!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("tag \"Travel\" has no matching files")
+        );
+        let taxes = mount.join("Taxes/note.txt");
+        let travel = mount.join("Travel/note.txt");
+        assert_eq!(fs::read_dir(&mount).unwrap().count(), 2);
+        assert!(taxes.exists());
+        assert!(!mount.join("Taxes/other.txt").exists());
+        let empty = || mount.join("Travel").read_dir().unwrap().next().is_none();
+        assert!(empty());
+        change("tag", "travel");
+        eventually(|| travel.exists());
+        assert_eq!(fs::read_to_string(&travel).unwrap(), "invoice");
+        assert!(taxes.exists());
+        change("untag", "travel");
+        eventually(empty);
+        assert!(taxes.exists());
+        change("untag", "family");
+        eventually(|| !taxes.exists());
+        assert!(mount.join("Taxes").is_dir());
+        process.signal(libc::SIGTERM);
+        process.success();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn read_only_refresh_and_shutdown() {
         if !fuse_available() {
             return;

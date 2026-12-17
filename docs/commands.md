@@ -569,16 +569,28 @@ castle mount ~/archive
 # Or mount just the matching files
 castle mount ~/archive --kind image --tag travel --after 2019
 castle mount ~/archive 'invoice AND 2021' --path-glob '*.pdf'
+# Browse all tags, or just two folders with files also tagged family
+castle mount ~/archive --layout tags
+castle mount ~/archive --layout tags=taxes,travel --tag family
 ```
 
-- Browse by device, then source path, as in Folders. Each path shows its
-  latest content. See [the naming rules](store.md#read-only-mounts).
+- `--layout folders` (the default) shows devices and source paths, as in
+  Folders. See [the naming rules](store.md#read-only-mounts).
+- `--layout tags` shows one flat folder per tag. Each matching file appears
+  once in each of its tag folders. Untagged files stay hidden. Files use
+  their [export](#export-open) names. If names clash, each gets `~` and at least
+  eight digits of its hash before the extension.
+- `--layout tags=taxes,travel` shows only the listed folders. Tag matching
+  ignores case. Folder names use the spelling in the list or, without a
+  list, the spelling from `castle tags`. Castle replaces slashes and the dots
+  in `.` and `..` with underscores and adds a hash suffix when needed.
 - Use [find](#find) filters and optional search text after the directory.
   As in Folders, `--path` and `--path-glob` test each source path itself.
   Other filters test its current content. A matching older version stays hidden.
-- Folders with no matching files disappear. If nothing matches, Castle says
-  so and mounts an empty tree. Each refresh applies the search again, so
-  adding or removing a tag can make files appear or disappear.
+  In a tag folder the export name may come from a different source path.
+- Each refresh applies the search again. Empty folders disappear unless
+  you listed them explicitly. Castle reports empty results at startup and
+  keeps the mount live so tagging a file can make it appear.
 - Only the mounting user can browse the tree. It is read-only. Changes from
   other commands and `castle serve` appear automatically. Castle normally
   checks once a second and keeps the previous listing while a writer is busy.

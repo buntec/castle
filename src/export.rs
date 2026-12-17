@@ -589,30 +589,39 @@ pub(crate) fn export_name(
     conn: &Connection,
     hash: &str,
 ) -> Result<(OsString, Option<i64>)> {
+    let (name, mtime) = source_name(conn, hash)?;
+    Ok((add_extension(store, hash, name), mtime))
+}
+
+/// Separate the index lookup from blob I/O so mounts can release the lock first.
+pub(crate) fn source_name(conn: &Connection, hash: &str) -> Result<(OsString, Option<i64>)> {
     let latest: Option<(Vec<u8>, Option<i64>, Option<i64>)> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT raw, mtime_ns, mtime FROM provenance WHERE hash = ?1
              ORDER BY last_seq DESC, last_at DESC, raw LIMIT 1",
-            [hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+        )?
+        .query_row([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
     let (raw, mtime_ns) = match latest {
         Some((p, ns, secs)) => (p, ns.or(secs.map(|s| s * 1_000_000_000))),
         None => (Vec::new(), None),
     };
     let path = PathBuf::from(source_path::os_string(&raw));
-    let mut name = path
+    let name = path
         .file_name()
         .map(|n| n.to_os_string())
         .filter(|n| !n.is_empty() && n != "." && n != "..")
         .unwrap_or_else(|| hash[..12].into());
+    Ok((name, mtime_ns))
+}
+
+pub(crate) fn add_extension(store: &Store, hash: &str, mut name: OsString) -> OsString {
     if Path::new(&name).extension().is_none()
         && let Some(ext) = sniff_extension(&store.blob_path(hash))
     {
         name.push(format!(".{ext}"));
     }
-    Ok((name, mtime_ns))
+    name
 }
 
 fn sniff_extension(path: &Path) -> Option<&'static str> {
