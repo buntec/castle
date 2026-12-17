@@ -13,7 +13,7 @@ use fuser::{
 };
 
 use super::refresh::Current;
-use super::tree::{Kind, Node, Tree};
+use super::tree::{Entry, Kind, Node};
 use crate::store::Store;
 
 const TTL: Duration = Duration::from_secs(1);
@@ -27,7 +27,8 @@ struct Handles {
 
 struct OpenDir {
     attr: FileAttr,
-    tree: Arc<Tree>,
+    parent: INodeNo,
+    entries: Arc<[Entry]>,
 }
 
 struct OpenBlob {
@@ -131,12 +132,13 @@ impl fuser::Filesystem for Filesystem {
         let Some(node) = tree.nodes.get(&ino.0) else {
             return reply.error(Errno::ESTALE);
         };
-        if !matches!(node.kind, Kind::Directory(_)) {
+        let Kind::Directory(entries) = &node.kind else {
             return reply.error(Errno::ENOTDIR);
-        }
+        };
         let dir = Arc::new(OpenDir {
             attr: attr(ino, node),
-            tree,
+            parent: INodeNo(node.parent),
+            entries: entries.clone(),
         });
         let mut handles = self.handles.lock().unwrap();
         handles.next += 1;
@@ -164,29 +166,27 @@ impl fuser::Filesystem for Filesystem {
         let Some(dir) = dir else {
             return reply.error(Errno::EBADF);
         };
-        let tree = &dir.tree;
-        let Some(node) = tree.nodes.get(&ino.0) else {
-            return reply.error(Errno::ENOENT);
-        };
-        let Kind::Directory(entries) = &node.kind else {
-            return reply.error(Errno::ENOTDIR);
-        };
         if offset == 0 && reply.add(ino, 1, FileType::Directory, ".") {
             return reply.ok();
         }
-        if offset <= 1 && reply.add(INodeNo(node.parent), 2, FileType::Directory, "..") {
+        if offset <= 1 && reply.add(dir.parent, 2, FileType::Directory, "..") {
             return reply.ok();
         }
-        for (i, (name, id)) in entries
+        for (i, entry) in dir
+            .entries
             .iter()
             .enumerate()
             .skip(offset.saturating_sub(2) as usize)
         {
             if reply.add(
-                INodeNo(*id),
+                INodeNo(entry.id),
                 i as u64 + 3,
-                file_type(&tree.nodes[id]),
-                OsStr::from_bytes(name),
+                if entry.is_dir {
+                    FileType::Directory
+                } else {
+                    FileType::RegularFile
+                },
+                OsStr::from_bytes(&entry.name),
             ) {
                 break;
             }

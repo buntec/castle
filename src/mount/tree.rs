@@ -1,6 +1,7 @@
 //! Snapshot indexed by inode. Layouts supply paths, the builder assigns names
 //! and inode numbers. No open database, store lock or filesystem protocol here.
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
@@ -25,8 +26,17 @@ pub struct Node {
 #[derive(PartialEq)]
 pub enum Kind {
     // Sorted for binary search and stable, directly indexable readdir offsets.
-    Directory(Vec<(Vec<u8>, u64)>),
+    Directory(Arc<[Entry]>),
     File { hash: String, size: u64 },
+}
+
+// Self-contained so a directory handle can share just this listing
+// across refreshes without retaining the tree or any blob hashes.
+#[derive(PartialEq)]
+pub struct Entry {
+    pub name: Box<[u8]>,
+    pub id: u64,
+    pub is_dir: bool,
 }
 
 impl Node {
@@ -35,9 +45,9 @@ impl Node {
             return None;
         };
         let i = entries
-            .binary_search_by(|(n, _)| n.as_slice().cmp(name))
+            .binary_search_by(|entry| entry.name.as_ref().cmp(name))
             .ok()?;
-        Some(entries[i].1)
+        Some(entries[i].id)
     }
 }
 
@@ -151,7 +161,7 @@ impl Builder {
                 }
                 let child = allocate(old, &mut next, id, &shown, None);
                 ids[index] = (child, id);
-                children.insert(shown, child);
+                children.insert(shown, (child, true));
             }
             for (raw, index, mut shown) in renamed {
                 if children.contains_key(&shown) {
@@ -159,7 +169,7 @@ impl Builder {
                 }
                 let child = allocate(old, &mut next, id, &shown, None);
                 ids[index] = (child, id);
-                children.insert(shown, child);
+                children.insert(shown, (child, true));
             }
             // Reserve plain names before assigning any suffixes.
             let mut clashes = Vec::new();
@@ -180,7 +190,16 @@ impl Builder {
                 Node {
                     parent,
                     mtime_ns: dir.newest,
-                    kind: Kind::Directory(children.into_iter().collect()),
+                    kind: Kind::Directory(
+                        children
+                            .into_iter()
+                            .map(|(name, (id, is_dir))| Entry {
+                                name: name.into_boxed_slice(),
+                                id,
+                                is_dir,
+                            })
+                            .collect(),
+                    ),
                 },
             );
         }
@@ -196,13 +215,13 @@ fn insert_file(
     old: Option<&Tree>,
     next: &mut u64,
     nodes: &mut HashMap<u64, Node>,
-    children: &mut BTreeMap<Vec<u8>, u64>,
+    children: &mut BTreeMap<Vec<u8>, (u64, bool)>,
     parent: u64,
     name: Vec<u8>,
     file: File,
 ) {
     let id = allocate(old, next, parent, &name, Some(&file.hash));
-    children.insert(name, id);
+    children.insert(name, (id, false));
     nodes.insert(
         id,
         Node {
@@ -216,7 +235,12 @@ fn insert_file(
     );
 }
 
-fn disambiguate(children: &BTreeMap<Vec<u8>, u64>, name: &[u8], hash: &str, file: bool) -> Vec<u8> {
+fn disambiguate(
+    children: &BTreeMap<Vec<u8>, (u64, bool)>,
+    name: &[u8],
+    hash: &str,
+    file: bool,
+) -> Vec<u8> {
     // Even the full hash can already be a literal name.
     for n in 8.. {
         let suffix = if n <= hash.len() {

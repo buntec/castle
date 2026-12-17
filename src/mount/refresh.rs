@@ -217,9 +217,9 @@ fn invalidate(notify: &Notifier, old: &Tree, new: &Tree) {
         if let Kind::Directory(entries) = &node.kind {
             // A child inode is retained only under the same parent and
             // name. Negative lookups are never cached.
-            for (name, child) in entries {
-                if !new.nodes.contains_key(child)
-                    && let Err(e) = notify.inval_entry(INodeNo(id), OsStr::from_bytes(name))
+            for entry in entries.iter() {
+                if !new.nodes.contains_key(&entry.id)
+                    && let Err(e) = notify.inval_entry(INodeNo(id), OsStr::from_bytes(&entry.name))
                 {
                     error = Some(e);
                 }
