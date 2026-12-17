@@ -77,14 +77,25 @@ mod linux {
         fs::write(dir.join("src/file"), "text").unwrap();
         ingest(&dir);
         let out = castle(&dir)
-            .args(["mount", "absent", "invoice AND"])
+            .args([
+                "mount",
+                "absent",
+                "invoice AND",
+                "--near",
+                "Paris",
+                "--radius",
+                "12",
+            ])
             .output()
             .unwrap();
         assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("fts5"),
+            stderr.contains("near Paris, Île-de-France, France ("),
             "{out:?}"
         );
+        assert!(stderr.contains("within 12 km"), "{out:?}");
+        assert!(stderr.contains("fts5"), "{out:?}");
         symlink("store/tmp", dir.join("alias")).unwrap();
         for (path, expected) in [
             ("absent", "existing directory"),

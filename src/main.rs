@@ -816,6 +816,7 @@ fn main() -> Result<()> {
     let mut conn = read_index(&store)?;
     #[cfg(target_os = "linux")]
     if let Cmd::Mount { dir, filter } = cli.cmd {
+        filter.report_near_place();
         let snapshot = mount::Snapshot::build(&store, &conn, &filter)?;
         drop(conn);
         drop(lock);

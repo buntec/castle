@@ -684,6 +684,13 @@ pub fn hits_of(conn: &Connection, hashes: &[String]) -> Result<Vec<Hit>> {
 }
 
 impl FilterArgs {
+    /// A name can mean several places. Say which one was searched.
+    pub fn report_near_place(&self) {
+        if let Some(at) = self.near.filter(|at| at.place.is_some()) {
+            say!("near {at}, within {} km", self.radius);
+        }
+    }
+
     /// Whether any filter other than `path` and `path_glob` narrows the blobs.
     pub fn filters_content(&self) -> bool {
         self.text.is_some()
@@ -940,10 +947,7 @@ fn timeline_unit(a: &FilterArgs, days: &[(Option<String>, u64)]) -> Unit {
 }
 
 pub fn find(store: &Store, conn: &Connection, a: &FindArgs) -> Result<()> {
-    // A name can mean several places: say which one was searched.
-    if let Some(at) = a.near.filter(|at| at.place.is_some()) {
-        say!("near {at}, within {} km", a.radius);
-    }
+    a.report_near_place();
     let (hits, truncated) = search(conn, a)?;
     if a.json {
         if hits.is_empty() {
