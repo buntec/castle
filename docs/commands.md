@@ -558,10 +558,36 @@ Into an archive (`-o` ending in `.zip`, `.tar.gz`, or `.tgz`, not `/`):
 - **tar.gz:** keeps exact filename bytes (including non-UTF-8), uses fastest
   gzip compression, and stores whole-second timestamps.
 
+## mount
+
+On Linux, install `fuse3` and make sure the kernel provides `/dev/fuse`.
+Choose an existing empty directory outside the store.
+
+```sh
+mkdir ~/archive
+castle mount ~/archive
+```
+
+- Browse by device, then source path, as in Folders. Each path shows its
+  latest content. See [the naming rules](store.md#read-only-mounts).
+- Only the mounting user can browse the tree. It is read-only. The listing is
+  a snapshot, so remount to see changes. Other Castle commands can run while
+  mounted. A removed blob can no longer be opened.
+- Leave the command running in the foreground. Press Ctrl-C or send SIGTERM
+  to unmount. Closing the terminal (SIGHUP) also unmounts the folder.
+- If another program still has a file or directory open, the mount disappears
+  but Castle keeps serving that program until it closes the handle. Press
+  Ctrl-C again or send SIGTERM again to quit immediately. Further reads may fail.
+- From another terminal, or to clear a disconnected mount after a crash,
+  run `fusermount3 -u ~/archive` before mounting again.
+- **Privacy:** editors, thumbnailers, search indexers and backup tools may
+  keep their own copies. `castle remove` cannot erase those copies.
+
 ## Locking and read-only stores
 
 - Mutating commands (`ingest`, `remove`, `reindex`, `tag`, `untag`, `correct`)
   take an exclusive lock.
+- `mount` holds a shared lock only while building its snapshot.
 - `ocr` takes a shared lock to inspect targets, releases it while Tesseract
   runs, and takes the exclusive lock to save each result.
 - `replicate` takes a shared lock on the source and an exclusive lock on the

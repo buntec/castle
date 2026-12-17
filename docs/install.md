@@ -196,7 +196,10 @@ cargo install --path . --locked     # or: just install
 
 ## Optional tools
 
-Used when on `PATH` or configured under `[tools]` in the
+On Linux, [`castle mount`](commands.md#mount) needs `fuse3` (`fusermount3`)
+and `/dev/fuse`. FUSE has no `[tools]` entry, so `castle info` does not list it.
+
+Castle uses the tools below when on `PATH` or configured under `[tools]` in the
 [config file](config.md). Run `castle reindex` after installing a tool (`--ocr`
 for OCR). [`castle info`](commands.md#info), or *About* in the web UI, shows
 which ones castle finds and where.
