@@ -566,10 +566,19 @@ Choose an existing empty directory outside the store.
 ```sh
 mkdir ~/archive
 castle mount ~/archive
+# Or mount just the matching files
+castle mount ~/archive --kind image --tag travel --after 2019
+castle mount ~/archive 'invoice AND 2021' --path-glob '*.pdf'
 ```
 
 - Browse by device, then source path, as in Folders. Each path shows its
   latest content. See [the naming rules](store.md#read-only-mounts).
+- Use [find](#find) filters and optional search text after the directory.
+  As in Folders, `--path` and `--path-glob` test each source path itself.
+  Other filters test its current content. A matching older version stays hidden.
+- Folders with no matching files disappear. If nothing matches, Castle says
+  so and mounts an empty tree. Each refresh applies the search again, so
+  adding or removing a tag can make files appear or disappear.
 - Only the mounting user can browse the tree. It is read-only. Changes from
   other commands and `castle serve` appear automatically. Castle normally
   checks once a second and keeps the previous listing while a writer is busy.

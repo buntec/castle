@@ -283,8 +283,8 @@ impl SortKey {
     }
 }
 
-/// What a search matches: the filters `find` and `export --folder` share.
-#[derive(clap::Args, Default)]
+/// What a search matches: the filters shared by `find`, `mount` and `export --folder`.
+#[derive(clap::Args, Clone, Default)]
 pub struct FilterArgs {
     /// Search text, titles, authors or artists, and albums using SQLite FTS5
     /// syntax, e.g. `invoice AND 2021`, `"exact phrase"`, `title:lighthouse`,

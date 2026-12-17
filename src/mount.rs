@@ -67,7 +67,12 @@ mod linux {
     }
 
     #[tokio::main(flavor = "current_thread")]
-    pub async fn run(store: Store, dir: &Path, snapshot: Snapshot) -> Result<()> {
+    pub async fn run(
+        store: Store,
+        dir: &Path,
+        snapshot: Snapshot,
+        filter: crate::query::FilterArgs,
+    ) -> Result<()> {
         let dir = destination(&store, dir)?;
         ensure!(
             Path::new("/dev/fuse").exists(),
@@ -79,6 +84,7 @@ mod linux {
         );
         let Snapshot { builder, stamp } = snapshot;
         let tree = builder.finish(None);
+        let empty = tree.nodes.len() == 1;
         if tree.skipped > 0 {
             say!("skipped {} unsafe or empty source paths", tree.skipped);
         }
@@ -109,7 +115,7 @@ mod linux {
                 dir.display()
             )
         })?;
-        let _refresh = refresh::start(store, current, stamp, session.notifier())?;
+        let _refresh = refresh::start(store, current, stamp, filter, session.notifier())?;
         let mut unmount = session.unmount_callable();
         // Linux detaches lazily. A reader can keep run() alive indefinitely.
         // A plain thread lets a second signal exit without the runtime waiting
@@ -119,6 +125,9 @@ mod linux {
             let _ = done.send(session.run());
         });
         let mut detached = false;
+        if empty {
+            say!("no matching files, mounting an empty tree");
+        }
         say!("mounted read-only at {} (Ctrl-C to unmount)", dir.display());
         loop {
             tokio::select! {

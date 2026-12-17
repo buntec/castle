@@ -192,6 +192,8 @@ enum Cmd {
     Mount {
         /// Existing empty directory outside the store
         dir: PathBuf,
+        #[command(flatten)]
+        filter: query::FilterArgs,
     },
     /// Open blobs with the default application [env: CASTLE_OPENER]; waits for the opener to exit
     Open {
@@ -813,11 +815,11 @@ fn main() -> Result<()> {
     }
     let mut conn = read_index(&store)?;
     #[cfg(target_os = "linux")]
-    if let Cmd::Mount { dir } = &cli.cmd {
-        let snapshot = mount::Snapshot::build(&store, &conn)?;
+    if let Cmd::Mount { dir, filter } = cli.cmd {
+        let snapshot = mount::Snapshot::build(&store, &conn, &filter)?;
         drop(conn);
         drop(lock);
-        return mount::run(store, dir, snapshot);
+        return mount::run(store, &dir, snapshot, filter);
     }
     if let Cmd::Open { hashes } = &cli.cmd {
         let paths = export::prepare_open(&store, &conn, hashes)?;

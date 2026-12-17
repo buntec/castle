@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
 
-use crate::{export, folder_export, folders, store};
+use crate::{export, folder_export, folders, query, store};
 
 pub const ROOT: u64 = 1;
 
@@ -258,7 +258,12 @@ fn disambiguate(
 
 /// Collect the selected paths under the store lock. Naming and inode
 /// allocation in Builder::finish need only this in-memory data.
-pub(super) fn folders(conn: &Connection, filter: &folders::Filter) -> Result<Builder> {
+pub(super) fn build(conn: &Connection, args: &query::FilterArgs) -> Result<Builder> {
+    // The matching hashes can change even when no paths have changed.
+    folders(conn, &folders::Filter::of(conn, args.clone())?)
+}
+
+fn folders(conn: &Connection, filter: &folders::Filter) -> Result<Builder> {
     let mut builder = Builder {
         dirs: vec![Directory::default()],
         skipped: 0,
@@ -291,6 +296,64 @@ mod tests {
     fn lookup(tree: &Tree, path: &[u8]) -> u64 {
         path.split(|b| *b == b'/')
             .fold(ROOT, |at, part| tree.nodes[&at].child(part).unwrap())
+    }
+
+    #[test]
+    fn invalid_search_on_empty_index() {
+        let args = query::FilterArgs {
+            text: Some("invoice AND".into()),
+            kind: Some("image".into()),
+            ..Default::default()
+        };
+        assert!(build(&db::memory().unwrap(), &args).is_err());
+    }
+
+    #[test]
+    fn mounted_paths_match_folders() {
+        use clap::Parser;
+        let conn = folders::tests::fixture();
+        for (flags, count) in [
+            (&["--kind", "image"][..], 5),
+            (&["--path", "BEACH"], 1),
+            (&["--path-glob", "*/2023/*", "--mime", "image/"], 2),
+            (&["--kind", "image", "--path", "notes"], 0),
+        ] {
+            let crate::Cmd::Mount { filter, .. } = crate::Cli::parse_from(
+                ["castle", "mount", "mnt"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .cmd
+            else {
+                unreachable!()
+            };
+            let tree = build(&conn, &filter).unwrap().finish(None);
+            let filter = folders::Filter::of(&conn, filter).unwrap();
+            let mut files = 0;
+            let mut seen = std::collections::HashSet::from([ROOT]);
+            for device in folders::devices(&conn, &filter).unwrap() {
+                let mut pending = vec![String::new()];
+                while let Some(dir) = pending.pop() {
+                    let listing =
+                        folders::list(&conn, &device.name, dir.as_bytes(), &filter, 0).unwrap();
+                    pending.extend(listing.folders.into_iter().map(|f| f.path));
+                    for file in listing.files {
+                        let path = format!("{}{}", device.name, file.path);
+                        let mut id = ROOT;
+                        for part in path.split('/') {
+                            id = tree.nodes[&id].child(part.as_bytes()).unwrap();
+                            seen.insert(id);
+                        }
+                        assert!(
+                            matches!(&tree.nodes[&id].kind, Kind::File {hash, ..} if hash == &file.versions[0].hash)
+                        );
+                        files += 1;
+                    }
+                }
+            }
+            assert_eq!(files, count, "{flags:?}");
+            assert_eq!(seen.len(), tree.nodes.len(), "{flags:?}");
+        }
     }
 
     #[test]

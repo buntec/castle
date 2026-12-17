@@ -78,6 +78,21 @@ groups, with no sign of more: pass `--limit` with a large number for all.
 - Filters combine; all must match. Details:
   https://buntec.github.io/castle/commands/#find
 
+## Browse a read-only mount on Linux
+
+```sh
+castle mount DIR --kind image --tag travel --after 2019
+castle mount DIR 'invoice AND 2021' --path-glob '*.pdf'
+```
+
+- Use an existing empty directory outside the store. Requires fuse3.
+  The command stays in the foreground until Ctrl-C.
+- Browse by device and source path. Search text and `find` filters are optional.
+  `--path` and `--path-glob` test each path itself. Other filters test its
+  latest content. Only matching files and their folders appear.
+- An empty result still mounts. Changes such as tagging update the listing.
+  Other apps may cache copies that `castle remove` cannot erase.
+
 ## Acting on files
 
 ```sh
