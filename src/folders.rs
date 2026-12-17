@@ -54,7 +54,7 @@ impl Filter {
         })
     }
 
-    fn matches(&self, current: &PathRow) -> bool {
+    pub(crate) fn matches(&self, current: &PathRow) -> bool {
         self.accepts(&current.hash, &current.path, &current.raw)
     }
 
@@ -143,19 +143,20 @@ pub struct Listing {
 }
 
 /// The current content of a path: what a listing needs of it.
-struct PathRow {
-    device: String,
-    raw: Vec<u8>,
+pub(crate) struct PathRow {
+    pub device: String,
+    pub raw: Vec<u8>,
     path: String,
-    hash: String,
-    size: i64,
+    pub hash: String,
+    pub size: i64,
+    pub mtime_ns: Option<i64>,
     last_seq: i64,
     last_at: i64,
 }
 
 /// Which paths [`for_each_path`] reads.
 #[derive(Clone, Copy)]
-enum Scope<'a> {
+pub(crate) enum Scope<'a> {
     /// Every path, device by device.
     All,
     /// The paths on a device that start with these bytes (empty: all of them).
@@ -171,12 +172,18 @@ enum Scope<'a> {
 /// records from before sequence numbers all have 0), then hash: the order of
 /// `versions`. (`db::last_ingest` orders by the first two only, so on a full
 /// tie it may pick another.)
-fn for_each_path(
+pub(crate) fn for_each_path(
     conn: &Connection,
     scope: Scope,
     mut f: impl FnMut(PathRow) -> Result<()>,
 ) -> Result<()> {
-    let cols = "SELECT device, raw, path, hash, size, last_seq, last_at FROM provenance";
+    let cols =
+        "SELECT device, raw, path, hash, size, last_seq, last_at, mtime_ns, mtime FROM provenance";
+    let modified = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Option<i64>> {
+        let ns: Option<i64> = r.get(7)?;
+        let seconds: Option<i64> = r.get(8)?;
+        Ok(ns.or_else(|| seconds.map(|s| s.saturating_mul(1_000_000_000))))
+    };
     let mut stmt;
     let mut rows = match scope {
         Scope::All => {
@@ -217,6 +224,7 @@ fn for_each_path(
                 if (last_seq, last_at) >= (c.last_seq, c.last_at) {
                     c.hash = r.get(3)?;
                     c.size = r.get(4)?;
+                    c.mtime_ns = modified(r)?;
                     (c.last_seq, c.last_at) = (last_seq, last_at);
                 }
                 continue;
@@ -229,6 +237,7 @@ fn for_each_path(
             path: r.get(2)?,
             hash: r.get(3)?,
             size: r.get(4)?,
+            mtime_ns: modified(r)?,
             last_seq,
             last_at,
         };

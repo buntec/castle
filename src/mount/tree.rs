@@ -235,31 +235,14 @@ pub fn folders(conn: &Connection, filter: &folders::Filter, old: Option<&Tree>) 
         dirs: vec![Directory::default()],
         skipped: 0,
     };
-    // Pick the current content before applying any filter, as in Folders.
-    let mut stmt = conn.prepare(
-        "SELECT device, raw, path, hash, size, mtime, mtime_ns FROM provenance p
-         WHERE hash = (SELECT hash FROM provenance v
-            WHERE v.device=p.device AND v.raw=p.raw
-            ORDER BY last_seq DESC, last_at DESC, hash DESC LIMIT 1)
-         ORDER BY device, raw",
-    )?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let raw = row.get_ref(1)?.as_bytes()?;
-        let hash: String = row.get(3)?;
-        ensure!(store::is_hash(&hash), "invalid blob hash in index");
-        if filter.accepts(&hash, row.get_ref(2)?.as_str()?, raw) {
-            let seconds: Option<i64> = row.get(5)?;
-            let ns: Option<i64> = row.get(6)?;
-            builder.add(
-                row.get_ref(0)?.as_str()?,
-                raw,
-                hash,
-                row.get::<_, i64>(4)?.try_into()?,
-                ns.or_else(|| seconds.map(|s| s.saturating_mul(1_000_000_000))),
-            );
+    // One ordered scan, even for paths with many historical versions.
+    folders::for_each_path(conn, folders::Scope::All, |p| {
+        ensure!(store::is_hash(&p.hash), "invalid blob hash in index");
+        if filter.matches(&p) {
+            builder.add(&p.device, &p.raw, p.hash, p.size.try_into()?, p.mtime_ns);
         }
-    }
+        Ok(())
+    })?;
     Ok(builder.finish(old))
 }
 
@@ -312,6 +295,28 @@ mod tests {
             .unwrap();
         let third = build(Some(&second));
         assert!(lookup(&third, b"a_b/docs/a") >= second.next);
+    }
+
+    #[test]
+    fn latest_version_supplies_size_and_time_before_filtering() {
+        let conn = db::memory().unwrap();
+        add(&conn, "box", b"/doc", "a", 1);
+        add(&conn, "box", b"/doc", "b", 1);
+        add(&conn, "box", b"/doc", "0", 1);
+        conn.execute(
+            "UPDATE provenance SET last_at=2, size=42, mtime_ns=123 WHERE hash=?1",
+            ["a".repeat(64)],
+        )
+        .unwrap();
+        let tree = folders(&conn, &folders::Filter::default(), None).unwrap();
+        let file = &tree.nodes[&lookup(&tree, b"box/doc")];
+        assert_eq!(file.mtime_ns, Some(123));
+        assert!(matches!(file.kind, Kind::File { size: 42, .. }));
+        let filter = folders::Filter {
+            blobs: Some(["b".repeat(64)].into()),
+            ..Default::default()
+        };
+        assert_eq!(folders(&conn, &filter, None).unwrap().nodes.len(), 1);
     }
 
     #[test]
