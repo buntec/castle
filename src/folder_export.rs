@@ -110,7 +110,7 @@ fn safe_part(part: &[u8]) -> bool {
 /// The root folder's name for a device's whole tree: the device's name,
 /// with `/` as `_`, and `_` for the dots of `.` or `..`, so that it is one
 /// folder below the destination.
-fn device_root(device: &str) -> Vec<u8> {
+pub(crate) fn device_root(device: &str) -> Vec<u8> {
     let name = device.replace('/', "_");
     let name = if name == "." || name == ".." {
         name.replace('.', "_")

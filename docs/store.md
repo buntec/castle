@@ -44,6 +44,27 @@ preserves exact bytes everywhere:
 - Legacy records from older builds store only a lossy `path` (`U+FFFD`);
   re-ingesting those files hashes them again and logs their exact path bytes.
 
+## Read-only mounts
+
+[`castle mount`](commands.md#mount) builds an in-memory tree from the index
+under the shared lock. It closes SQLite and releases the lock before serving
+FUSE requests. The tree stays fixed for the session.
+
+- Device folders use the same names as folder exports. Linux preserves raw
+  source names, including non-UTF-8 bytes. Each directory is a separate level.
+  Paths containing `.` or `..` components are skipped and counted.
+- For each device and path, the greatest `last_seq` wins, breaking ties by
+  `last_at` then hash. A directory wins a name clash with a file. The file
+  gets `~` and a hash prefix before its extension, lengthened as needed.
+  Names are shortened to fit 255 bytes.
+- File sizes and modification times come from the index. A directory gets the
+  newest modification time below it. Directory entries are sorted by name.
+- Each file inode identifies one path and hash, so the kernel can cache its
+  immutable bytes. Each open still opens the blob. After removal a new open
+  fails, though an existing handle can keep reading until closed.
+- Castle writes no previews or copies through the mount. Programs reading
+  it may save copies elsewhere, beyond the reach of `castle remove`.
+
 ## Ingesting a file, step by step
 
 1. Copy the file into `tmp/`, mark it read-only (`0400`), fsync it, re-hash it,

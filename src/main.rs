@@ -23,6 +23,8 @@ mod ingest;
 mod log;
 mod maintenance;
 mod mobi;
+#[cfg(any(target_os = "linux", test))]
+mod mount;
 mod ocr;
 mod ocr_jobs;
 mod office;
@@ -185,6 +187,11 @@ enum Cmd {
         json: bool,
         #[command(flatten)]
         filters: folder_export::FolderFilters,
+    },
+    /// Mount a read-only snapshot of the store by device and source path (Linux)
+    Mount {
+        /// Existing empty directory outside the store
+        dir: PathBuf,
     },
     /// Open blobs with the default application [env: CASTLE_OPENER]; waits for the opener to exit
     Open {
@@ -485,6 +492,10 @@ fn main() -> Result<()> {
     // command, since any may read files in iCloud Drive (sources, a store).
     dataless::allow_downloads();
     let mut cli = Cli::parse();
+    #[cfg(not(target_os = "linux"))]
+    if matches!(cli.cmd, Cmd::Mount { .. }) {
+        anyhow::bail!("castle mount is not supported yet on this system");
+    }
     // The other end of `replicate HOST:PATH` is given its store, and reads
     // no config file: a config there must not redirect or break it.
     if let Cmd::ReplicateReceive { to, dry_run } = &cli.cmd {
@@ -801,6 +812,13 @@ fn main() -> Result<()> {
         maintenance::note_stale(&store)?;
     }
     let mut conn = read_index(&store)?;
+    #[cfg(target_os = "linux")]
+    if let Cmd::Mount { dir } = &cli.cmd {
+        let tree = mount::tree::folders(&conn, &folders::Filter::default(), None)?;
+        drop(conn);
+        drop(lock);
+        return mount::run(store, dir, tree);
+    }
     if let Cmd::Open { hashes } = &cli.cmd {
         let paths = export::prepare_open(&store, &conn, hashes)?;
         // The opener may take its time; it needs nothing from the store.
@@ -1105,7 +1123,9 @@ fn run(
             }
             export::export(store, conn, &hashes, &to, json)
         }
-        Cmd::Open { .. } => unreachable!("handled before running other commands"),
+        Cmd::Mount { .. } | Cmd::Open { .. } => {
+            unreachable!("handled before running other commands")
+        }
         Cmd::Remove { hashes, yes } => maintenance::remove(store, conn, &hashes, hostname, yes),
         Cmd::Tag { tag, hashes } => annotate::tag_cmd(store, conn, hostname, &tag, &hashes, true),
         Cmd::Untag { tag, hashes } => {
