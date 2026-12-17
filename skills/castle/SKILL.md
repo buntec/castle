@@ -83,6 +83,7 @@ groups, with no sign of more: pass `--limit` with a large number for all.
 ```sh
 castle mount DIR --kind image --tag travel --after 2019
 castle mount DIR 'invoice AND 2021' --path-glob '*.pdf'
+castle mount DIR --layout tags=taxes,travel --tag family
 ```
 
 - Use an existing empty directory outside the store. Requires fuse3.
@@ -90,9 +91,13 @@ castle mount DIR 'invoice AND 2021' --path-glob '*.pdf'
   `mounted read-only at` on stderr before browsing. If the process exits
   first, report the error.
 - To unmount, send SIGTERM to that process or run `fusermount3 -u DIR`.
-- Browse by device and source path. Search text and `find` filters are optional.
-  `--path` and `--path-glob` test each path itself. Other filters test its
-  latest content. Only matching files and their folders appear.
+- `--layout folders` (default) shows devices and source paths. `--layout tags`
+  shows one flat folder per tag, with each file once per tag under its export
+  name. Clashing names get hash suffixes. `--layout tags=taxes,travel` keeps
+  only those folders, even when empty.
+- Search text and `find` filters apply to both layouts. `--path` and
+  `--path-glob` test each source path. Other filters such as `--tag` test
+  its latest content.
 - An empty result still mounts. Changes such as tagging update the listing.
   Other apps may cache copies that `castle remove` cannot erase.
 

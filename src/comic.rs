@@ -42,13 +42,19 @@ fn is_info(name: &str) -> bool {
 /// The comic type of the archive at `path`, sniffed as `mime`, if it is a
 /// comic.
 pub fn sniff(path: &Path, mime: &str) -> Option<&'static str> {
-    match mime {
+    checked_sniff(path, mime).flatten()
+}
+
+/// Keep an incomplete archive scan distinct from a successful non-comic
+/// result so a mount can retry after an I/O failure.
+pub fn checked_sniff(path: &Path, mime: &str) -> Option<Option<&'static str>> {
+    Some(match mime {
         "application/zip" => Zip::open(path)?.names().any(is_info).then_some(CBZ),
         "application/vnd.rar" | "application/x-rar-compressed" => {
-            rar::find(path, is_info).map(|_| CBR)
+            rar::find(path, is_info)?.map(|_| CBR)
         }
         _ => None,
-    }
+    })
 }
 
 /// The metadata of the comic at `path`, of type `mime` (`CBZ` or `CBR`), and
@@ -63,7 +69,7 @@ pub fn read(path: &Path, mime: &str, max_text: usize) -> Option<Book> {
             zip.read(&name, MAX_XML)?
         }
         CBR => {
-            let name = rar::find(path, is_info)?;
+            let name = rar::find(path, is_info)??;
             tools::archive_entry(&tools::BSDTAR, path, &name, MAX_XML)?
         }
         _ => return None,

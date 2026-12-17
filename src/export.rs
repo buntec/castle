@@ -589,53 +589,92 @@ pub(crate) fn export_name(
     conn: &Connection,
     hash: &str,
 ) -> Result<(OsString, Option<i64>)> {
+    let (name, mtime) = source_name(conn, hash)?;
+    Ok((
+        add_extension(name, || sniff_extension(&store.blob_path(hash)).suffix()),
+        mtime,
+    ))
+}
+
+/// Separate the index lookup from blob I/O so mounts can release the lock first.
+pub(crate) fn source_name(conn: &Connection, hash: &str) -> Result<(OsString, Option<i64>)> {
     let latest: Option<(Vec<u8>, Option<i64>, Option<i64>)> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT raw, mtime_ns, mtime FROM provenance WHERE hash = ?1
              ORDER BY last_seq DESC, last_at DESC, raw LIMIT 1",
-            [hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+        )?
+        .query_row([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
     let (raw, mtime_ns) = match latest {
-        Some((p, ns, secs)) => (p, ns.or(secs.map(|s| s * 1_000_000_000))),
+        Some((p, ns, secs)) => (
+            p,
+            ns.or_else(|| secs.map(|s| s.saturating_mul(1_000_000_000))),
+        ),
         None => (Vec::new(), None),
     };
     let path = PathBuf::from(source_path::os_string(&raw));
-    let mut name = path
+    let name = path
         .file_name()
         .map(|n| n.to_os_string())
         .filter(|n| !n.is_empty() && n != "." && n != "..")
         .unwrap_or_else(|| hash[..12].into());
-    if Path::new(&name).extension().is_none()
-        && let Some(ext) = sniff_extension(&store.blob_path(hash))
-    {
-        name.push(format!(".{ext}"));
-    }
     Ok((name, mtime_ns))
 }
 
-fn sniff_extension(path: &Path) -> Option<&'static str> {
+pub(crate) enum Extension {
+    Complete(Option<&'static str>),
+    // A failed archive listing still gives us the generic ZIP or RAR suffix.
+    Incomplete(Option<&'static str>),
+}
+
+impl Extension {
+    pub fn suffix(self) -> Option<&'static str> {
+        match self {
+            Self::Complete(ext) | Self::Incomplete(ext) => ext,
+        }
+    }
+}
+
+pub(crate) fn add_extension(
+    mut name: OsString,
+    detect: impl FnOnce() -> Option<&'static str>,
+) -> OsString {
+    if Path::new(&name).extension().is_none()
+        && let Some(ext) = detect()
+    {
+        name.push(format!(".{ext}"));
+    }
+    name
+}
+
+pub(crate) fn sniff_extension(path: &Path) -> Extension {
     let mut head = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(8192)
-        .read_to_end(&mut head)
-        .ok()?;
+    if File::open(path)
+        .and_then(|f| f.take(8192).read_to_end(&mut head))
+        .is_err()
+    {
+        return Extension::Incomplete(None);
+    }
     // RAW first, as `extract` does: most look like TIFF to `infer`; and
     // FictionBooks, which it takes for XML or zip.
-    crate::raw::sniff(&head)
+    if let Some(ext) = crate::raw::sniff(&head)
         .and_then(crate::raw::extension)
         .or_else(|| crate::fb2::sniff(&head).and_then(crate::fb2::extension))
-        .or_else(|| {
-            let t = infer::get(&head)?;
-            // A comic is a zip or RAR to `infer`, as `extract` refines it.
-            Some(match crate::comic::sniff(path, t.mime_type()) {
-                Some(crate::comic::CBZ) => "cbz",
-                Some(crate::comic::CBR) => "cbr",
-                _ => t.extension(),
-            })
-        })
+    {
+        return Extension::Complete(Some(ext));
+    }
+    let Some(t) = infer::get(&head) else {
+        return Extension::Complete(None);
+    };
+    // A comic is a zip or RAR to `infer`, as `extract` refines it.
+    let Some(comic) = crate::comic::checked_sniff(path, t.mime_type()) else {
+        return Extension::Incomplete(Some(t.extension()));
+    };
+    Extension::Complete(Some(match comic {
+        Some(crate::comic::CBZ) => "cbz",
+        Some(crate::comic::CBR) => "cbr",
+        _ => t.extension(),
+    }))
 }
 
 /// `photo.tar.gz` → ("photo.tar", ".gz"); `notes` → ("notes", "").

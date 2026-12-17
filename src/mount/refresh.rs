@@ -13,8 +13,7 @@ use rusqlite::Connection;
 
 use super::tree::{self, Kind, Tree};
 use crate::{
-    db, log,
-    query::FilterArgs,
+    MountView, db, log,
     store::{Busy, INDEX_REBUILDING, Store},
 };
 
@@ -74,16 +73,16 @@ impl Stamp {
 }
 
 pub struct Snapshot {
-    pub(super) builder: tree::Builder,
+    pub(super) builder: tree::Selection,
     pub(super) stamp: Stamp,
 }
 
 impl Snapshot {
     // Take the initial stamp under the same lock as the query, so a write
     // during mount setup is visible on the first poll.
-    pub fn build(store: &Store, conn: &Connection, filter: &FilterArgs) -> Result<Self> {
+    pub fn build(store: &Store, conn: &Connection, view: &MountView) -> Result<Self> {
         Ok(Self {
-            builder: tree::build(conn, filter)?,
+            builder: tree::build(conn, view)?,
             stamp: Stamp::read(store)?,
         })
     }
@@ -93,7 +92,7 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(30);
 
 struct Watch {
-    filter: FilterArgs,
+    view: MountView,
     last_good: Option<Stamp>,
     failed: Option<(Stamp, Instant)>,
 }
@@ -131,7 +130,7 @@ impl Watch {
         if !self.needs_scan(&stamp) {
             return Ok(None);
         }
-        match scan(store, &stamp, &self.filter) {
+        match scan(store, &stamp, &self.view) {
             Ok(builder) => Ok(Some(Snapshot { builder, stamp })),
             Err(e) => {
                 self.failed = Some((stamp, Instant::now()));
@@ -141,7 +140,7 @@ impl Watch {
     }
 }
 
-fn scan(store: &Store, stamp: &Stamp, filter: &FilterArgs) -> Result<tree::Builder> {
+fn scan(store: &Store, stamp: &Stamp, view: &MountView) -> Result<tree::Selection> {
     let store = Store::open(store.root())?;
     ensure!(
         !stamp.rebuilding,
@@ -164,7 +163,7 @@ fn scan(store: &Store, stamp: &Stamp, filter: &FilterArgs) -> Result<tree::Build
             bail!("index is from another version of castle. Run castle reindex with this version")
         }
     };
-    tree::build(&conn, filter)
+    tree::build(&conn, view)
 }
 
 // Dropping the sender stops polling. As with the session thread, a forced
@@ -173,7 +172,7 @@ pub(super) fn start(
     store: Arc<Store>,
     current: Current,
     stamp: Stamp,
-    filter: FilterArgs,
+    view: MountView,
     notify: Notifier,
 ) -> io::Result<mpsc::Sender<()>> {
     let (stop, rx) = mpsc::channel();
@@ -181,7 +180,7 @@ pub(super) fn start(
         .name("mount-refresh".into())
         .spawn(move || {
             let mut watch = Watch {
-                filter,
+                view,
                 last_good: Some(stamp),
                 failed: None,
             };
@@ -197,7 +196,7 @@ pub(super) fn start(
                     Ok(Some(snapshot)) => {
                         // poll has closed SQLite and released the store lock.
                         let old = current.get();
-                        let new = Arc::new(snapshot.builder.finish(Some(&old)));
+                        let new = Arc::new(snapshot.builder.finish(&store, Some(&old)));
                         *current.0.write().unwrap() = new.clone();
                         invalidate(&notify, &old, &new);
                         watch.last_good = Some(snapshot.stamp);
@@ -252,7 +251,7 @@ mod tests {
         let store = Store::open_or_create(&dir).unwrap();
         let marker = dir.join(INDEX_REBUILDING);
         let mut watch = Watch {
-            filter: FilterArgs::default(),
+            view: MountView::default(),
             last_good: Some(Stamp::read(&store).unwrap()),
             failed: None,
         };

@@ -58,18 +58,23 @@ until the new one is ready. An open directory keeps its listing until closed.
   at least ten times as long as the attempt took. If reading the index or log
   fails, it waits at least 30 seconds before retrying the same files. A change
   to those files bypasses the 30-second delay.
-- Device folders use the same names as folder exports. Linux preserves raw
-  source names, including non-UTF-8 bytes. Each directory is a separate level.
-  Paths containing `.` or `..` components are skipped and counted.
-- For each device and path, the greatest `last_seq` wins, breaking ties by
-  `last_at` then hash. A directory wins a name clash with a file. The file
-  gets `~` and a hash prefix before its extension, lengthened as needed.
-  Names are shortened to fit 255 bytes.
+- Both layouts select the current content of each device and source path
+  by greatest `last_seq`, breaking ties by `last_at` then hash. Linux preserves
+  raw names, including non-UTF-8 bytes. Names are shortened to fit 255 bytes.
+- With `--layout folders`, device folders use the same names as folder exports.
+  Each directory is a separate level. Paths containing `.` or `..` components
+  are skipped and counted. A directory wins a name clash with a file. The
+  file gets `~` and a hash prefix before its extension, lengthened as needed.
+- With `--layout tags`, each matching tag folder gets its own inode for the
+  file under its [export name](commands.md#export-open). Every file in a
+  name clash gets a hash suffix. For names without extensions, Castle reads
+  the blob after releasing the lock. It keeps successful type checks in
+  memory by hash across refreshes while the content remains selected.
 - File sizes and modification times come from the index. A directory gets the
   newest modification time below it. Directory entries are sorted by name.
-- Each file inode identifies one path and hash, so the kernel can cache its
-  immutable bytes. Unchanged paths keep their inode numbers. New content at
-  a path gets a new number. Refresh invalidates changed directory entries and
+- Each file inode identifies one visible path and hash, so the kernel can
+  cache its immutable bytes. Unchanged paths keep their inode numbers. New
+  content gets a new number. Refresh invalidates changed directory entries and
   attributes and evicts cached pages for retired inodes.
 - Each open checks the blob's size against the index. A size
   mismatch or an unexpected end of file gives an I/O error. Use

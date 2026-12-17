@@ -78,6 +78,43 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(Clone, Default)]
+enum Layout {
+    #[default]
+    Folders,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    Tags(Vec<String>),
+}
+
+impl std::str::FromStr for Layout {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        match value {
+            "folders" => Ok(Self::Folders),
+            "tags" => Ok(Self::Tags(Vec::new())),
+            _ => {
+                let list = value
+                    .strip_prefix("tags=")
+                    .ok_or("expected folders, tags or tags=TAG,TAG,...")?;
+                let tags = list.split(',').map(String::from).collect::<Vec<_>>();
+                annotate::normalize_tags(&tags)
+                    .map(Self::Tags)
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+}
+
+#[derive(clap::Args, Default)]
+struct MountView {
+    /// Group by device and source path (folders), by tag (tags), or by selected tags (tags=taxes,travel)
+    #[arg(long, default_value = "folders")]
+    layout: Layout,
+    #[command(flatten)]
+    filter: query::FilterArgs,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Copy files into the store and index them. Originals are left untouched.
@@ -188,12 +225,12 @@ enum Cmd {
         #[command(flatten)]
         filters: folder_export::FolderFilters,
     },
-    /// Mount the store read-only by device and source path (Linux)
+    /// Mount the store read-only by source path or tag (Linux)
     Mount {
         /// Existing empty directory outside the store
         dir: PathBuf,
         #[command(flatten)]
-        filter: query::FilterArgs,
+        view: MountView,
     },
     /// Open blobs with the default application [env: CASTLE_OPENER]; waits for the opener to exit
     Open {
@@ -815,12 +852,12 @@ fn main() -> Result<()> {
     }
     let mut conn = read_index(&store)?;
     #[cfg(target_os = "linux")]
-    if let Cmd::Mount { dir, filter } = cli.cmd {
-        filter.report_near_place();
-        let snapshot = mount::Snapshot::build(&store, &conn, &filter)?;
+    if let Cmd::Mount { dir, view } = cli.cmd {
+        view.filter.report_near_place();
+        let snapshot = mount::Snapshot::build(&store, &conn, &view)?;
         drop(conn);
         drop(lock);
-        return mount::run(store, &dir, snapshot, filter);
+        return mount::run(store, &dir, snapshot, view);
     }
     if let Cmd::Open { hashes } = &cli.cmd {
         let paths = export::prepare_open(&store, &conn, hashes)?;

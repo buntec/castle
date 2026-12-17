@@ -71,7 +71,7 @@ mod linux {
         store: Store,
         dir: &Path,
         snapshot: Snapshot,
-        filter: crate::query::FilterArgs,
+        view: crate::MountView,
     ) -> Result<()> {
         let dir = destination(&store, dir)?;
         ensure!(
@@ -83,7 +83,7 @@ mod linux {
             "missing fusermount3: install fuse3"
         );
         let Snapshot { builder, stamp } = snapshot;
-        let tree = builder.finish(None);
+        let tree = builder.finish(&store, None);
         let empty = tree.nodes.len() == 1;
         if tree.skipped > 0 {
             say!("skipped {} unsafe or empty source paths", tree.skipped);
@@ -115,7 +115,7 @@ mod linux {
                 dir.display()
             )
         })?;
-        let _refresh = refresh::start(store, current, stamp, filter, session.notifier())?;
+        let _refresh = refresh::start(store, current, stamp, view, session.notifier())?;
         let mut unmount = session.unmount_callable();
         // Linux detaches lazily. A reader can keep run() alive indefinitely.
         // A plain thread lets a second signal exit without the runtime waiting

@@ -20,13 +20,13 @@ const MAX_HEADERS: usize = 100_000;
 const MAX_HEADER: u64 = 1024 * 1024;
 
 /// The name of the first file (not directory) in the RAR archive at `path`
-/// for which `pred` is true, in archive order. None if there is none, or
-/// it is not a RAR archive this can list.
-pub fn find(path: &Path, pred: impl Fn(&str) -> bool) -> Option<String> {
+/// for which `pred` is true, in archive order. Some(None) means the listing
+/// ended without a match. None means the listing failed or was cut short.
+pub fn find(path: &Path, pred: impl Fn(&str) -> bool) -> Option<Option<String>> {
     find_in(BufReader::new(File::open(path).ok()?), pred)
 }
 
-fn find_in<R: Read + Seek>(mut r: R, pred: impl Fn(&str) -> bool) -> Option<String> {
+fn find_in<R: Read + Seek>(mut r: R, pred: impl Fn(&str) -> bool) -> Option<Option<String>> {
     let mut sig = [0u8; 8];
     r.read_exact(&mut sig).ok()?;
     if sig.starts_with(RAR5) {
@@ -58,18 +58,18 @@ fn walk<R: Read + Seek>(
     mut pos: u64,
     header: fn(&mut R, u64) -> Option<Header>,
     pred: &impl Fn(&str) -> bool,
-) -> Option<String> {
+) -> Option<Option<String>> {
     for _ in 0..MAX_HEADERS {
         r.seek(SeekFrom::Start(pos)).ok()?;
         pos = match header(r, pos)? {
             Header::File { name, dir, next } => {
                 if !dir && pred(&name) {
-                    return Some(name);
+                    return Some(Some(name));
                 }
                 next
             }
             Header::Other { next } => next,
-            Header::End => return None,
+            Header::End => return Some(None),
         };
     }
     None
@@ -330,7 +330,7 @@ pub(crate) mod tests {
     }
 
     fn find_bytes(bytes: &[u8], want: &str) -> Option<String> {
-        find_in(Cursor::new(bytes), |n| n.eq_ignore_ascii_case(want))
+        find_in(Cursor::new(bytes), |n| n.eq_ignore_ascii_case(want)).flatten()
     }
 
     #[test]
