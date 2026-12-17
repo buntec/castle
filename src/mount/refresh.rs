@@ -1,0 +1,196 @@
+//! Only the refresh thread touches SQLite or the store lock after startup.
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+use std::path::Path;
+use std::sync::{Arc, RwLock, mpsc};
+use std::time::Duration;
+
+use anyhow::{Result, bail, ensure};
+use fuser::{INodeNo, Notifier};
+use rusqlite::Connection;
+
+use super::tree::{self, Kind, Tree};
+use crate::{
+    db, folders, log,
+    store::{Busy, INDEX_REBUILDING, Store},
+};
+
+#[derive(Clone)]
+pub(super) struct Current(Arc<RwLock<Arc<Tree>>>);
+
+impl Current {
+    pub fn new(tree: Tree) -> Self {
+        Self(Arc::new(RwLock::new(Arc::new(tree))))
+    }
+
+    pub fn get(&self) -> Arc<Tree> {
+        self.0.read().unwrap().clone()
+    }
+}
+
+// reindex replaces the file. Appends change the size of an existing
+// device log without touching the directory. No SQLite opens on idle polls.
+#[derive(PartialEq)]
+struct FileStamp {
+    inode: u64,
+    size: u64,
+    changed: (i64, i64),
+}
+
+fn stat(path: &Path) -> io::Result<FileStamp> {
+    let m = fs::metadata(path)?;
+    Ok(FileStamp {
+        inode: m.ino(),
+        size: m.len(),
+        changed: (m.ctime(), m.ctime_nsec()),
+    })
+}
+
+#[derive(PartialEq)]
+pub(super) struct Stamp {
+    index: Option<FileStamp>,
+    rebuilding: bool,
+    logs: Vec<FileStamp>,
+}
+
+impl Stamp {
+    fn read(store: &Store) -> Result<Self> {
+        let index = match stat(&store.index_path()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            result => Some(result?),
+        };
+        Ok(Self {
+            index,
+            rebuilding: store.root().join(INDEX_REBUILDING).try_exists()?,
+            logs: log::log_files(store)?
+                .iter()
+                .map(|p| stat(p))
+                .collect::<io::Result<_>>()?,
+        })
+    }
+}
+
+pub struct Snapshot {
+    pub(super) tree: Tree,
+    pub(super) stamp: Stamp,
+}
+
+impl Snapshot {
+    // Take the initial stamp under the same lock as the query, so a write
+    // during mount setup is visible on the first poll.
+    pub fn build(store: &Store, conn: &Connection) -> Result<Self> {
+        Ok(Self {
+            tree: tree::folders(conn, &folders::Filter::default(), None)?,
+            stamp: Stamp::read(store)?,
+        })
+    }
+}
+
+fn poll(store: &Store, previous: &Stamp, old: &Tree) -> Result<Option<Snapshot>> {
+    // Avoid even a brief shared lock on idle polls. Recheck changes
+    // (and transient errors during a rename) with the writer excluded.
+    if Stamp::read(store).is_ok_and(|stamp| stamp == *previous) {
+        return Ok(None);
+    }
+    let _lock = match store.try_lock_shared() {
+        Err(e) if e.is::<Busy>() => return Ok(None),
+        other => other?,
+    };
+    let stamp = Stamp::read(store)?;
+    if stamp == *previous {
+        return Ok(None);
+    }
+    let store = Store::open(store.root())?;
+    ensure!(
+        !stamp.rebuilding,
+        "incomplete index swap. Run castle reindex"
+    );
+    let conn = match db::state(&store.index_path())? {
+        db::State::Current => {
+            let conn = db::open_read_only(&store.index_path())?;
+            ensure!(
+                db::applied_seq(&conn)? >= log::max_seq(&store)?,
+                "index is behind the log. Run castle reindex"
+            );
+            conn
+        }
+        db::State::Missing if !log::has_records(&store)? => db::memory()?,
+        db::State::Missing | db::State::Interrupted => {
+            bail!("missing or incomplete index. Run castle reindex")
+        }
+        db::State::Stale | db::State::Outdated => {
+            bail!("index is from another version of castle. Run castle reindex with this version")
+        }
+    };
+    let tree = tree::folders(&conn, &folders::Filter::default(), Some(old))?;
+    Ok(Some(Snapshot { tree, stamp }))
+}
+
+// Dropping the sender stops polling. As with the session thread, a forced
+// exit must never wait on I/O.
+pub(super) fn start(
+    store: Arc<Store>,
+    current: Current,
+    mut stamp: Stamp,
+    notify: Notifier,
+) -> io::Result<mpsc::Sender<()>> {
+    let (stop, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("mount-refresh".into())
+        .spawn(move || {
+            let mut warned = false;
+            while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(1))
+            {
+                let old = current.get();
+                match poll(&store, &stamp, &old) {
+                    Ok(None) => continue,
+                    Err(e) => {
+                        if !warned {
+                            say!("cannot refresh mount, keeping previous tree: {e:#}");
+                            warned = true;
+                        }
+                    }
+                    Ok(Some(snapshot)) => {
+                        warned = false;
+                        stamp = snapshot.stamp;
+                        let new = Arc::new(snapshot.tree);
+                        *current.0.write().unwrap() = new.clone();
+                        invalidate(&notify, &old, &new);
+                    }
+                }
+            }
+        })?;
+    Ok(stop)
+}
+
+// Send notifications after publishing, without holding either lock. The
+// kernel may be waiting on a request. Missing cache entries are OK in fuser.
+fn invalidate(notify: &Notifier, old: &Tree, new: &Tree) {
+    let mut error = None;
+    for (&id, node) in &old.nodes {
+        let next = new.nodes.get(&id);
+        if next == Some(node) {
+            continue;
+        }
+        if let Kind::Directory(entries) = &node.kind {
+            // A child inode is retained only under the same parent and
+            // name. Negative lookups are never cached.
+            for (name, child) in entries {
+                if !new.nodes.contains_key(child)
+                    && let Err(e) = notify.inval_entry(INodeNo(id), OsStr::from_bytes(name))
+                {
+                    error = Some(e);
+                }
+            }
+        }
+        // Offset zero through EOF evicts removed pages, -1 only metadata.
+        if let Err(e) = notify.inval_inode(INodeNo(id), if next.is_none() { 0 } else { -1 }, 0) {
+            error = Some(e);
+        }
+    }
+    if let Some(e) = error {
+        say!("could not invalidate mount cache: {e}");
+    }
+}

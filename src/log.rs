@@ -494,7 +494,7 @@ pub fn max_seq(store: &Store) -> Result<u64> {
     Ok(max)
 }
 
-fn log_files(store: &Store) -> Result<Vec<PathBuf>> {
+pub(crate) fn log_files(store: &Store) -> Result<Vec<PathBuf>> {
     let dir = store.log_dir();
     if !dir.is_dir() {
         return Ok(Vec::new());

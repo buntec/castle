@@ -3,6 +3,10 @@ pub mod tree;
 
 #[cfg(target_os = "linux")]
 mod filesystem;
+#[cfg(target_os = "linux")]
+mod refresh;
+#[cfg(target_os = "linux")]
+pub use refresh::Snapshot;
 
 #[cfg(target_os = "linux")]
 pub use linux::run;
@@ -10,13 +14,17 @@ pub use linux::run;
 #[cfg(target_os = "linux")]
 mod linux {
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use anyhow::{Context, Result, ensure};
     use fuser::{Config, MountOption, Session, SessionACL};
     use tokio::signal::unix::{SignalKind, signal};
 
-    use super::{filesystem::Filesystem, tree::Tree};
+    use super::{
+        filesystem::Filesystem,
+        refresh::{self, Current, Snapshot},
+    };
     use crate::{store::Store, tools};
 
     fn destination(store: &Store, path: &Path) -> Result<PathBuf> {
@@ -59,7 +67,7 @@ mod linux {
     }
 
     #[tokio::main(flavor = "current_thread")]
-    pub async fn run(store: Store, dir: &Path, tree: Tree) -> Result<()> {
+    pub async fn run(store: Store, dir: &Path, snapshot: Snapshot) -> Result<()> {
         let dir = destination(&store, dir)?;
         ensure!(
             Path::new("/dev/fuse").exists(),
@@ -69,6 +77,7 @@ mod linux {
             unsafe { libc::geteuid() } == 0 || tools::find_in_path("fusermount3").is_some(),
             "missing fusermount3: install fuse3"
         );
+        let Snapshot { tree, stamp } = snapshot;
         if tree.skipped > 0 {
             say!("skipped {} unsafe or empty source paths", tree.skipped);
         }
@@ -86,13 +95,20 @@ mod linux {
             MountOption::DefaultPermissions,
         ];
         config.n_threads = Some(4);
-        let mut session =
-            Session::new(Filesystem::new(store, tree), &dir, &config).with_context(|| {
-                format!(
-                    "mounting {}: check fuse3 and access to /dev/fuse",
-                    dir.display()
-                )
-            })?;
+        let store = Arc::new(store);
+        let current = Current::new(tree);
+        let mut session = Session::new(
+            Filesystem::new(store.clone(), current.clone()),
+            &dir,
+            &config,
+        )
+        .with_context(|| {
+            format!(
+                "mounting {}: check fuse3 and access to /dev/fuse",
+                dir.display()
+            )
+        })?;
+        let _refresh = refresh::start(store, current, stamp, session.notifier())?;
         let mut unmount = session.unmount_callable();
         // Linux detaches lazily. A reader can keep run() alive indefinitely.
         // A plain thread lets a second signal exit without the runtime waiting

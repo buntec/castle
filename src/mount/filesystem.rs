@@ -12,6 +12,7 @@ use fuser::{
     OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
 };
 
+use super::refresh::Current;
 use super::tree::{Kind, Node, Tree};
 use crate::store::Store;
 
@@ -20,17 +21,18 @@ const TTL: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct Handles {
     next: u64,
+    dirs: HashMap<FileHandle, Arc<Tree>>,
     files: HashMap<FileHandle, Arc<OpenBlob>>,
 }
 
 struct OpenBlob {
     file: File,
-    size: u64,
+    attr: FileAttr,
 }
 
 pub struct Filesystem {
-    store: Store,
-    tree: Tree,
+    store: Arc<Store>,
+    tree: Current,
     handles: Mutex<Handles>,
 }
 
@@ -74,7 +76,7 @@ fn attr(ino: INodeNo, node: &Node) -> FileAttr {
 }
 
 impl Filesystem {
-    pub fn new(store: Store, tree: Tree) -> Self {
+    pub fn new(store: Arc<Store>, tree: Current) -> Self {
         Self {
             store,
             tree,
@@ -85,37 +87,71 @@ impl Filesystem {
 
 impl fuser::Filesystem for Filesystem {
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        match self
-            .tree
+        let tree = self.tree.get();
+        match tree
             .nodes
             .get(&parent.0)
             .and_then(|p| p.child(name.as_bytes()))
         {
-            Some(id) => reply.entry(
-                &TTL,
-                &attr(INodeNo(id), &self.tree.nodes[&id]),
-                Generation(0),
-            ),
+            Some(id) => reply.entry(&TTL, &attr(INodeNo(id), &tree.nodes[&id]), Generation(0)),
             None => reply.error(Errno::ENOENT),
         }
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        match self.tree.nodes.get(&ino.0) {
-            Some(node) => reply.attr(&TTL, &attr(ino, node)),
+        if let Some(node) = self.tree.get().nodes.get(&ino.0) {
+            return reply.attr(&TTL, &attr(ino, node));
+        }
+        // Linux can request attributes without a handle even for fstat.
+        let held = self
+            .handles
+            .lock()
+            .unwrap()
+            .files
+            .values()
+            .find(|blob| blob.attr.ino == ino)
+            .map(|blob| blob.attr);
+        match held {
+            Some(attr) => reply.attr(&TTL, &attr),
             None => reply.error(Errno::ENOENT),
         }
+    }
+
+    fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
+        // Keep offsets meaningful across multiple readdir calls.
+        let tree = self.tree.get();
+        match tree.nodes.get(&ino.0).map(|node| &node.kind) {
+            Some(Kind::Directory(_)) => {}
+            Some(_) => return reply.error(Errno::ENOTDIR),
+            None => return reply.error(Errno::ENOENT),
+        }
+        let mut handles = self.handles.lock().unwrap();
+        handles.next += 1;
+        let fh = FileHandle(handles.next);
+        handles.dirs.insert(fh, tree);
+        drop(handles);
+        reply.opened(fh, FopenFlags::empty());
+    }
+
+    fn releasedir(&self, _: &Request, _: INodeNo, fh: FileHandle, _: OpenFlags, reply: ReplyEmpty) {
+        let tree = self.handles.lock().unwrap().dirs.remove(&fh);
+        drop(tree);
+        reply.ok();
     }
 
     fn readdir(
         &self,
         _: &Request,
         ino: INodeNo,
-        _: FileHandle,
+        fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let Some(node) = self.tree.nodes.get(&ino.0) else {
+        let tree = self.handles.lock().unwrap().dirs.get(&fh).cloned();
+        let Some(tree) = tree else {
+            return reply.error(Errno::EBADF);
+        };
+        let Some(node) = tree.nodes.get(&ino.0) else {
             return reply.error(Errno::ENOENT);
         };
         let Kind::Directory(entries) = &node.kind else {
@@ -135,7 +171,7 @@ impl fuser::Filesystem for Filesystem {
             if reply.add(
                 INodeNo(*id),
                 i as u64 + 3,
-                file_type(&self.tree.nodes[id]),
+                file_type(&tree.nodes[id]),
                 OsStr::from_bytes(name),
             ) {
                 break;
@@ -148,7 +184,8 @@ impl fuser::Filesystem for Filesystem {
         if flags.acc_mode() != OpenAccMode::O_RDONLY || flags.0 & libc::O_TRUNC != 0 {
             return reply.error(Errno::EROFS);
         }
-        let Some(node) = self.tree.nodes.get(&ino.0) else {
+        let tree = self.tree.get();
+        let Some(node) = tree.nodes.get(&ino.0) else {
             return reply.error(Errno::ENOENT);
         };
         let Kind::File { hash, size } = &node.kind else {
@@ -167,9 +204,13 @@ impl fuser::Filesystem for Filesystem {
         let mut handles = self.handles.lock().unwrap();
         handles.next += 1;
         let fh = FileHandle(handles.next);
-        handles
-            .files
-            .insert(fh, Arc::new(OpenBlob { file, size: *size }));
+        handles.files.insert(
+            fh,
+            Arc::new(OpenBlob {
+                file,
+                attr: attr(ino, node),
+            }),
+        );
         drop(handles);
         reply.opened(fh, FopenFlags::FOPEN_KEEP_CACHE);
     }
@@ -190,7 +231,7 @@ impl fuser::Filesystem for Filesystem {
             return reply.error(Errno::EBADF);
         };
         // FUSE treats a short reply as EOF. Only the indexed end is EOF.
-        let len = blob.size.saturating_sub(offset).min(u64::from(size));
+        let len = blob.attr.size.saturating_sub(offset).min(u64::from(size));
         let mut data = vec![0; len as usize];
         match blob.file.read_exact_at(&mut data, offset) {
             Ok(()) => reply.data(&data),

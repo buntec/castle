@@ -15,12 +15,14 @@ pub struct Tree {
     next: u64,
 }
 
+#[derive(PartialEq)]
 pub struct Node {
     pub parent: u64,
     pub mtime_ns: Option<i64>,
     pub kind: Kind,
 }
 
+#[derive(PartialEq)]
 pub enum Kind {
     // Sorted for binary search and stable, directly indexable readdir offsets.
     Directory(Vec<(Vec<u8>, u64)>),

@@ -188,7 +188,7 @@ enum Cmd {
         #[command(flatten)]
         filters: folder_export::FolderFilters,
     },
-    /// Mount a read-only snapshot of the store by device and source path (Linux)
+    /// Mount the store read-only by device and source path (Linux)
     Mount {
         /// Existing empty directory outside the store
         dir: PathBuf,
@@ -814,10 +814,10 @@ fn main() -> Result<()> {
     let mut conn = read_index(&store)?;
     #[cfg(target_os = "linux")]
     if let Cmd::Mount { dir } = &cli.cmd {
-        let tree = mount::tree::folders(&conn, &folders::Filter::default(), None)?;
+        let snapshot = mount::Snapshot::build(&store, &conn)?;
         drop(conn);
         drop(lock);
-        return mount::run(store, dir, tree);
+        return mount::run(store, dir, snapshot);
     }
     if let Cmd::Open { hashes } = &cli.cmd {
         let paths = export::prepare_open(&store, &conn, hashes)?;

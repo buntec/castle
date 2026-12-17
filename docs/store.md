@@ -48,7 +48,11 @@ preserves exact bytes everywhere:
 
 [`castle mount`](commands.md#mount) builds an in-memory tree from the index
 under the shared lock. It closes SQLite and releases the lock before serving
-FUSE requests. The tree stays fixed for the session.
+FUSE requests. About once a second a background thread checks file metadata
+for changes to the index or device logs. On change, it tries the shared lock,
+skipping a busy store. It opens the index afresh (including after `reindex`),
+builds a replacement tree and releases the lock before swapping trees. Reads
+continue throughout. An open directory keeps its listing until closed.
 
 - Device folders use the same names as folder exports. Linux preserves raw
   source names, including non-UTF-8 bytes. Each directory is a separate level.
@@ -60,7 +64,10 @@ FUSE requests. The tree stays fixed for the session.
 - File sizes and modification times come from the index. A directory gets the
   newest modification time below it. Directory entries are sorted by name.
 - Each file inode identifies one path and hash, so the kernel can cache its
-  immutable bytes. Each open checks the blob's size against the index. A size
+  immutable bytes. Unchanged paths keep their inode numbers. New content at
+  a path gets a new number. Refresh invalidates changed directory entries and
+  attributes and evicts cached pages for retired inodes.
+- Each open checks the blob's size against the index. A size
   mismatch or an unexpected end of file gives an I/O error. Use
   [`verify --full`](#verify) to check hashes. After removal a new open fails,
   though an existing handle can keep reading until closed.
