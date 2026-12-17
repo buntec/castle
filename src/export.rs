@@ -606,7 +606,10 @@ pub(crate) fn source_name(conn: &Connection, hash: &str) -> Result<(OsString, Op
         .query_row([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
     let (raw, mtime_ns) = match latest {
-        Some((p, ns, secs)) => (p, ns.or(secs.map(|s| s * 1_000_000_000))),
+        Some((p, ns, secs)) => (
+            p,
+            ns.or_else(|| secs.map(|s| s.saturating_mul(1_000_000_000))),
+        ),
         None => (Vec::new(), None),
     };
     let path = PathBuf::from(source_path::os_string(&raw));

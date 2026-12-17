@@ -510,6 +510,36 @@ mod tests {
     }
 
     #[test]
+    fn tag_mtimes_match_folders_at_the_nanosecond_limits() {
+        let conn = db::memory().unwrap();
+        add(&conn, "box", b"/note.txt", "a", 1);
+        tag(&conn, &"a".repeat(64), "Work");
+        // Even a representable timestamp can round down to whole seconds
+        // outside the nanosecond range. Prefer the precise value when present.
+        let early = i64::MIN + 1;
+        for (seconds, ns, expected) in [
+            (i64::MAX, None, i64::MAX),
+            (i64::MIN, None, i64::MIN),
+            (early.div_euclid(1_000_000_000), Some(early), early),
+        ] {
+            conn.execute(
+                "UPDATE provenance SET mtime = ?1, mtime_ns = ?2",
+                (seconds, ns),
+            )
+            .unwrap();
+            for (layout, path) in [("folders", "box/note.txt"), ("tags", "Work/note.txt")] {
+                let tree = build(&conn, &view(layout))
+                    .unwrap()
+                    .finish(&test_store(), None);
+                assert_eq!(
+                    tree.nodes[&lookup(&tree, path.as_bytes())].mtime_ns,
+                    Some(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn refresh_reuses_only_successful_extension_probes_for_selected_hashes() {
         use std::fs;
         let dir = store::tests::temp_dir("mount-extensions");
