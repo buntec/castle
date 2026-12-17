@@ -542,7 +542,7 @@ mod tests {
     #[test]
     fn refresh_reuses_only_successful_extension_probes_for_selected_hashes() {
         use std::fs;
-        let dir = store::tests::temp_dir("mount-extensions");
+        let dir = export::private_temp_dir().unwrap();
         let store = store::Store::open_or_create(&dir).unwrap();
         let conn = db::memory().unwrap();
         let image = "a".repeat(64);
@@ -592,6 +592,7 @@ mod tests {
         tag(&conn, &image, "Work");
         let restored = refresh(Some(&removed));
         lookup(&restored, b"Work/photo");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
