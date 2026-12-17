@@ -13,6 +13,8 @@ pub const ROOT: u64 = 1;
 pub struct Tree {
     pub nodes: HashMap<u64, Node>,
     pub skipped: usize,
+    // Successful probes of selected hashes, including unknown types.
+    extensions: HashMap<String, Option<&'static str>>,
     next: u64,
 }
 
@@ -225,6 +227,7 @@ impl Builder {
         Tree {
             nodes,
             skipped: self.skipped,
+            extensions: HashMap::new(),
             next,
         }
     }
@@ -307,9 +310,23 @@ impl Selection {
             mut builder,
             tagged,
         } = self;
-        // Sniff each extensionless blob once, outside the shared lock.
+        // Carry forward only successful probes for hashes still in this view.
+        // An unrelated edit shouldn't reread every extensionless blob.
+        let mut extensions = HashMap::new();
         for file in tagged {
-            let name = export::add_extension(store, &file.hash, file.name);
+            let mut extension = old
+                .and_then(|tree| tree.extensions.get(&file.hash))
+                .copied();
+            let name = export::add_extension(file.name, || {
+                if let Some(ext) = extension {
+                    return ext;
+                }
+                let result = export::sniff_extension(&store.blob_path(&file.hash));
+                if let export::Extension::Complete(ext) = result {
+                    extension = Some(ext);
+                }
+                result.suffix()
+            });
             let name = source_path::raw(name.as_ref());
             if name.contains(&0) {
                 builder.skipped += 1;
@@ -327,6 +344,9 @@ impl Selection {
                     size: file.size,
                     mtime_ns: file.mtime_ns,
                 });
+            }
+            if let Some(ext) = extension {
+                extensions.insert(file.hash, ext);
             }
         }
         if builder.by_tag {
@@ -346,7 +366,9 @@ impl Selection {
                     .sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.hash.cmp(&b.hash)));
             }
         }
-        builder.finish(old)
+        let mut tree = builder.finish(old);
+        tree.extensions = extensions;
+        tree
     }
 }
 
@@ -485,6 +507,61 @@ mod tests {
         assert_eq!(tree.nodes.len(), 4);
         lookup(&tree, "straße/b.txt".as_bytes());
         lookup(&tree, b"Future");
+    }
+
+    #[test]
+    fn refresh_reuses_only_successful_extension_probes_for_selected_hashes() {
+        use std::fs;
+        let dir = store::tests::temp_dir("mount-extensions");
+        let store = store::Store::open_or_create(&dir).unwrap();
+        let conn = db::memory().unwrap();
+        let image = "a".repeat(64);
+        let unknown = "b".repeat(64);
+        for (letter, name) in [
+            ("a", "photo"),
+            ("b", "note"),
+            ("c", "archive"),
+            ("d", "rar"),
+        ] {
+            add(&conn, "box", name.as_bytes(), letter, 1);
+            tag(&conn, &letter.repeat(64), "Work");
+        }
+        let refresh = |old: Option<&Tree>| build(&conn, &view("tags")).unwrap().finish(&store, old);
+        let missing = refresh(None);
+        assert!(missing.extensions.is_empty());
+        lookup(&missing, b"Work/photo");
+
+        let write = |hash: &str, data: &[u8]| {
+            let path = store.blob_path(hash);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        };
+        write(&image, b"GIF89a");
+        write(&unknown, b"plain text");
+        // Incomplete archive listings can supply a fallback but must be retried.
+        write(&"c".repeat(64), b"PK\x03\x04 junk");
+        write(&"d".repeat(64), b"Rar!\x1a\x07\x00 junk");
+        let first = refresh(Some(&missing));
+        assert_eq!(first.extensions.len(), 2);
+        assert_eq!(first.extensions[&unknown], None);
+        let id = lookup(&first, b"Work/photo.gif");
+        lookup(&first, b"Work/archive.zip");
+        lookup(&first, b"Work/rar.rar");
+
+        fs::remove_file(store.blob_path(&image)).unwrap();
+        fs::remove_file(store.blob_path(&unknown)).unwrap();
+        tag(&conn, &image, "New");
+        let next = refresh(Some(&first));
+        assert_eq!(next.extensions, first.extensions);
+        assert_eq!(lookup(&next, b"Work/photo.gif"), id);
+        lookup(&next, b"New/photo.gif");
+        conn.execute("DELETE FROM tags WHERE hash = ?1", [&image])
+            .unwrap();
+        let removed = refresh(Some(&next));
+        assert!(!removed.extensions.contains_key(&image));
+        tag(&conn, &image, "Work");
+        let restored = refresh(Some(&removed));
+        lookup(&restored, b"Work/photo");
     }
 
     #[test]
