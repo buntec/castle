@@ -563,7 +563,7 @@ Into an archive (`-o` ending in `.zip`, `.tar.gz`, or `.tgz`, not `/`):
 On Linux, install `fuse3` and make sure the kernel provides `/dev/fuse`.
 On macOS 27 or later, Castle uses the built-in NFS client over a private
 Unix socket. It opens no network port. Choose an existing empty directory
-outside the store.
+outside the store that you own.
 
 ```sh
 mkdir ~/archive
@@ -614,7 +614,10 @@ castle mount ~/archive --layout tags=taxes,travel --tag family
 - On macOS, use Finder’s **Go → Go to Folder** and enter `~/archive`.
   The mount uses `nobrowse` so it stays out of the sidebar. Castle forces a
   busy mount to detach even with Finder open. Open readers may get errors.
-  A watcher unmounts after a crash. If needed, run `umount -f ~/archive`.
+  If Castle is still waiting on a stalled read, press Ctrl-C again or send
+  SIGTERM again to quit. A watcher unmounts after a crash. If the mount
+  point is still busy, wait a few seconds and retry. If needed, run
+  `umount -f ~/archive`.
 - **Privacy.** Editors, thumbnailers, search indexers and backup tools may
   keep their own copies. `castle remove` cannot erase those copies. On
   macOS 27.3, Spotlight found no test text under the mount. Finder and

@@ -559,6 +559,75 @@ mod supported {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn second_signal_exits_with_a_blocked_blob_open() {
+        if !mount_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("castle-blocked-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mount = dir.join("mnt");
+        fs::create_dir(&mount).unwrap();
+        fs::create_dir(dir.join("src")).unwrap();
+        fs::write(dir.join("src/file"), "text").unwrap();
+        ingest(&dir);
+
+        // A FIFO without a writer stalls the filesystem callback in open(2).
+        let hash = blake3::hash(b"text").to_hex();
+        let blob = dir
+            .join("store/blobs")
+            .join(&hash[..2])
+            .join(&hash[2..4])
+            .join(hash.as_str());
+        fs::remove_file(&blob).unwrap();
+        Process(Command::new("mkfifo").arg(blob).spawn().unwrap()).success();
+
+        let log = dir.join("mount.log");
+        let mut process = Process(
+            castle(&dir)
+                .args(["mount", "mnt"])
+                .stderr(File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let path = mount.join("box/file");
+        eventually(|| path.is_file());
+        let mut reader = Process(
+            Command::new("cat")
+                .arg(path)
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        assert!(
+            reader
+                .0
+                .wait_timeout(Duration::from_millis(500))
+                .unwrap()
+                .is_none()
+        );
+        process.signal(libc::SIGINT);
+        let start = Instant::now();
+        while !fs::read_to_string(&log).unwrap().contains("Ctrl-C again") {
+            assert!(
+                process.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(5),
+                "missing shutdown advice: {}",
+                fs::read_to_string(&log).unwrap()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        process.signal(libc::SIGTERM);
+        process.success();
+        assert!(!reader.0.wait_timeout(LIMIT).unwrap().unwrap().success());
+        eventually(|| {
+            mount
+                .read_dir()
+                .is_ok_and(|mut entries| entries.next().is_none())
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn read_only_refresh_and_shutdown() {
         if !mount_available() {

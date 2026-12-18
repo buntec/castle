@@ -7,9 +7,11 @@
 # static), then, unless --link-only, runs it against a temporary store:
 # ingest, full-text find, verify, remove, and the embedded web UI.
 #
-# macOS only: --signed checks the signature (strict) and the hardened
-# runtime; --notarized also checks it is signed with a Developer ID and a
+# On macOS, --signed checks the signature (strict) and the hardened
+# runtime. --notarized also checks it is signed with a Developer ID and a
 # secure timestamp, and that Apple has a notarization ticket for it (online).
+# Both options test mounting, reading and unmounting the temporary store
+# on macOS 27 or later. Earlier versions and --link-only skip the mount.
 set -euo pipefail
 
 usage="usage: release-smoke.sh <castle-binary> [--link-only] [--signed | --notarized]"
