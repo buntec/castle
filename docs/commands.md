@@ -561,7 +561,12 @@ Into an archive (`-o` ending in `.zip`, `.tar.gz`, or `.tgz`, not `/`):
 ## mount
 
 On Linux, install `fuse3` and make sure the kernel provides `/dev/fuse`.
-Choose an existing empty directory outside the store.
+On macOS 27 or later, Castle uses the built-in NFS client over a private
+Unix socket. It opens no network port.
+
+Choose an existing empty directory you own outside the store. On macOS,
+Castle reports the path used by the system mount table. For example, a path
+under `/System/Volumes/Data/Users` can appear under `/Users`.
 
 ```sh
 mkdir ~/archive
@@ -596,20 +601,31 @@ castle mount ~/archive --layout tags=taxes,travel --tag family
   checks once a second and keeps the previous listing while a writer is busy.
   After a slow refresh it waits longer to leave time for other commands.
   See [refresh timing](store.md#read-only-mounts).
-- After `castle remove`, new opens of the removed content fail immediately.
-  Programs that already have the file open can finish reading it.
+- After `castle remove`, new opens fail immediately on Linux. On macOS,
+  the NFS client can share an existing open until the directory refreshes,
+  typically within a few seconds. Programs that already have the file open
+  can finish reading it.
 - If the index falls behind the log or becomes incompatible, the mount warns
   once and keeps serving the previous listing. Run `castle reindex` with the
   mounting version of Castle to refresh it.
 - Leave the command running in the foreground. Press Ctrl-C or send SIGTERM
   to unmount. Closing the terminal (SIGHUP) also unmounts the folder.
-- If another program still has a file or directory open, the mount disappears
-  but Castle keeps serving that program until it closes the handle. Press
-  Ctrl-C again or send SIGTERM again to quit immediately. Further reads may fail.
-- From another terminal, or to clear a disconnected mount after a crash,
-  run `fusermount3 -u ~/archive` before mounting again.
-- **Privacy:** editors, thumbnailers, search indexers and backup tools may
-  keep their own copies. `castle remove` cannot erase those copies.
+- On Linux the mount disappears while Castle keeps serving open handles.
+  Press Ctrl-C again or send SIGTERM again to quit immediately. Further reads
+  may fail. To unmount from another terminal or clear a disconnected mount
+  after a crash, run `fusermount3 -u ~/archive`.
+- On macOS, use Finder’s **Go → Go to Folder** and enter `~/archive`.
+  The mount uses `nobrowse` so it stays out of the sidebar. Castle forces a
+  busy mount to detach even with Finder open. Open readers may get errors.
+  If Castle is still waiting on a stalled read, press Ctrl-C again or send
+  SIGTERM again to quit. A watcher unmounts after a crash. If the mount
+  point is still busy, wait a few seconds and retry. If needed, run
+  `umount -f ~/archive`.
+- **Privacy.** Editors, thumbnailers, search indexers and backup tools may
+  keep their own copies. `castle remove` cannot erase those copies. On
+  macOS 27.3, Spotlight found no test text under the mount. Finder and
+  Quick Look showed no copies in the caches we could inspect, but macOS
+  protected the thumbnail database. Assume previews may persist.
 
 ## Locking and read-only stores
 

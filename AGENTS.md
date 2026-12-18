@@ -41,7 +41,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/format_tests.rs`| store format 1 against the `testdata/store-v1` fixture |
 | `src/query.rs`      | `find`, `show`, `stats`, `dups`                         |
 | `src/folders.rs`    | the web UI's Folders view: paths as a tree, selections  |
-| `src/mount.rs`      | `mount`: Linux FUSE session, signals and mount point checks |
+| `src/mount.rs`      | `mount`: Linux FUSE and macOS NFS sessions, signals and mount point checks |
 | `src/mount/tree.rs` | snapshot by device and source path or by tag, names and inode numbers |
 | `src/mount/refresh.rs` | detect store changes, swap trees and invalidate kernel caches |
 | `src/mount/filesystem.rs` | read-only FUSE operations over the snapshot and blobs |

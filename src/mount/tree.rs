@@ -99,6 +99,16 @@ struct Builder {
     skipped: usize,
 }
 
+// Keep raw keys until directories have been grouped. A literal "\xFF"
+// and an escaped byte need separate entries even when they look alike.
+fn visible(name: Vec<u8>) -> Vec<u8> {
+    if cfg!(target_os = "macos") && std::str::from_utf8(&name).is_err() {
+        source_path::text(&name).into_bytes()
+    } else {
+        name
+    }
+}
+
 impl Builder {
     fn new() -> Self {
         Self {
@@ -139,7 +149,7 @@ impl Builder {
         }
         self.dirs[at].newest = self.dirs[at].newest.max(mtime_ns);
         self.dirs[at].files.push(File {
-            name: name.to_vec(),
+            name: visible(name.to_vec()),
             hash,
             size,
             mtime_ns,
@@ -162,7 +172,7 @@ impl Builder {
                         std::str::from_utf8(&raw).expect("root name is text"),
                     )
                 } else {
-                    raw.clone()
+                    visible(raw.clone())
                 };
                 let name = if name.is_empty() || name.contains(&0) {
                     vec![b'_']
@@ -327,7 +337,7 @@ impl Selection {
                 }
                 result.suffix()
             });
-            let name = source_path::raw(name.as_ref());
+            let name = visible(source_path::raw(name.as_ref()));
             if name.contains(&0) {
                 builder.skipped += 1;
                 continue;
@@ -821,6 +831,31 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn escaped_bytes_can_clash_with_literal_names_in_both_layouts() {
+        let conn = db::memory().unwrap();
+        add(&conn, "box", b"/\xff/\xfe.txt", "a", 1);
+        add(&conn, "box", br"/\xFF/\xFE.txt", "b", 2);
+        for hash in ["a", "b"] {
+            tag(&conn, &hash.repeat(64), "Work");
+        }
+        let tree = build(&conn, &view("folders"))
+            .unwrap()
+            .finish(&test_store(), None);
+        lookup(&tree, br"box/\xFF/\xFE.txt");
+        let suffix = blake3::hash(b"\xff").to_hex();
+        lookup(
+            &tree,
+            format!(r"box/\xFF~{}/\xFE.txt", &suffix[..8]).as_bytes(),
+        );
+        let tree = build(&conn, &view("tags"))
+            .unwrap()
+            .finish(&test_store(), None);
+        lookup(&tree, br"Work/\xFE~aaaaaaaa.txt");
+        lookup(&tree, br"Work/\xFE~bbbbbbbb.txt");
+    }
+
     #[test]
     fn folders_win_and_literal_names_are_reserved() {
         let conn = db::memory().unwrap();
@@ -842,6 +877,9 @@ mod tests {
             .unwrap()
             .finish(None);
         assert_eq!(tree.skipped, 2);
+        #[cfg(target_os = "macos")]
+        lookup(&tree, br"dev/a.txt/\xFF");
+        #[cfg(not(target_os = "macos"))]
         lookup(&tree, b"dev/a.txt/\xff");
         lookup(&tree, b"dev/a~aaaaaaaaa.txt");
         lookup(&tree, b"dev/a~aaaaaaaa.txt");

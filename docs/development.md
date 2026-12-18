@@ -50,6 +50,24 @@ GitHub macOS runners are scarce and frequently queue to timeout, so
   [Making a release](install.md#making-a-release)).
 - Locally on macOS, `just ci` covers tests and `nix build` covers the Nix build.
 
+## Testing mounts
+
+- `cargo test --locked --test mount` runs against temporary stores using
+  Linux FUSE or macOS 27+ NFS. Use a session that permits mounts. Older
+  Macs print the skip reason and check the version error before store access.
+- The scheduled [December 14 CI run](https://github.com/buntec/castle/actions/runs/49402043314)
+  used macOS 26.7.3 for `macos-latest`. Until runners reach 27, test the
+  NFS backend and [signed binaries](install.md#signing-and-notarizing-macos-binaries)
+  locally.
+- Keep `fuser` pinned while `experimental-macos-nfs` is experimental. On
+  upgrades check its `docs/macos-nfs.md`, including cache and unmount behavior.
+- On macOS, run `just seed`, `mkdir -p .dev/mnt`, then `just run mount .dev/mnt`.
+  In another terminal run `open .dev/mnt`. Check Finder, Quick Look, Preview,
+  video seeks, recursive grep and sleep/wake. Check ingest and removal with
+  made-up files. Repeat with Finder open for Ctrl-C, SIGTERM and SIGKILL.
+  Verify the mount disappears each time and check for OS caches outside
+  the store (see [mount privacy](commands.md#mount)).
+
 ## Frontend
 
 - Lives in [`frontend/`](../frontend): React, TypeScript, Vite, and the

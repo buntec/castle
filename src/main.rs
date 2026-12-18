@@ -23,7 +23,7 @@ mod ingest;
 mod log;
 mod maintenance;
 mod mobi;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod mount;
 mod ocr;
 mod ocr_jobs;
@@ -82,7 +82,10 @@ struct Cli {
 enum Layout {
     #[default]
     Folders,
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     Tags(Vec<String>),
 }
 
@@ -225,7 +228,7 @@ enum Cmd {
         #[command(flatten)]
         filters: folder_export::FolderFilters,
     },
-    /// Mount the store read-only by source path or tag (Linux)
+    /// Mount the store read-only by source path or tag (Linux, macOS 27+)
     Mount {
         /// Existing empty directory outside the store
         dir: PathBuf,
@@ -533,6 +536,9 @@ fn main() -> Result<()> {
     let mut cli = Cli::parse();
     #[cfg(not(target_os = "linux"))]
     if matches!(cli.cmd, Cmd::Mount { .. }) {
+        #[cfg(target_os = "macos")]
+        mount::check_version()?;
+        #[cfg(not(target_os = "macos"))]
         anyhow::bail!("castle mount is not supported yet on this system");
     }
     // The other end of `replicate HOST:PATH` is given its store, and reads
@@ -851,7 +857,7 @@ fn main() -> Result<()> {
         maintenance::note_stale(&store)?;
     }
     let mut conn = read_index(&store)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Cmd::Mount { dir, view } = cli.cmd {
         view.filter.report_near_place();
         let snapshot = mount::Snapshot::build(&store, &conn, &view)?;
