@@ -60,6 +60,33 @@ mod session {
     };
     use crate::store::Store;
 
+    // realpath preserves /System/Volumes/Data aliases. The kernel's mount
+    // table uses the firmlink path instead, and fuser's watchers compare
+    // paths byte for byte. Use the kernel spelling for the store check too.
+    #[cfg(target_os = "macos")]
+    fn directory_path(path: &Path) -> std::io::Result<PathBuf> {
+        use std::ffi::{CStr, OsStr};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+
+        let dir = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(path)?;
+        let mut buf = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: dir is open and F_GETPATH takes a writable PATH_MAX buffer.
+        if unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let path = CStr::from_bytes_until_nul(&buf).map_err(std::io::Error::other)?;
+        Ok(OsStr::from_bytes(path.to_bytes()).into())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn directory_path(path: &Path) -> std::io::Result<PathBuf> {
+        path.canonicalize()
+    }
+
     fn destination(store: &Store, path: &Path) -> Result<PathBuf> {
         let explain = |err: std::io::Error| {
             let message = if cfg!(target_os = "linux") && err.raw_os_error() == Some(libc::ENOTCONN)
@@ -69,6 +96,8 @@ mod session {
                     path.display(),
                     path.display()
                 )
+            } else if err.kind() == std::io::ErrorKind::NotADirectory {
+                format!("mount point {} is not a directory", path.display())
             } else {
                 format!(
                     "mount point {} must be an existing directory",
@@ -77,14 +106,14 @@ mod session {
             };
             anyhow::Error::new(err).context(message)
         };
-        let dir = path.canonicalize().map_err(explain)?;
+        let dir = directory_path(path).map_err(explain)?;
         ensure!(
             dir.metadata().map_err(explain)?.is_dir(),
             "mount point {} is not a directory",
             dir.display()
         );
         ensure!(
-            !dir.starts_with(store.root().canonicalize()?),
+            !dir.starts_with(directory_path(store.root())?),
             "mount point must be outside the store"
         );
         ensure!(
@@ -98,6 +127,44 @@ mod session {
             dir.display()
         );
         Ok(dir)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[test]
+    fn data_volume_aliases_use_the_same_mount_and_store_paths() {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+
+        let base = crate::export::private_temp_dir()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let alias = Path::new("/System/Volumes/Data").join(base.strip_prefix("/").unwrap());
+        let same_dir = alias.metadata().is_ok_and(|a| {
+            let b = base.metadata().unwrap();
+            (a.dev(), a.ino()) == (b.dev(), b.ino())
+        });
+        if same_dir {
+            let store = Store::open_or_create(&base.join("store")).unwrap();
+            let other = Store::open(&alias.join("store")).unwrap();
+            fs::create_dir(base.join("mnt")).unwrap();
+            assert_eq!(
+                destination(&store, &alias.join("mnt")).unwrap(),
+                base.join("mnt")
+            );
+            for (s, path) in [
+                (&store, alias.join("store/tmp")),
+                (&other, base.join("store/tmp")),
+            ] {
+                assert!(
+                    destination(s, &path)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("outside the store")
+                );
+            }
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::main(flavor = "current_thread")]

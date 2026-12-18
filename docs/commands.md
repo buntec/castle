@@ -562,8 +562,11 @@ Into an archive (`-o` ending in `.zip`, `.tar.gz`, or `.tgz`, not `/`):
 
 On Linux, install `fuse3` and make sure the kernel provides `/dev/fuse`.
 On macOS 27 or later, Castle uses the built-in NFS client over a private
-Unix socket. It opens no network port. Choose an existing empty directory
-outside the store that you own.
+Unix socket. It opens no network port.
+
+Choose an existing empty directory you own outside the store. On macOS,
+Castle reports the path used by the system mount table. For example, a path
+under `/System/Volumes/Data/Users` can appear under `/Users`.
 
 ```sh
 mkdir ~/archive
