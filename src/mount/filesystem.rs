@@ -40,6 +40,8 @@ pub struct Filesystem {
     store: Arc<Store>,
     tree: Current,
     handles: Mutex<Handles>,
+    #[cfg(target_os = "macos")]
+    pub(super) stopped: Arc<tokio::sync::Notify>,
 }
 
 fn file_type(node: &Node) -> FileType {
@@ -87,6 +89,8 @@ impl Filesystem {
             store,
             tree,
             handles: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            stopped: Arc::default(),
         }
     }
 }
@@ -95,6 +99,11 @@ impl Filesystem {
 // Linux. ESTALE makes it retry the lookup, which can find a replacement.
 // Only a missing name (or missing blob) means ENOENT.
 impl fuser::Filesystem for Filesystem {
+    #[cfg(target_os = "macos")]
+    fn destroy(&self) {
+        self.stopped.notify_one();
+    }
+
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let tree = self.tree.get();
         match tree

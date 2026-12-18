@@ -1,5 +1,5 @@
-//! Exercise the foreground process and the kernel's FUSE client.
-#[cfg(not(target_os = "linux"))]
+//! Exercise the foreground process and the kernel's FUSE or NFS client.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn unsupported_before_opening_a_store() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_castle"))
@@ -10,10 +10,11 @@ fn unsupported_before_opening_a_store() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("not supported yet"));
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod supported {
     use std::fs::{self, File};
     use std::io::{Read, Seek, SeekFrom, Write};
+    #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
@@ -71,6 +72,16 @@ mod linux {
 
     #[test]
     fn mount_point_checks() {
+        #[cfg(target_os = "macos")]
+        if !mount_available() {
+            let out = castle(&std::env::temp_dir())
+                .args(["mount", "."])
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("macOS 27 or later"));
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("castle-dest-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         fs::create_dir(dir.join("src")).unwrap();
@@ -121,6 +132,7 @@ mod linux {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn cached(file: &File) -> bool {
         // Inspect the first page without faulting it back in.
         unsafe {
@@ -274,16 +286,20 @@ mod linux {
         check_reindex(dir);
 
         // Removing the last child retires the directory too. Its open
-        // descriptors must still support fstat and the original listing.
+        // descriptors must still support fstat.
         let docs = root.join("docs");
         let docs_ino = inode(&docs);
         let directory = File::open(&docs).unwrap();
+        // NFS has no opendir. The first readdir after removal can
+        // legitimately see a stale directory handle.
+        #[cfg(target_os = "linux")]
         let mut listing = fs::read_dir(&docs).unwrap();
 
-        // Even with warm kernel pages, a new open must consult the store.
+        // Warm the kernel cache before removing the blob.
         let mut held = File::open(&path).unwrap();
         held.read_exact(&mut [0]).unwrap();
         held.rewind().unwrap();
+        #[cfg(target_os = "linux")]
         assert!(cached(&held));
         let hash = blake3::hash(&expected).to_hex();
         Process(
@@ -293,22 +309,52 @@ mod linux {
                 .unwrap(),
         )
         .success();
-        assert_eq!(
-            File::open(&path).unwrap_err().kind(),
-            std::io::ErrorKind::NotFound
-        );
-        eventually(|| !path.exists() && !cached(&held));
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                File::open(&path).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            eventually(|| !path.exists() && !cached(&held));
+        }
         eventually(|| !docs.exists());
+        assert!(File::open(&path).is_err());
         assert_eq!(directory.metadata().unwrap().ino(), docs_ino);
-        assert_eq!(listing.next().unwrap().unwrap().file_name(), "data");
-        assert!(listing.next().is_none());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(listing.next().unwrap().unwrap().file_name(), "data");
+            assert!(listing.next().is_none());
+        }
         assert_eq!(held.metadata().unwrap().ino(), unchanged);
         let mut bytes = Vec::new();
         held.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, expected);
     }
 
-    fn fuse_available() -> bool {
+    #[cfg(target_os = "macos")]
+    fn mount_available() -> bool {
+        let output = Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let version = String::from_utf8(output.stdout).unwrap();
+        let major = version.trim().split('.').next().unwrap();
+        if major.parse::<u32>().unwrap() < 27 {
+            // Skip reasons should be visible even with libtest capture.
+            writeln!(
+                std::io::stderr().lock(),
+                "skipping mount test on macOS {} (requires macOS 27 or later)",
+                version.trim()
+            )
+            .unwrap();
+            return false;
+        }
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mount_available() -> bool {
         if !Path::new("/dev/fuse").exists()
             || !Command::new("fusermount3")
                 .arg("-V")
@@ -326,7 +372,7 @@ mod linux {
 
     #[test]
     fn tagging_changes_filtered_mount() {
-        if !fuse_available() {
+        if !mount_available() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("castle-filter-{}", std::process::id()));
@@ -395,7 +441,7 @@ mod linux {
 
     #[test]
     fn listed_tag_folders_fill_and_empty_while_mounted() {
-        if !fuse_available() {
+        if !mount_available() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("castle-tags-{}", std::process::id()));
@@ -471,9 +517,51 @@ mod linux {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nfs_names_from_other_filesystems() {
+        if !mount_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("castle-names-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("mnt")).unwrap();
+        fs::create_dir(dir.join("src")).unwrap();
+        fs::write(dir.join("src/sample"), "text").unwrap();
+        ingest(&dir);
+        // Reproduce names a default APFS source directory cannot hold together.
+        let log = dir.join("store/log/box.jsonl");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
+        let mut out = File::options().append(true).open(log).unwrap();
+        let names = ["Case", "case", "é", "e\u{301}", r"\xFF/\xFE"];
+        for (i, name) in names.iter().enumerate() {
+            record["seq"] = (i + 2).into();
+            record["path"] = format!("/{name}").into();
+            if name.starts_with('\\') {
+                record["path_hex"] = "2fff2ffe".into();
+            }
+            writeln!(out, "{record}").unwrap();
+        }
+        drop(out);
+        Process(castle(&dir).arg("reindex").spawn().unwrap()).success();
+        let mut process = Process(castle(&dir).args(["mount", "mnt"]).spawn().unwrap());
+        let root = dir.join("mnt/box");
+        eventually(|| root.is_dir());
+        let mut inodes = std::collections::HashSet::new();
+        for name in names {
+            let path = root.join(name);
+            assert_eq!(fs::read(&path).unwrap(), b"text");
+            assert!(inodes.insert(path.metadata().unwrap().ino()));
+        }
+        process.signal(libc::SIGINT);
+        process.success();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn read_only_refresh_and_shutdown() {
-        if !fuse_available() {
+        if !mount_available() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("castle-mount-{}", std::process::id()));
@@ -513,14 +601,13 @@ mod linux {
             process
         };
         let unmount = || {
-            Process(
-                Command::new("fusermount3")
-                    .arg("-u")
-                    .arg(&mount)
-                    .spawn()
-                    .unwrap(),
-            )
-            .success();
+            #[cfg(target_os = "linux")]
+            let mut command = Command::new("fusermount3");
+            #[cfg(target_os = "linux")]
+            command.arg("-u");
+            #[cfg(target_os = "macos")]
+            let mut command = Command::new("umount");
+            Process(command.arg(&mount).spawn().unwrap()).success();
         };
         for signal in [
             Some(libc::SIGINT),
@@ -532,6 +619,9 @@ mod linux {
             if signal == Some(libc::SIGINT) {
                 check_files(&dir);
             }
+            // Like Finder, keep the directory in use during shutdown.
+            #[cfg(target_os = "macos")]
+            let _open_dir = signal.map(|_| File::open(mount.join("box")).unwrap());
             if let Some(sig) = signal {
                 process.signal(sig);
             } else {
@@ -541,28 +631,30 @@ mod linux {
             assert!(mount.read_dir().unwrap().next().is_none());
         }
 
-        // Lazy unmount keeps serving open handles until they close or the
-        // user explicitly asks to quit again.
-        let mut process = start_mount();
-        let mut held = File::open(mount.join("box/later")).unwrap();
-        process.signal(libc::SIGTERM);
-        let start = Instant::now();
-        while !fs::read_to_string(&log).unwrap().contains("Ctrl-C again") {
-            assert!(
-                process.0.try_wait().unwrap().is_none() && start.elapsed() < LIMIT,
-                "missing shutdown advice: {}",
-                fs::read_to_string(&log).unwrap()
-            );
-            thread::sleep(Duration::from_millis(20));
+        #[cfg(target_os = "linux")]
+        {
+            // Lazy unmount keeps serving open handles until they close or the
+            // user explicitly asks to quit again.
+            let mut process = start_mount();
+            let mut held = File::open(mount.join("box/later")).unwrap();
+            process.signal(libc::SIGTERM);
+            let start = Instant::now();
+            while !fs::read_to_string(&log).unwrap().contains("Ctrl-C again") {
+                assert!(
+                    process.0.try_wait().unwrap().is_none() && start.elapsed() < LIMIT,
+                    "missing shutdown advice: {}",
+                    fs::read_to_string(&log).unwrap()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(mount.read_dir().unwrap().next().is_none());
+            let mut contents = String::new();
+            held.read_to_string(&mut contents).unwrap();
+            assert_eq!(contents, "later");
+            process.signal(libc::SIGINT);
+            process.success();
+            drop(held);
         }
-        assert!(mount.read_dir().unwrap().next().is_none());
-        let mut contents = String::new();
-        held.read_to_string(&mut contents).unwrap();
-        assert_eq!(contents, "later");
-        process.signal(libc::SIGINT);
-        process.success();
-        drop(held);
-
         // A damaged blob must not silently turn into a successful short copy.
         let mut process = start_mount();
         let path = mount.join("box/later");
@@ -582,22 +674,35 @@ mod linux {
                 .raw_os_error(),
             Some(libc::EIO)
         );
+        // macOS can coalesce concurrent opens into a single NFS open.
+        #[cfg(target_os = "macos")]
+        drop(reader);
         assert_eq!(
             File::open(&path).unwrap_err().raw_os_error(),
             Some(libc::EIO)
         );
-        drop(reader);
 
+        #[cfg(target_os = "linux")]
+        drop(reader);
         process.signal(libc::SIGKILL);
         assert!(!process.0.wait().unwrap().success());
-        let retry = castle(&dir).args(["mount", "mnt"]).output().unwrap();
-        unmount();
-        assert!(!retry.status.success());
-        let message = String::from_utf8_lossy(&retry.stderr);
-        assert!(
-            message.contains("earlier mount") && message.contains("fusermount3 -u mnt"),
-            "{message}"
-        );
+        #[cfg(target_os = "macos")]
+        eventually(|| {
+            mount
+                .read_dir()
+                .is_ok_and(|mut entries| entries.next().is_none())
+        });
+        #[cfg(target_os = "linux")]
+        {
+            let retry = castle(&dir).args(["mount", "mnt"]).output().unwrap();
+            unmount();
+            assert!(!retry.status.success());
+            let message = String::from_utf8_lossy(&retry.stderr);
+            assert!(
+                message.contains("earlier mount") && message.contains("fusermount3 -u mnt"),
+                "{message}"
+            );
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

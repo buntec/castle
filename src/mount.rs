@@ -1,20 +1,54 @@
 //! Foreground mount session. The caller has released the store lock by run().
 pub mod tree;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod filesystem;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod refresh;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use refresh::Snapshot;
 
-#[cfg(target_os = "linux")]
-pub use linux::run;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use session::run;
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(target_os = "macos")]
+pub fn check_version() -> anyhow::Result<()> {
+    let output = std::process::Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()?;
+    anyhow::ensure!(output.status.success(), "sw_vers failed: {}", output.status);
+    require_macos_27(std::str::from_utf8(&output.stdout)?.trim())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn require_macos_27(version: &str) -> anyhow::Result<()> {
+    let major = version
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok());
+    anyhow::ensure!(
+        major.is_some_and(|n| n >= 27),
+        "castle mount requires macOS 27 or later (found {version})"
+    );
+    Ok(())
+}
+
+#[test]
+fn macos_version_gate() {
+    for version in ["", "unknown", "15.7", "26.7.3"] {
+        let error = require_macos_27(version).unwrap_err();
+        assert!(error.to_string().contains("macOS 27 or later"));
+    }
+    for version in ["27", "27.0", "27.3.1", "28.0"] {
+        require_macos_27(version).unwrap();
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod session {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    #[cfg(target_os = "linux")]
     use std::time::Duration;
 
     use anyhow::{Context, Result, ensure};
@@ -25,11 +59,12 @@ mod linux {
         filesystem::Filesystem,
         refresh::{self, Current, Snapshot},
     };
-    use crate::{store::Store, tools};
+    use crate::store::Store;
 
     fn destination(store: &Store, path: &Path) -> Result<PathBuf> {
         let explain = |err: std::io::Error| {
-            let message = if err.raw_os_error() == Some(libc::ENOTCONN) {
+            let message = if cfg!(target_os = "linux") && err.raw_os_error() == Some(libc::ENOTCONN)
+            {
                 format!(
                     "an earlier mount is still at {}. Run fusermount3 -u {}",
                     path.display(),
@@ -74,12 +109,14 @@ mod linux {
         view: crate::MountView,
     ) -> Result<()> {
         let dir = destination(&store, dir)?;
+        #[cfg(target_os = "linux")]
         ensure!(
             Path::new("/dev/fuse").exists(),
             "missing /dev/fuse: install fuse3 and enable the fuse kernel module"
         );
+        #[cfg(target_os = "linux")]
         ensure!(
-            unsafe { libc::geteuid() } == 0 || tools::find_in_path("fusermount3").is_some(),
+            unsafe { libc::geteuid() } == 0 || crate::tools::find_in_path("fusermount3").is_some(),
             "missing fusermount3: install fuse3"
         );
         let Snapshot { builder, stamp } = snapshot;
@@ -99,59 +136,87 @@ mod linux {
             MountOption::NoDev,
             MountOption::NoSuid,
             MountOption::NoExec,
+            #[cfg(target_os = "linux")]
             MountOption::DefaultPermissions,
+            #[cfg(target_os = "macos")]
+            // fuser 0.20 already passes nobrowse to mount_nfs.
+            MountOption::AutoUnmount,
         ];
         config.n_threads = Some(4);
         let store = Arc::new(store);
         let current = Current::new(tree);
-        let mut session = Session::new(
-            Filesystem::new(store.clone(), current.clone()),
-            &dir,
-            &config,
-        )
-        .with_context(|| {
-            format!(
-                "mounting {}: check fuse3 and access to /dev/fuse",
-                dir.display()
-            )
+        let filesystem = Filesystem::new(store.clone(), current.clone());
+        #[cfg(target_os = "macos")]
+        let stopped = filesystem.stopped.clone();
+        let session = Session::new(filesystem, &dir, &config).with_context(|| {
+            #[cfg(target_os = "linux")]
+            let hint = "check fuse3 and access to /dev/fuse";
+            #[cfg(target_os = "macos")]
+            let hint = "starting the local NFS server";
+            format!("mounting {}: {hint}", dir.display())
         })?;
+        // mount_nfs makes requests during startup. spawn waits for the
+        // helper to succeed before we tell the user the mount is ready.
+        #[cfg(target_os = "macos")]
+        let session = session
+            .spawn()
+            .with_context(|| format!("mounting {} via NFS", dir.display()))?;
         let _refresh = refresh::start(store, current, stamp, view, session.notifier())?;
-        let mut unmount = session.unmount_callable();
-        // Linux detaches lazily. A reader can keep run() alive indefinitely.
-        // A plain thread lets a second signal exit without the runtime waiting
-        // for a blocking task during shutdown.
-        let (done, mut serving) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = done.send(session.run());
-        });
-        let mut detached = false;
         if empty {
             say!("no matching files, mounting an empty tree");
         }
         say!("mounted read-only at {} (Ctrl-C to unmount)", dir.display());
-        loop {
+        #[cfg(target_os = "macos")]
+        {
             tokio::select! {
-                result = &mut serving => return Ok(result??),
+                _ = stopped.notified() => return Ok(session.join()?),
                 _ = interrupt.recv() => {},
                 _ = terminate.recv() => {},
                 _ = hangup.recv() => {},
             }
-            if detached {
-                return Ok(());
+            // A normal unmount can fail with EBUSY while Finder is open.
+            // fuser's final unmount forces a busy macOS mount to detach.
+            session
+                .umount_and_join()
+                .with_context(|| format!("unmounting {}", dir.display()))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut session = session;
+            let mut unmount = session.unmount_callable();
+            // Linux detaches lazily. A reader can keep run() alive indefinitely.
+            // A plain thread lets a second signal exit without the runtime waiting
+            // for a blocking task during shutdown.
+            let (done, mut serving) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(session.run());
+            });
+            let mut detached = false;
+            loop {
+                tokio::select! {
+                    result = &mut serving => return Ok(result??),
+                    _ = interrupt.recv() => {},
+                    _ = terminate.recv() => {},
+                    _ = hangup.recv() => {},
+                }
+                if detached {
+                    return Ok(());
+                }
+                if let Err(err) = unmount.unmount() {
+                    say!("could not unmount {}: {err}", dir.display());
+                    continue;
+                }
+                detached = true;
+                if let Ok(result) =
+                    tokio::time::timeout(Duration::from_millis(500), &mut serving).await
+                {
+                    return Ok(result??);
+                }
+                say!(
+                    "{} is unmounted but files or directories are still open. Press Ctrl-C again or send SIGTERM to quit anyway.",
+                    dir.display()
+                );
             }
-            if let Err(err) = unmount.unmount() {
-                say!("could not unmount {}: {err}", dir.display());
-                continue;
-            }
-            detached = true;
-            if let Ok(result) = tokio::time::timeout(Duration::from_millis(500), &mut serving).await
-            {
-                return Ok(result??);
-            }
-            say!(
-                "{} is unmounted but files or directories are still open. Press Ctrl-C again or send SIGTERM to quit anyway.",
-                dir.display()
-            );
         }
     }
 }

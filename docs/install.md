@@ -196,8 +196,13 @@ cargo install --path . --locked     # or: just install
 
 ## Optional tools
 
-On Linux, [`castle mount`](commands.md#mount) needs `fuse3` (`fusermount3`)
-and `/dev/fuse`. FUSE has no `[tools]` entry, so `castle info` does not list it.
+Requirements for [`castle mount`](commands.md#mount) depend on the system.
+
+- Linux needs `fuse3` (`fusermount3`) and `/dev/fuse`. FUSE has no `[tools]`
+  entry, so `castle info` does not list it.
+- macOS 27 or later uses the system NFS client. No macFUSE installation or
+  administrator privileges are needed. Earlier macOS versions can still
+  run the other Castle commands.
 
 Castle uses the tools below when on `PATH` or configured under `[tools]` in the
 [config file](config.md). Run `castle reindex` after installing a tool (`--ocr`
@@ -267,7 +272,9 @@ macOS archive:
   a single binary, a `.pkg` requires a second (Developer ID Installer)
   certificate, and `curl` and Homebrew installs do not need a stapled ticket.
 - Locally: `MACOS_SIGN_IDENTITY=- scripts/macos-sign.sh dist/<archive>` signs ad
-  hoc, and `scripts/release-smoke.sh <castle> --signed` checks it.
+  hoc, and `scripts/release-smoke.sh <castle> --signed` checks it. On
+  macOS 27 or later the smoke test also mounts a temporary store, reads
+  a file and unmounts it when the binary can run on that host.
 
 One-time maintainer setup:
 

@@ -83,17 +83,46 @@ fi
 [ -n "$link_only" ] && exit 0
 
 tmp=$(mktemp -d)
-trap 'kill "${server:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+cleanup() {
+  if [ -n "${mount_pid:-}" ]; then
+    kill "$mount_pid" 2>/dev/null || true
+    wait "$mount_pid" || true
+  fi
+  kill "${server:-}" 2>/dev/null || true
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
 export CASTLE_STORE="$tmp/store"
 export CASTLE_CONFIG=/dev/null  # no config file of the user's applies
 mkdir "$tmp/in"
 echo "a made-up lease agreement" > "$tmp/in/note.txt"
 
 "$bin" --version
-"$bin" ingest "$tmp/in"
+"$bin" ingest --device smoke --root-path "$tmp/in" "$tmp/in"
 "$bin" find lease | grep -q note.txt
 hash=$("$bin" find lease --hashes)
 "$bin" verify --full
+if [ -n "$signed" ]; then
+  version=$(sw_vers -productVersion)
+  if [ "${version%%.*}" -ge 27 ]; then
+    mkdir "$tmp/mnt"
+    "$bin" mount "$tmp/mnt" &
+    mount_pid=$!
+    for _ in $(seq 100); do
+      if [ -f "$tmp/mnt/smoke/note.txt" ]; then break; fi
+      kill -0 "$mount_pid"
+      sleep 0.1
+    done
+    cmp "$tmp/in/note.txt" "$tmp/mnt/smoke/note.txt"
+    kill "$mount_pid"
+    wait "$mount_pid"
+    mount_pid=''
+    [ ! -e "$tmp/mnt/smoke" ]
+    echo "signed mount ok"
+  else
+    echo "skipping signed mount on macOS $version (requires macOS 27 or later)"
+  fi
+fi
 "$bin" remove --yes "$hash"
 [ -z "$("$bin" find lease --hashes)" ]
 "$bin" verify

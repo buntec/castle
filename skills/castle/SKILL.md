@@ -78,7 +78,7 @@ groups, with no sign of more: pass `--limit` with a large number for all.
 - Filters combine; all must match. Details:
   https://buntec.github.io/castle/commands/#find
 
-## Browse a read-only mount on Linux
+## Browse a read-only mount on Linux or macOS 27+
 
 ```sh
 castle mount DIR --kind image --tag travel --after 2019
@@ -86,11 +86,14 @@ castle mount DIR 'invoice AND 2021' --path-glob '*.pdf'
 castle mount DIR --layout tags=taxes,travel --tag family
 ```
 
-- Use an existing empty directory outside the store. Requires fuse3.
+- Use an existing empty directory outside the store. Linux needs fuse3.
+  macOS uses the built-in NFS client and hides the mount from Finder’s sidebar.
   Run the command in the background and keep its PID. Wait for
   `mounted read-only at` on stderr before browsing. If the process exits
   first, report the error.
-- To unmount, send SIGTERM to that process or run `fusermount3 -u DIR`.
+- To unmount, send SIGTERM to that process. On macOS this can interrupt
+  active readers. After a crash use `fusermount3 -u DIR` on Linux. On macOS
+  a watcher unmounts automatically.
 - `--layout folders` (default) shows devices and source paths. `--layout tags`
   shows one flat folder per tag, with each file once per tag under its export
   name. Clashing names get hash suffixes. `--layout tags=taxes,travel` keeps

@@ -54,6 +54,9 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "=0.20.0", default-features = false }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+fuser = { version = "=0.20.0", default-features = false, features = ["experimental-macos-nfs"] }
+
 # Photo previews in `castle serve` decode images; keep that fast in debug builds.
 [profile.dev.package.jpeg-decoder]
 opt-level = 3

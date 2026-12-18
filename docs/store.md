@@ -49,7 +49,9 @@ preserves exact bytes everywhere:
 [`castle mount`](commands.md#mount) reads paths from the index under a
 shared lock. It closes SQLite and releases the lock before assigning names
 and inode numbers. Filesystem requests continue using the previous tree
-until the new one is ready. An open directory keeps its listing until closed.
+until the new one is ready. On Linux an open directory keeps its listing
+until closed. NFS has no directory open operation. On macOS a directory
+removed before its first read can return a stale handle error.
 
 - A background thread checks the index and device logs for changes. On change
   it tries the shared lock, skipping a busy store, and opens the index afresh
@@ -60,7 +62,9 @@ until the new one is ready. An open directory keeps its listing until closed.
   to those files bypasses the 30-second delay.
 - Both layouts select the current content of each device and source path
   by greatest `last_seq`, breaking ties by `last_at` then hash. Linux preserves
-  raw names, including non-UTF-8 bytes. Names are shortened to fit 255 bytes.
+  raw names, including non-UTF-8 bytes. On macOS each invalid byte appears
+  as `\xNN` in hexadecimal. Both systems distinguish case and composed and
+  decomposed accents. Names are shortened to fit 255 bytes.
 - With `--layout folders`, device folders use the same names as folder exports.
   Each directory is a separate level. Paths containing `.` or `..` components
   are skipped and counted. A directory wins a name clash with a file. The
@@ -75,11 +79,13 @@ until the new one is ready. An open directory keeps its listing until closed.
 - Each file inode identifies one visible path and hash, so the kernel can
   cache its immutable bytes. Unchanged paths keep their inode numbers. New
   content gets a new number. Refresh invalidates changed directory entries and
-  attributes and evicts cached pages for retired inodes.
-- Each open checks the blob's size against the index. A size
+  attributes. Linux evicts cached pages for retired inodes. The macOS NFS
+  client rechecks attributes after a second.
+- Each open that reaches Castle checks the blob's size against the index. A size
   mismatch or an unexpected end of file gives an I/O error. Use
-  [`verify --full`](#verify) to check hashes. After removal a new open fails,
-  though an existing handle can keep reading until closed.
+  [`verify --full`](#verify) to check hashes. After removal an existing handle
+  can keep reading until closed. On macOS another reader can share that
+  handle until the [mount refreshes](commands.md#mount).
 - Castle writes no previews or copies through the mount. Programs reading
   it may save copies elsewhere, beyond the reach of `castle remove`.
 
