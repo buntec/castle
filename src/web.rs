@@ -69,7 +69,7 @@ use crate::{
 struct Assets;
 
 /// Tried first when no `--port` is given; a free port is used if it is taken.
-pub const DEFAULT_PORT: u16 = 8071;
+pub const DEFAULT_PORT: u16 = 8001;
 /// How long stopping `serve` waits for responses still being sent.
 const RESPONSE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long stopping `serve` waits for running OCR jobs to end.
@@ -326,7 +326,7 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
                 stop_signal().await;
                 // Removing the route can take a while (the tailscale CLI): a
                 // second signal stops at once. The route it leaves is
-                // recorded, and the next start on this port replaces it.
+                // recorded, and the next start replaces or removes it.
                 tokio::spawn(async {
                     stop_signal().await;
                     std::process::exit(130);
@@ -2869,18 +2869,18 @@ mod tests {
                 PathBuf::from("/nonexistent"),
                 "test".into(),
                 "local-secret".into(),
-                "castle_session_8071".into(),
+                "castle_session_8001".into(),
             )
             .with_tailnet(Arc::new(Tailnet::serving_for_tests(
                 "box.tail1.ts.net",
-                8071,
+                8001,
                 "tailnet-secret",
             ))),
         );
         (router(app.clone()), tailnet_router(app))
     }
 
-    const TAILNET_HOST: &str = "box.tail1.ts.net:8071";
+    const TAILNET_HOST: &str = "box.tail1.ts.net:8001";
 
     fn tailnet_req(method: &str, uri: &str, cookie: Option<&str>, body: &str) -> Request<Body> {
         let mut b = Request::builder()
@@ -2900,7 +2900,7 @@ mod tests {
     #[tokio::test]
     async fn tailnet_listener_signs_devices_in_with_one_time_codes() {
         let (local, tailnet) = tailnet_apps();
-        let local_cookie = "castle_session_8071=local-secret";
+        let local_cookie = "castle_session_8001=local-secret";
 
         // The tailnet listener answers only for the tailnet name; the local
         // one only for loopback names.
@@ -2936,7 +2936,7 @@ mod tests {
 
         // A browser signed in locally makes a code.
         let req = Request::post("/api/tailnet/codes")
-            .header(header::HOST, "127.0.0.1:8071")
+            .header(header::HOST, "127.0.0.1:8001")
             .header(header::COOKIE, local_cookie)
             .body(Body::empty())
             .unwrap();
@@ -2945,11 +2945,11 @@ mod tests {
         let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
         let code = reply["code"].as_str().unwrap().to_string();
         assert_eq!(code.len(), 11, "grouped: {code}");
-        assert_eq!(reply["url"], "https://box.tail1.ts.net:8071");
+        assert_eq!(reply["url"], "https://box.tail1.ts.net:8001");
         assert_eq!(
             reply["link"],
             format!(
-                "https://box.tail1.ts.net:8071/pair#code={}",
+                "https://box.tail1.ts.net:8001/pair#code={}",
                 code.replace('-', "")
             )
         );
@@ -2981,7 +2981,7 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let set = headers[header::SET_COOKIE].to_str().unwrap();
         assert!(
-            set.starts_with("__Host-castle_tailnet_8071=tailnet-secret;"),
+            set.starts_with("__Host-castle_tailnet_8001=tailnet-secret;"),
             "{set}"
         );
         for part in ["HttpOnly", "Secure", "SameSite=Strict", "Max-Age=34560000"] {
@@ -2991,7 +2991,7 @@ mod tests {
         let (status, _, _) = call(&tailnet, pair(&code)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-        let cookie = "__Host-castle_tailnet_8071=tailnet-secret";
+        let cookie = "__Host-castle_tailnet_8001=tailnet-secret";
         let (status, _, body) = call(
             &tailnet,
             tailnet_req("GET", "/api/tailnet", Some(cookie), ""),
@@ -3000,7 +3000,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             body,
-            r#"{"state":"serving","url":"https://box.tail1.ts.net:8071"}"#
+            r#"{"state":"serving","url":"https://box.tail1.ts.net:8001"}"#
         );
         // The tailnet cookie does not sign in locally.
         let (status, _, _) = call(&local, get("/api/tailnet", Some(cookie))).await;
@@ -3009,7 +3009,7 @@ mod tests {
         let mut req = tailnet_req("POST", "/api/tailnet/codes", Some(cookie), "");
         req.headers_mut().insert(
             header::ORIGIN,
-            HeaderValue::from_static("http://box.tail1.ts.net:8071"),
+            HeaderValue::from_static("http://box.tail1.ts.net:8001"),
         );
         let (status, _, _) = call(&tailnet, req).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -3022,7 +3022,7 @@ mod tests {
 
         // A cookie of the same name set for a narrower path, which browsers
         // send first, does not hide the right one.
-        let shadowed = format!("__Host-castle_tailnet_8071=wrong; {cookie}");
+        let shadowed = format!("__Host-castle_tailnet_8001=wrong; {cookie}");
         let (status, _, _) = call(
             &tailnet,
             tailnet_req("GET", "/api/tailnet", Some(&shadowed), ""),
@@ -3034,7 +3034,7 @@ mod tests {
         for origins in [
             vec![HeaderValue::from_bytes(b"https://\xff").unwrap()],
             vec![
-                HeaderValue::from_static("https://box.tail1.ts.net:8071"),
+                HeaderValue::from_static("https://box.tail1.ts.net:8001"),
                 HeaderValue::from_static("https://evil.example"),
             ],
         ] {
@@ -3075,7 +3075,7 @@ mod tests {
 
     fn sign_in_req(token: &str) -> Request<Body> {
         Request::post("/api/session")
-            .header(header::HOST, "127.0.0.1:8071")
+            .header(header::HOST, "127.0.0.1:8001")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(format!("{{\"token\":\"{token}\"}}")))
             .unwrap()
@@ -3093,7 +3093,7 @@ mod tests {
                     PathBuf::from("/nonexistent"),
                     "test".into(),
                     token.into(),
-                    "castle_session_8071".into(),
+                    "castle_session_8001".into(),
                 )
                 .with_kept_session(crate::secret::Kept::new(
                     file.clone(),
@@ -3109,18 +3109,18 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let set = headers[header::SET_COOKIE].to_str().unwrap();
         assert!(
-            set.starts_with(&format!("castle_session_8071={secret};")),
+            set.starts_with(&format!("castle_session_8001={secret};")),
             "{set}"
         );
         for part in ["HttpOnly", "SameSite=Strict", "Max-Age=34560000"] {
             assert!(set.contains(part), "{set}");
         }
         assert!(!set.contains("link-one"), "{set}");
-        let cookie = format!("castle_session_8071={secret}");
+        let cookie = format!("castle_session_8001={secret}");
         let (status, _, _) = call(&first, get("/api/tailnet", Some(&cookie))).await;
         assert_eq!(status, StatusCode::OK);
         // The link token itself is no session.
-        let old = "castle_session_8071=link-one";
+        let old = "castle_session_8001=link-one";
         let (status, _, _) = call(&first, get("/api/tailnet", Some(old))).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
@@ -3144,7 +3144,7 @@ mod tests {
         assert_ne!(new, secret);
         let set = headers[header::SET_COOKIE].to_str().unwrap();
         assert!(
-            set.starts_with(&format!("castle_session_8071={new};")),
+            set.starts_with(&format!("castle_session_8001={new};")),
             "{set}"
         );
 
@@ -3156,7 +3156,7 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let set = headers[header::SET_COOKIE].to_str().unwrap();
         assert!(
-            set.starts_with(&format!("castle_session_8071={newer};")),
+            set.starts_with(&format!("castle_session_8001={newer};")),
             "{set}"
         );
         drop(app);
@@ -3178,16 +3178,16 @@ mod tests {
             PathBuf::from("/nonexistent"),
             "test".into(),
             "startup".into(),
-            "castle_session_8071".into(),
+            "castle_session_8001".into(),
         )));
         let (status, headers, _) = call(&app, sign_in_req("startup")).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         // A session cookie: it ends with the browser, as before.
         assert_eq!(
             headers[header::SET_COOKIE],
-            "castle_session_8071=startup; Path=/; HttpOnly; SameSite=Strict"
+            "castle_session_8001=startup; Path=/; HttpOnly; SameSite=Strict"
         );
-        let c = Some("castle_session_8071=startup");
+        let c = Some("castle_session_8001=startup");
         let (status, _, _) = call(&app, get("/api/tailnet", c)).await;
         assert_eq!(status, StatusCode::OK);
     }
@@ -3195,8 +3195,8 @@ mod tests {
     #[tokio::test]
     async fn info_is_for_signed_in_browsers_on_both_listeners() {
         let (local, tailnet) = tailnet_apps();
-        let local_cookie = "castle_session_8071=local-secret";
-        let tailnet_cookie = "__Host-castle_tailnet_8071=tailnet-secret";
+        let local_cookie = "castle_session_8001=local-secret";
+        let tailnet_cookie = "__Host-castle_tailnet_8001=tailnet-secret";
 
         let (status, _, _) = call(&local, get("/api/info", None)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -4917,16 +4917,16 @@ mod tests {
     fn loopback_hosts() {
         for ok in [
             "localhost",
-            "localhost:8071",
+            "localhost:8001",
             "127.0.0.1:1",
-            "[::1]:8071",
+            "[::1]:8001",
             "[::1]",
         ] {
             assert!(is_loopback_host(ok), "{ok}");
         }
         for bad in [
             "",
-            "evil.example:8071",
+            "evil.example:8001",
             "localhost.evil.example",
             "127.0.0.2",
             "[::2]:1",

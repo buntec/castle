@@ -123,7 +123,7 @@ pub struct Config {
     pub ocr_on_ingest: Setting<bool>,
     /// OCR jobs `castle serve` runs at once (1 to `MAX_OCR_JOBS`).
     pub ocr_jobs: Setting<usize>,
-    /// None: 8071, or any free port if that is taken.
+    /// None: 8001, or any free port if that is taken.
     pub serve_port: Setting<Option<u16>>,
     pub serve_open_browser: Setting<bool>,
     /// The web UI's theme where the browser has not chosen one.
@@ -716,8 +716,8 @@ pub const EXAMPLE: &str = r#"# castle config file. Every setting is optional; th
 # jobs = 1
 
 [serve]
-# Port for `castle serve` [default: 8071, or any free port if it is taken].
-# port = 8071
+# Port for `castle serve` [default: 8001, or any free port if it is taken].
+# port = 8001
 # Open the web UI in the default browser (`--no-open`).
 # open_browser = true
 # The web UI's theme: "system", "light" or "dark". A choice made in the
@@ -1234,7 +1234,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("serve.port              = # unset: 8071"),
+            out.contains("serve.port              = # unset: 8001"),
             "{out}"
         );
         assert!(

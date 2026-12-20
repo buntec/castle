@@ -1,7 +1,7 @@
 # Web UI
 
 ```sh
-castle serve               # 127.0.0.1:8071 (or a free port), opens the browser
+castle serve               # 127.0.0.1:8001 (or a free port), opens the browser
 castle serve --port 9000
 castle serve --no-open     # print the sign-in link without opening a browser
 castle serve --tailscale   # also serve over HTTPS on your tailnet (see below)
@@ -12,6 +12,24 @@ Defaults can be set in the [config file](config.md) via `serve.port`,
 `serve.tailscale` (overridden by `--tailscale`/`--no-tailscale`), and
 `serve.allow_remove` ([Deleting files](#deleting-files)). To keep it
 running at login, see [In the background](#in-the-background).
+
+### Choosing the port
+
+- The default is 8001. If it is taken (`kubectl proxy` uses 8001 too), a plain
+  `castle serve` picks a free port, and [`castle service`](#in-the-background)
+  fails.
+- Choose another with `--port`, or for every start (the service included) in the
+  [config file](config.md), then run `castle service restart`:
+
+  ```toml
+  [serve]
+  port = 9000
+  ```
+
+- The port is part of the address, also [on the tailnet](#over-tailscale). On a
+  new port, bookmarks and home-screen apps of the old one stop working, view
+  settings saved in the browser start fresh, and browsers must sign in again.
+- Castle 0.16.0 and earlier used 8071. Set `port = 8071` to keep that address.
 
 ## What it does
 
@@ -192,7 +210,7 @@ live). Arrow keys move between them.
 | 3 | Operating system preference |
 
 - Saved in browser `localStorage` (`castle-theme`) per browser and origin
-  (`127.0.0.1:8071` and `localhost:8071` differ), beside view mode, sort order,
+  (`127.0.0.1:8001` and `localhost:8001` differ), beside view mode, sort order,
   thumbnails and timeline toggles, and details-panel width. Theme applies
   across open tabs immediately; the others apply on load.
 - These are UI preferences, not derived from store content, so keeping them is
@@ -514,8 +532,9 @@ castle service uninstall
 - `install` refuses a missing store or missing `[tools]` and keeps the invoked
   binary path including symlinks (`~/.nix-profile/bin/castle`). Run it from a
   permanent binary path, not a build directory.
-- Listens strictly on `serve.port` (default 8071) and fails if that port is
-  taken, logging the reason rather than picking another port.
+- Listens strictly on `serve.port` (default 8001) and fails if that port is
+  taken, logging the reason rather than picking another port. To use another
+  port, see [Choosing the port](#choosing-the-port).
 - Never opens a browser or prints a sign-in link. Writes the link to
   `$XDG_STATE_HOME/castle/serve-url` (else `~/.local/state/castle/serve-url`)
   with mode `0600` and removes it on stop. `castle service open` verifies the
@@ -577,7 +596,7 @@ castle service uninstall
   signed in if another store is served on that port.
 - Signed-in tailnet devices have the same access as the local browser,
   including adding files and making codes for other devices.
-- Set `--port` or `serve.port` to keep a stable tailnet URL if port 8071 might
+- Set `--port` or `serve.port` to keep a stable tailnet URL if port 8001 might
   be taken.
 
 How `--tailscale` manages `tailscale serve`:
@@ -591,8 +610,13 @@ How `--tailscale` manages `tailscale serve`:
 - If Tailscale is stopped or drops the route, Castle keeps serving locally and
   retries every 10 seconds.
 - Clean exit removes only Castle's route. Routes left by a killed process are
-  recorded in `tailscale-routes/` beside the token and replaced on the next
-  start on that port.
+  recorded in `tailscale-routes/` beside the token. The next start with
+  `--tailscale` replaces the one on its own port and removes those on other
+  ports, unless something listens on that port on `127.0.0.1` or the route was
+  changed since. Routes Castle did not create are never removed.
+- To remove a leftover route yourself, for example after turning `--tailscale`
+  off: check that `tailscale serve status` shows it on Castle's old port, then
+  run `tailscale serve --https=8071 --set-path=/ off` with that port.
 
 ## Security
 
@@ -619,7 +643,8 @@ How `--tailscale` manages `tailscale serve`:
   any untrusted one.
 - On `Ctrl-C` or `SIGTERM`, Castle removes its Tailscale route before closing
   the listener so the route never points at a released port. A second signal
-  exits immediately, leaving the route recorded to replace on next start.
+  exits immediately, leaving the route recorded for the next start to
+  replace or remove.
 - All mutating requests (adding files, tags, corrections, starting or
   canceling OCR, deleting files) must come from the UI's own page.
 - Uploads must be sent as `application/octet-stream`, which a form on

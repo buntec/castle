@@ -2,7 +2,7 @@
 //! as a per-user launchd agent (macOS) or systemd user unit (Linux).
 //!
 //! The unit runs `castle serve --service`, which differs from a plain `serve`
-//! (see `web::serve`): it never opens a browser, stays on its port (8071 or
+//! (see `web::serve`): it never opens a browser, stays on its port (8001 or
 //! `serve.port`) or fails, prints no token, and writes its sign-in link to an
 //! owner-only file (`link_file`) that `castle service open` reads. The token
 //! in the link is new on every start, as for any `serve`, but the session
@@ -877,8 +877,8 @@ mod tests {
 
     #[test]
     fn link_ports() {
-        assert_eq!(link_port("http://127.0.0.1:8071/#token=ab"), Some(8071));
-        assert_eq!(link_port("http://example.com:8071/"), None);
+        assert_eq!(link_port("http://127.0.0.1:8001/#token=ab"), Some(8001));
+        assert_eq!(link_port("http://example.com:8001/"), None);
         assert_eq!(link_port("http://127.0.0.1:x/"), None);
     }
 

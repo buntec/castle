@@ -36,7 +36,7 @@ on_ingest = true             # enable --ocr on ingest; --no-ocr overrides [defau
 jobs = 2                     # concurrent web UI OCR jobs, 1 to 4 [default: 1]
 
 [serve]
-port = 8080                  # --port [default: 8071, or a free port if taken, except for `castle service`]
+port = 8080                  # --port [default: 8001, or a free port if taken, except for `castle service`]
 open_browser = false         # --no-open / --open [default: true]
 theme = "dark"               # "system", "light", or "dark" [default: "system"]
 tailscale = true             # serve on the tailnet too: --tailscale / --no-tailscale [default: false]

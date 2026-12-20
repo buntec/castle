@@ -36,7 +36,7 @@ test('codes are grouped for reading', () => {
 });
 
 test('QR codes draw their dark modules', () => {
-  const {size, path} = qrPath('https://box.tail1.ts.net:8071/pair#code=ABCDE12345');
+  const {size, path} = qrPath('https://box.tail1.ts.net:8001/pair#code=ABCDE12345');
   // Version 3 or so, plus the border on both sides.
   expect(size > 21).toBe(true);
   expect(path.startsWith('M')).toBe(true);

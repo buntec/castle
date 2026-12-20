@@ -331,7 +331,7 @@ enum Cmd {
     /// Serve a web UI for searching and viewing the store on localhost
     Serve {
         /// Port on 127.0.0.1 [default: `serve.port` in the config file, else
-        /// 8071, or any free port if it is taken]
+        /// 8001, or any free port if it is taken]
         #[arg(long)]
         port: Option<u16>,
         /// Do not open the UI in the default browser
