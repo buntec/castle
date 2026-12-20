@@ -18,8 +18,9 @@ running at login, see [In the background](#in-the-background).
 - The default is 8001. If it is taken (`kubectl proxy` uses 8001 too), a plain
   `castle serve` picks a free port, and [`castle service`](#in-the-background)
   fails.
-- Choose another with `--port`, or for every start (the service included) in the
-  [config file](config.md), then run `castle service restart`:
+- Choose another for one start with `--port`, or for every start in the
+  [config file](config.md). The service reads only the config file: run
+  `castle service restart` after changing it.
 
   ```toml
   [serve]
