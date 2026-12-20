@@ -16,12 +16,9 @@
 //! recorded in `tailscale-routes/<port>` in the data directory: a route that
 //! a castle left behind (killed before it could remove it) is recognized there
 //! and replaced. Only one castle can listen on a port, so a recorded route on
-//! its own port is never that of a castle still running. Routes left on other
-//! ports (`serve.port` or the default changed since) are removed once castle is
-//! on the tailnet, each while castle holds its port, for the same reason.
+//! its own port is never that of a castle still running.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -454,81 +451,20 @@ impl Tailnet {
         serde_json::from_slice(&out).map_err(|e| format!("unexpected serve status: {e}"))
     }
 
-    /// Remove the root handler on `port`: without `--set-path`, `off`
+    /// Remove the root handler on the port: without `--set-path`, `off`
     /// would remove other handlers on it too.
-    async fn off(&self, port: u16) -> Result<(), String> {
-        let port = format!("--https={port}");
+    async fn off(&self) -> Result<(), String> {
+        let port = format!("--https={}", self.port);
         self.cli(&["serve", &port, "--set-path=/", "off"])
             .await
             .map(drop)
     }
 
     fn recorded(&self) -> Option<String> {
-        read_record(&self.record)
-    }
-
-    /// The routes recorded on other ports: port, record and target.
-    fn recorded_elsewhere(&self) -> Vec<(u16, PathBuf, String)> {
-        let Some(Ok(entries)) = self.record.parent().map(std::fs::read_dir) else {
-            return Vec::new();
-        };
-        entries
-            .flatten()
-            .filter_map(|entry| {
-                let port: u16 = entry.file_name().to_str()?.parse().ok()?;
-                let target = read_record(&entry.path())?;
-                (port != self.port).then_some((port, entry.path(), target))
-            })
-            .collect()
-    }
-
-    /// Remove the routes that killed castles left on other ports. Only a
-    /// route that still goes where its record says, and only while holding its
-    /// port on 127.0.0.1, where a castle still running would listen. A port in
-    /// use, by a castle or not, is left as it is.
-    async fn remove_left_behind(&self) {
-        // `stop` waits for this: changes to the Serve config must not overlap.
-        let state = self.route.lock().await;
-        if state.stopped {
-            return;
-        }
-        let Some(host) = self.host.lock().unwrap().clone() else {
-            return;
-        };
-        // Records first, then the config: a record unchanged once the port is
-        // held means that no castle started there in between.
-        let records = self.recorded_elsewhere();
-        if records.is_empty() {
-            return;
-        }
-        let config = match self.serve_config().await {
-            Ok(config) => config,
-            Err(e) => {
-                say!("warning: could not check for tailscale serve routes left behind: {e}");
-                return;
-            }
-        };
-        for (port, record, target) in records {
-            let Ok(_held) = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) else {
-                continue;
-            };
-            if read_record(&record).as_ref() != Some(&target) {
-                continue;
-            }
-            if root_proxy(&config, &host, port).as_ref() == Some(&target) {
-                if let Err(e) = self.off(port).await {
-                    say!(
-                        "warning: could not remove the tailscale serve route left on port {port}: {e}"
-                    );
-                    continue;
-                }
-                say!("removed the tailscale serve route an earlier castle left on port {port}");
-            }
-            // Removed now, or gone or replaced since: nothing of castle's.
-            if let Err(e) = std::fs::remove_file(&record) {
-                say!("warning: could not remove {}: {e}", record.display());
-            }
-        }
+        std::fs::read_to_string(&self.record)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     fn set_record(&self, proxy: Option<&str>) {
@@ -566,16 +502,14 @@ impl Tailnet {
             && root_proxy(&config, &host, self.port).is_some_and(ours)
         {
             // Funnel was turned on for castle's port: never be public.
-            self.off(self.port).await?;
+            self.off().await?;
             state.owned = false;
             self.set_record(None);
         }
         match route(&config, &host, self.port) {
             Route::Proxy(target) if target == self.proxy => return Ok(Some(url)),
             // Left by a castle that was killed: this port is ours now.
-            Route::Proxy(target) if self.recorded().as_ref() == Some(&target) => {
-                self.off(self.port).await?
-            }
+            Route::Proxy(target) if self.recorded().as_ref() == Some(&target) => self.off().await?,
             Route::Proxy(target) => return Err(self.taken(&host, &format!("a proxy to {target}"))),
             Route::Taken(what) => return Err(self.taken(&host, &what)),
             Route::Free => {}
@@ -612,15 +546,10 @@ impl Tailnet {
     }
 
     async fn run_every(&self, check: Duration, retry: Duration) {
-        let mut looked_behind = false;
         loop {
             let wait = match self.attempt().await {
                 Ok(Some(url)) => {
                     self.report(Status::Serving { url });
-                    // Once: it briefly takes ports other castles may want.
-                    if !std::mem::replace(&mut looked_behind, true) {
-                        self.remove_left_behind().await;
-                    }
                     check
                 }
                 Ok(None) => return,
@@ -648,7 +577,7 @@ impl Tailnet {
             // The root handler alone: Funnel or another path on the port
             // since must not keep castle's route pointing at a port it lets go.
             Ok(c) if root_proxy(&c, &host, self.port).as_deref() == Some(self.proxy.as_str()) => {
-                self.off(self.port).await
+                self.off().await
             }
             // Gone or replaced since: not castle's to remove.
             Ok(_) => Ok(()),
@@ -659,18 +588,10 @@ impl Tailnet {
                 state.owned = false;
                 self.set_record(None);
             }
-            // The record stays: the next start replaces or removes the route.
+            // The record stays: the next start replaces the route.
             Err(e) => say!("warning: could not remove the tailscale serve route: {e}"),
         }
     }
-}
-
-/// The target in a record of a route castle created.
-fn read_record(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 /// A code as typed, as `create_code` makes them: upper case, without spaces
@@ -1108,113 +1029,6 @@ esac
         t.stop().await;
         run.await.unwrap();
         assert_eq!(fake.routes(), "");
-    }
-
-    /// A port free on 127.0.0.1, held until the listener is dropped.
-    #[cfg(unix)]
-    fn held_port() -> (std::net::TcpListener, u16) {
-        let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = l.local_addr().unwrap().port();
-        (l, port)
-    }
-
-    #[cfg(unix)]
-    impl Fake {
-        /// Record that castle created a route from `port` to `target`.
-        fn record(&self, port: u16, target: &str) -> PathBuf {
-            let dir = self.dir.join(ROUTES_DIR);
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join(port.to_string());
-            std::fs::write(&path, target).unwrap();
-            path
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn removes_the_route_a_killed_castle_left_on_another_port() {
-        let (held, old) = held_port();
-        let fake = Fake::new(&[&format!("box.tail1.ts.net:{old} http://127.0.0.1:4444")]);
-        let record = fake.record(old, "http://127.0.0.1:4444");
-        let t = std::sync::Arc::new(fake.tailnet());
-        drop(held);
-        let run = tokio::spawn({
-            let t = t.clone();
-            async move {
-                t.run_every(Duration::from_millis(10), Duration::from_millis(10))
-                    .await
-            }
-        });
-        for _ in 0..500 {
-            if !record.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(!record.exists());
-        assert_eq!(
-            fake.routes(),
-            "box.tail1.ts.net:8001 http://127.0.0.1:9000\n",
-            "its own route stays"
-        );
-        assert_eq!(t.recorded().as_deref(), Some("http://127.0.0.1:9000"));
-        t.stop().await;
-        run.await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn keeps_the_routes_of_castles_still_running() {
-        let (_running, port) = held_port();
-        let route = format!("box.tail1.ts.net:{port} http://127.0.0.1:4444");
-        let fake = Fake::new(&[&route]);
-        let record = fake.record(port, "http://127.0.0.1:4444");
-        let t = fake.tailnet();
-        t.attempt().await.unwrap();
-        t.remove_left_behind().await;
-        assert!(fake.routes().contains(&route), "{}", fake.routes());
-        assert!(record.exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn keeps_routes_on_other_ports_it_did_not_create() {
-        let (held_a, replaced) = held_port();
-        let (held_b, unrecorded) = held_port();
-        let routes = [
-            format!("box.tail1.ts.net:{replaced} http://127.0.0.1:3000"),
-            format!("box.tail1.ts.net:{unrecorded} http://127.0.0.1:4444"),
-        ];
-        let fake = Fake::new(&[&routes[0], &routes[1]]);
-        let record = fake.record(replaced, "http://127.0.0.1:4444");
-        let t = fake.tailnet();
-        t.attempt().await.unwrap();
-        drop((held_a, held_b));
-        t.remove_left_behind().await;
-        for route in &routes {
-            assert!(fake.routes().contains(route), "{}", fake.routes());
-        }
-        assert!(!record.exists(), "a record of nothing is dropped");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn keeps_the_record_of_a_route_it_could_not_remove() {
-        let (held, old) = held_port();
-        let fake = Fake::new(&[&format!("box.tail1.ts.net:{old} http://127.0.0.1:4444")]);
-        let record = fake.record(old, "http://127.0.0.1:4444");
-        let t = fake.tailnet();
-        t.attempt().await.unwrap();
-        let program = fake.dir.join("tailscale");
-        let script = std::fs::read_to_string(&program).unwrap();
-        crate::test_script::write_script(
-            &program,
-            &script.replace("--set-path=/ off\")", "--no-such-command\")"),
-        );
-        drop(held);
-        t.remove_left_behind().await;
-        assert!(fake.routes().contains(&format!(":{old} ")));
-        assert!(record.exists(), "the next start tries again");
     }
 
     #[test]

@@ -30,6 +30,8 @@ running at login, see [In the background](#in-the-background).
   new port, bookmarks and home-screen apps of the old one stop working, view
   settings saved in the browser start fresh, and browsers must sign in again.
 - Castle 0.16.0 and earlier used 8071. Set `port = 8071` to keep that address.
+  If Castle was killed on the old port, its Tailscale route may be
+  [left over](#remove-a-leftover-route).
 
 ## What it does
 
@@ -610,13 +612,34 @@ How `--tailscale` manages `tailscale serve`:
 - If Tailscale is stopped or drops the route, Castle keeps serving locally and
   retries every 10 seconds.
 - Clean exit removes only Castle's route. Routes left by a killed process are
-  recorded in `tailscale-routes/` beside the token. The next start with
-  `--tailscale` replaces the one on its own port and removes those on other
-  ports, unless something listens on that port on `127.0.0.1` or the route was
-  changed since. Routes Castle did not create are never removed.
-- To remove a leftover route yourself, for example after turning `--tailscale`
-  off: check that `tailscale serve status` shows it on Castle's old port, then
-  run `tailscale serve --https=8071 --set-path=/ off` with that port.
+  recorded in `tailscale-routes/<port>` beside the token and replaced on the
+  next start on that port. On another port, they stay until you
+  [remove them](#remove-a-leftover-route).
+
+### Remove a leftover route
+
+If Castle was killed and now uses another port (the default was 8071 up to
+0.16.0), its old route may still be there. Castle does not remove it, as the port
+may serve something else by now. For port 8071:
+
+1. Stop any Castle still running on the old port. A clean exit removes its route.
+2. Show the target Castle recorded. If there is no such file, leave the route
+   alone: nothing says it is Castle's.
+
+   ```sh
+   cat "${XDG_DATA_HOME:-$HOME/.local/share}/castle/tailscale-routes/8071"
+   ```
+
+3. Run `tailscale serve status` and find the `/` proxy under the HTTPS address
+   ending in `:8071`. Go on only if its target is exactly the recorded one
+   (`http://127.0.0.1:<port>`). If it differs, or you are not sure the route is
+   Castle's, leave it alone.
+4. Remove the route, then the record:
+
+   ```sh
+   tailscale serve --https=8071 --set-path=/ off
+   rm "${XDG_DATA_HOME:-$HOME/.local/share}/castle/tailscale-routes/8071"
+   ```
 
 ## Security
 
@@ -643,8 +666,8 @@ How `--tailscale` manages `tailscale serve`:
   any untrusted one.
 - On `Ctrl-C` or `SIGTERM`, Castle removes its Tailscale route before closing
   the listener so the route never points at a released port. A second signal
-  exits immediately, leaving the route recorded for the next start to
-  replace or remove.
+  exits immediately, leaving the route recorded to replace on the next
+  start on that port.
 - All mutating requests (adding files, tags, corrections, starting or
   canceling OCR, deleting files) must come from the UI's own page.
 - Uploads must be sent as `application/octet-stream`, which a form on
