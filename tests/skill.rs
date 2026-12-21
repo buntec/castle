@@ -399,3 +399,24 @@ fn concurrent_installs_and_removals_are_idempotent() {
         assert_eq!(home.0.join(STUB).exists(), action == "install");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn first_install_and_remove_leave_the_link_and_shortcut_in_sync() {
+    let home = Home::new();
+    fs::create_dir(home.0.join(".claude")).unwrap();
+    let mut children = Vec::new();
+    for action in ["remove", "install"].into_iter().cycle().take(12) {
+        children.push(
+            home.command()
+                .arg(action)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+    }
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    assert_eq!(home.0.join(STUB).is_file(), home.0.join(LINK).is_symlink());
+}

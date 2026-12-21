@@ -31,18 +31,27 @@ pub fn run(action: Action) -> Result<()> {
     let skills = home.join(".agents/skills");
     let path = skills.join("castle/SKILL.md");
 
-    // The shortcut and its immediate parent can both disappear on removal.
-    // Keep the stable parent locked through the Claude link change too.
-    if install {
-        fs::create_dir_all(&skills).with_context(|| skills.display().to_string())?;
-    }
     let mut options = fs::File::options();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_DIRECTORY);
     }
-    let parent = match options.read(true).open(&skills) {
+    options.read(true);
+    // Before the first install there is no skills directory to lock. Serialize
+    // its creation with dangling link cleanup, then recheck under that lock.
+    let claude = home.join(".claude");
+    let creation_lock = if !skills.try_exists()? && claude.is_dir() {
+        let directory = options.open(&claude)?;
+        directory.lock()?;
+        Some(directory)
+    } else {
+        None
+    };
+    if install {
+        fs::create_dir_all(&skills).with_context(|| skills.display().to_string())?;
+    }
+    let parent = match options.open(&skills) {
         Err(e) if !install && e.kind() == ErrorKind::NotFound => {
             #[cfg(unix)]
             claude_link(&home, false)?;
@@ -53,6 +62,9 @@ pub fn run(action: Action) -> Result<()> {
             result.with_context(|| format!("Expected a directory at {}", skills.display()))?
         }
     };
+    drop(creation_lock);
+    // The shortcut and its immediate parent can both disappear on removal.
+    // Keep the stable parent locked through the Claude link change too.
     parent.lock()?;
     let status = manage(&path, install).with_context(|| path.display().to_string())?;
     println!("{status}: {}", path.display());
