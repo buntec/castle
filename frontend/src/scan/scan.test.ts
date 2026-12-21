@@ -58,9 +58,19 @@ test('portrait and landscape captures use intrinsic dimensions and independent e
     readyState: 4,
     ownerDocument: doc,
   } as unknown as HTMLVideoElement;
-  const a = await capture(video);
+  const a = await capture(video, (canvas) => {
+    expect([canvas.width, canvas.height]).toEqual([720, 1280]);
+    expect(draws[0]).toBe(video);
+    return [
+      {x: 10, y: 100},
+      {x: 700, y: 70},
+      {x: 680, y: 1190},
+      {x: 20, y: 1200},
+    ];
+  });
+  expect(a.edits.corners?.[0]).toEqual({x: 10, y: 100});
   const b = await capture({...video, videoWidth: 1280, videoHeight: 720} as HTMLVideoElement);
-  expect(draws[0]).toBe(video);
+  expect(b.edits.corners).toBeNull();
   expect(a.original).toBe(original);
   expect(a.thumbnail).toBe('data:image/jpeg;base64,YQ==');
   expect([a.width, a.height, b.width, b.height]).toEqual([720, 1280, 1280, 720]);

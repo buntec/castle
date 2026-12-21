@@ -1,0 +1,153 @@
+import type {Edits, Point} from './pages';
+
+export type Corners = NonNullable<Edits['corners']>;
+export type Sample = Pick<ImageData, 'width' | 'height' | 'data'>;
+
+export function grayscale({data, width, height}: Sample) {
+  const gray = new Uint8Array(width * height);
+  for (let i = 0; i < gray.length; i++) {
+    const j = i * 4;
+    gray[i] = (data[j] + 2 * data[j + 1] + data[j + 2]) >> 2;
+  }
+  return gray;
+}
+
+export const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+
+type Line = Point & {offset: number; angle: number};
+
+// Directed Hough transform. Vote for lines with their normal pointing into
+// the lighter side. A hand can hide part of an edge without breaking the line.
+const bins = 180;
+const normals = Array.from({length: bins}, (_, i) => ({
+  x: Math.cos((2 * Math.PI * i) / bins),
+  y: Math.sin((2 * Math.PI * i) / bins),
+}));
+
+function lines(gray: Uint8Array, w: number, h: number) {
+  const radius = Math.ceil(Math.hypot(w, h));
+  const stride = 2 * radius + 1;
+  const votes = new Uint32Array(bins * stride);
+  for (let y = 5; y < h - 5; y++) {
+    for (let x = 5, i = y * w + x; x < w - 5; x++, i++) {
+      let dx = 0;
+      let dy = 0;
+      for (let k = -2; k <= 2; k++) {
+        dx += gray[i + k * w + 2] - gray[i + k * w - 2];
+        dy += gray[i + k + 2 * w] - gray[i + k - 2 * w];
+      }
+      if (Math.abs(dx) + Math.abs(dy) < 120) continue;
+      // A narrow ink stroke returns to paper brightness on both sides.
+      const step = Math.abs(dx) > Math.abs(dy) ? 5 : 5 * w;
+      if (Math.abs(gray[i + step] - gray[i - step]) < 18) continue;
+      const angle = Math.round((Math.atan2(dy, dx) * bins) / (2 * Math.PI));
+      for (let k = -8; k <= 8; k++) {
+        const a = (angle + k + bins) % bins;
+        const n = normals[a];
+        const offset = Math.round(n.x * (x + 0.5) + n.y * (y + 0.5));
+        votes[a * stride + radius + offset]++;
+      }
+    }
+  }
+  // Smooth across the gradient's width and suppress nearby peaks.
+  const peaks: number[] = [];
+  const score = (i: number) => votes[i - 1] + votes[i] + votes[i + 1];
+  for (let i = 2; i < votes.length - 2; i++) {
+    if (
+      votes[i] &&
+      score(i) > Math.min(w, h) * 0.45 &&
+      score(i) >= score(i - 1) &&
+      score(i) > score(i + 1)
+    )
+      peaks.push(i);
+  }
+  peaks.sort((a, b) => score(b) - score(a));
+  const result: Line[] = [];
+  for (const peak of peaks) {
+    const angle = Math.floor(peak / stride);
+    const offset = (peak % stride) - radius;
+    const n = normals[angle];
+    if (
+      result.some(
+        (l) =>
+          l.x * n.x + l.y * n.y > 0.99 &&
+          Math.abs(offset - l.offset - ((n.x - l.x) * w + (n.y - l.y) * h) / 2) < 9,
+      )
+    )
+      continue;
+    result.push({...n, offset, angle});
+    if (result.length === 20) break;
+  }
+  return result.sort((a, b) => a.angle - b.angle);
+}
+
+function intersect(a: Line, b: Line): Point {
+  const d = a.x * b.y - b.x * a.y;
+  return {
+    x: (a.offset * b.y - b.offset * a.y) / d,
+    y: (a.x * b.offset - b.x * a.offset) / d,
+  };
+}
+
+// Reject text rules and accidental intersections. Require sustained contrast
+// across each side, measured away from the corners and in the expected direction.
+function support(gray: Uint8Array, w: number, a: Point, b: Point, normal: Line) {
+  let count = 0;
+  for (let i = 1; i < 24; i++) {
+    const x = a.x + ((b.x - a.x) * i) / 24;
+    const y = a.y + ((b.y - a.y) * i) / 24;
+    const at = (d: number) => gray[Math.floor(y + d * normal.y) * w + Math.floor(x + d * normal.x)];
+    if (at(4) - at(-4) > 20) count++;
+  }
+  return count / 23;
+}
+
+// Sorted inward normals give clockwise sides. Allow perspective but
+// require all four angles to be between 50 and 130 degrees.
+function* quadrilaterals(candidates: Line[]) {
+  const plausible = (angle: number) => angle >= 25 && angle <= 65;
+  for (const a of candidates) {
+    for (const b of candidates) {
+      if (!plausible(b.angle - a.angle)) continue;
+      for (const c of candidates) {
+        if (!plausible(c.angle - b.angle)) continue;
+        for (const d of candidates) {
+          if (plausible(d.angle - c.angle) && plausible(bins + a.angle - d.angle)) {
+            yield [a, b, c, d];
+          }
+        }
+      }
+    }
+  }
+}
+
+export function boundary(gray: Uint8Array, w: number, h: number): Corners | null {
+  let best: Corners | null = null;
+  let score = 0;
+  for (const sides of quadrilaterals(lines(gray, w, h))) {
+    const points = sides.map((s, i) => intersect(sides[(i + 3) % 4], s));
+    if (points.some((p) => p.x < 4 || p.y < 4 || p.x > w - 4 || p.y > h - 4)) continue;
+    let area = 0;
+    let weakest = 1;
+    for (let i = 0; i < 4; i++) {
+      const p = points[i];
+      const q = points[(i + 1) % 4];
+      const n = sides[i];
+      // Signed length rejects reversed edges (self-intersections) too.
+      if ((q.x - p.x) * n.y - (q.y - p.y) * n.x < Math.min(w, h) * 0.18) {
+        weakest = 0;
+        break;
+      }
+      area += (p.x * q.y - p.y * q.x) / 2;
+      weakest = Math.min(weakest, support(gray, w, p, q, n));
+      if (weakest < 0.5) break;
+    }
+    if (weakest < 0.5 || area < w * h * 0.06 || area * weakest <= score) continue;
+    score = area * weakest;
+    // The edge whose inward normal points most nearly down is the top.
+    const top = Math.max(...sides.map((l) => l.y));
+    const first = sides.findIndex((s) => s.y === top);
+    best = [...points.slice(first), ...points.slice(0, first)] as Corners;
+  }
+  return best;
+}

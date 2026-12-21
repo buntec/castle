@@ -119,7 +119,19 @@ store existing images.
   On desktop, Castle requests the last camera you chose if available.
 - **Camera settings** lets you change camera, request a resolution (the
   browser picks the closest available size), mirror the preview, set a
-  three-second timer or use the torch on supported devices.
+  three-second manual timer or use the torch on supported devices.
+- Show a light sheet against a darker background. Leave space around
+  all four edges. The grey dashed guide means **Searching**. The outline
+  turns amber for **Adjust** and green for **Ready**. Follow the hint
+  to improve framing, focus or lighting. **Page ≈** estimates the pixels
+  across and down the sheet. If OCR may miss text, move closer or try a
+  higher resolution. These estimates never disable manual capture.
+- Turn on **Auto capture** to take a page after holding it steady for
+  about a second. Switch it off to pause and back on to resume. Castle
+  waits for the page to disappear or the print to change. For similar
+  pages, show the empty background for a second between sheets. Keep
+  fingers at the edges and check the page count. If detection misses
+  a sheet, use **Capture**.
 - Choose **Capture** or press Space with the preview focused. The strip
   shows pages in capture order. Rotate the phone before capturing and
   wait for the preview to settle. Mirroring leaves the capture unchanged.
@@ -128,7 +140,8 @@ store existing images.
   If the default camera is busy, choose another in **Camera settings**.
   Hiding the tab pauses the camera. Returning to the tab restarts it.
 - Frames are browser captures encoded as JPEG. Originals and thumbnails
-  stay in the tab. A scan can hold 100 pages or 128 MiB of originals,
+  stay in the tab. Detection compares small previews in memory and
+  sends nothing to a server. A scan can hold 100 pages or 128 MiB of originals,
   whichever comes first. In a Chromium test with a synthetic 4K document
   and varying camera noise, 28–36 noisy pages fit. Lower the resolution
   to fit more pages. Each frame can be up to 16 megapixels.

@@ -26,7 +26,10 @@ export function appendPage(pages: Page[], page: Page): Page[] {
   return [...pages, page];
 }
 
-export async function capture(video: HTMLVideoElement): Promise<Page> {
+export async function capture(
+  video: HTMLVideoElement,
+  locate?: (canvas: HTMLCanvasElement) => Edits['corners'],
+): Promise<Page> {
   const {videoWidth: width, videoHeight: height} = video;
   if (!width || !height || video.readyState < 2) throw new Error('Waiting for camera. Try again.');
   if (width * height > 16_000_000) throw new Error('Choose a lower resolution.');
@@ -38,6 +41,7 @@ export async function capture(video: HTMLVideoElement): Promise<Page> {
     if (!context) throw new Error();
     // CSS mirroring only affects the preview. Snapshot once for both encodings.
     context.drawImage(video, 0, 0);
+    const corners = locate?.(canvas) ?? null;
     const thumb = video.ownerDocument.createElement('canvas');
     const scale = 160 / Math.max(width, height);
     thumb.width = Math.max(1, Math.round(width * scale));
@@ -54,7 +58,7 @@ export async function capture(video: HTMLVideoElement): Promise<Page> {
       width,
       height,
       thumbnail,
-      edits: {corners: null, rotation: 0, preset: 'document', brightness: 0, contrast: 0},
+      edits: {corners, rotation: 0, preset: 'document', brightness: 0, contrast: 0},
     };
   } catch {
     throw new Error('Capture failed. Try a lower resolution.');
