@@ -42,19 +42,47 @@ export async function seal(page: Page, key: CryptoKey, epoch: number, seq: numbe
   return sealed;
 }
 
-// Bound the decode before giving an incoming JPEG to the browser. Camera
-// canvas encoders write baseline or progressive JPEG with explicit size.
+// WebKit canvas JPEGs can contain EXIF. The PDF embeds original JPEGs
+// directly, so any orientation that changes the browser view is ambiguous,
+// even a half-turn that leaves the dimensions unchanged.
+function checkExif(segment: DataView) {
+  if (segment.getUint32(0) !== 0x45786966 || segment.getUint16(4) !== 0) return;
+  const little = segment.getUint16(6) === 0x4949;
+  if ((!little && segment.getUint16(6) !== 0x4d4d) || segment.getUint16(8, little) !== 42)
+    throw new Error();
+  const directory = 6 + segment.getUint32(10, little);
+  const count = segment.getUint16(directory, little);
+  for (let n = 0; n < count; n++) {
+    const entry = directory + 2 + 12 * n;
+    if (segment.getUint16(entry, little) !== 0x0112) continue;
+    if (
+      segment.getUint16(entry + 2, little) !== 3 ||
+      segment.getUint32(entry + 4, little) !== 1 ||
+      segment.getUint16(entry + 8, little) !== 1
+    )
+      throw new Error();
+  }
+}
+
+// Bound the decode before giving an incoming JPEG to the browser. Canvas
+// writes baseline or progressive JPEG with three 8-bit components.
 function jpegSize(view: DataView) {
   if (view.getUint16(0) !== 0xffd8) throw new Error();
-  for (let i = 2; i + 9 <= view.byteLength;) {
+  let size;
+  for (let i = 2; i + 2 <= view.byteLength;) {
     const marker = view.getUint16(i);
+    if (marker === 0xffda && size) return size;
     const length = view.getUint16(i + 2);
-    if (length < 2 || marker < 0xff00 || marker === 0xffda) break;
+    if (length < 2 || i + length + 2 > view.byteLength || marker < 0xff00 || marker === 0xffda)
+      break;
+    if (marker === 0xffe1)
+      checkExif(new DataView(view.buffer, view.byteOffset + i + 4, length - 2));
     if (marker === 0xffc0 || marker === 0xffc2) {
+      if (size || length !== 17 || view.getUint8(i + 4) !== 8 || view.getUint8(i + 9) !== 3) break;
       const height = view.getUint16(i + 5);
       const width = view.getUint16(i + 7);
       if (!height || !width || height * width > MAX_PIXELS) break;
-      return {width, height};
+      size = {width, height};
     }
     i += length + 2;
   }

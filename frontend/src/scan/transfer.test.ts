@@ -5,29 +5,37 @@ import {newSecret, scanKey, seal, unseal} from './transfer';
 
 function synthetic(width = 800, height = 1200): Page {
   // Only the header is needed for the bounds check before browser decode.
-  const data = Uint8Array.of(
-    255,
-    216,
-    255,
-    224,
+  const data = new Uint8Array([
+    0xff,
+    0xd8,
+    0xff,
+    0xe0,
     0,
     4,
     0,
     0,
-    255,
-    192,
+    0xff,
+    0xc0,
     0,
-    11,
+    17,
     8,
     height >> 8,
     height,
     width >> 8,
     width,
+    3,
     1,
+    0x22,
+    0,
+    2,
+    0x11,
     1,
-    0,
-    0,
-  );
+    3,
+    0x11,
+    1,
+    0xff,
+    0xda,
+  ]);
   const corners = frame({width, height});
   return {
     id: 'phone',
@@ -72,4 +80,60 @@ test('validate the phone frame before decoding and ignore an invalid crop', asyn
   expect(
     (await receive({...synthetic(), detectedCorners: frame({width: 2000, height: 2000})})).corners,
   ).toBeNull();
+});
+
+test('only ordinary three-component JPEGs with no EXIF transform can become originals', async () => {
+  const key = await scanKey(newSecret());
+  const page = synthetic();
+  async function receive(original: Blob) {
+    return unseal((await seal({...page, original}, key, 1, 1)).buffer, key, 1, 1);
+  }
+  const type = {type: 'image/jpeg'};
+  const gray = new Uint8Array(await page.original.arrayBuffer());
+  gray[17] = 1;
+  await expect(receive(new Blob([gray], type))).rejects.toThrow();
+  function oriented(value: number) {
+    // APP1 containing a big-endian TIFF directory with one Orientation tag.
+    const metadata = new Uint8Array([
+      255,
+      225,
+      0,
+      34,
+      69,
+      120,
+      105,
+      102,
+      0,
+      0,
+      77,
+      77,
+      0,
+      42,
+      0,
+      0,
+      0,
+      8,
+      0,
+      1,
+      1,
+      18,
+      0,
+      3,
+      0,
+      0,
+      0,
+      1,
+      0,
+      value,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+    ]);
+    return new Blob([page.original.slice(0, 2), metadata, page.original.slice(2)], type);
+  }
+  expect((await receive(oriented(1))).width).toBe(800);
+  await expect(receive(oriented(3))).rejects.toThrow();
 });

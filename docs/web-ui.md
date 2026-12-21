@@ -187,7 +187,8 @@ when ready to capture that sheet again.
 
 The live preview and detection stay on the phone. Each shot sends only
 the original JPEG and detected outline, encrypted in the browser with a
-key in the QR fragment. The phone uses HTTPS. Castle relays one encrypted
+key in the QR fragment. Desktop review requires ordinary colour JPEG
+captures with no EXIF rotation or reflection. The phone uses HTTPS. Castle relays one encrypted
 page at a time in memory, up to 16 MiB per page including framing. Lower
 the camera resolution if needed. The relay drops it on receipt, cancellation
 or expiry. Pairing uses no external QR or image processing service.
