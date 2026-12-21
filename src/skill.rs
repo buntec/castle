@@ -40,10 +40,12 @@ pub fn run(action: Action) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_DIRECTORY);
     }
     let parent = match options.read(true).open(&skills) {
         Err(e) if !install && e.kind() == ErrorKind::NotFound => {
+            #[cfg(unix)]
+            claude_link(&home, false)?;
             println!("Already absent: {}", path.display());
             return Ok(());
         }
@@ -71,7 +73,7 @@ fn stub() -> Result<String> {
         .context("Missing skill frontmatter")?;
     Ok(marked(&format!(
         "{metadata}\n---\n\n\
-         <!-- Managed by `castle skill install`. Remove with `castle skill remove`. -->\n\n\
+         <!-- Managed by `castle skill install`. Remove with `castle skill remove`. Editing this file stops castle from updating or removing it. -->\n\n\
          Run `castle skill show` and follow the guide it prints.\n\
          If this version of castle lacks that command, use `castle --help` and `castle COMMAND --help`.\n\
          If castle isn't installed, point the user to https://buntec.github.io/castle/install/ and stop.\n"
@@ -83,7 +85,7 @@ fn manage(path: &Path, install: bool) -> Result<&'static str> {
     let advice = if install {
         "Move it aside first. For an npx skills copy, run `npx skills remove castle`, then `castle skill install`."
     } else {
-        "Leaving it alone. Remove it manually if no longer needed."
+        "Leaving it alone. For an npx skills copy, run `npx skills remove castle`. Otherwise remove it manually if no longer needed."
     };
     match dir.symlink_metadata() {
         Ok(meta) => ensure!(

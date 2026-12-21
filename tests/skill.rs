@@ -185,9 +185,7 @@ impl Home {
         for action in ["install", "remove"] {
             let out = self.command().arg(action).output().unwrap();
             assert!(!out.status.success());
-            if action == "install" {
-                assert!(String::from_utf8_lossy(&out.stderr).contains("npx skills remove castle"));
-            }
+            assert!(String::from_utf8_lossy(&out.stderr).contains("npx skills remove castle"));
         }
     }
 }
@@ -266,6 +264,22 @@ fn preserves_manual_and_edited_files() {
 
 #[cfg(unix)]
 #[test]
+fn follows_a_symlink_to_the_shared_skills_directory() {
+    let home = Home::new();
+    fs::create_dir(home.0.join(".agents")).unwrap();
+    fs::create_dir_all(home.0.join("dot/skills")).unwrap();
+    let link = home.0.join(".agents/skills");
+    std::os::unix::fs::symlink("../dot/skills", &link).unwrap();
+    let stub = home.0.join("dot/skills/castle/SKILL.md");
+    home.run("install");
+    assert!(stub.is_file());
+    home.run("remove");
+    assert!(!stub.exists());
+    assert!(link.is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
 fn refuses_symlinked_directory_or_file() {
     use std::os::unix::fs::symlink;
     let home = Home::new();
@@ -297,6 +311,13 @@ fn manages_only_our_claude_link() {
     assert!(link.join("SKILL.md").is_file());
     home.run("remove");
     assert!(!link.is_symlink());
+
+    home.run("install");
+    fs::remove_dir_all(home.0.join(".agents")).unwrap();
+    assert!(link.is_symlink());
+    home.run("remove");
+    assert!(!link.is_symlink());
+    assert!(!home.0.join(".agents").exists());
 
     fs::create_dir(&link).unwrap();
     let out = home.command().arg("install").output().unwrap();

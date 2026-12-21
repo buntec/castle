@@ -56,8 +56,11 @@ ffmpeg = "/opt/ffmpeg/bin/ffmpeg"
 
 - `[tools]` accepts `pdftotext`, `pdfinfo`, `djvutxt`, `ffprobe`, `ffmpeg`,
   `pdftoppm`, `tesseract`, `bsdtar`, and `restic`. Each must point to an executable
-  file, or commands that validate tools fail. Tools run directly, never
-  through a shell.
+  file. Castle runs tools directly without a shell.
+- A missing or non-executable tool configured in `[tools]` causes commands
+  to fail even if they do not use that tool. The exceptions are `config`,
+  `info`, `skill`, `replicate-receive` and all `service` subcommands except
+  `service install`. Use `castle info` to find broken tool paths.
 - `backup.repository` and `backup.password_command` are passed to restic as
   `--repo` and `--password-command`, overriding `RESTIC_REPOSITORY` and
   `RESTIC_PASSWORD_COMMAND` respectively. Unset, restic's own environment
