@@ -28,14 +28,17 @@ test('append preserves order and identity and enforces both session limits', () 
   const pages = appendPage([first], page('b'));
   expect(pages[0]).toBe(first);
   expect(pages.map((p) => p.id)).toEqual(['a', 'b']);
-  for (const full of [Array<Page>(100).fill(first), [page('big', 128 * 1024 * 1024)]]) {
-    let rejected = false;
+  for (const [full, limit] of [
+    [Array<Page>(100).fill(first), '100-page'],
+    [[page('big', 128 * 1024 * 1024)], '128 MiB'],
+  ] as const) {
+    let message = '';
     try {
-      appendPage(full, first);
-    } catch {
-      rejected = true;
+      appendPage([...full], first);
+    } catch (error) {
+      message = (error as Error).message;
     }
-    expect(rejected).toBe(true);
+    expect(message.includes(limit)).toBe(true);
   }
 });
 

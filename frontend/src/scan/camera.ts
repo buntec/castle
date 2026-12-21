@@ -1,5 +1,4 @@
 import {useEffect, useState} from 'react';
-import {writeStored} from '../storage';
 
 export const CAMERA_KEY = 'castle-scan-camera';
 export const resolutions = ['4K', '1080p', '720p', 'Default'];
@@ -55,7 +54,7 @@ export async function openCamera(
     }
     stream = await request('');
   }
-  const stop = () => stream.getTracks().forEach(track => track.stop());
+  const stop = () => stream.getTracks().forEach((track) => track.stop());
   if (signal.aborted) {
     stop();
     return;
@@ -68,6 +67,8 @@ type Camera = {
   stream?: MediaStream;
   error?: string;
   torch?: boolean;
+  permanent?: boolean;
+  paused?: boolean;
 };
 
 export function useCamera(
@@ -79,12 +80,31 @@ export function useCamera(
 ) {
   const [camera, setCamera] = useState<Camera>({});
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [resume, setResume] = useState(0);
+
+  // Device discovery outlives a failed stream so another camera can be
+  // selected even if the browser's default camera was busy on first open.
+  useEffect(() => {
+    const media = navigator.mediaDevices;
+    if (!video || !media?.enumerateDevices || camera.permanent) return;
+    const controller = new AbortController();
+    const {signal} = controller;
+    const refresh = async () => {
+      const list = await media.enumerateDevices().catch(() => []);
+      if (!signal.aborted) setDevices(list.filter((d) => d.kind === 'videoinput' && d.deviceId));
+    };
+    media.addEventListener('devicechange', refresh, {signal});
+    if (camera.stream || camera.error) void refresh();
+    return () => controller.abort();
+  }, [video, camera]);
+
   useEffect(() => {
     if (!video) return;
     const media = navigator.mediaDevices;
     setCamera({});
     if (!window.isSecureContext || !media?.getUserMedia) {
       setCamera({
+        permanent: true,
         error: !window.isSecureContext
           ? 'Open Castle over HTTPS or localhost to use the camera.'
           : 'Open Castle in a browser with camera support.',
@@ -102,15 +122,21 @@ export function useCamera(
       stop();
       setCamera({error: cameraError(error)});
     }
-    const interrupt = () => fail();
-    const pauseWhenHidden = () => {
-      if (document.hidden) interrupt();
+    let paused = false;
+    const pause = () => {
+      if (signal.aborted) return;
+      paused = true;
+      stop();
+      setCamera({paused: true});
     };
-    const refresh = async () => {
-      const list = await media.enumerateDevices?.().catch(() => []);
-      if (!signal.aborted && list)
-        setDevices(list.filter((d) => d.kind === 'videoinput' && d.deviceId));
+    const visibility = () => {
+      if (document.hidden) pause();
+      else if (paused) {
+        paused = false;
+        setResume((n) => n + 1);
+      }
     };
+    const interrupt = () => (document.hidden ? pause() : fail());
     async function start(element: HTMLVideoElement) {
       const stream = await openCamera(media, device, resolution, mobile, signal);
       if (!stream || signal.aborted) return;
@@ -125,17 +151,18 @@ export function useCamera(
       if (track.readyState === 'ended' || track.muted) return interrupt();
       const caps = track.getCapabilities?.() as {torch?: boolean} | undefined;
       setCamera({stream, torch: caps?.torch});
-      const id = track.getSettings().deviceId;
-      if (id && device && !mobile) writeStored(CAMERA_KEY, id);
-      void refresh();
     }
-    document.addEventListener('visibilitychange', pauseWhenHidden, {signal});
-    window.addEventListener('pagehide', interrupt, {signal});
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('pageshow', visibility);
+    window.addEventListener('pagehide', pause, {signal});
     video.addEventListener('error', interrupt, {signal});
-    media.addEventListener('devicechange', refresh, {signal});
-    if (document.hidden) interrupt();
+    if (document.hidden) pause();
     else void start(video).catch(fail);
-    return stop;
-  }, [video, device, resolution, mobile, attempt]);
+    return () => {
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('pageshow', visibility);
+      stop();
+    };
+  }, [video, device, resolution, mobile, attempt, resume]);
   return {...camera, devices};
 }

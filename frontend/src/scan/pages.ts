@@ -19,8 +19,9 @@ export type Page = {
 
 export function appendPage(pages: Page[], page: Page): Page[] {
   const bytes = pages.reduce((sum, p) => sum + p.original.size, page.original.size);
-  if (pages.length >= 100 || bytes > 128 * 1024 * 1024) {
-    throw new Error('Scan limit reached. Start a new scan for more pages.');
+  if (pages.length >= 100) throw new Error('100-page limit reached. Start a new scan.');
+  if (bytes > 128 * 1024 * 1024) {
+    throw new Error('This page would exceed 128 MiB. Try a lower resolution or start a new scan.');
   }
   return [...pages, page];
 }

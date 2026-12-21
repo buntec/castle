@@ -125,10 +125,14 @@ store existing images.
   wait for the preview to settle. Mirroring leaves the capture unchanged.
 - If the camera stops, check the browser and system camera permissions,
   connect a camera, close other camera apps and choose **Retry**.
-  Hiding the tab also stops the camera.
+  If the default camera is busy, choose another in **Camera settings**.
+  Hiding the tab pauses the camera. Returning to the tab restarts it.
 - Frames are browser captures encoded as JPEG. Originals and thumbnails
-  stay in the tab, with up to 100 pages, 128 MiB of originals and 16
-  megapixels per frame. Only the desktop camera preference is remembered.
+  stay in the tab. A scan can hold 100 pages or 128 MiB of originals,
+  whichever comes first. In a Chromium test with a synthetic 4K document
+  and varying camera noise, 28–36 noisy pages fit. Lower the resolution
+  to fit more pages. Each frame can be up to 16 megapixels.
+  Only an explicit desktop camera selection is remembered.
   Closing the scanner or reloading loses the scan.
 
 ## Adding files
