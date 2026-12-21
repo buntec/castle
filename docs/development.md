@@ -82,11 +82,34 @@ GitHub macOS runners are scarce and frequently queue to timeout, so
 
 ### Testing Scan on devices
 
-Use a temporary store, a fresh browser profile and made-up printed pages.
-For example, put “Electricity invoice” and “2026-12-15” at the top of both
-sheets. Print “Jasmine” on the first and “Cinnamon” on the second in
-otherwise identical paragraphs. Use [the scanning guide](web-ui.md#scanning-pages)
-for setup. Record the camera, actual resolution, OS, browser, assistive
+Start with a fresh browser profile and a temporary store. From the
+repository root, run the following in a shell. Ingesting an empty folder
+creates the store. Open the printed sign-in link in the test profile.
+
+```sh
+(
+  set -e
+  work=$(mktemp -d)
+  echo "Test directory: $work"
+  export CASTLE_STORE="$work/store" XDG_DATA_HOME="$work/data"
+  export CASTLE_CONFIG="$work/config.toml"
+  touch "$CASTLE_CONFIG"
+  mkdir "$work/empty"
+  cargo run --locked -- ingest "$work/empty"
+  cargo run --locked -- serve --no-open --no-tailscale
+)
+```
+
+For phone tests, repeat with `--tailscale` in place of `--no-tailscale`
+after [setting up the tailnet](web-ui.md#over-tailscale). Stop the test
+server with Ctrl+C. The printed directory holds the test store and any
+tailnet login secret. Remove it when you finish testing.
+
+Use made-up printed pages. For example, put “Electricity invoice” and
+“2026-12-15” at the top of both sheets. Print “Jasmine” on the first
+and “Cinnamon” on the second in otherwise identical paragraphs.
+Follow [the scanning guide](web-ui.md#scanning-pages).
+Record the camera, actual resolution, OS, browser, assistive
 technology and any simulated conditions with the results.
 
 - On a laptop, deny permission, grant it and retry. Dim the light and
@@ -108,9 +131,10 @@ technology and any simulated conditions with the results.
   both words in page order in a searchable download. Repeat without OCR
   tools and verify ordinary save, download and **Add files** still work.
 - On a low-memory phone, increase batch size gradually. Record where
-  capture, rendering or downloading fails. Discard and reopen. Check
-  for a stopped camera, no restored pages or draft data in browser
-  storage, and only Castle requests in the network inspector.
+  capture, rendering or downloading fails. Discard the scan and check
+  that the camera stops. Reopen and check that the camera starts with
+  an empty strip. Check browser storage for drafts and the network
+  inspector for any requests outside Castle.
 
 ## Docs website
 
