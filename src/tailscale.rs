@@ -1,7 +1,7 @@
 //! `serve --tailscale`: the web UI on the tailnet, over HTTPS, through
 //! `tailscale serve`. Tailscale terminates TLS and forwards requests for
 //! `https://<machine>.<tailnet>.ts.net:<port>` to a second listener of
-//! `serve`'s, on 127.0.0.1. Everything arriving there needs the tailnet login
+//! `serve`'s, on 127.0.0.1. Store access there needs the tailnet login
 //! (see `web.rs`); telling the two apart by listener means no forwarded
 //! header has to be trusted.
 //!

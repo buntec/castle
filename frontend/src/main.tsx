@@ -8,6 +8,7 @@ import {App} from './App';
 import {readStored, writeStored} from './storage';
 import {THEME_KEY, configuredTheme, themeChoice} from './theme';
 import type {ThemeChoice} from './theme';
+import {PhoneRoute} from './scan/PhoneRoute';
 
 function Root() {
   // The same choice public/theme-init.js applied before the first paint.
@@ -33,7 +34,11 @@ function Root() {
   }, []);
   return (
     <Theme theme={themes[defaultThemeSlug]} mode={theme}>
-      <App theme={theme} onThemeChange={changeTheme} />
+      {location.pathname === '/scanner' ? (
+        <PhoneRoute />
+      ) : (
+        <App theme={theme} onThemeChange={changeTheme} />
+      )}
     </Theme>
   );
 }

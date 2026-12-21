@@ -21,9 +21,9 @@
 //! With `--tailscale`, a second listener on 127.0.0.1 serves the tailnet
 //! through `tailscale serve` (`tailscale.rs`): it answers only requests for
 //! the machine's tailnet name, from browsers signed in with a one-time code.
-//! Stored
-//! files are served sandboxed and, unless they are media a browser shows
-//! without running anything, as downloads.
+//! A separate scan-only capability allows a phone to send encrypted frames
+//! without a login (see `scan`). Stored files are served sandboxed and, unless
+//! they are media a browser shows without running anything, as downloads.
 //!
 //! Every request that reads the index takes the shared store lock just long
 //! enough to do so, without waiting for it: while an ingest or removal holds
@@ -34,6 +34,8 @@
 //! An upload is copied into `tmp/` without it, then published under the
 //! exclusive lock (see `web_ingest`). Requests that change something must
 //! come from the UI's own origin.
+
+mod scan;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -118,6 +120,7 @@ pub struct Options {
 
 struct App {
     root: PathBuf,
+    scans: scan::Scans,
     device: String,
     token: String,
     /// Includes the port: cookies are shared between ports of one host.
@@ -159,6 +162,7 @@ impl App {
             device,
             token,
             cookie,
+            scans: Default::default(),
             previews: Arc::new(tokio::sync::Semaphore::new(cores)),
             similar: Arc::default(),
             searchable: Arc::default(),
@@ -303,6 +307,9 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
             tailnet_listener = Some(l);
         }
         let app = Arc::new(app);
+        if app.tailnet.is_some() {
+            tokio::spawn(scan::reap(Arc::downgrade(&app)));
+        }
         let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
         if let Some(file) = &opts.link_file {
             // Not in the log: the link signs in.
@@ -523,6 +530,7 @@ fn router_for(app: Shared, side: Side) -> Router {
         .route("/dups/similar", get(similar))
         .route("/ocr", get(ocr_list).post(ocr_start))
         .route("/ocr/languages", get(ocr_languages))
+        .route("/ocr/scan-header", post(scan_header))
         .route("/ocr/cancel-waiting", post(ocr_cancel_waiting))
         .route("/ocr/{id}/cancel", post(ocr_cancel))
         .route(
@@ -536,20 +544,30 @@ fn router_for(app: Shared, side: Side) -> Router {
             post(ingest_check).layer(axum::extract::DefaultBodyLimit::max(CHECK_BODY_LIMIT)),
         )
         .route("/ingest/tag", post(ingest_tag))
+        .route(
+            "/scan",
+            post(scan::desktop).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
         .route("/tailnet", get(tailnet_status))
         .route("/tailnet/codes", post(tailnet_code))
         .layer(middleware::from_fn_with_state(
             (app.clone(), side),
             require_session,
         ));
-    // The one API route a browser without the cookie may use.
+    // Entry points without a cookie. Scan credentials never buy a cookie.
     let api = match side {
         Side::Local => api.route("/session", post(session)),
         // Anyone on the tailnet may try a code: read no more than one needs.
-        Side::Tailnet => api.route(
-            "/pair",
-            post(pair).layer(axum::extract::DefaultBodyLimit::max(1024)),
-        ),
+        Side::Tailnet => api
+            .route(
+                "/scan/phone",
+                post(scan::phone).layer(axum::extract::DefaultBodyLimit::max(1024)),
+            )
+            .route("/scan/page", post(scan::upload))
+            .route(
+                "/pair",
+                post(pair).layer(axum::extract::DefaultBodyLimit::max(1024)),
+            ),
     }
     .layer(middleware::from_fn_with_state(
         (app.clone(), side),
@@ -868,6 +886,7 @@ pub fn open_browser(url: &str, theme: Theme, wait: bool) -> Result<()> {
 // API
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -2186,6 +2205,51 @@ async fn installed_langs(app: &Shared) -> Result<Vec<String>, String> {
     Ok(app.ocr_installed.get_or_init(|| found).clone())
 }
 
+#[derive(Deserialize)]
+struct ScanLanguage {
+    lang: String,
+}
+
+// Independent of the queue, store locks and upload permits. Bound even the
+// body reads and keep the permit until a disconnected client's worker exits.
+async fn scan_header(
+    State(app): State<Shared>,
+    Query(q): Query<ScanLanguage>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let unavailable = || ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Scan naming unavailable");
+    let permit = SLOT.try_acquire().map_err(|_| unavailable())?;
+    let installed = installed_langs(&app).await.map_err(|_| unavailable())?;
+    let langs = ocr::check_langs(&q.lang, &installed, "scan languages").map_err(bad_request)?;
+    let jpeg = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        axum::body::to_bytes(req.into_body(), 16 << 20),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| bad_request("Cannot read scan"))?;
+
+    #[derive(Default)]
+    struct Cancel(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let guard = Cancel::default();
+    let cancel = guard.0.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        ocr::scan_header(&jpeg, &langs, &cancel)
+    })
+    .await
+    .ok()
+    .flatten()
+    .map(no_store)
+    .ok_or_else(unavailable)
+}
+
 async fn ocr_languages(State(app): State<Shared>) -> Result<Response, ApiError> {
     let (languages, error) = match installed_langs(&app).await {
         Ok(l) => {
@@ -3038,6 +3102,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_capabilities_and_delivery() {
+        use serde_json::{Value, json};
+        let (local, tailnet) = tailnet_apps();
+        let desktop = |body: Value| {
+            Request::post("/api/scan")
+                .header(header::HOST, "127.0.0.1:8001")
+                .header(header::COOKIE, "castle_session_8001=local-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let phone = |body: Value| tailnet_req("POST", "/api/scan/phone", None, &body.to_string());
+        let ok = async |app: &Router, req| {
+            let (status, headers, data) = call(app, req).await;
+            assert_eq!(status, StatusCode::OK, "{data}");
+            assert_eq!(headers[header::CACHE_CONTROL], NO_STORE);
+            assert!(!headers.contains_key(header::SET_COOKIE));
+            serde_json::from_str::<Value>(&data).unwrap()
+        };
+        let open = || desktop(json!({"action":"open"}));
+        let scan = ok(&local, open()).await;
+        let other = ok(&local, open()).await;
+        let owner = &scan["owner"];
+        assert_eq!(scan["url"], "https://box.tail1.ts.net:8001");
+        let claim = || phone(json!({"action":"claim","invite":scan["invite"]}));
+        let mut cross = claim();
+        cross
+            .headers_mut()
+            .insert(header::ORIGIN, "https://elsewhere.test".parse().unwrap());
+        assert_eq!(call(&tailnet, cross).await.0, StatusCode::FORBIDDEN);
+        let claimed = ok(&tailnet, claim()).await;
+        assert_eq!(call(&tailnet, claim()).await.0, StatusCode::GONE);
+        let token = claimed["token"].as_str().unwrap();
+        let status = || phone(json!({"action":"poll","token":token}));
+        assert_eq!(ok(&tailnet, status()).await["approved"], false);
+        for secret in [token, scan["invite"].as_str().unwrap()] {
+            let cookie = format!("__Host-castle_tailnet_8001={secret}");
+            for (method, path) in [("GET", "/api/info"), ("POST", "/api/scan")] {
+                let req = tailnet_req(method, path, Some(&cookie), "{}");
+                assert_eq!(call(&tailnet, req).await.0, StatusCode::UNAUTHORIZED);
+            }
+        }
+        let upload = |epoch, seq| {
+            let mut req = tailnet_req("POST", "/api/scan/page", None, "ciphertext");
+            req.headers_mut()
+                .insert("x-scan-token", token.parse().unwrap());
+            req.headers_mut()
+                .insert("x-scan-epoch", format!("{epoch}").parse().unwrap());
+            req.headers_mut()
+                .insert("x-scan-seq", format!("{seq}").parse().unwrap());
+            req
+        };
+        let poll = |approve: Value| {
+            desktop(
+                json!({"action":"poll","owner":owner,"epoch":1,"mode":"append","approve":approve}),
+            )
+        };
+        assert_eq!(
+            ok(&local, poll(Value::Null)).await["challenge"],
+            claimed["challenge"]
+        );
+        assert_eq!(call(&tailnet, upload(1, 1)).await.0, StatusCode::CONFLICT);
+        assert_eq!(call(&local, poll(json!("wrong"))).await.0, StatusCode::GONE);
+        ok(&local, poll(claimed["challenge"].clone())).await;
+        ok(&tailnet, upload(1, 1)).await;
+        assert_eq!(call(&tailnet, upload(1, 1)).await.0, StatusCode::CONFLICT);
+        let read = |id: &Value| desktop(json!({"action":"read","owner":id,"epoch":1,"seq":1}));
+        assert_eq!(
+            call(&local, read(&other["owner"])).await.0,
+            StatusCode::GONE
+        );
+        assert_eq!(
+            call(&local, read(&claimed["token"])).await.0,
+            StatusCode::GONE
+        );
+        for _ in 0..2 {
+            let (_, headers, body) = call(&local, read(owner)).await;
+            assert_eq!(headers[header::CACHE_CONTROL], NO_STORE);
+            assert_eq!(body, "ciphertext");
+        }
+        let ack = || {
+            desktop(
+                json!({"action":"poll","owner":owner,"epoch":1,"mode":"append","receipt":{"seq":1,"accepted":true}}),
+            )
+        };
+        ok(&local, ack()).await;
+        ok(
+            &local,
+            desktop(json!({"action":"poll","owner":owner,"epoch":1,"mode":"append","forget":1})),
+        )
+        .await;
+        assert_eq!(ok(&tailnet, status()).await["forget"], 1);
+        // Undo restores the same capture. The receipt remains final.
+        ok(&local, ack()).await;
+        let restored = ok(&tailnet, status()).await;
+        assert_eq!(restored["forget"], 0);
+        assert_eq!(restored["receipt"], json!({"seq":1,"accepted":true}));
+        ok(&tailnet, upload(1, 2)).await;
+        assert_eq!(ok(&local, ack()).await["pending"], 2);
+        ok(
+            &local,
+            desktop(json!({"action":"poll","owner":owner,"epoch":2,"mode":"pause"})),
+        )
+        .await;
+        assert_eq!(
+            ok(&tailnet, status()).await["receipt"],
+            json!({"seq":2,"accepted":false})
+        );
+        assert_eq!(call(&tailnet, upload(1, 3)).await.0, StatusCode::CONFLICT);
+        ok(&local, desktop(json!({"action":"close","owner":owner}))).await;
+        assert_eq!(call(&tailnet, status()).await.0, StatusCode::GONE);
+        assert_eq!(call(&tailnet, upload(1, 3)).await.0, StatusCode::GONE);
+    }
+
+    #[tokio::test]
     async fn tailnet_listener_signs_devices_in_with_one_time_codes() {
         let (local, tailnet) = tailnet_apps();
         let local_cookie = "castle_session_8001=local-secret";
@@ -3195,12 +3374,8 @@ mod tests {
 
     #[tokio::test]
     async fn without_tailscale_the_tailnet_is_off() {
-        let app = router(Arc::new(App::new(
-            PathBuf::from("/nonexistent"),
-            "test".into(),
-            "s".into(),
-            "c".into(),
-        )));
+        let base = || App::new("/nonexistent".into(), "test".into(), "s".into(), "c".into());
+        let app = router(Arc::new(base()));
         let (status, _, body) = call(&app, get("/api/tailnet", Some("c=s"))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, r#"{"state":"off"}"#);
@@ -3211,6 +3386,28 @@ mod tests {
             .unwrap();
         let (status, _, _) = call(&app, req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        let open = || {
+            Request::post("/api/scan")
+                .header(header::HOST, "127.0.0.1:1")
+                .header(header::COOKIE, "c=s")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"action":"open"}"#))
+                .unwrap()
+        };
+        let (status, _, body) = call(&app, open()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains("Tailscale"));
+
+        let starting = Tailnet::new(
+            std::path::Path::new("/nonexistent"),
+            8001,
+            1,
+            "token".into(),
+        );
+        let app = router(Arc::new(base().with_tailnet(Arc::new(starting))));
+        let (status, _, body) = call(&app, open()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("Tailscale is starting"));
     }
 
     fn sign_in_req(token: &str) -> Request<Body> {
@@ -4496,6 +4693,69 @@ mod tests {
             );
             assert!(!db::has_text(&conn, &hash).unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn scan_header_is_private_bounded_and_transient() {
+        let (_dir, store, _conn) = crate::ingest::tests::setup("web-scan-header");
+        let state = App::new(
+            store.root().to_path_buf(),
+            "web".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        );
+        // Exercise validation even on systems without Tesseract.
+        state.ocr_installed.set(vec!["eng".into()]).unwrap();
+        let app = router(Arc::new(state));
+        let post = |lang: &str, body: Body| {
+            Request::post(format!("/api/ocr/scan-header?lang={lang}"))
+                .header(header::HOST, "localhost:1")
+                .header(header::COOKIE, "castle_session_1=secret")
+                .header(header::ORIGIN, "http://localhost:1")
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .body(body)
+                .unwrap()
+        };
+        let mut signed_out = post("eng", Body::empty());
+        signed_out.headers_mut().remove(header::COOKIE);
+        assert_eq!(call(&app, signed_out).await.0, StatusCode::UNAUTHORIZED);
+        let mut foreign = post("eng", Body::empty());
+        foreign.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://evil.example"),
+        );
+        assert_eq!(call(&app, foreign).await.0, StatusCode::FORBIDDEN);
+        for lang in ["", "unknown"] {
+            assert_eq!(
+                call(&app, post(lang, Body::empty())).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            call(&app, post("eng", Body::from("not jpeg"))).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let blank = |width, height| {
+            let mut jpeg = std::io::Cursor::new(Vec::new());
+            image::GrayImage::from_pixel(width, height, image::Luma([255]))
+                .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+                .unwrap();
+            Body::from(jpeg.into_inner())
+        };
+        if !ocr::installed_languages().is_ok_and(|langs| langs.iter().any(|l| l == "eng")) {
+            return;
+        }
+        for oversized in [blank(4001, 100), blank(100, 1601)] {
+            assert_eq!(
+                call(&app, post("eng", oversized)).await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        let (status, headers, body) = call(&app, post("eng", blank(400, 200))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers[header::CACHE_CONTROL], NO_STORE);
+        assert_eq!(body, "[]");
     }
 
     #[tokio::test(flavor = "multi_thread")]
