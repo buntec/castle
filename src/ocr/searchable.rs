@@ -200,8 +200,14 @@ impl Options {
         } else {
             Dictionary::new()
         };
-        let name = format!("CastleOCR{}", form_id.0);
-        ensure!(!objects.has(name.as_bytes()), "PDF resource name conflict");
+        // Resource names are local to the page. Even an unused name in
+        // this dictionary may match the one we would normally choose.
+        let mut name = String::from("CastleOCR");
+        let mut suffix = 0;
+        while objects.has(name.as_bytes()) {
+            suffix += 1;
+            name = format!("CastleOCR{suffix}");
+        }
         let mut contents: Vec<_> = doc
             .get_page_contents(id)
             .into_iter()
@@ -398,10 +404,11 @@ mod tests {
             vec![width.into(), 792.into(), 0.into(), 0.into()],
         );
         page.set("CropBox", Object::Null);
-        let resources = page.get(b"Resources").unwrap().clone();
+        // The rotated page draws an image whose name our form would use.
+        let resources = dictionary! { "XObject" => dictionary! { "CastleOCR" => (5,0) } };
         let draw = doc.add_object(Stream::new(
             Dictionary::new(),
-            b"0 306 -396 0 408 24 cm /Im1 Do".to_vec(),
+            b"0 306 -396 0 408 24 cm /CastleOCR Do".to_vec(),
         ));
         let rotated = doc.add_object(dictionary! {
             "Type" => "Page", "Parent" => (2,0), "Rotate" => -270,
