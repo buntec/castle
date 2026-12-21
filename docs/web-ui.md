@@ -186,7 +186,8 @@ running Castle. You can skip any of them. Check **About** for the
 
 ### Use a phone as the desktop camera
 
-1. Run `castle serve --tailscale` and put both devices on the
+1. Run `castle serve --tailscale` or use the [background service](#in-the-background)
+   with `serve.tailscale = true`. Put both devices on the
    [same tailnet](#over-tailscale). Enable MagicDNS and HTTPS certificates.
    Sign in on the desktop. The desktop can use localhost.
    The phone needs the HTTPS address. A localhost-only server cannot pair.
@@ -194,7 +195,8 @@ running Castle. You can skip any of them. Check **About** for the
    with the phone and choose **Request pairing**. The code works once
    and expires in two minutes. Keep it private. The phone page clears
    the invitation from its address bar, but a QR reader may keep a history.
-   Use the **Scan** code here. The terminal QR code signs a device in.
+   If you started Castle in a terminal, its QR code signs a device in.
+   Use the **Scan** code here.
 3. Compare the six characters on both screens. Choose **Approve** only
    for your own matching phone. Otherwise cancel pairing.
    Allow the camera on the phone. This code gives no store access.
@@ -871,8 +873,10 @@ castle service uninstall
   `uninstall` are refused while `open`, `status`, `restart`, and `sign-out`
   work.
 - With `serve.tailscale = true` in config, the service serves the
-  [tailnet](#over-tailscale) too and removes its route on stop. It shows no QR
-  code; sign devices in with **Connect a device** in the UI.
+  [tailnet](#over-tailscale) too and removes its route on stop. The service
+  prints no startup QR code. In the UI, use **Connect a device** to sign
+  a device in or [**Use phone**](#use-a-phone-as-the-desktop-camera) in
+  **Scan** to pair a camera.
 
 ## Over Tailscale
 
@@ -958,11 +962,20 @@ may serve something else by now. For port 8071:
   session secret instead, for 400 days: a leaked link stops working at the next
   restart, a signed-in browser does not. `castle service sign-out` ends every
   such session.
-- The tailnet listener answers only the machine's tailnet host and port, and
-  serves the API only to browsers signed in with a one-time code. One-time codes
-  sign browsers in to the tailnet only (not on `127.0.0.1`), and the local
-  startup link does not sign in on the tailnet. Listeners are distinguished by
-  socket, so no forwarded header is trusted.
+- The tailnet listener answers only the machine’s tailnet host and port.
+  Store access requires signing in with a one-time code. Tailnet codes
+  work only on that listener and the local startup link works only on the
+  local listener. Castle distinguishes listeners by socket and ignores
+  forwarded headers.
+- [Phone pairing](#use-a-phone-as-the-desktop-camera) uses
+  `/api/scan/phone` and `/api/scan/page` on the tailnet without a login
+  cookie. The QR contains a single-use 256-bit invitation valid for two
+  minutes. After desktop approval, the phone can send captures to that
+  scan only. Its pairing secret grants no store access. The browsers
+  share an AES-GCM key via the QR fragment and never send it to Castle.
+  Castle holds one encrypted page per scan in memory (up to 16 MiB).
+  Pairing ends after 30 minutes or if either device loses contact with
+  Castle for 30 seconds.
 - One-time codes are 10 random characters (50 bits), work once and briefly, with
   at most 16 pending at once. The cookie (`__Host-castle_tailnet_<port>`) is
   `HttpOnly`, `Secure`, and `SameSite=Strict`; its `__Host-` prefix keeps other
@@ -986,10 +999,12 @@ may serve something else by now. For port 8071:
 - Deleting is allowed to every signed-in browser, local or tailnet, unless
   `serve.allow_remove = false`. A lost device that is signed in can delete
   files: sign it out with `--tailscale-reset`, or turn deleting off.
-- OCR and searchable export run `pdfinfo`, `pdftotext`, `pdftoppm`,
+- OCR, scan naming and searchable export run `pdfinfo`, `pdftotext`, `pdftoppm`,
   `tesseract` and, for some photos, `ffmpeg` directly without a shell.
-  They use installed language names and local files only. Searchable export
-  also parses stored PDFs inside the Castle process with `lopdf`.
+  They use installed languages and run locally. For scan naming,
+  `POST /api/ocr/scan-header` runs `tesseract` on the header pixels in
+  memory. Searchable export also parses stored PDFs inside the Castle
+  process with `lopdf`.
 - Only images (excluding SVG), video, audio, and PDFs render inline; everything
   else downloads.
 - The UI serves with `Content-Security-Policy: default-src 'self'`.
