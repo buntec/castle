@@ -18,21 +18,27 @@ import {PageEditor} from './PageEditor';
 export default function Scanner({onClose}: {onClose: () => void}) {
   const [pages, setPages] = useState<Page[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
-  const selected = pages.find((page) => page.id === editing);
+  const selectedIndex = pages.findIndex((page) => page.id === editing);
+  const selected = pages[selectedIndex];
   const strip = useRef<HTMLElement>(null);
   useEffect(() => {
     const row = strip.current;
-    const newest = row?.lastElementChild;
-    if (!row || !newest) return;
+    if (!row) return;
+    const target = selectedIndex < 0 ? row.lastElementChild : row.children[selectedIndex];
+    if (!target) return;
     // The new image may still be decoding when React commits the row.
     // Its width and the available space can also change on rotation.
     const observer = new ResizeObserver(() => {
-      row.scrollLeft = row.scrollWidth;
+      if (selectedIndex < 0) {
+        row.scrollLeft = row.scrollWidth;
+      } else {
+        target.scrollIntoView({block: 'nearest', inline: 'nearest'});
+      }
     });
-    observer.observe(newest);
+    observer.observe(target);
     observer.observe(row);
     return () => observer.disconnect();
-  }, [pages.length]);
+  }, [pages.length, selectedIndex]);
   const [phone, setPhone] = useState(false);
   const [discard, setDiscard] = useState(false);
   const close = () => {
@@ -114,6 +120,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
               <Button
                 key={page.id}
                 label={`Edit page ${i + 1}`}
+                aria-current={page === selected ? 'page' : undefined}
                 variant={page === selected ? 'primary' : 'ghost'}
                 onClick={() => setEditing(page.id)}
                 style={{height: 'auto', padding: 'var(--spacing-1)', flex: 'none'}}>
