@@ -6,11 +6,11 @@ export type Paper = (typeof papers)[number];
 export const qualities = {High: 0.94, Balanced: 0.85, Compact: 0.7};
 export type Quality = keyof typeof qualities;
 
-type Image = {width: number; height: number; blob: Blob};
+export type EncodedPage = {width: number; height: number; blob: Blob};
 
 // PDF points. Auto follows each image's aspect ratio with an A4 long edge.
 // Fixed sizes turn with the page and centre the entire image without clipping.
-export function placement({width, height}: Pick<Image, 'width' | 'height'>, paper: Paper) {
+export function placement({width, height}: Pick<EncodedPage, 'width' | 'height'>, paper: Paper) {
   const long = (297 * 72) / 25.4;
   const aspect = Math.min(width, height) / Math.max(width, height);
   const [shortSide, longSide] = {
@@ -29,7 +29,7 @@ export function placement({width, height}: Pick<Image, 'width' | 'height'>, pape
 // One JPEG XObject and one drawing command per page. Only numbers enter
 // the ASCII syntax. Blobs stay binary throughout, including final assembly.
 // No timestamp or filename in the bytes, so retrying gives the same content.
-export function pdf(images: Image[], paper: Paper) {
+export function pdf(images: EncodedPage[], paper: Paper) {
   const parts: BlobPart[] = [];
   const offsets = [0];
   let size = 0;
@@ -76,14 +76,14 @@ export function pdf(images: Image[], paper: Paper) {
   return new Blob(parts, {type: 'application/pdf'});
 }
 
-export async function buildPdf(
+export async function encodePages(
   pages: Page[],
-  paper: Paper,
   quality: Quality,
   signal: AbortSignal,
   progress: (page: number) => void,
+  render = renderPage,
 ) {
-  const images: Image[] = [];
+  const images: EncodedPage[] = [];
   let size = 0;
   for (const [i, page] of pages.entries()) {
     progress(i + 1);
@@ -91,7 +91,7 @@ export async function buildPdf(
     // browser JPEGs can be embedded without a second lossy encode.
     const direct =
       page.edits.preset === 'original' && page.original.type === 'image/jpeg' && quality === 'High';
-    const image = await renderPage(
+    const image = await render(
       {...page, jpegQuality: direct ? undefined : qualities[quality]},
       signal,
     );
@@ -103,5 +103,5 @@ export async function buildPdf(
       throw new Error('PDF images exceed 128 MiB. Lower the quality or save fewer pages.');
     images.push(image);
   }
-  return pdf(images, paper);
+  return images;
 }

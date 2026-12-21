@@ -1,7 +1,8 @@
 import {expect, test} from 'bun:test';
 import type {UploadReply, UploadStatus} from '../api';
-import {buildPdf, placement} from './pdf';
+import {encodePages, pdf as assemblePdf, placement} from './pdf';
 import type {Page} from './pages';
+import {renderPage} from './render';
 import {destinations, saveScan, scanEntries, scanName} from './save';
 
 function page(id: string, type = 'image/jpeg'): Page {
@@ -43,7 +44,8 @@ test('Auto follows each image, fixed paper centres it and turns for landscape', 
 
 test('local PDF embeds original JPEG streams in review order with byte-accurate cross references', async () => {
   const progress: number[] = [];
-  const pdf = await buildPdf(pages, 'Auto', 'High', signal, (i) => progress.push(i));
+  const images = await encodePages(pages, 'High', signal, (i) => progress.push(i));
+  const pdf = assemblePdf(images, 'Auto');
   expect(progress).toEqual([1, 2]);
   expect(pdf.type).toBe('application/pdf');
   const text = new TextDecoder('latin1').decode(await pdf.arrayBuffer());
@@ -58,6 +60,20 @@ test('local PDF embeds original JPEG streams in review order with byte-accurate 
     const offset = Number(lines[2 + i].slice(0, 10));
     expect(text.slice(offset).startsWith(`${i} 0 obj\n`)).toBe(true);
   }
+});
+
+test('changing paper reuses every encoded page without a new render', async () => {
+  let calls = 0;
+  const images = await encodePages(pages, 'High', signal, ignore, (page, signal) => {
+    calls++;
+    return renderPage(page, signal);
+  });
+  expect(calls).toBe(2);
+  const auto = assemblePdf(images, 'Auto');
+  const letter = assemblePdf(images, 'Letter');
+  expect((await auto.text()).includes('612.0000 792.0000')).toBe(false);
+  expect((await letter.text()).includes('612.0000 792.0000')).toBe(true);
+  expect(calls).toBe(2);
 });
 
 test('timestamp and numbered paths use actual formats and exact original bytes', async () => {
@@ -105,9 +121,31 @@ function reply(...statuses: UploadStatus[]): UploadReply {
   };
 }
 
+test('only upload phases change the announcement while percentages stay visible', async () => {
+  const phases: string[] = [];
+  const details: string[] = [];
+  await saveScan(
+    entries,
+    options,
+    signal,
+    ({phase, detail}) => {
+      if (phase !== phases.at(-1)) phases.push(phase);
+      details.push(detail);
+    },
+    null,
+    async (body, report) => {
+      report(body.size / 2);
+      report(body.size);
+      return phases.length === 1 ? reply('stored') : reply('stored', 'stored');
+    },
+  );
+  expect(phases).toEqual(['Saving PDF', 'Saving originals']);
+  expect(details.filter((detail) => detail.includes('%')).length).toBe(4);
+});
+
 test('a refused PDF never sends originals, even with Keep enabled', async () => {
   const bodies: Blob[] = [];
-  const result = await saveScan(entries, options, signal, ignore, async (body) => {
+  const result = await saveScan(entries, options, signal, ignore, null, async (body) => {
     bodies.push(body);
     return reply('removed');
   });
@@ -129,11 +167,18 @@ test('partial save identifies the skipped original and retries with the chosen f
     requests.push(body);
     return answers.shift()!;
   };
-  const first = await saveScan(entries, options, signal, ignore, send);
+  const first = await saveScan(entries, options, signal, ignore, null, send);
   expect(first.confirmed).toBe(2);
   expect(first.errors[0].includes('/Report/002.jpg')).toBe(true);
   expect(first.ocr).toBe('OCR queued.');
-  const second = await saveScan(entries, {...options, allowRemoved: true}, signal, ignore, send);
+  const second = await saveScan(
+    entries,
+    {...options, allowRemoved: true},
+    signal,
+    ignore,
+    first,
+    send,
+  );
   expect(second.confirmed).toBe(3);
   expect(second.errors).toEqual([]);
   const manifests = await Promise.all(
@@ -151,13 +196,48 @@ test('partial save identifies the skipped original and retries with the chosen f
   expect(manifests[3].tags).toEqual(['April']);
 });
 
+test('retry keeps the confirmed PDF and paths even across an interrupted retry and a changed draft', async () => {
+  const images = await encodePages(pages, 'High', signal, ignore);
+  const original = scanEntries(
+    entries.map((e) => e.path),
+    assemblePdf(images, 'A4'),
+    pages,
+  );
+  const changed = scanEntries(
+    destinations('Other', '/Other', pages).paths!,
+    assemblePdf(images, 'Letter'),
+    pages,
+  );
+  const requests: Blob[] = [];
+  const answers = [
+    reply('stored'),
+    reply('failed', 'stored'),
+    null,
+    reply('known'),
+    reply('stored', 'known'),
+  ];
+  const send = async (body: Blob) => {
+    requests.push(body);
+    const answer = answers.shift();
+    if (!answer) throw new Error('offline');
+    return answer;
+  };
+  const other = {...options, device: 'other', prefix: '/Other'};
+  const first = await saveScan(original, options, signal, ignore, null, send);
+  const offline = await saveScan(changed, other, signal, ignore, first, send);
+  const retry = await saveScan(changed, other, signal, ignore, offline, send);
+  expect(retry.confirmed).toBe(3);
+  expect(await requests[3].arrayBuffer()).toEqual(await requests[0].arrayBuffer());
+  expect(await requests[4].arrayBuffer()).toEqual(await requests[1].arrayBuffer());
+});
+
 test('unconfirmed replies keep the document retryable, OCR failure alone does not', async () => {
-  const offline = await saveScan(entries, options, signal, ignore, async () => {
+  const offline = await saveScan(entries, options, signal, ignore, null, async () => {
     throw new Error('offline');
   });
   expect(offline.confirmed).toBe(0);
   expect(offline.errors.length).toBe(1);
-  const stored = await saveScan([entries[0]], options, signal, ignore, async () => ({
+  const stored = await saveScan([entries[0]], options, signal, ignore, null, async () => ({
     ...reply('stored'),
     ocr_error: 'No tools',
   }));

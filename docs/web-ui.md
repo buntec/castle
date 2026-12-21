@@ -236,7 +236,8 @@ Escape returns to your pages without uploading them.
   **A4**, **Letter** and **Legal** fit the whole page, turning the paper
   for landscape images. **Quality** sets JPEG compression. Try **High**
   for fine print or **Compact** for smaller files. The images in a PDF
-  can total up to 128 MiB.
+  can total up to 128 MiB. Changing paper reuses the prepared images.
+  Changing quality encodes them again.
 - **Save** uploads just the PDF by default. **Keep original captures**
   also saves the full-resolution images in page order. For `Report.pdf`,
   look in `Report/001.jpg`, `Report/002.jpg` and so on. Extensions follow
@@ -256,7 +257,14 @@ Escape returns to your pages without uploading them.
 If saving stops, keep this tab open. The PDF goes first. Originals only
 start uploading once Castle confirms the PDF. **Cancel upload** stops
 further uploads. Anything already saved stays in the store, even if the
-reply was lost. **Retry** sends the files again. Castle accepts identical
+reply was lost. **Retry** sends the files again.
+
+Once the PDF is confirmed, Retry keeps its exact bytes, name, device and
+folder. The paper and quality controls also lock. Turn off **Keep original
+captures** to finish without the remaining originals. To change the PDF
+or destination, go **Back** and start a separate save.
+
+Castle accepts identical
 content at the same path and refuses to replace different content. Choose
 another name or folder for a collision. To restore content you removed,
 select **Ingest previously removed content** and retry. If you removed

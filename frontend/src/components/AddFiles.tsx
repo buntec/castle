@@ -211,7 +211,7 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
                 description={`The store's disk has ${bytes(info.free_bytes)} free. Files the store has already take no more space.`}
               />
             )}
-            {filing.fields}
+            {filing.fields()}
           </VStack>
         </LayoutContent>
       }

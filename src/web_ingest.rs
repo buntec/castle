@@ -473,10 +473,12 @@ fn scan_path(
         )
     };
     let collision = || {
-        Some(FileReply::failed(
-            None,
-            &anyhow!("Path already in use. Choose another PDF name or folder."),
-        ))
+        let message = if manifest.scan == Some(Scan::Capture) {
+            "Original path already in use. Turn off Keep original captures to finish without the remaining originals."
+        } else {
+            "Path already in use. Choose another PDF name or folder."
+        };
+        Some(FileReply::failed(None, &anyhow!(message)))
     };
     if let Some((_, _, previous)) = latest(path)? {
         if previous != hash {

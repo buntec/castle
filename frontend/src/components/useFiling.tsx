@@ -56,9 +56,10 @@ export function useFiling(initialFolder: string, active: boolean, onSignedOut?: 
     deviceError == null && prefix != null && tagError == null && !isTagPending
       ? {device, prefix, allowRemoved, ocr: isOcr, tags: tagNames}
       : null;
-  const fields = (
+  const fields = (lockDestination = false) => (
     <>
       <TextInput
+        isReadOnly={lockDestination}
         autoComplete="off"
         label="Device"
         labelTooltip="Logged as where the files come from, as castle ingest --device. Shown at the top of the Folders view."
@@ -67,6 +68,7 @@ export function useFiling(initialFolder: string, active: boolean, onSignedOut?: 
         status={deviceError != null ? {type: 'error', message: deviceError} : undefined}
       />
       <TextInput
+        isReadOnly={lockDestination}
         autoComplete="off"
         label="Folder"
         isOptional
