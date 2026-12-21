@@ -1,6 +1,7 @@
 import {expect, test} from 'bun:test';
 import {
   contain,
+  editableCorners,
   frame,
   inverse,
   layout,
@@ -241,4 +242,54 @@ test('small noise is smoothed while print edges gain contrast', () => {
   const noise = Math.abs(pixel(source, 10, 30)[0] - pixel(source, 11, 30)[0]);
   expect(noise < 4).toBe(true);
   expect(pixel(source, 20, 30)[0] - pixel(source, 21, 30)[0] > 90).toBe(true);
+});
+
+test('rounding past several frame edges keeps the crop editable without changing the detection', () => {
+  const source = {width: 640, height: 480};
+  const detected: Corners = [
+    {x: -0.5, y: 25},
+    {x: 600, y: -0.2},
+    {x: 640.4, y: 455},
+    {x: 20, y: 480.5},
+  ];
+  const expected: Corners = [
+    {x: 0, y: 25},
+    {x: 600, y: 0},
+    {x: 640, y: 455},
+    {x: 20, y: 480},
+  ];
+  expect(editableCorners(source, detected)).toEqual(expected);
+  expect(rectify(source, detected)).toEqual(rectify(source, expected));
+  expect(detected[0].x).toBe(-0.5);
+  const [a, b, c, d] = detected;
+  expect(editableCorners(source, [a, c, b, d])).toEqual(frame(source));
+  expect(editableCorners(source, [a, b, c, {x: -1, y: 25}])).toEqual(frame(source));
+});
+
+test('warm indoor light and mixed lighting balance to paper while saturated stamps stay red', () => {
+  for (const warm of [
+    [235, 205, 150],
+    [230, 200, 160],
+    [200, 170, 120],
+    [220, 200, 170],
+  ]) {
+    for (const mixed of [false, true]) {
+      const source = paper(360, 192);
+      for (let y = 0; y < source.height; y++) {
+        for (let x = 0; x < source.width; x++) {
+          const stamp = y >= 96 && y < 168 && x >= 120 && x < 192;
+          const t = mixed ? x / source.width : 0;
+          const colour = stamp ? [192, 22, 16] : warm.map((v) => v + (245 - v) * t);
+          source.data.set(colour, 4 * (y * source.width + x));
+        }
+      }
+      const {image} = processImage(source, {...defaults, autoRotate: false, deskew: false});
+      for (const x of [24, 90, 180, 255, 335]) {
+        const rgb = pixel(image, x, 40);
+        expect(Math.min(...rgb) >= 245 && Math.max(...rgb) - Math.min(...rgb) < 10).toBe(true);
+      }
+      const [r, g, b] = pixel(image, 155, 130);
+      expect(r > 170 && Math.max(g, b) < 55).toBe(true);
+    }
+  }
 });

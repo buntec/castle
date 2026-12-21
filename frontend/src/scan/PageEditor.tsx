@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Icon} from '@astryxdesign/core/Icon';
 import {InfoTip} from '@astryxdesign/core/InfoTip';
@@ -6,7 +6,16 @@ import {HStack} from '@astryxdesign/core/Layout';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Switch} from '@astryxdesign/core/Switch';
 import {Crosshair, RotateCw} from 'lucide-react';
-import {contain, frame, inverse, project, validCorners, type Corners} from './geometry';
+import {
+  clampPoint,
+  contain,
+  editableCorners,
+  frame,
+  inverse,
+  project,
+  validCorners,
+  type Corners,
+} from './geometry';
 import type {Edits, Page, Point} from './pages';
 import {renderPage, type Rendered} from './render';
 
@@ -18,49 +27,49 @@ const presets = [
   {value: 'bw', label: 'Black & white'},
 ];
 
+// The displayed image owns its URL independently of the next render job.
+// Keep the same img in place so it displays the last frame during a change.
+function useImage(blob?: Blob) {
+  const image = useRef<HTMLImageElement>(null);
+  useLayoutEffect(() => {
+    if (!blob || !image.current) return;
+    const url = URL.createObjectURL(blob);
+    image.current.src = url;
+    return () => URL.revokeObjectURL(url);
+  }, [blob]);
+  return image;
+}
+
 function usePreview(page: Page, cropping: boolean) {
-  const [result, setResult] = useState<{
-    page: Page;
-    cropping: boolean;
-    preview?: Rendered;
-    url?: string;
-    error?: string;
-  }>();
+  const [result, setResult] = useState<{page: Page; preview?: Rendered}>();
   useEffect(() => {
+    if (cropping || result?.page === page) return;
     const controller = new AbortController();
-    let url: string | undefined;
-    const request = cropping
-      ? {...page, edits: {...page.edits, preset: 'original' as const}}
-      : page;
-    renderPage(request, controller.signal)
-      .then((preview) => {
-        if (controller.signal.aborted) return;
-        url = URL.createObjectURL(preview.blob);
-        setResult({page, cropping, preview, url});
-      })
-      .catch(() => {
-        if (!controller.signal.aborted)
-          setResult({
-            page,
-            cropping,
-            error: 'Processing failed. Try Original or a lower resolution.',
-          });
-      });
-    return () => {
-      controller.abort();
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [page, cropping]);
-  return result?.page === page && result.cropping === cropping ? result : undefined;
+    renderPage(page, controller.signal).then(
+      (preview) => {
+        if (!controller.signal.aborted) setResult({page, preview});
+      },
+      () => {
+        if (!controller.signal.aborted) setResult({page});
+      },
+    );
+    return () => controller.abort();
+  }, [page, cropping, result]);
+  return {
+    pending: !cropping && result?.page !== page,
+    preview: result?.page.original === page.original ? result.preview : undefined,
+  };
 }
 
 export function PageEditor({page, onChange}: {page: Page; onChange: (edits: Edits) => void}) {
   const {edits} = page;
   const [crop, setCrop] = useState<Corners | null>(null);
-  const result = usePreview(page, !!crop);
-  const preview = result?.preview;
+  const {pending, preview} = usePreview(page, !!crop);
+  const image = useImage(crop ? undefined : preview?.blob);
   const original = edits.preset === 'original';
   const auto = edits.autoRotate ?? edits.rotation === 0;
+  // Count rapid manual turns from the latest edit even while rendering.
+  const rotation = auto ? (preview?.rotation ?? 0) : edits.rotation;
   const update = (change: Partial<Edits>) => onChange({...edits, ...change});
   return (
     <section
@@ -72,18 +81,38 @@ export function PageEditor({page, onChange}: {page: Page; onChange: (edits: Edit
         minHeight: 0,
         overflow: 'auto',
       }}>
-      {!result?.url ? (
-        <output style={{alignSelf: 'center', textAlign: 'center'}}>
-          {result?.error ?? 'Processing…'}
-        </output>
-      ) : crop ? (
-        <Crop page={page} url={result.url} corners={crop} onChange={setCrop} />
+      {crop ? (
+        <Crop page={page} corners={crop} onChange={setCrop} />
       ) : (
-        <img
-          alt="Processed page"
-          src={result.url}
-          style={{width: '100%', height: '100%', objectFit: 'contain'}}
-        />
+        <section
+          aria-label="Page preview"
+          aria-busy={pending}
+          style={{position: 'relative', minHeight: 0}}>
+          {preview && (
+            <img
+              ref={image}
+              alt="Processed page"
+              style={{position: 'absolute', width: '100%', height: '100%', objectFit: 'contain'}}
+            />
+          )}
+          {(pending || !preview) && (
+            <output
+              style={{
+                position: 'absolute',
+                top: 'var(--spacing-2)',
+                left: '50%',
+                transform: 'translateX(-50%)',
+                background: 'var(--color-background-surface)',
+                padding: 'var(--spacing-2)',
+                borderRadius: 'var(--radius-element)',
+                textAlign: 'center',
+              }}>
+              {pending
+                ? 'Processing…'
+                : 'Processing failed. Try Crop, Original or a lower resolution.'}
+            </output>
+          )}
+        </section>
       )}
       <HStack hAlign="center" vAlign="center" wrap="wrap" gap={2}>
         {crop ? (
@@ -104,16 +133,18 @@ export function PageEditor({page, onChange}: {page: Page; onChange: (edits: Edit
           <>
             <Selector
               label="Preset"
-              isLabelHidden
+              labelTooltip="Original skips all edits. Colour lightly corrects lighting. Document keeps colour while enhancing print. Grayscale removes colour. Black & white separates ink from paper."
               width="10rem"
               options={presets}
               value={edits.preset}
               onChange={(preset) => update({preset: preset as Edits['preset']})}
             />
-            <InfoTip content="Original skips all edits. Colour lightly corrects lighting. Document keeps colour while enhancing print. Auto rotate uses text direction and Deskew straightens tilted lines." />
             {!original && (
               <>
-                <Button label="Crop" onClick={() => setCrop(edits.corners ?? frame(page))} />
+                <Button
+                  label="Crop"
+                  onClick={() => setCrop(editableCorners(page, edits.corners))}
+                />
                 <Button
                   label="Rotate clockwise"
                   isIconOnly
@@ -123,17 +154,21 @@ export function PageEditor({page, onChange}: {page: Page; onChange: (edits: Edit
                     preview &&
                     update({
                       autoRotate: false,
-                      rotation: ((preview.rotation + 90) % 360) as Edits['rotation'],
+                      rotation: ((rotation + 90) % 360) as Edits['rotation'],
                     })
                   }
                 />
                 <Switch
                   label="Auto rotate"
+                  labelTooltip="Estimate text direction. Turn off to keep the current orientation."
                   value={auto}
-                  onChange={(enabled) => update({autoRotate: enabled, rotation: 0})}
+                  onChange={(enabled) =>
+                    update({autoRotate: enabled, rotation: enabled ? 0 : rotation})
+                  }
                 />
                 <Switch
                   label="Deskew"
+                  labelTooltip="Straighten small tilts in lines of print."
                   value={edits.deskew ?? true}
                   onChange={(deskew) => update({deskew})}
                 />
@@ -149,15 +184,13 @@ export function PageEditor({page, onChange}: {page: Page; onChange: (edits: Edit
 function Crop({
   page,
   corners,
-  url,
   onChange,
 }: {
   page: Page;
   corners: Corners;
-  url: string;
   onChange: (next: Corners) => void;
 }) {
-  const image = useRef<HTMLImageElement>(null);
+  const image = useImage(page.original);
   const [size, setSize] = useState({width: 0, height: 0});
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => setSize(entry.contentRect));
@@ -168,17 +201,13 @@ function Crop({
   const points = corners.map((point) => project(matrix, point));
   function move(i: number, point: Point) {
     const next: Corners = [...corners];
-    next[i] = {
-      x: Math.max(0, Math.min(page.width, point.x)),
-      y: Math.max(0, Math.min(page.height, point.y)),
-    };
+    next[i] = clampPoint(page, point);
     if (validCorners(page, next)) onChange(next);
   }
   return (
     <section aria-label="Crop" style={{position: 'relative', margin: 'var(--spacing-6)'}}>
       <img
         ref={image}
-        src={url}
         draggable={false}
         alt="Original capture"
         style={{position: 'absolute', width: '100%', height: '100%', objectFit: 'contain'}}
@@ -214,10 +243,12 @@ function Crop({
             const dy = Number(event.key === 'ArrowDown') - Number(event.key === 'ArrowUp');
             if (!dx && !dy) return;
             event.preventDefault();
-            const step = event.shiftKey ? 10 : 1;
+            if (!matrix[4]) return;
+            const step = (event.shiftKey ? 10 : 1) / matrix[4];
             move(i, {x: corners[i].x + dx * step, y: corners[i].y + dy * step});
           }}>
           <Button
+            aria-description={`X ${Math.round(corners[i].x)} of ${page.width}, Y ${Math.round(corners[i].y)} of ${page.height}. Use arrow keys to move, Shift for larger steps.`}
             label={['Top left', 'Top right', 'Bottom right', 'Bottom left'][i] + ' corner'}
             isIconOnly
             variant="primary"

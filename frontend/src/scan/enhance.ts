@@ -1,9 +1,37 @@
 import type {Raster} from './geometry';
 import type {Edits} from './pages';
 
+function paperLevel(hist: Uint32Array, channel: number, samples: number) {
+  let n = samples * 0.2;
+  let level = 255;
+  while (hist[channel * 256 + level] < n) n -= hist[channel * 256 + level--];
+  return level;
+}
+
+// Sample the whole page first. Judge ink relative to the light falling on
+// the sheet, so warm indoor lighting doesn't disqualify the paper itself.
+function paperWhite({width, height, data}: Raster) {
+  const hist = new Uint32Array(3 * 256);
+  const step = Math.ceil(Math.max(width, height) / 256);
+  let samples = 0;
+  for (let y = 0; y < height; y += step) {
+    for (let x = 0; x < width; x += step) {
+      const p = 4 * (y * width + x);
+      const high = Math.max(data[p], data[p + 1], data[p + 2]);
+      const low = Math.min(data[p], data[p + 1], data[p + 2]);
+      if (!data[p + 3] || high < 85 || low < high * 0.45) continue;
+      for (let k = 0; k < 3; k++) hist[k * 256 + data[p + k]]++;
+      samples++;
+    }
+  }
+  return [0, 1, 2].map((k) => paperLevel(hist, k, samples));
+}
+
 // Estimate paper from the light part of each tile, ignoring dark ink and
 // isolated highlights. Smoothly interpolate between tile centres to avoid seams.
-function paperGrid({width, height, data}: Raster) {
+function paperGrid(image: Raster) {
+  const {width, height, data} = image;
+  const [red, green, blue] = paperWhite(image);
   const tile = Math.max(24, Math.ceil(Math.max(width, height) / 36));
   const cols = Math.ceil(width / tile),
     rows = Math.ceil(height / tile);
@@ -22,9 +50,11 @@ function paperGrid({width, height, data}: Raster) {
         for (let i = left; i < right; i++) {
           const p = 4 * (j * width + i);
           // Exclude deskew padding, dark ink and saturated stamps.
-          const high = Math.max(data[p], data[p + 1], data[p + 2]);
-          const low = Math.min(data[p], data[p + 1], data[p + 2]);
-          if (!data[p + 3] || high < 85 || low < high * 0.72) continue;
+          if (!data[p + 3] || Math.max(data[p], data[p + 1], data[p + 2]) < 85) continue;
+          const r = data[p] / red,
+            g = data[p + 1] / green,
+            b = data[p + 2] / blue;
+          if (Math.min(r, g, b) < Math.max(r, g, b) * 0.55) continue;
           for (let k = 0; k < 3; k++) hist[k * 256 + data[p + k]]++;
           samples++;
         }
@@ -33,10 +63,7 @@ function paperGrid({width, height, data}: Raster) {
       const cell = y * cols + x;
       known.push(cell);
       for (let k = 0; k < 3; k++) {
-        let n = samples * 0.2;
-        let level = 255;
-        while (hist[k * 256 + level] < n) n -= hist[k * 256 + level--];
-        grid[cell * 3 + k] = level;
+        grid[cell * 3 + k] = paperLevel(hist, k, samples);
       }
     }
   }

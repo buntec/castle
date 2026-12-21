@@ -141,6 +141,8 @@ Select a thumbnail to pause the camera and edit that page. **Back**
 returns to capture. The strip shows the original captures. Processing
 uses the full camera image and stays in memory in this tab. Each edit
 starts from the same original, so changing presets keeps earlier edits.
+While **Processing…** is visible, the preview shows the last completed
+edit for that page.
 
 | Preset | Result |
 | --- | --- |
@@ -151,14 +153,15 @@ starts from the same original, so changing presets keeps earlier edits.
 | Black & white | Local thresholds for dark text against uneven paper |
 
 - Choose **Crop** and drag the four handles to the page corners on
-  the original. Use arrow keys for fine adjustments or Shift with an
-  arrow for larger steps. **Apply crop** straightens the page and
+  the original. Arrow keys move a handle one pixel on screen. Hold
+  Shift to move ten. **Apply crop** straightens the page and
   corrects perspective. **Full frame** restores the outer corners.
 - **Auto rotate** estimates which way is up from lines of print.
+  Turn it off to keep the current orientation through further edits.
   **Deskew** corrects small tilts up to about 10°. Check the result,
   especially for graphics, tables, sparse pages or scripts other than
-  mixed-case Latin text. Use **Rotate clockwise** to override the
-  orientation, or turn off either correction.
+  mixed-case Latin text. **Rotate clockwise** turns the page a quarter
+  turn and switches off **Auto rotate**.
 - If highlights have lost detail, try **Colour** or **Original**.
   If processing fails, try **Original** or capture at a lower resolution.
 

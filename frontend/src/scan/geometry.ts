@@ -32,6 +32,20 @@ export function validCorners({width, height}: Size, corners: Corners) {
   });
 }
 
+// Detection and pointer coordinates can fall just beyond a pixel edge.
+export function clampPoint({width, height}: Size, {x, y}: Point): Point {
+  return {x: Math.max(0, Math.min(width, x)), y: Math.max(0, Math.min(height, y))};
+}
+
+export function boundedCorners(source: Size, corners: Edits['corners']): Corners {
+  return corners ? (corners.map((point) => clampPoint(source, point)) as Corners) : frame(source);
+}
+
+export function editableCorners(source: Size, corners: Edits['corners']) {
+  const bounded = boundedCorners(source, corners);
+  return validCorners(source, bounded) ? bounded : frame(source);
+}
+
 export function contain(source: Size, view: Size, mirror = false): Matrix {
   const s = Math.min(view.width / source.width, view.height / source.height);
   const x = mirror ? -s : s;
@@ -83,8 +97,9 @@ function distance(a: Point, b: Point) {
 // Map the rectified page to its four source corners. Solve for the two
 // perspective coefficients by imposing the bottom right corner last.
 export function rectify(source: Size, corners: Edits['corners']) {
-  if (corners && !validCorners(source, corners)) throw new Error('Adjust the page corners.');
-  const [a, b, c, d] = corners ?? frame(source);
+  const bounded = boundedCorners(source, corners);
+  if (corners && !validCorners(source, bounded)) throw new Error('Adjust the page corners.');
+  const [a, b, c, d] = bounded;
   const width = Math.round(Math.max(distance(a, b), distance(d, c)));
   const height = Math.round(Math.max(distance(a, d), distance(b, c)));
   const bx = b.x - c.x,
