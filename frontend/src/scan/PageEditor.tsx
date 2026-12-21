@@ -432,11 +432,15 @@ function Crop({
   const image = useImage(page.original);
   const [active, setActive] = useState<number | null>(null);
   const loupe = useRef<HTMLCanvasElement>(null);
+  const firstCorner = useRef<HTMLButtonElement>(null);
   const grab = useRef<Point>({x: 0, y: 0});
   const [size, setSize] = useState({width: 0, height: 0});
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const source = image.current!;
+    setSize(source.getBoundingClientRect());
+    firstCorner.current?.focus({preventScroll: true});
     const observer = new ResizeObserver(([entry]) => setSize(entry.contentRect));
-    observer.observe(image.current!);
+    observer.observe(source);
     return () => observer.disconnect();
   }, []);
   const matrix = contain(page, size);
@@ -526,7 +530,9 @@ function Crop({
             transform: 'translate(-50%, -50%)',
             touchAction: 'none',
           }}
-          onFocus={() => setActive(i)}
+          onFocus={(event) => {
+            if (event.target.matches(':focus-visible')) setActive(i);
+          }}
           onBlur={() => setActive(null)}
           onLostPointerCapture={() => setActive(null)}
           onPointerDown={(event) => {
@@ -562,6 +568,7 @@ function Crop({
             move(i, {x: corners[i].x + dx * step, y: corners[i].y + dy * step});
           }}>
           <Button
+            ref={i === 0 ? firstCorner : undefined}
             aria-description={`X ${Math.round(corners[i].x)} of ${page.width}, Y ${Math.round(corners[i].y)} of ${page.height}. Use arrow keys to move, Shift for larger steps.`}
             label={['Top left', 'Top right', 'Bottom right', 'Bottom left'][i] + ' corner'}
             isIconOnly
