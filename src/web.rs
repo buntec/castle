@@ -21,9 +21,9 @@
 //! With `--tailscale`, a second listener on 127.0.0.1 serves the tailnet
 //! through `tailscale serve` (`tailscale.rs`): it answers only requests for
 //! the machine's tailnet name, from browsers signed in with a one-time code.
-//! Stored
-//! files are served sandboxed and, unless they are media a browser shows
-//! without running anything, as downloads.
+//! A separate scan-only capability allows a phone to send encrypted frames
+//! without a login (see `scan`). Stored files are served sandboxed and, unless
+//! they are media a browser shows without running anything, as downloads.
 //!
 //! Every request that reads the index takes the shared store lock just long
 //! enough to do so, without waiting for it: while an ingest or removal holds
@@ -34,6 +34,8 @@
 //! An upload is copied into `tmp/` without it, then published under the
 //! exclusive lock (see `web_ingest`). Requests that change something must
 //! come from the UI's own origin.
+
+mod scan;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -118,6 +120,7 @@ pub struct Options {
 
 struct App {
     root: PathBuf,
+    scans: scan::Scans,
     device: String,
     token: String,
     /// Includes the port: cookies are shared between ports of one host.
@@ -157,6 +160,7 @@ impl App {
             device,
             token,
             cookie,
+            scans: Default::default(),
             previews: Arc::new(tokio::sync::Semaphore::new(cores)),
             similar: Arc::default(),
             ocr_langs: crate::config::DEFAULT_OCR_LANG.to_string(),
@@ -300,6 +304,9 @@ pub fn serve(root: PathBuf, opts: Options) -> Result<()> {
             tailnet_listener = Some(l);
         }
         let app = Arc::new(app);
+        if app.tailnet.is_some() {
+            tokio::spawn(scan::reap(Arc::downgrade(&app)));
+        }
         let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
         if let Some(file) = &opts.link_file {
             // Not in the log: the link signs in.
@@ -532,20 +539,30 @@ fn router_for(app: Shared, side: Side) -> Router {
             post(ingest_check).layer(axum::extract::DefaultBodyLimit::max(CHECK_BODY_LIMIT)),
         )
         .route("/ingest/tag", post(ingest_tag))
+        .route(
+            "/scan",
+            post(scan::desktop).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
         .route("/tailnet", get(tailnet_status))
         .route("/tailnet/codes", post(tailnet_code))
         .layer(middleware::from_fn_with_state(
             (app.clone(), side),
             require_session,
         ));
-    // The one API route a browser without the cookie may use.
+    // Entry points without a cookie. Scan credentials never buy a cookie.
     let api = match side {
         Side::Local => api.route("/session", post(session)),
         // Anyone on the tailnet may try a code: read no more than one needs.
-        Side::Tailnet => api.route(
-            "/pair",
-            post(pair).layer(axum::extract::DefaultBodyLimit::max(1024)),
-        ),
+        Side::Tailnet => api
+            .route(
+                "/scan/phone",
+                post(scan::phone).layer(axum::extract::DefaultBodyLimit::max(1024)),
+            )
+            .route("/scan/page", post(scan::upload))
+            .route(
+                "/pair",
+                post(pair).layer(axum::extract::DefaultBodyLimit::max(1024)),
+            ),
     }
     .layer(middleware::from_fn_with_state(
         (app.clone(), side),
@@ -864,6 +881,7 @@ pub fn open_browser(url: &str, theme: Theme, wait: bool) -> Result<()> {
 // API
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -2898,6 +2916,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_capabilities_and_delivery() {
+        use serde_json::{Value, json};
+        let (local, tailnet) = tailnet_apps();
+        let desktop = |body: Value| {
+            Request::post("/api/scan")
+                .header(header::HOST, "127.0.0.1:8001")
+                .header(header::COOKIE, "castle_session_8001=local-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let phone = |body: Value| tailnet_req("POST", "/api/scan/phone", None, &body.to_string());
+        let ok = async |app: &Router, req| {
+            let (status, headers, data) = call(app, req).await;
+            assert_eq!(status, StatusCode::OK, "{data}");
+            assert_eq!(headers[header::CACHE_CONTROL], NO_STORE);
+            assert!(!headers.contains_key(header::SET_COOKIE));
+            serde_json::from_str::<Value>(&data).unwrap()
+        };
+        let open = || desktop(json!({"action":"open"}));
+        let scan = ok(&local, open()).await;
+        let other = ok(&local, open()).await;
+        let owner = &scan["owner"];
+        assert_eq!(scan["url"], "https://box.tail1.ts.net:8001");
+        let claim = || phone(json!({"action":"claim","invite":scan["invite"]}));
+        let mut cross = claim();
+        cross
+            .headers_mut()
+            .insert(header::ORIGIN, "https://elsewhere.test".parse().unwrap());
+        assert_eq!(call(&tailnet, cross).await.0, StatusCode::FORBIDDEN);
+        let claimed = ok(&tailnet, claim()).await;
+        assert_eq!(call(&tailnet, claim()).await.0, StatusCode::GONE);
+        let token = claimed["token"].as_str().unwrap();
+        let status = || phone(json!({"action":"poll","token":token}));
+        assert_eq!(ok(&tailnet, status()).await["approved"], false);
+        for secret in [token, scan["invite"].as_str().unwrap()] {
+            let cookie = format!("__Host-castle_tailnet_8001={secret}");
+            for (method, path) in [("GET", "/api/info"), ("POST", "/api/scan")] {
+                let req = tailnet_req(method, path, Some(&cookie), "{}");
+                assert_eq!(call(&tailnet, req).await.0, StatusCode::UNAUTHORIZED);
+            }
+        }
+        let upload = |epoch, seq| {
+            let mut req = tailnet_req("POST", "/api/scan/page", None, "ciphertext");
+            req.headers_mut()
+                .insert("x-scan-token", token.parse().unwrap());
+            req.headers_mut()
+                .insert("x-scan-epoch", format!("{epoch}").parse().unwrap());
+            req.headers_mut()
+                .insert("x-scan-seq", format!("{seq}").parse().unwrap());
+            req
+        };
+        let poll = |approve: Value| {
+            desktop(
+                json!({"action":"poll","owner":owner,"epoch":1,"mode":"append","approve":approve}),
+            )
+        };
+        assert_eq!(
+            ok(&local, poll(Value::Null)).await["challenge"],
+            claimed["challenge"]
+        );
+        assert_eq!(call(&tailnet, upload(1, 1)).await.0, StatusCode::CONFLICT);
+        assert_eq!(call(&local, poll(json!("wrong"))).await.0, StatusCode::GONE);
+        ok(&local, poll(claimed["challenge"].clone())).await;
+        ok(&tailnet, upload(1, 1)).await;
+        assert_eq!(call(&tailnet, upload(1, 1)).await.0, StatusCode::CONFLICT);
+        let read = |id: &Value| desktop(json!({"action":"read","owner":id,"epoch":1,"seq":1}));
+        assert_eq!(
+            call(&local, read(&other["owner"])).await.0,
+            StatusCode::GONE
+        );
+        assert_eq!(
+            call(&local, read(&claimed["token"])).await.0,
+            StatusCode::GONE
+        );
+        for _ in 0..2 {
+            let (_, headers, body) = call(&local, read(owner)).await;
+            assert_eq!(headers[header::CACHE_CONTROL], NO_STORE);
+            assert_eq!(body, "ciphertext");
+        }
+        let ack = || {
+            desktop(
+                json!({"action":"poll","owner":owner,"epoch":1,"mode":"append","receipt":{"seq":1,"accepted":true}}),
+            )
+        };
+        ok(&local, ack()).await;
+        ok(&tailnet, upload(1, 2)).await;
+        assert_eq!(ok(&local, ack()).await["pending"], 2);
+        ok(
+            &local,
+            desktop(json!({"action":"poll","owner":owner,"epoch":2,"mode":"pause"})),
+        )
+        .await;
+        assert_eq!(
+            ok(&tailnet, status()).await["receipt"],
+            json!({"seq":2,"accepted":false})
+        );
+        assert_eq!(call(&tailnet, upload(1, 3)).await.0, StatusCode::CONFLICT);
+        ok(&local, desktop(json!({"action":"close","owner":owner}))).await;
+        assert_eq!(call(&tailnet, status()).await.0, StatusCode::GONE);
+        assert_eq!(call(&tailnet, upload(1, 3)).await.0, StatusCode::GONE);
+    }
+
+    #[tokio::test]
     async fn tailnet_listener_signs_devices_in_with_one_time_codes() {
         let (local, tailnet) = tailnet_apps();
         let local_cookie = "castle_session_8001=local-secret";
@@ -3071,6 +3193,15 @@ mod tests {
             .unwrap();
         let (status, _, _) = call(&app, req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        let req = Request::post("/api/scan")
+            .header(header::HOST, "127.0.0.1:1")
+            .header(header::COOKIE, "c=s")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"action":"open"}"#))
+            .unwrap();
+        let (status, _, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains("Tailscale"));
     }
 
     fn sign_in_req(token: &str) -> Request<Body> {
