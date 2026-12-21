@@ -13,9 +13,12 @@ import {Camera, Settings, X} from 'lucide-react';
 import {readStored, writeStored} from '../storage';
 import {CAMERA_KEY, resolutions, useCamera} from './camera';
 import {appendPage, capture, type Page} from './pages';
+import {PageEditor} from './PageEditor';
 
 export default function Scanner({onClose}: {onClose: () => void}) {
   const [pages, setPages] = useState<Page[]>([]);
+  const [editing, setEditing] = useState<string | null>(null);
+  const selected = pages.find((page) => page.id === editing);
   const strip = useRef<HTMLElement>(null);
   useEffect(() => {
     const row = strip.current;
@@ -60,15 +63,19 @@ export default function Scanner({onClose}: {onClose: () => void}) {
           gap: 'var(--spacing-2)',
         }}>
         <HStack vAlign="center" gap={1} hAlign="between">
-          <SegmentedControl
-            label="Scan source"
-            size="sm"
-            value={phone ? 'phone' : 'camera'}
-            onChange={(source) => setPhone(source === 'phone')}>
-            <SegmentedControlItem value="camera" label="This camera" />
-            <SegmentedControlItem value="phone" label="Use phone" />
-          </SegmentedControl>
-          <InfoTip content="Press Space in the preview to capture. Pages stay in this tab until closed. Saving is not available yet." />
+          {selected ? (
+            <Button label="Back" onClick={() => setEditing(null)} />
+          ) : (
+            <SegmentedControl
+              label="Scan source"
+              size="sm"
+              value={phone ? 'phone' : 'camera'}
+              onChange={(source) => setPhone(source === 'phone')}>
+              <SegmentedControlItem value="camera" label="This camera" />
+              <SegmentedControlItem value="phone" label="Use phone" />
+            </SegmentedControl>
+          )}
+          <InfoTip content="Press Space in the preview to capture. Select a thumbnail to edit. Pages stay in this tab until closed. Saving is not available yet." />
           <Button
             label="Close scan"
             size="sm"
@@ -78,7 +85,17 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             onClick={close}
           />
         </HStack>
-        {phone ? (
+        {selected ? (
+          <PageEditor
+            key={selected.id}
+            page={selected}
+            onChange={(edits) =>
+              setPages((current) =>
+                current.map((page) => (page.id === selected.id ? {...page, edits} : page)),
+              )
+            }
+          />
+        ) : phone ? (
           <VStack vAlign="center" hAlign="center">
             <Text>
               Phone pairing is unavailable. Open Castle over HTTPS on your phone and choose Scan →
@@ -94,12 +111,18 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             aria-label="Scanned pages"
             style={{display: 'flex', overflowX: 'auto', gap: 'var(--spacing-2)'}}>
             {pages.map((page, i) => (
-              <img
+              <Button
                 key={page.id}
-                src={page.thumbnail}
-                alt={`Page ${i + 1}`}
-                style={{height: 'min(10dvh, 5rem)', flex: 'none'}}
-              />
+                label={`Edit page ${i + 1}`}
+                variant={page === selected ? 'primary' : 'ghost'}
+                onClick={() => setEditing(page.id)}
+                style={{height: 'auto', padding: 'var(--spacing-1)', flex: 'none'}}>
+                <img
+                  src={page.thumbnail}
+                  alt={`Page ${i + 1}`}
+                  style={{height: 'min(10dvh, 5rem)'}}
+                />
+              </Button>
             ))}
           </section>
         )}

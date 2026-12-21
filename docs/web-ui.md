@@ -135,6 +135,33 @@ store existing images.
   Only an explicit desktop camera selection is remembered.
   Closing the scanner or reloading loses the scan.
 
+### Correcting a page
+
+Select a thumbnail to pause the camera and edit that page. **Back**
+returns to capture. The strip shows the original captures. Processing
+uses the full camera image and stays in memory in this tab. Each edit
+starts from the same original, so changing presets keeps earlier edits.
+
+| Preset | Result |
+| --- | --- |
+| Original | Untouched capture, temporarily ignoring every edit |
+| Colour | Light colour and lighting correction |
+| Document (default) | Evens out shadows, balances paper colour and sharpens print while keeping coloured ink |
+| Grayscale | Document enhancement in shades of grey |
+| Black & white | Local thresholds for dark text against uneven paper |
+
+- Choose **Crop** and drag the four handles to the page corners on
+  the original. Use arrow keys for fine adjustments or Shift with an
+  arrow for larger steps. **Apply crop** straightens the page and
+  corrects perspective. **Full frame** restores the outer corners.
+- **Auto rotate** estimates which way is up from lines of print.
+  **Deskew** corrects small tilts up to about 10°. Check the result,
+  especially for graphics, tables, sparse pages or scripts other than
+  mixed-case Latin text. Use **Rotate clockwise** to override the
+  orientation, or turn off either correction.
+- If highlights have lost detail, try **Colour** or **Original**.
+  If processing fails, try **Original** or capture at a lower resolution.
+
 ## Adding files
 
 Click **Add files** in the header, or drop files or folders anywhere on the

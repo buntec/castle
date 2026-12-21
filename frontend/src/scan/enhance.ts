@@ -1,0 +1,144 @@
+import type {Raster} from './geometry';
+import type {Edits} from './pages';
+
+// Estimate paper from the light part of each tile, ignoring dark ink and
+// isolated highlights. Smoothly interpolate between tile centres to avoid seams.
+function paperGrid({width, height, data}: Raster) {
+  const tile = Math.max(24, Math.ceil(Math.max(width, height) / 36));
+  const cols = Math.ceil(width / tile),
+    rows = Math.ceil(height / tile);
+  const grid = new Float32Array(cols * rows * 3);
+  const hist = new Uint32Array(3 * 256);
+  const known: number[] = [];
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      const left = Math.floor((x * width) / cols),
+        right = Math.floor(((x + 1) * width) / cols);
+      const top = Math.floor((y * height) / rows),
+        bottom = Math.floor(((y + 1) * height) / rows);
+      hist.fill(0);
+      let samples = 0;
+      for (let j = top; j < bottom; j++) {
+        for (let i = left; i < right; i++) {
+          const p = 4 * (j * width + i);
+          // Exclude deskew padding, dark ink and saturated stamps.
+          const high = Math.max(data[p], data[p + 1], data[p + 2]);
+          const low = Math.min(data[p], data[p + 1], data[p + 2]);
+          if (!data[p + 3] || high < 85 || low < high * 0.72) continue;
+          for (let k = 0; k < 3; k++) hist[k * 256 + data[p + k]]++;
+          samples++;
+        }
+      }
+      if (samples < (right - left) * (bottom - top) * 0.05) continue;
+      const cell = y * cols + x;
+      known.push(cell);
+      for (let k = 0; k < 3; k++) {
+        let n = samples * 0.2;
+        let level = 255;
+        while (hist[k * 256 + level] < n) n -= hist[k * 256 + level--];
+        grid[cell * 3 + k] = level;
+      }
+    }
+  }
+  // Extend the nearest paper estimates into empty tiles so interpolation
+  // doesn't cast shadows or coloured halos back onto the page.
+  if (!known.length) grid.fill(245);
+  for (let i = 0; i < known.length; i++) {
+    const cell = known[i];
+    const x = cell % cols;
+    const neighbours = [cell - cols, cell + cols];
+    if (x) neighbours.push(cell - 1);
+    if (x + 1 < cols) neighbours.push(cell + 1);
+    for (const next of neighbours) {
+      if (grid[3 * next] !== 0) continue;
+      for (let k = 0; k < 3; k++) grid[3 * next + k] = grid[3 * cell + k];
+      known.push(next);
+    }
+  }
+  return {cols, rows, grid};
+}
+
+export function enhance(image: Raster, edits: Edits) {
+  const {width, height, data} = image;
+  const {preset, brightness, contrast} = edits;
+  if (preset === 'original') return;
+  const {grid, cols, rows} = paperGrid(image);
+  const document = preset !== 'colour';
+  const mono = preset === 'grayscale' || preset === 'bw';
+  const gain = (document ? 1.18 : 1) * 2 ** (contrast / 100);
+  const luma = new Uint8ClampedArray(width * height);
+  for (let y = 0; y < height; y++) {
+    const v = Math.max(0, Math.min(rows - 1, ((y + 0.5) * rows) / height - 0.5));
+    const iy = Math.floor(v),
+      dy = v - iy;
+    const next = iy + 1 < rows ? cols * 3 : 0;
+    for (let x = 0; x < width; x++) {
+      const u = Math.max(0, Math.min(cols - 1, ((x + 0.5) * cols) / width - 0.5));
+      const ix = Math.floor(u),
+        dx = u - ix;
+      const a = (iy * cols + ix) * 3;
+      const b = ix + 1 < cols ? a + 3 : a;
+      const i = (y * width + x) * 4;
+      if (!data[i + 3]) {
+        data[i + 3] = luma[i / 4] = 255;
+        continue;
+      }
+      for (let k = 0; k < 3; k++) {
+        const paper =
+          (1 - dy) * ((1 - dx) * grid[a + k] + dx * grid[b + k]) +
+          dy * ((1 - dx) * grid[a + next + k] + dx * grid[b + next + k]);
+        const value = data[i + k];
+        const balanced = document ? (value * 237) / paper : value * (0.6 + (0.4 * 245) / paper);
+        data[i + k] = (balanced - 128) * gain + 128 + brightness * 1.28;
+      }
+      luma[i / 4] = data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114;
+    }
+  }
+
+  // Smooth small deviations in flat areas. Sharpen only clear edges, using
+  // a single luminance correction to avoid coloured fringes on fine print.
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      const neighbours =
+        (luma[x ? i - 1 : i] +
+          luma[x + 1 < width ? i + 1 : i] +
+          luma[y ? i - width : i] +
+          luma[y + 1 < height ? i + width : i]) /
+        4;
+      const delta = luma[i] - neighbours;
+      const change =
+        Math.abs(delta) < 12
+          ? -delta * 0.65
+          : Math.max(-24, Math.min(24, delta * (document ? 0.42 : 0.18)));
+      for (let k = 0; k < 3; k++) data[i * 4 + k] = (mono ? luma[i] : data[i * 4 + k]) + change;
+    }
+  }
+  if (preset === 'bw') threshold(image, luma);
+}
+
+// Sliding box mean, with a floor to keep solid ink black. Reuse the
+// luminance buffer for sharpened values so thresholding is order independent.
+function threshold({width, height, data}: Raster, gray: Uint8ClampedArray) {
+  for (let i = 0; i < gray.length; i++) gray[i] = data[i * 4];
+  const r = Math.max(8, Math.round(Math.max(width, height) / 100));
+  const sums = new Uint32Array(width);
+  for (let y = -r; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (y + r < height) sums[x] += gray[(y + r) * width + x];
+      if (y > r) sums[x] -= gray[(y - r - 1) * width + x];
+    }
+    if (y < 0) continue;
+    const h = Math.min(y + r + 1, height) - Math.max(y - r, 0);
+    let sum = 0;
+    for (let x = -r; x < width; x++) {
+      if (x + r < width) sum += sums[x + r];
+      if (x > r) sum -= sums[x - r - 1];
+      if (x < 0) continue;
+      const w = Math.min(x + r + 1, width) - Math.max(x - r, 0);
+      const i = 4 * (y * width + x);
+      const level = Math.max(115, (sum / (w * h)) * 0.91);
+      data[i] = data[i + 1] = data[i + 2] = data[i] < level ? 0 : 255;
+    }
+  }
+}
