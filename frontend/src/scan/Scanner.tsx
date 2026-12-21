@@ -300,6 +300,7 @@ export function Viewfinder({
   guide,
   captureSettings,
   confirming,
+  paired = false,
   pause = 0,
   count,
   single,
@@ -308,6 +309,7 @@ export function Viewfinder({
   guide: Guide;
   captureSettings: ReturnType<typeof useCaptureSettings>;
   confirming: boolean;
+  paired?: boolean;
   pause?: number;
   count: number;
   single: boolean;
@@ -391,7 +393,8 @@ export function Viewfinder({
     guide.last = detection && {...detection, captureId: page.id};
     const pause = auto && !detection;
     if (pause) setAuto(false);
-    setFeedback(`Captured page ${count + 1}${pause ? ' · No outline. Auto capture paused.' : ''}`);
+    const feedback = paired ? 'Captured' : `Captured page ${count + 1}`;
+    setFeedback(feedback + (pause ? ' · No outline. Auto capture paused.' : ''));
   });
 
   useEffect(() => {
@@ -619,7 +622,7 @@ export function Viewfinder({
             />
           )}
           <Text>
-            {count} {count === 1 ? 'page' : 'pages'}
+            {count} {paired ? 'sent' : count === 1 ? 'page' : 'pages'}
           </Text>
         </HStack>
       )}

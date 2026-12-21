@@ -190,6 +190,11 @@ export function usePhone(
             {Math.floor(state.seconds / 60)}:{String(state.seconds % 60).padStart(2, '0')} left
           </Text>
         )}
+        {state?.approved && (
+          <Text>
+            {pages.length} {pages.length === 1 ? 'page' : 'pages'} in review
+          </Text>
+        )}
         {result && <output>{result}</output>}
         <HStack gap={2}>
           {state?.challenge && !state.approved && (

@@ -165,7 +165,9 @@ Closing it discards the pages. Use **Add files** to store existing images.
    for your own matching phone. Otherwise cancel pairing.
    Allow the camera on the phone. This code gives no store access.
    **Connect a device** is separate and grants full access.
-4. Capture on the phone and wait for the desktop receipt. Review and
+4. Capture on the phone and wait for the desktop receipt. The phone counts
+   successful transfers, including replacements. The desktop shows the
+   current page count. Review and
    arrange the pages on the desktop. Opening a page pauses the phone.
    **Insert** or **Retake** requests a single manual shot on a connected
    phone. **Back** resumes capture.

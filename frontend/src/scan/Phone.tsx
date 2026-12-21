@@ -265,6 +265,7 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
             guide={guide}
             captureSettings={settings}
             confirming={camera.busy}
+            paired
             pause={camera.pause}
             count={camera.count}
             single={camera.state.mode === 'single'}
