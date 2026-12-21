@@ -28,6 +28,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | file                | role                                                    |
 |---------------------|---------------------------------------------------------|
 | `src/main.rs`       | CLI, locking per command                                |
+| `src/skill.rs`      | embedded agent guide and `skill install/show/remove` |
 | `src/config.rs`     | the user's config file, `castle config`                 |
 | `src/store.rs`      | on-disk layout, permissions, lock                       |
 | `src/fsync.rs`      | durable syncs; on macOS, threads share a full flush     |

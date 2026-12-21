@@ -25,8 +25,9 @@ of the installed version.
 
 | commands | rule |
 |---|---|
-| `find` (without `--export`), `show`, `stats`, `dups`, `tags`, `config`, `info`, `ingest --dry-run`, `replicate --dry-run` | read only: run freely |
+| `find` (without `--export`), `show`, `stats`, `dups`, `tags`, `config`, `info`, `skill show`, `ingest --dry-run`, `replicate --dry-run` | read only: run freely |
 | `tag`, `untag`, `correct`, `ocr`, `ingest`, `export`, `find --export`, `open`, `replicate` | change the store or write files: first say what you will run and on how many files, then run it |
+| `skill install`, `skill remove` | only when the user asks |
 | `remove` | only after the user confirms, naming the files (names and hashes) |
 
 - `remove` deletes content for good and scrubs it from the log. It cannot be
@@ -36,7 +37,7 @@ of the installed version.
   `config init` unless asked. Never touch files inside the store directory: export copies instead.
 - Never send file contents, names or paths to outside services (web search,
   APIs, issue trackers). `--near` resolves places offline.
-- Every command, `find` too, waits while another changes the store (an
+- Every store command, `find` too, waits while another changes the store (an
   ingest, a removal); one that changes the store also waits for a backup
   (`castle backup`, `castle locked`). That is not a hang: say what it is waiting for.
   `castle serve` may run meanwhile; it does not block commands.

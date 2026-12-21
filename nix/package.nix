@@ -75,6 +75,7 @@ rustPlatform.buildRustPackage {
       ../Cargo.lock
       ../build.rs
       ../src
+      ../skills/castle/SKILL.md
       ../data
       frontend
     ];

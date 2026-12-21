@@ -60,5 +60,5 @@ castle replicate user@nas:castle
 | [Backups](backups.md) | `castle backup` and `restore` with restic, other tools, replicas, log recovery |
 | [Store](store.md) | On-disk layout, crash safety, log replay, `verify`, `remove`, replication |
 | [Store format 1](store-format.md) | Formal specification of the on-disk format |
-| [Agent skill](agent-skill.md) | Using Castle from coding agents (`npx skills add buntec/castle`) |
+| [Agent skill](agent-skill.md) | Using Castle from coding agents (`castle skill install`) |
 | [Development](development.md) | Building, testing, CI, frontend, docs website |

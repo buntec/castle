@@ -13,6 +13,7 @@ Optional. Sets defaults for CLI flags so you do not have to repeat them.
 - Uses the same path on macOS and Linux (not `~/Library/Application Support`).
 - A missing file at the default path uses built-in defaults; an unreadable file
   (bad permissions, dangling symlink) is an error.
+- [`castle skill`](commands.md#skill) ignores the config file.
 - An empty `CASTLE_CONFIG` or `CASTLE_STORE` counts as unset.
 - `castle config init` writes a commented example file and never overwrites an
   existing one.
@@ -55,8 +56,11 @@ ffmpeg = "/opt/ffmpeg/bin/ffmpeg"
 
 - `[tools]` accepts `pdftotext`, `pdfinfo`, `djvutxt`, `ffprobe`, `ffmpeg`,
   `pdftoppm`, `tesseract`, `bsdtar`, and `restic`. Each must point to an executable
-  file, or all commands except `config` fail. Tools run directly, never
-  through a shell.
+  file. Castle runs tools directly without a shell.
+- A missing or non-executable tool configured in `[tools]` causes commands
+  to fail even if they do not use that tool. The exceptions are `config`,
+  `info`, `skill`, `replicate-receive` and all `service` subcommands except
+  `service install`. Use `castle info` to find broken tool paths.
 - `backup.repository` and `backup.password_command` are passed to restic as
   `--repo` and `--password-command`, overriding `RESTIC_REPOSITORY` and
   `RESTIC_PASSWORD_COMMAND` respectively. Unset, restic's own environment

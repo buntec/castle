@@ -37,6 +37,7 @@ mod remote;
 mod replicate;
 mod secret;
 mod service;
+mod skill;
 mod source_path;
 mod store;
 mod tailscale;
@@ -293,6 +294,9 @@ enum Cmd {
         #[arg(long, value_name = "COMMAND")]
         remote_castle: Option<String>,
     },
+    /// Manage the agent skill for this user
+    #[command(subcommand)]
+    Skill(skill::Action),
     /// The other end of `replicate HOST:PATH`, run there over SSH: replicates
     /// into the store at `to` from the store at the other end of stdin and
     /// stdout
@@ -540,6 +544,9 @@ fn main() -> Result<()> {
         mount::check_version()?;
         #[cfg(not(target_os = "macos"))]
         anyhow::bail!("castle mount is not supported yet on this system");
+    }
+    if let Cmd::Skill(action) = cli.cmd {
+        return skill::run(action);
     }
     // The other end of `replicate HOST:PATH` is given its store, and reads
     // no config file: a config there must not redirect or break it.
@@ -1212,6 +1219,7 @@ fn run(
         | Cmd::Service { .. }
         | Cmd::Ocr { .. }
         | Cmd::Replicate { .. }
+        | Cmd::Skill(_)
         | Cmd::ReplicateReceive { .. }
         | Cmd::Info { .. }
         | Cmd::Config { .. } => {
