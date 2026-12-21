@@ -396,7 +396,9 @@ folder can still occupy the name.
 | The tab runs low on memory | Save while the tab is still open. Use smaller batches and lower camera resolution for future shots. A browser can close the tab before Castle reaches its limits. Unsaved pages cannot be recovered. |
 | Upload stopped | Keep the review open and [retry the same save](#saving-a-scan). Check for a saved PDF before starting over. |
 | No suggestion or wrong heading | Check the first page, orientation and languages. Small print can make a body line look like the title. Enter a name manually. |
-| Search misses a saved PDF | Check the OCR queue and clear search filters. If the PDF has no text, open its details and choose **OCR** after installing the tools and languages. Requesting a name or downloading a searchable copy alone leaves the index unchanged. |
+| The saved filename is missing from results | Clear search filters and check the destination in [Folders](#folders). Identical PDFs saved under different names share one search result. |
+| Search misses words in a saved PDF | Check the OCR queue. **OCR new scans** only queues new content. Open the PDF’s details and choose **OCR** if available. Neither naming nor searchable export adds text to the index. |
+| Newly installed OCR tools or languages are missing | Finish saving any open scan and let running jobs finish. Restart `castle serve` or run `castle service restart`, then reopen the web UI. Check **About** for the tools and **OCR** for the languages. |
 
 ## Adding files
 
