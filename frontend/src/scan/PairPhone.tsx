@@ -11,7 +11,8 @@ import {
   request,
   watch,
   type Mode,
-  type Receipt,
+  Receiver,
+  nextRead,
   type Status,
 } from './link';
 import {newSecret, scanKey, receivedPage, unseal} from './transfer';
@@ -39,6 +40,7 @@ async function invite() {
 export function usePhone(
   enabled: boolean,
   mode: Mode,
+  pages: Page[],
   onPage: (page: Page) => void,
   onLost: () => void,
 ) {
@@ -46,12 +48,17 @@ export function usePhone(
   const [attempt, restart] = useState(0);
   const approve = useRef<string | null>(null);
   const current = useRef({epoch: 0, mode});
+  const receiver = useRef<Receiver | null>(null);
+  const removed = useEffectEvent((last: Receiver['last']) =>
+    last && !pages.some((page) => page.id === last.id) ? last.seq : undefined,
+  );
   const accept = useEffectEvent(onPage);
   const lost = useEffectEvent(onLost);
 
   // Each change of intent cancels captures, even if the phone misses a
   // short pause or a JPEG finishes decoding after Cancel.
   useLayoutEffect(() => {
+    receiver.current?.cancel();
     current.current = {mode, epoch: current.current.epoch + 1};
   }, [mode]);
 
@@ -59,12 +66,15 @@ export function usePhone(
     setPair({});
     approve.current = null;
     if (!enabled || attempt < 0) return;
+    const inbox = new Receiver();
+    receiver.current = inbox;
     let closed = false;
     let owner: string;
     let stop: (() => void) | undefined;
     function close() {
       closed = true;
       stop?.();
+      inbox.cancel();
       if (owner) {
         closeLink(DESKTOP, {owner});
         owner = '';
@@ -80,13 +90,38 @@ export function usePhone(
       owner = id;
       if (closed) return close();
       setPair({qr});
-      let receipt: Receipt | undefined;
+      function receive(seq: number, epoch: number) {
+        void inbox
+          .receive(
+            seq,
+            async (signal) => {
+              const frame = await request(DESKTOP, {action: 'read', owner, epoch, seq}, signal);
+              const data = await frame.arrayBuffer();
+              try {
+                return await receivedPage(await unseal(data, key, epoch, seq));
+              } catch {
+                return null;
+              }
+            },
+            accept,
+          )
+          .then((result) => {
+            if (!closed && result) setPair((prev) => ({...prev, result}));
+          });
+      }
       stop = watch(
         async (signal) => {
           const intent = current.current;
           const res = await request(
             DESKTOP,
-            {action: 'poll', owner, ...intent, approve: approve.current, receipt},
+            {
+              action: 'poll',
+              owner,
+              ...intent,
+              approve: approve.current,
+              receipt: inbox.receipt,
+              forget: removed(inbox.last),
+            },
             signal,
           );
           const state: State = await res.json();
@@ -98,35 +133,8 @@ export function usePhone(
             qr: state.challenge ? undefined : prev.qr,
             state,
           }));
-          // A repeated poll carries the same receipt until the server has
-          // advanced. Undo and retakes never reset this sequence.
-          const seq = state.pending;
-          if (!seq || seq === receipt?.seq || current.current !== intent || !state.connected)
-            return state.seconds;
-          const {epoch} = intent;
-          const frame = await request(DESKTOP, {action: 'read', owner, epoch, seq}, signal);
-          const data = await frame.arrayBuffer();
-          let page: Page | undefined;
-          try {
-            page = await receivedPage(await unseal(data, key, epoch, seq));
-          } catch {
-            // Reject corrupt or oversized frames without advancing review.
-          }
-          signal.throwIfAborted();
-          if (current.current !== intent) return state.seconds;
-          let result = 'Phone image unreadable. Try a lower resolution.';
-          let accepted = false;
-          if (page && intent.mode !== 'pause') {
-            try {
-              accept(page);
-              accepted = true;
-              result = `Received capture ${seq}`;
-            } catch (error) {
-              result = (error as Error).message;
-            }
-          }
-          receipt = {seq, accepted};
-          setPair((prev) => ({...prev, result}));
+          const seq = nextRead(state, intent, current.current, inbox.receipt);
+          if (seq) receive(seq, intent.epoch);
           return state.seconds;
         },
         () => {
@@ -207,5 +215,11 @@ export function usePhone(
       </VStack>
     </section>
   );
-  return {panel, connected};
+  const active = enabled && attempt >= 0 && (!!state || !!qr || !message);
+  const editorStatus = !state?.approved
+    ? 'Phone not paired'
+    : connected
+      ? 'Phone paused'
+      : 'Phone reconnecting…';
+  return {panel, active, connected, editorStatus};
 }

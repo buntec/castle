@@ -62,6 +62,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const pairing = usePhone(
     phone,
     discard || (selected && !placement) ? 'pause' : placement ? 'single' : 'append',
+    pages,
     accept,
     () => setPlacement(null),
   );
@@ -201,7 +202,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
               {crop ? <Text>Crop</Text> : <Button label="Back" onClick={stepBack} />}
               <output tabIndex={-1} ref={position}>
                 Page {selectedIndex + 1} of {pages.length}
-                {phone && (pairing.connected ? ' · Phone paused' : ' · Phone offline')}
+                {phone && ` · ${pairing.editorStatus}`}
               </output>
             </>
           ) : (
@@ -238,8 +239,9 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             insertionLimit={insertionLimit(pages)}
             count={pages.length}
             onMove={(to) => move(selected.id, to)}
+            captureDisabled={pairing.active && !pairing.connected}
             onCapture={(where) => {
-              if (!pairing.connected) setPhone(false);
+              if (!pairing.active) setPhone(false);
               setPlacement(where);
             }}
             onDelete={() => {
@@ -298,6 +300,7 @@ export function Viewfinder({
   guide,
   captureSettings,
   confirming,
+  pause = 0,
   count,
   single,
   onCapture,
@@ -305,6 +308,7 @@ export function Viewfinder({
   guide: Guide;
   captureSettings: ReturnType<typeof useCaptureSettings>;
   confirming: boolean;
+  pause?: number;
   count: number;
   single: boolean;
   onCapture: (page: Page) => void;
@@ -368,14 +372,17 @@ export function Viewfinder({
 
   // Undo in the camera can remove the shot still named in the status.
   const previousCount = useRef(count);
+  const previousPause = useRef(pause);
   useEffect(() => {
-    if (count < previousCount.current) {
-      setFeedback(auto ? 'Capture undone · Auto capture paused.' : 'Capture undone');
+    if (count < previousCount.current || pause !== previousPause.current) {
+      const message = count < previousCount.current ? 'Capture undone' : '';
+      setFeedback([message, auto && 'Auto capture paused.'].filter(Boolean).join(' · '));
       setRequest(null);
       setAuto(false);
     }
     previousCount.current = count;
-  }, [count, auto]);
+    previousPause.current = pause;
+  }, [count, auto, pause]);
 
   const reportCapture = useEffectEvent((page: Page, detection: Detection | null) => {
     onCapture(page);

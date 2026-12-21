@@ -10,6 +10,7 @@ import {
   closeLink,
   Ended,
   request,
+  shotAction,
   watch,
   type Mode,
   type Receipt,
@@ -18,11 +19,25 @@ import {
 import type {Page} from './pages';
 import {scanKey, seal} from './transfer';
 
-type State = Status & {mode: Mode; epoch: number; receipt: Receipt; pending: boolean};
-type Shot = {epoch: number; seq: number; body?: Uint8Array<ArrayBuffer>; upload?: AbortController};
+type State = Status & {
+  mode: Mode;
+  epoch: number;
+  receipt: Receipt;
+  pending: boolean;
+  forget: number;
+};
+type Shot = {
+  epoch: number;
+  seq: number;
+  id: string;
+  attempts: number;
+  body?: Uint8Array<ArrayBuffer>;
+  upload?: AbortController;
+};
 type Camera = {
   state: State;
   busy: boolean;
+  pause: number;
   count: number;
   notice: string;
   capture: (page: Page) => void;
@@ -30,6 +45,7 @@ type Camera = {
 
 function connect(
   fragment: string,
+  guide: Guide,
   update: (camera: Camera | null) => void,
   notify: (message: string) => void,
   finish: (message: string) => void,
@@ -40,6 +56,15 @@ function connect(
   let stop: (() => void) | undefined;
   let count = 0;
   let notice = '';
+  let last: {id: string; seq: number} | undefined;
+  let pause = 0;
+
+  function forget(id: string) {
+    if (guide.last?.captureId === id) guide.last = null;
+    // Avoid automatically resending the same page after Undo or a limit error.
+    pause++;
+  }
+
   function clear() {
     shot?.upload?.abort();
     shot = undefined;
@@ -54,6 +79,10 @@ function connect(
   async function upload(current: Shot) {
     const controller = new AbortController();
     current.upload = controller;
+    current.attempts++;
+    // Allow 30 seconds for setup plus one second per 64 KiB. Status
+    // requests continue independently and close() aborts an ongoing upload.
+    const timeout = 30000 + Math.ceil((current.body?.byteLength ?? 0) / 65536) * 1000;
     try {
       const response = await fetch('/api/scan/page', {
         method: 'POST',
@@ -66,7 +95,7 @@ function connect(
           'X-Scan-Seq': String(current.seq),
         },
         body: current.body,
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]),
       });
       if (response.status === 410 && shot === current)
         finish('Pairing ended. Check the desktop for the last page.');
@@ -89,16 +118,26 @@ function connect(
         const res = await request(PHONE, {action: 'poll', token}, signal);
         const state: State = await res.json();
         signal.throwIfAborted();
-        if (shot && state.receipt.seq === shot.seq) {
-          if (state.receipt.accepted) count++;
-          notice = state.receipt.accepted
-            ? `Desktop received capture ${shot.seq}`
-            : 'Page declined. Check the desktop.';
+        const action = shot && shotAction(shot, state);
+        if (shot && action === 'accepted') {
+          count++;
+          last = {id: shot.id, seq: shot.seq};
+          notice = `Desktop received capture ${shot.seq}`;
+          clear();
+        } else if (shot && (action === 'declined' || action === 'cancelled')) {
+          forget(shot.id);
+          notice =
+            action === 'declined'
+              ? 'Page declined. Check the desktop.'
+              : 'Capture cancelled on desktop';
           clear();
         }
-        if (shot && shot.epoch !== state.epoch) {
-          clear();
-          notice = 'Capture cancelled on desktop';
+        if (last && state.forget === last.seq) {
+          if (!shot) {
+            forget(last.id);
+            notice = 'Capture removed on desktop';
+          }
+          last = undefined;
         }
         if (!state.connected || !state.approved || state.mode === 'pause') {
           update(null);
@@ -110,12 +149,17 @@ function connect(
                 : ['Paused for desktop review', notice].filter(Boolean).join(' · '),
           );
         } else {
-          if (shot?.body && !shot.upload && !state.pending) void upload(shot);
+          if (action === 'retry' && shot?.body && !shot.upload) void upload(shot);
           function capture(page: Page) {
             if (closed || shot) throw new Error('Waiting for the desktop.');
-            const current: Shot = {epoch: state.epoch, seq: state.receipt.seq + 1};
+            const current: Shot = {
+              epoch: state.epoch,
+              seq: state.receipt.seq + 1,
+              id: page.id,
+              attempts: 0,
+            };
             shot = current;
-            update({state, busy: true, count, notice: 'Sending…', capture});
+            update({state, busy: true, pause, count, notice: 'Sending…', capture});
             void seal(page, key, current.epoch, current.seq)
               .then((body) => {
                 if (shot !== current) return;
@@ -124,6 +168,7 @@ function connect(
               })
               .catch(() => {
                 if (shot !== current) return;
+                forget(current.id);
                 clear();
                 notice = 'Cannot send. Try a lower resolution and a browser with JPEG support.';
               });
@@ -132,7 +177,12 @@ function connect(
             state,
             busy: !!shot,
             count,
-            notice: shot ? 'Waiting for desktop receipt…' : notice,
+            pause,
+            notice: !shot
+              ? notice
+              : shot.attempts >= 3 && !state.pending
+                ? 'Transfer keeps failing. Disconnect and retry at a lower resolution.'
+                : 'Waiting for desktop receipt…',
             capture,
           });
         }
@@ -246,6 +296,7 @@ export default function Phone() {
             guide={guide}
             captureSettings={settings}
             confirming={camera.busy}
+            pause={camera.pause}
             count={camera.count}
             single={camera.state.mode === 'single'}
             onCapture={camera.capture}
@@ -262,7 +313,7 @@ export default function Phone() {
                 setMessage('Requesting approval…');
                 setFragment('');
                 setActive(true);
-                close.current = connect(fragment, setCamera, setMessage, finish);
+                close.current = connect(fragment, guide, setCamera, setMessage, finish);
               }}
             />
           )}

@@ -3002,6 +3002,12 @@ mod tests {
             )
         };
         ok(&local, ack()).await;
+        ok(
+            &local,
+            desktop(json!({"action":"poll","owner":owner,"epoch":1,"mode":"append","forget":1})),
+        )
+        .await;
+        assert_eq!(ok(&tailnet, status()).await["forget"], 1);
         ok(&tailnet, upload(1, 2)).await;
         assert_eq!(ok(&local, ack()).await["pending"], 2);
         ok(
@@ -3177,12 +3183,8 @@ mod tests {
 
     #[tokio::test]
     async fn without_tailscale_the_tailnet_is_off() {
-        let app = router(Arc::new(App::new(
-            PathBuf::from("/nonexistent"),
-            "test".into(),
-            "s".into(),
-            "c".into(),
-        )));
+        let base = || App::new("/nonexistent".into(), "test".into(), "s".into(), "c".into());
+        let app = router(Arc::new(base()));
         let (status, _, body) = call(&app, get("/api/tailnet", Some("c=s"))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, r#"{"state":"off"}"#);
@@ -3193,15 +3195,28 @@ mod tests {
             .unwrap();
         let (status, _, _) = call(&app, req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let req = Request::post("/api/scan")
-            .header(header::HOST, "127.0.0.1:1")
-            .header(header::COOKIE, "c=s")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"action":"open"}"#))
-            .unwrap();
-        let (status, _, body) = call(&app, req).await;
+        let open = || {
+            Request::post("/api/scan")
+                .header(header::HOST, "127.0.0.1:1")
+                .header(header::COOKIE, "c=s")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"action":"open"}"#))
+                .unwrap()
+        };
+        let (status, _, body) = call(&app, open()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body.contains("Tailscale"));
+
+        let starting = Tailnet::new(
+            std::path::Path::new("/nonexistent"),
+            8001,
+            1,
+            "token".into(),
+        );
+        let app = router(Arc::new(base().with_tailnet(Arc::new(starting))));
+        let (status, _, body) = call(&app, open()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("Tailscale is starting"));
     }
 
     fn sign_in_req(token: &str) -> Request<Body> {

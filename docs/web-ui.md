@@ -170,11 +170,18 @@ Closing it discards the pages. Use **Add files** to store existing images.
    **Insert** or **Retake** requests a single manual shot on a connected
    phone. **Back** resumes capture.
 
-Keep both tabs open. Short interruptions retry the pending page automatically.
+Keep the phone tab in the foreground and the desktop tab visible and
+unminimised. Browsers can suspend background tabs and end pairing.
+Short interruptions retry the pending page automatically. While reconnecting,
+Insert and Retake wait for the phone. If transfers keep failing on a slow
+connection, disconnect, pair again and lower the phone camera resolution.
+If Castle reports that Tailscale is starting, wait and retry **New QR code**.
 If either tab loses contact for 30 seconds, or after 30 minutes paired,
 get a new QR code. Check the desktop thumbnails before repeating a shot.
 Disconnecting, switching to **This camera** or leaving ends pairing.
-Received pages stay in desktop review until discarded.
+Received pages stay in desktop review until discarded. Removing the last
+received capture or declining a page pauses Auto capture. Turn it back on
+when ready to capture that sheet again.
 
 The live preview and detection stay on the phone. Each shot sends only
 the original JPEG and detected outline, encrypted in the browser with a

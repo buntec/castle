@@ -5,7 +5,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use axum::body::{Bytes, to_bytes};
+use axum::body::Bytes;
 use serde_json::json;
 
 use super::*;
@@ -35,6 +35,8 @@ struct Scan {
     mode: Mode,
     pending: Option<Bytes>,
     receipt: Receipt,
+    // The most recent comparison the desktop removed from review.
+    forget: u32,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -111,6 +113,7 @@ pub(super) enum Desktop {
         epoch: u32,
         mode: Mode,
         receipt: Option<Receipt>,
+        forget: Option<u32>,
     },
     Read {
         owner: String,
@@ -130,9 +133,21 @@ pub(super) async fn desktop(
     let mut scans = app.scans.active();
     let owner = match &command {
         Desktop::Open => {
-            let Some(tailscale::Status::Serving { url }) = app.tailnet.as_ref().map(|t| t.status())
-            else {
-                return Err(not_found("phone scanning needs Castle over Tailscale"));
+            let url = match app.tailnet.as_ref().map(|t| t.status()) {
+                None => return Err(not_found("phone scanning needs Castle over Tailscale")),
+                Some(tailscale::Status::Starting) => {
+                    return Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Tailscale is starting. Try again shortly.",
+                    ));
+                }
+                Some(tailscale::Status::Error { message }) => {
+                    return Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("Tailscale unavailable. {message}"),
+                    ));
+                }
+                Some(tailscale::Status::Serving { url }) => url,
             };
             if scans.len() >= 4 {
                 return Err(ApiError::new(
@@ -157,6 +172,7 @@ pub(super) async fn desktop(
                 mode: Mode::Pause,
                 pending: None,
                 receipt: Receipt::default(),
+                forget: 0,
             });
             return Ok(no_store(
                 json!({ "owner": owner, "invite": invite, "url": url }),
@@ -191,6 +207,7 @@ pub(super) async fn desktop(
             mode,
             epoch,
             receipt,
+            forget,
             ..
         } => {
             let connected = scan.phone_seen.is_some_and(|seen| now - seen < OFFLINE);
@@ -208,6 +225,11 @@ pub(super) async fn desktop(
                 && r.seq == scan.receipt.seq + 1
             {
                 scan.finish(r.accepted);
+            }
+            if let Some(seq) = forget
+                && seq <= scan.receipt.seq
+            {
+                scan.forget = scan.forget.max(seq);
             }
             if epoch > scan.epoch {
                 if scan.pending.is_some() {
@@ -260,7 +282,7 @@ pub(super) async fn phone(
             Ok(no_store(json!({
                 "approved":scan.approved, "connected":now - scan.desktop_seen < OFFLINE,
                 "mode":scan.mode, "epoch":scan.epoch, "receipt":scan.receipt,
-                "pending":scan.pending.is_some(), "seconds":(scan.expires-now).as_secs()
+                "forget":scan.forget, "pending":scan.pending.is_some(), "seconds":(scan.expires-now).as_secs()
             })))
         }
         Phone::Close { token } => {
@@ -301,13 +323,32 @@ pub(super) async fn upload(State(app): State<Shared>, req: Request) -> Result<Re
     let _permit = UPLOADS
         .try_acquire()
         .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
-    let bytes = tokio::time::timeout(IDLE, to_bytes(body, MAX_PAGE))
-        .await
-        .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "upload timed out"))?
-        .map_err(|_| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "page too large"))?;
+    // Bound inactivity, not total duration. The two independent heartbeats
+    // must continue, and cancellation invalidates even a trickling upload.
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    loop {
+        let next =
+            std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut stream), cx));
+        let Some(chunk) = tokio::time::timeout(IDLE, next)
+            .await
+            .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "upload stalled"))?
+        else {
+            break;
+        };
+        let chunk = chunk.map_err(|_| bad_request("incomplete page"))?;
+        if chunk.len() > MAX_PAGE - bytes.len() {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "page too large",
+            ));
+        }
+        check(&app.scans.active())?;
+        bytes.extend_from_slice(&chunk);
+    }
     let mut scans = app.scans.active();
     let index = check(&scans)?;
-    scans[index].pending = Some(bytes);
+    scans[index].pending = Some(bytes.into());
     Ok(no_store(()))
 }
 
