@@ -49,6 +49,18 @@ export const grid = 32;
 const samples = 8;
 
 function inspect(gray: Uint8Array, w: number, [a, b, c, d]: Corners) {
+  // Map the unit square into the detected page by perspective projection.
+  // Linear interpolation along opposite edges shifts the print when the
+  // sheet tilts. Solve for the denominator using the far corner c.
+  const bx = b.x - c.x,
+    by = b.y - c.y;
+  const dx = d.x - c.x,
+    dy = d.y - c.y;
+  const ex = a.x - b.x + c.x - d.x,
+    ey = a.y - b.y + c.y - d.y;
+  const det = bx * dy - by * dx;
+  const g = (ex * dy - ey * dx) / det;
+  const h = (ey * bx - ex * by) / det;
   const ink: number[] = [];
   const means: number[] = [];
   let light = 0;
@@ -61,12 +73,13 @@ function inspect(gray: Uint8Array, w: number, [a, b, c, d]: Corners) {
       let clipped = 0;
       for (let j = 0; j < samples; j++) {
         const v = 0.1 + (0.8 * (row + (j + 0.5) / samples)) / grid;
-        const left = a.x + v * (d.x - a.x);
-        const top = a.y + v * (d.y - a.y);
+        const left = a.x + v * ((1 + h) * d.x - a.x);
+        const top = a.y + v * ((1 + h) * d.y - a.y);
         for (let i = 0; i < samples; i++) {
           const u = 0.1 + (0.8 * (col + (i + 0.5) / samples)) / grid;
-          const x = left + u * (b.x + v * (c.x - b.x) - left);
-          const y = top + u * (b.y + v * (c.y - b.y) - top);
+          const z = 1 + g * u + h * v;
+          const x = (left + u * ((1 + g) * b.x - a.x)) / z;
+          const y = (top + u * ((1 + g) * b.y - a.y)) / z;
           const k = Math.floor(y) * w + Math.floor(x);
           const value = gray[k];
           sum += interpolate(gray, w, x - 0.5, y - 0.5);

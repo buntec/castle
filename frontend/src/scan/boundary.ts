@@ -121,6 +121,40 @@ function* quadrilaterals(candidates: Line[]) {
   }
 }
 
+// Hough bins are two degrees wide. Fit a line through nearby transitions
+// to avoid turning a small rotation into spurious perspective distortion.
+function refine(gray: Uint8Array, w: number, a: Point, b: Point, n: Line) {
+  const length = distance(a, b);
+  let count = 0,
+    sumT = 0,
+    sumD = 0,
+    sumTT = 0,
+    sumTD = 0;
+  for (let i = 1; i < 48; i++) {
+    const t = (length * i) / 48;
+    const x = a.x + n.y * t;
+    const y = a.y - n.x * t;
+    const at = (d: number) => gray[Math.floor(y + d * n.y) * w + Math.floor(x + d * n.x)];
+    const contrast = at(4) - at(-4);
+    if (contrast <= 20) continue;
+    // Locate the transition by its gradient centroid along the normal.
+    let d = 0;
+    for (let k = -4; k < 4; k++) d += ((k + 0.5) * (at(k + 1) - at(k))) / contrast;
+    if (Math.abs(d) > 4) continue;
+    count++;
+    sumT += t;
+    sumD += d;
+    sumTT += t * t;
+    sumTD += t * d;
+  }
+  if (count < 24) return n;
+  // Least squares for the perpendicular displacement d at distance t.
+  const slope = (count * sumTD - sumT * sumD) / (count * sumTT - sumT * sumT);
+  const x = n.x - slope * n.y;
+  const y = n.y + slope * n.x;
+  return {x, y, offset: x * a.x + y * a.y + (sumD - slope * sumT) / count, angle: n.angle};
+}
+
 export function boundary(gray: Uint8Array, w: number, h: number): Corners | null {
   let best: Corners | null = null;
   let score = 0;
@@ -147,7 +181,19 @@ export function boundary(gray: Uint8Array, w: number, h: number): Corners | null
     // The edge whose inward normal points most nearly down is the top.
     const top = Math.max(...sides.map((l) => l.y));
     const first = sides.findIndex((s) => s.y === top);
-    best = [...points.slice(first), ...points.slice(0, first)] as Corners;
+    const fitted = sides.map((n, i) => refine(gray, w, points[i], points[(i + 1) % 4], n));
+    const refined = fitted.map((s, i) => intersect(fitted[(i + 3) % 4], s));
+    // Keep the original fit if a corner moved outside the search strip
+    // or the fit lost the convex clockwise order needed for projection.
+    const valid = refined.every((p, i) => {
+      const q = refined[(i + 1) % 4];
+      const r = refined[(i + 2) % 4];
+      return (
+        distance(p, points[i]) < 4 && (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) > 0
+      );
+    });
+    const corners = valid ? refined : points;
+    best = [...corners.slice(first), ...corners.slice(0, first)] as Corners;
   }
   return best;
 }

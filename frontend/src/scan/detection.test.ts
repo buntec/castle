@@ -261,3 +261,19 @@ test('small rotations of high-contrast rows do not change the layout', () => {
     expect(guide.accepts(page, page, 0)).toBe(false);
   }
 });
+
+test('tilting a captured sheet does not turn the print into a new page', () => {
+  const guide = new Guide();
+  guide.last = patternedSheet(0, 0);
+  for (const tilt of [0.12, 0.18, 0.24]) {
+    const page = patternedSheet(tilt, 0);
+    for (const [i, p] of page.corners.entries()) {
+      const q = page.corners[(i + 1) % 4];
+      const r = page.corners[(i + 2) % 4];
+      expect(p.x >= 0 && p.x <= page.width && p.y >= 0 && p.y <= page.height).toBe(true);
+      expect((q.x - p.x) * (r.y - p.y) > (q.y - p.y) * (r.x - p.x)).toBe(true);
+    }
+    expect(page.hint).toBe('');
+    expect(guide.accepts(page, page, 0)).toBe(false);
+  }
+});
