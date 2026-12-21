@@ -22,11 +22,15 @@ export function useGuidance(
     const canvas = document.createElement('canvas');
     let worker: Worker | undefined;
     let timeout: number;
+    let stale: number;
+    let frameCallback: number | undefined;
     let stopped = false;
     function stop() {
       stopped = true;
       worker?.terminate();
       clearTimeout(timeout);
+      clearTimeout(stale);
+      if (frameCallback !== undefined) video?.cancelVideoFrameCallback(frameCallback);
       canvas.width = canvas.height = 0;
     }
     function fail() {
@@ -34,20 +38,37 @@ export function useGuidance(
       setStatus({...searching, hint: 'Guidance unavailable. Capture manually.'});
     }
 
-    // Only one frame in flight. Skip repeated video frames and discard
-    // results from before a resize, interruption or long processing stall.
+    // A live stream's playback clock can advance while the camera is
+    // frozen. Only newly presented frames count towards either dwell.
     let previous = -1;
-    function sample() {
+    function nextFrame() {
       if (!video || stopped || video.srcObject !== stream) return;
-      if (video.readyState < 2 || video.currentTime === previous) {
-        timeout = window.setTimeout(sample, 100);
+      if (typeof video.requestVideoFrameCallback === 'function') {
+        frameCallback = video.requestVideoFrameCallback(sample);
+      } else {
+        const current = video.getVideoPlaybackQuality?.().totalVideoFrames || video.currentTime;
+        if (current === previous) {
+          timeout = window.setTimeout(nextFrame, 100);
+          return;
+        }
+        previous = current;
+        sample();
+      }
+    }
+
+    // Only one frame in flight. Discard results from before a resize,
+    // interruption or long processing stall.
+    function sample() {
+      frameCallback = undefined;
+      if (!video || stopped || video.srcObject !== stream) return;
+      if (video.readyState < 2) {
+        timeout = window.setTimeout(nextFrame, 100);
         return;
       }
       try {
-        previous = video.currentTime;
+        const start = performance.now();
         const {videoWidth: width, videoHeight: height} = video;
         const frame = sampleFrame(canvas, video, width, height);
-        const start = performance.now();
         worker!.onmessage = ({data}: MessageEvent<ReturnType<typeof analyze>>) => {
           if (stopped || video.srcObject !== stream) return;
           if (
@@ -63,7 +84,12 @@ export function useGuidance(
             guide.reset();
             setStatus(searching);
           }
-          timeout = window.setTimeout(sample, 150);
+          clearTimeout(stale);
+          stale = window.setTimeout(() => {
+            guide.reset();
+            setStatus(searching);
+          }, 600);
+          timeout = window.setTimeout(nextFrame, 150);
         };
         worker!.postMessage({frame, last: guide.last}, [frame.sample.data.buffer]);
       } catch {
@@ -74,7 +100,7 @@ export function useGuidance(
     try {
       worker = new Worker(new URL('./detect.worker.ts', import.meta.url), {type: 'module'});
       worker.onerror = fail;
-      sample();
+      nextFrame();
     } catch {
       fail();
     }
