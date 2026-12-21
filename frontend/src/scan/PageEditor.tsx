@@ -110,6 +110,8 @@ export function PageEditor({
   const defaults = resetEdits(page);
   const original = edits.preset === 'original';
   const auto = edits.autoRotate ?? edits.rotation === 0;
+  // A previous preset or crop can have a different automatic orientation.
+  const resolvingRotation = auto && pending;
   // Count rapid manual turns from the latest edit even while rendering.
   const rotation = auto ? (preview?.rotation ?? 0) : edits.rotation;
   const update = (change: Partial<Edits>) => onChange({...edits, ...change});
@@ -185,7 +187,7 @@ export function PageEditor({
                       label="Rotate clockwise"
                       isIconOnly
                       icon={<Icon icon={RotateCw} />}
-                      isDisabled={!preview}
+                      isDisabled={!preview || resolvingRotation}
                       onClick={() =>
                         preview &&
                         update({
@@ -197,6 +199,7 @@ export function PageEditor({
                     <Switch
                       label="Auto rotate"
                       labelTooltip="Estimate text direction. Turn off to keep the current orientation."
+                      isDisabled={resolvingRotation}
                       value={auto}
                       onChange={(enabled) =>
                         update({autoRotate: enabled, rotation: enabled ? 0 : rotation})
