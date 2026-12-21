@@ -80,6 +80,7 @@ type EditorProps = {
   index: number;
   count: number;
   insertionLimit: string | null;
+  captureDisabled: boolean;
   onPreset: (preset: Edits['preset']) => void;
   onChange: (edits: Edits, group?: symbol) => void;
   onMove: (to: number) => void;
@@ -96,6 +97,7 @@ export function PageEditor({
   index,
   count,
   insertionLimit,
+  captureDisabled,
   onPreset,
   onChange,
   onMove,
@@ -270,15 +272,19 @@ export function PageEditor({
                 />
                 <Button
                   label="Insert before"
-                  isDisabled={!!insertionLimit}
+                  isDisabled={captureDisabled || !!insertionLimit}
                   onClick={() => onCapture('before')}
                 />
                 <Button
                   label="Insert after"
-                  isDisabled={!!insertionLimit}
+                  isDisabled={captureDisabled || !!insertionLimit}
                   onClick={() => onCapture('after')}
                 />
-                <Button label="Retake" onClick={() => onCapture('retake')} />
+                <Button
+                  label="Retake"
+                  isDisabled={captureDisabled}
+                  onClick={() => onCapture('retake')}
+                />
                 <Button label="Delete" variant="destructive" onClick={onDelete} />
               </HStack>
             )}
