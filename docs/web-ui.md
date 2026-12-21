@@ -110,8 +110,8 @@ running at login, see [In the background](#in-the-background).
 
 ## Scanning pages
 
-Choose **Scan** beside **Add files** to make a PDF. Phone pairing is
-not available yet. You can scan directly on your phone.
+Choose **Scan** beside **Add files** to make a PDF. Use your computer’s
+camera, scan directly on a phone or pair a phone for desktop review.
 
 - Choose **This camera** and allow camera access. On a phone, open Castle
   [over HTTPS](#over-tailscale) and scan directly with the rear camera.
@@ -143,15 +143,55 @@ not available yet. You can scan directly on your phone.
   connect a camera, close other camera apps and choose **Retry**.
   If the default camera is busy, choose another in **Camera settings**.
   Hiding the tab pauses the camera. Returning to the tab restarts it.
-- The browser captures full video frames, usually as JPEG. Pages and
-  thumbnails stay in the tab until you save. Detection compares small previews in memory and
-  sends nothing to a server. A scan can hold 100 pages or 128 MiB of originals,
-  whichever comes first. In a Chromium test with a synthetic 4K document
+- The browser captures full video frames, usually as JPEG. With **This camera**,
+  originals and thumbnails stay in this tab until you save. Detection always
+  compares small previews locally in memory. A scan can hold 100 pages or
+  128 MiB of originals, whichever comes first. In a Chromium test with a synthetic 4K document
   and varying camera noise, 28–36 noisy pages fit. Lower the resolution
   to fit more pages. Each frame can be up to 16 megapixels.
   Castle remembers your desktop camera choice and last preset in this
   browser. It keeps no drafts. Closing the scanner asks before discarding
   pages and undo history. Reloading or leaving the site loses the scan.
+
+### Use a phone as the desktop camera
+
+1. Run `castle serve --tailscale` and put both devices on the
+   [same tailnet](#over-tailscale). The desktop can use localhost.
+   The phone needs the HTTPS address. A localhost-only server cannot pair.
+2. In **Scan** on the desktop choose **Use phone**. Scan that QR code
+   with the phone and choose **Request pairing**. The code works once
+   and expires in two minutes. Keep it private.
+3. Compare the six characters on both screens. Choose **Approve** only
+   for your own matching phone. Otherwise cancel pairing.
+   Allow the camera on the phone. This code gives no store access.
+   **Connect a device** is separate and grants full access.
+4. Capture on the phone and wait for the desktop receipt. The phone counts
+   successful transfers, including replacements. The desktop shows the
+   current page count. Review and arrange the pages on the desktop.
+   Opening a page pauses the phone.
+   **Insert** or **Retake** requests a single manual shot on a connected
+   phone. **Back** resumes capture.
+
+Keep the phone tab in the foreground and the desktop tab visible and
+unminimised. Browsers can suspend background tabs and end pairing.
+Short interruptions retry the pending page automatically. While reconnecting,
+Insert and Retake wait for the phone. If transfers keep failing on a slow
+connection, disconnect, pair again and lower the phone camera resolution.
+If Castle reports that Tailscale is starting, wait and retry **New QR code**.
+If either tab loses contact for 30 seconds, or after 30 minutes paired,
+get a new QR code. Check the desktop thumbnails before repeating a shot.
+Disconnecting, switching to **This camera** or leaving ends pairing.
+Received pages stay in desktop review until saved or discarded. Removing the last
+received capture or declining a page pauses Auto capture. Turn it back on
+when ready to capture that sheet again.
+
+The live preview and detection stay on the phone. Each shot sends only
+the original JPEG and detected outline, encrypted in the browser with a
+key in the QR fragment. Desktop review requires ordinary colour JPEG
+captures with no EXIF rotation or reflection. The phone uses HTTPS. Castle relays one encrypted
+page at a time in memory, up to 16 MiB per page including framing. Lower
+the camera resolution if needed. The relay drops it on receipt, cancellation
+or expiry. Pairing uses no external QR or image processing service.
 
 ### Reviewing a scan
 
@@ -226,9 +266,12 @@ New shots use the last preset you chose in **Preset**.
 ### Saving a scan
 
 Wait for the last thumbnail, then choose **Save** beside the strip. The
-camera stops. Castle builds the PDF in this tab in thumbnail order and
-shows its final size. **Back** or Escape returns to your pages without
-uploading them.
+camera stops. With a paired phone, Save waits while the desktop receives
+a page. Opening the save screen pauses the phone and cancels any shots
+that have yet to reach the desktop. Castle builds the PDF in this tab in
+thumbnail order and shows its final size. **Back** or Escape returns to
+your pages without uploading them and keeps the pairing. A successful
+save ends pairing. Use a fresh QR code for the next document.
 
 - Edit the timestamped name. Castle adds `.pdf` if needed. The suggested
   folder is `/Scans`. Device, folder, tags and OCR work as in

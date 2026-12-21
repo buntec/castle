@@ -7,6 +7,7 @@ declare module 'bun:test' {
     toEqual(expected: unknown): void;
     toBeNull(): void;
     toThrow(): void;
+    rejects: {toThrow(): Promise<void>};
     toBeLessThanOrEqual(expected: number): void;
   };
 }

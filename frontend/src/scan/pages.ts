@@ -56,22 +56,17 @@ export async function capture(
     context.drawImage(video, 0, 0);
     const corners = locate?.(canvas) ?? null;
     if (corners === false) return null;
-    const thumb = video.ownerDocument.createElement('canvas');
-    const scale = 160 / Math.max(width, height);
-    thumb.width = Math.max(1, Math.round(width * scale));
-    thumb.height = Math.max(1, Math.round(height * scale));
-    thumb.getContext('2d')!.drawImage(canvas, 0, 0, thumb.width, thumb.height);
-    const thumbnail = thumb.toDataURL('image/jpeg', 0.8);
+    const preview = thumbnail(canvas, width, height, video.ownerDocument);
     const original = await new Promise<Blob | null>((resolve) =>
       canvas.toBlob(resolve, 'image/jpeg', 0.98),
     );
-    if (!original?.size || thumbnail === 'data:,') throw new Error();
+    if (!original?.size) throw new Error();
     return {
       id: crypto.randomUUID(),
       original,
       width,
       height,
-      thumbnail,
+      thumbnail: preview,
       detectedCorners: corners,
       edits: {corners, rotation: 0, preset: 'document', brightness: 0, contrast: 0},
     };
@@ -80,4 +75,20 @@ export async function capture(
   } finally {
     canvas.width = canvas.height = 0;
   }
+}
+
+export function thumbnail(
+  source: CanvasImageSource,
+  width: number,
+  height: number,
+  doc = document,
+) {
+  const thumb = doc.createElement('canvas');
+  const scale = 160 / Math.max(width, height);
+  thumb.width = Math.max(1, Math.round(width * scale));
+  thumb.height = Math.max(1, Math.round(height * scale));
+  thumb.getContext('2d')!.drawImage(source, 0, 0, thumb.width, thumb.height);
+  const thumbnail = thumb.toDataURL('image/jpeg', 0.8);
+  if (thumbnail === 'data:,') throw new Error();
+  return thumbnail;
 }
