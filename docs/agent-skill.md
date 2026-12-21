@@ -19,7 +19,9 @@ castle skill install
   follows Castle upgrades automatically.
 - If `~/.claude` exists, Castle also links the shortcut into
   `~/.claude/skills/castle` for Claude Code. It leaves an existing Claude
-  skill in place. Run the installer again if you add Claude Code later.
+  skill in place. If a redirected Claude directory would send the relative
+  link to a different location, Castle skips the link and warns you.
+  Run the installer again if you add Claude Code later.
 - Run `castle skill install` again to refresh the shortcut itself, or
   `castle skill remove` to remove it and its Claude link. Both commands
   leave edited shortcuts and full copies alone.

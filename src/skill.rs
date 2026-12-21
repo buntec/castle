@@ -156,9 +156,23 @@ fn claude_link(home: &Path, install: bool) -> Result<()> {
     let skills = claude.join("skills");
     let link = skills.join("castle");
     let target = Path::new("../../.agents/skills/castle");
+    // A relative link starts at the physical directory. A redirected Claude
+    // directory can make the same link text name someone else's skill.
+    if install {
+        fs::create_dir_all(&skills).with_context(|| skills.display().to_string())?;
+    } else if !skills.try_exists()? || !skills.metadata()?.is_dir() {
+        return Ok(());
+    }
+    if skills.join("../..").canonicalize()? != home.canonicalize()? {
+        say!(
+            "Skipping {}: the relative Claude link would resolve from a different home directory",
+            link.display()
+        );
+        return Ok(());
+    }
     match link.symlink_metadata() {
         Ok(meta) => {
-            if !meta.is_symlink() || fs::read_link(&link)? != target {
+            if !meta.is_symlink() || fs::read_link(&link)?.as_os_str() != target.as_os_str() {
                 say!("Leaving existing Claude skill alone: {}", link.display());
             } else if !install {
                 fs::remove_file(&link)?;
@@ -167,7 +181,6 @@ fn claude_link(home: &Path, install: bool) -> Result<()> {
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             if install {
-                fs::create_dir_all(&skills)?;
                 std::os::unix::fs::symlink(target, &link)
                     .with_context(|| format!("Linking {}", link.display()))?;
                 println!("Linked: {}", link.display());

@@ -327,6 +327,36 @@ fn manages_only_our_claude_link() {
     assert!(link.is_dir());
 }
 
+#[cfg(unix)]
+#[test]
+fn preserves_a_claude_link_with_a_different_target_spelling() {
+    let home = Home::new();
+    let link = home.0.join(LINK);
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let other = "../../.agents/skills/./castle/";
+    std::os::unix::fs::symlink(other, &link).unwrap();
+    home.run("install");
+    home.run("remove");
+    assert_eq!(fs::read_link(link).unwrap().as_os_str(), other);
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_claude_directory_cannot_link_to_another_archive_skill() {
+    let home = Home::new();
+    fs::create_dir_all(home.0.join("dot/claude")).unwrap();
+    std::os::unix::fs::symlink("dot/claude", home.0.join(".claude")).unwrap();
+    let out = home.command().arg("install").output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Skipping"));
+    assert!(home.0.join(STUB).is_file());
+    let link = home.0.join(LINK);
+    assert!(!link.is_symlink());
+    std::os::unix::fs::symlink("../../.agents/skills/castle", &link).unwrap();
+    home.run("remove");
+    assert!(link.is_symlink());
+}
+
 #[test]
 fn management_requires_absolute_home() {
     let home = Home::new();
