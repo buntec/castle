@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -2286,9 +2286,17 @@ async fn searchable(
     UrlPath(hash): UrlPath<String>,
     axum::Json(req): axum::Json<SearchableRequest>,
 ) -> Result<Response, ApiError> {
+    let options = ocr_options(&app, req.lang).await?;
+    searchable_download(app, hash, options).await
+}
+
+async fn searchable_download(
+    app: Shared,
+    hash: String,
+    options: ocr::Options,
+) -> Result<Response, ApiError> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let options = ocr_options(&app, req.lang).await?;
     let permit = app.searchable.clone().try_lock_owned().map_err(|_| {
         ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -2332,20 +2340,28 @@ async fn searchable(
         )
     })?
     .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
-    // A paused download can retain the entire PDF. Tie the permit to its bytes.
-    struct Download {
-        bytes: Vec<u8>,
-        _permit: tokio::sync::OwnedMutexGuard<()>,
+    // A paused download can retain either chunk even after the body is
+    // dropped. Keep the permit until both allocations have been released.
+    struct Download<T> {
+        bytes: T,
+        _permit: Arc<tokio::sync::OwnedMutexGuard<()>>,
     }
-    impl AsRef<[u8]> for Download {
+    impl<T: AsRef<[u8]>> AsRef<[u8]> for Download<T> {
         fn as_ref(&self) -> &[u8] {
-            &self.bytes
+            self.bytes.as_ref()
         }
     }
-    let body = axum::body::Bytes::from_owner(Download {
-        bytes: export.bytes,
+    let permit = Arc::new(permit);
+    let original = Bytes::from_owner(Download {
+        bytes: export.original,
+        _permit: permit.clone(),
+    });
+    let update = Bytes::from_owner(Download {
+        bytes: export.update,
         _permit: permit,
     });
+    let len = original.len() + update.len();
+    let body = Body::from_stream(PdfParts([original, update].into_iter()));
     let missing = export
         .empty_pages
         .iter()
@@ -2362,6 +2378,7 @@ async fn searchable(
                 header::CONTENT_DISPOSITION,
                 HeaderValue::from_static("attachment; filename=\"searchable.pdf\""),
             ),
+            (header::CONTENT_LENGTH, HeaderValue::from(len)),
             (header::CACHE_CONTROL, NO_STORE),
             (
                 header::X_CONTENT_TYPE_OPTIONS,
@@ -2372,9 +2389,22 @@ async fn searchable(
                 header_value(&missing),
             ),
         ],
-        Body::from(body),
+        body,
     )
         .into_response())
+}
+
+struct PdfParts(std::array::IntoIter<Bytes, 2>);
+
+impl futures_core::Stream for PdfParts {
+    type Item = Result<Bytes, std::convert::Infallible>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::task::Poll::Ready(self.0.next().map(Ok))
+    }
 }
 
 /// Queue OCR of these files (hashes or prefixes of them) in `lang`, else
@@ -4320,6 +4350,63 @@ mod tests {
         assert_eq!(call(&app, req).await.0, StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    // Exercise the actual HTTP disconnect. Hyper drops the handler future,
+    // but spawn_blocking would keep the tool and export slot alive on its own.
+    #[tokio::test]
+    async fn disconnect_stops_searchable_ocr_and_releases_the_slot() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::{Duration, sleep, timeout};
+
+        if crate::ocr::tests::real().is_none() {
+            return;
+        }
+        let (dir, store, mut conn) = crate::ingest::tests::setup("web-searchable-cancel");
+        let bytes = crate::tools::tests::scanned_pdf(&dir.join("work"), "Town Square").unwrap();
+        std::fs::write(dir.join("src/map.pdf"), bytes).unwrap();
+        crate::ingest::ingest(
+            &store,
+            &mut conn,
+            &[dir.join("src")],
+            &crate::ingest::tests::opts(),
+        )
+        .unwrap();
+        let hash = crate::maintenance::tests::hash_of(&conn, "map.pdf");
+        let app = Arc::new(App::new(
+            store.root().to_path_buf(),
+            "web".into(),
+            "secret".into(),
+            "session".into(),
+        ));
+        let slot = app.searchable.clone();
+        let started = dir.join("started");
+        let options = crate::ocr::tests::with_script(
+            &dir,
+            &format!("touch '{}'\nexec sleep 15", started.display()),
+        );
+        let route = Router::new().route("/", post(move || searchable_download(app, hash, options)));
+        let listener = bind_exactly(0).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        socket
+            .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(10), async {
+            while !started.is_file() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("OCR did not start");
+        assert!(slot.try_lock().is_err());
+        drop(socket);
+        let _guard = timeout(Duration::from_secs(3), slot.lock())
+            .await
+            .expect("export worker still running after disconnect");
+        server.abort();
+    }
+
     #[tokio::test]
     async fn searchable_download_is_private_and_leaves_saved_ocr_alone() {
         if crate::ocr::tests::real().is_none() {
@@ -4388,10 +4475,20 @@ mod tests {
             );
             let busy = request(&hash, "eng", own);
             assert_eq!(call(&app, busy).await.0, StatusCode::TOO_MANY_REQUESTS);
-            let copy = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            assert!(copy.starts_with(&bytes) && copy.len() > bytes.len());
+            let len = response.headers()[header::CONTENT_LENGTH].clone();
+            let mut parts = response.into_body().into_data_stream();
+            let mut next = |cx: &mut std::task::Context<'_>| {
+                futures_core::Stream::poll_next(Pin::new(&mut parts), cx)
+            };
+            let original = std::future::poll_fn(&mut next).await.unwrap().unwrap();
+            let update = std::future::poll_fn(&mut next).await.unwrap().unwrap();
+            assert!(std::future::poll_fn(next).await.is_none());
+            assert_eq!(original, bytes);
+            assert!(!update.is_empty());
+            assert_eq!(len, HeaderValue::from(original.len() + update.len()));
+            drop(original);
+            let busy = request(&hash, "eng", own);
+            assert_eq!(call(&app, busy).await.0, StatusCode::TOO_MANY_REQUESTS);
             assert_eq!(store.read_ocr(&hash).as_deref(), kept);
             assert_eq!(
                 crate::store::hash_file(&store.blob_path(&hash)).unwrap(),

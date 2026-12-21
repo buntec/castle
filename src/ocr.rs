@@ -74,12 +74,14 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 static INCOMPLETE: AtomicU64 = AtomicU64::new(0);
 
 /// OCR settings for one command.
+#[derive(Clone)]
 pub struct Options {
     /// Tesseract languages, e.g. `eng` or `deu+eng`.
     pub langs: String,
     tools: Tools,
 }
 
+#[derive(Clone)]
 struct Tools {
     pdfinfo: PathBuf,
     pdftoppm: PathBuf,
@@ -317,7 +319,13 @@ impl Options {
         cancel: Cancel,
     ) -> Result<String, String> {
         let cancelled = || is_cancelled(cancel);
-        let png = self.render_page(pdf, page, size, false, cancel)?;
+        let Some(png) = self.render_page(pdf, page, size, false, cancel) else {
+            if cancelled() {
+                return Err("cancelled".into());
+            }
+            say!("warn: {}: could not render page {page}", pdf.display());
+            return Err(format!("could not render page {page}"));
+        };
         match self.tesseract(pdf, png, limit, cancel) {
             Some(text) => Ok(text),
             None if cancelled() => Err("cancelled".into()),
@@ -335,7 +343,7 @@ impl Options {
         size: Option<(f64, f64)>,
         crop: bool,
         cancel: Cancel,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Option<Vec<u8>> {
         let page_s = page.to_string();
         let mut render = Command::new(&self.tools.pdftoppm);
         render.args(["-gray", "-png", "-singlefile"]);
@@ -349,7 +357,7 @@ impl Options {
         };
         // No output root: the page goes to stdout.
         render.args(["-f", &page_s, "-l", &page_s]).arg(pdf);
-        let png = tools::capture_with(
+        tools::capture_with(
             render,
             "pdftoppm",
             pdf,
@@ -358,15 +366,8 @@ impl Options {
             None,
             cancel,
         )
-        .filter(|o| o.success && !o.truncated && !o.stdout.is_empty());
-        let Some(png) = png else {
-            if is_cancelled(cancel) {
-                return Err("cancelled".into());
-            }
-            say!("warn: {}: could not render page {page}", pdf.display());
-            return Err(format!("could not render page {page}"));
-        };
-        Ok(png.stdout)
+        .filter(|o| o.success && !o.truncated && !o.stdout.is_empty())
+        .map(|o| o.stdout)
     }
 
     /// The number of pages, and the size in points of each of the first
@@ -537,7 +538,7 @@ pub mod tests {
 
     /// OCR options with `tesseract` replaced by a shell script; `$REAL` in it
     /// is the real tesseract.
-    fn with_script(dir: &Path, script: &str) -> Options {
+    pub fn with_script(dir: &Path, script: &str) -> Options {
         let real = TESSERACT.path().unwrap();
         let fake = dir.join("fake-tesseract");
         let body = format!(

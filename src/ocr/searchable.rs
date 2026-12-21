@@ -2,6 +2,7 @@
 //! plain text without positions. Ask Tesseract for its invisible Unicode text
 //! layer, one rendered page at a time. Keep the original artwork byte for byte.
 
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 
@@ -18,8 +19,39 @@ const MAX_INPUT: u64 = 132 << 20;
 const MAX_LAYER: u64 = 2 << 20;
 
 pub struct Export {
-    pub bytes: Vec<u8>,
+    pub original: Original,
+    pub update: Vec<u8>,
     pub empty_pages: Vec<u32>,
+}
+
+// lopdf owns the original Vec and exposes it by reference. Keep that
+// allocation as the first part of the download.
+pub struct Original(IncrementalDocument);
+
+impl AsRef<[u8]> for Original {
+    fn as_ref(&self) -> &[u8] {
+        self.0.get_prev_documents_bytes()
+    }
+}
+
+// save_to writes the entire original before the update, counting its bytes
+// for xref offsets. Only collect the suffix, even across split writes.
+struct Update {
+    skip: usize,
+    bytes: Vec<u8>,
+}
+
+impl Write for Update {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = self.skip.min(data.len());
+        self.skip -= n;
+        self.bytes.extend_from_slice(&data[n..]);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Options {
@@ -52,6 +84,17 @@ impl Options {
             &bytes,
             LoadOptions {
                 strict: true,
+                // Image XObjects stay in the original bytes. The update
+                // only needs their references in the resource dictionaries.
+                filter: Some(|id, object| {
+                    if let Object::Stream(stream) = object
+                        && stream.dict.get(b"Subtype").and_then(Object::as_name).ok()
+                            == Some(b"Image")
+                    {
+                        return None;
+                    }
+                    Some((id, object.clone()))
+                }),
                 max_decompressed_size: Some(8 << 20),
                 ..Default::default()
             },
@@ -84,11 +127,21 @@ impl Options {
             "No text recognized. Check the languages and page orientation."
         );
         ensure!(pdf.is_file(), "The PDF was removed during export");
-        // Reserve a typical text layer per page to avoid doubling a large PDF.
-        let mut bytes =
-            Vec::with_capacity(copy.get_prev_documents_bytes().len() + count as usize * 16384);
-        copy.save_to(&mut bytes)?;
-        Ok(Export { bytes, empty_pages })
+        let mut update = Update {
+            skip: copy.get_prev_documents_bytes().len(),
+            bytes: Vec::new(),
+        };
+        copy.save_to(&mut update)?;
+        ensure!(
+            update.skip == 0 && !update.bytes.is_empty(),
+            "Missing PDF update"
+        );
+        copy.new_document = Document::new();
+        Ok(Export {
+            original: Original(copy),
+            update: update.bytes,
+            empty_pages,
+        })
     }
 
     fn add_layer(
@@ -109,7 +162,7 @@ impl Options {
                 true,
                 cancel,
             )
-            .map_err(anyhow::Error::msg)?;
+            .context("could not render the page")?;
         let mut cmd = Command::new(&self.tools.tesseract);
         cmd.env("OMP_THREAD_LIMIT", "1").args([
             "stdin",
@@ -364,9 +417,10 @@ mod tests {
         let pdf = mixed_scan(&dir);
         let export = options.searchable(&pdf, None).unwrap();
         assert_eq!(export.empty_pages, [3]);
-        assert!(export.bytes.starts_with(&std::fs::read(&pdf).unwrap()));
+        assert_eq!(export.original.as_ref(), std::fs::read(&pdf).unwrap());
+        assert!(export.update.len() < export.original.as_ref().len());
         let copy = dir.join("copy.pdf");
-        std::fs::write(&copy, export.bytes).unwrap();
+        std::fs::write(&copy, [export.original.as_ref(), &export.update].concat()).unwrap();
 
         let render = |path: &Path, number: &str| {
             let image = Command::new(PDFTOPPM.path().unwrap())
@@ -454,9 +508,6 @@ mod tests {
         );
         options.tools.pdftoppm = fake;
         let err = options.searchable(&pdf, None).err().unwrap();
-        assert!(
-            format!("{err:#}").contains("could not render page 2"),
-            "{err:#}"
-        );
+        assert_eq!(format!("{err:#}"), "Page 2: could not render the page");
     }
 }
