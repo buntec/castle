@@ -127,6 +127,8 @@ struct App {
     /// One grouping at a time, keeping the last result for other pages.
     similar: Arc<tokio::sync::Mutex<Option<Arc<query::PhotoGroups>>>>,
     ocr: Arc<ocr_jobs::Queue>,
+    // One searchable copy at a time, including slow downloads.
+    searchable: Arc<tokio::sync::Mutex<()>>,
     ocr_langs: String,
     /// Languages tesseract has data for, asked once it can say.
     ocr_installed: std::sync::OnceLock<Vec<String>>,
@@ -159,6 +161,7 @@ impl App {
             cookie,
             previews: Arc::new(tokio::sync::Semaphore::new(cores)),
             similar: Arc::default(),
+            searchable: Arc::default(),
             ocr_langs: crate::config::DEFAULT_OCR_LANG.to_string(),
             ocr_installed: std::sync::OnceLock::new(),
             ocr_on_ingest: false,
@@ -504,6 +507,7 @@ fn router_for(app: Shared, side: Side) -> Router {
         .route("/remove", post(remove))
         .route("/tags", get(tags))
         .route("/blobs/{hash}/content", get(content))
+        .route("/blobs/{hash}/searchable", post(searchable))
         .route("/blobs/{hash}/thumbnail", get(thumbnail))
         .route("/timeline", get(timeline))
         .route("/folders", get(folders))
@@ -2263,6 +2267,116 @@ async fn ocr_start(
     ))
 }
 
+async fn ocr_options(app: &Shared, lang: Option<String>) -> Result<ocr::Options, ApiError> {
+    // Only languages tesseract has: the value goes to it as an argument.
+    let installed = installed_langs(app).await.map_err(bad_request)?;
+    let lang = lang.unwrap_or_else(|| app.ocr_langs.clone());
+    let options = ocr::Options::with_installed(&lang, &installed, "the languages asked for")
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(options)
+}
+
+#[derive(Deserialize)]
+struct SearchableRequest {
+    lang: Option<String>,
+}
+
+async fn searchable(
+    State(app): State<Shared>,
+    UrlPath(hash): UrlPath<String>,
+    axum::Json(req): axum::Json<SearchableRequest>,
+) -> Result<Response, ApiError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let options = ocr_options(&app, req.lang).await?;
+    let permit = app.searchable.clone().try_lock_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Another searchable export is running. Try again shortly.",
+        )
+    })?;
+    let path = with_index(&app, move |store, conn| {
+        let hash = db::resolve(conn, &hash).map_err(not_found)?;
+        let mime: Option<String> = conn
+            .query_row("SELECT mime FROM blobs WHERE hash = ?1", [&hash], |r| {
+                r.get(0)
+            })
+            .map_err(anyhow::Error::from)?;
+        if mime.as_deref() != Some("application/pdf") {
+            return Err(bad_request("Searchable export needs a scanned PDF"));
+        }
+        Ok(store.blob_path(&hash))
+    })
+    .await?;
+
+    // Disconnects drop the handler. Signal the current tool, keeping the
+    // permit on the worker until even a cancelled export releases its pages.
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let guard = CancelOnDrop(Arc::default());
+    let cancel = guard.0.clone();
+    let (export, permit) = tokio::task::spawn_blocking(move || {
+        options
+            .searchable(&path, Some(&cancel))
+            .map(|export| (export, permit))
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Searchable export failed",
+        )
+    })?
+    .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
+    // A paused download can retain the entire PDF. Tie the permit to its bytes.
+    struct Download {
+        bytes: Vec<u8>,
+        _permit: tokio::sync::OwnedMutexGuard<()>,
+    }
+    impl AsRef<[u8]> for Download {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+    let body = axum::body::Bytes::from_owner(Download {
+        bytes: export.bytes,
+        _permit: permit,
+    });
+    let missing = export
+        .empty_pages
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/pdf"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"searchable.pdf\""),
+            ),
+            (header::CACHE_CONTROL, NO_STORE),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::HeaderName::from_static("x-castle-empty-pages"),
+                header_value(&missing),
+            ),
+        ],
+        Body::from(body),
+    )
+        .into_response())
+}
+
 /// Queue OCR of these files (hashes or prefixes of them) in `lang`, else
 /// the default languages.
 async fn queue_ocr(
@@ -2271,11 +2385,7 @@ async fn queue_ocr(
     lang: Option<String>,
     images: bool,
 ) -> Result<OcrReply, ApiError> {
-    // Only languages tesseract has: the value goes to it as an argument.
-    let installed = installed_langs(app).await.map_err(bad_request)?;
-    let lang = lang.unwrap_or_else(|| app.ocr_langs.clone());
-    let options = ocr::Options::with_installed(&lang, &installed, "the languages asked for")
-        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let options = ocr_options(app, lang).await?;
     let (targets, mut errors) = with_index(app, move |store, conn| {
         let mut seen = std::collections::HashSet::new();
         let mut targets = Vec::new();
@@ -4208,6 +4318,87 @@ mod tests {
         let _shared = store.lock_exclusive().unwrap();
         let req = send("PUT", &tags_uri, r#"{"tags":["x"]}"#, own);
         assert_eq!(call(&app, req).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn searchable_download_is_private_and_leaves_saved_ocr_alone() {
+        if crate::ocr::tests::real().is_none() {
+            return;
+        }
+        let (dir, store, mut conn) = crate::ingest::tests::setup("web-searchable");
+        let bytes = crate::tools::tests::scanned_pdf(&dir.join("work"), "Town Square").unwrap();
+        std::fs::write(dir.join("src/map.pdf"), &bytes).unwrap();
+        crate::ingest::ingest(
+            &store,
+            &mut conn,
+            &[dir.join("src")],
+            &crate::ingest::tests::opts(),
+        )
+        .unwrap();
+        let hash = crate::maintenance::tests::hash_of(&conn, "map.pdf");
+        let note = crate::maintenance::tests::hash_of(&conn, "note.txt");
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "web".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
+        let request = |hash: &str, lang: &str, origin: &str| {
+            Request::post(format!("/api/blobs/{hash}/searchable"))
+                .header(header::HOST, "localhost:1")
+                .header(header::COOKIE, "castle_session_1=secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, origin)
+                .body(Body::from(serde_json::json!({"lang":lang}).to_string()))
+                .unwrap()
+        };
+        let own = "http://localhost:1";
+        assert_eq!(
+            call(&app, request(&hash, "eng", "http://elsewhere.example"))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, request(&hash, "unknown_lang", own)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&app, request(&note, "eng", own)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        for kept in [None, Some("Already saved")] {
+            if let Some(text) = kept {
+                store.write_ocr(&hash, text).unwrap();
+            }
+            let response = app
+                .clone()
+                .oneshot(request(&hash, "eng", own))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], NO_STORE);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/pdf");
+            assert!(
+                response.headers()[header::CONTENT_DISPOSITION]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("attachment")
+            );
+            let busy = request(&hash, "eng", own);
+            assert_eq!(call(&app, busy).await.0, StatusCode::TOO_MANY_REQUESTS);
+            let copy = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(copy.starts_with(&bytes) && copy.len() > bytes.len());
+            assert_eq!(store.read_ocr(&hash).as_deref(), kept);
+            assert_eq!(
+                crate::store::hash_file(&store.blob_path(&hash)).unwrap(),
+                hash
+            );
+            assert!(!db::has_text(&conn, &hash).unwrap());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -15,6 +15,8 @@
 //! stored it), and pages are read one at a time per worker: as many at once
 //! as there are cores, each bounded in size by `MAX_SIDE`.
 
+pub mod searchable;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -260,7 +262,7 @@ impl Options {
         if is_cancelled(cancel) {
             return Recognized::failed("cancelled".into());
         }
-        let Some((pages, sizes)) = self.page_info(pdf) else {
+        let Some((pages, sizes)) = self.page_info(pdf, cancel) else {
             say!("warn: {}: pdfinfo cannot read it; not OCRed", pdf.display());
             return Recognized::failed("pdfinfo cannot read it".into());
         };
@@ -315,9 +317,31 @@ impl Options {
         cancel: Cancel,
     ) -> Result<String, String> {
         let cancelled = || is_cancelled(cancel);
+        let png = self.render_page(pdf, page, size, false, cancel)?;
+        match self.tesseract(pdf, png, limit, cancel) {
+            Some(text) => Ok(text),
+            None if cancelled() => Err("cancelled".into()),
+            None => {
+                say!("warn: {}: could not read page {page}", pdf.display());
+                Err(format!("tesseract could not read page {page}"))
+            }
+        }
+    }
+
+    fn render_page(
+        &self,
+        pdf: &Path,
+        page: u32,
+        size: Option<(f64, f64)>,
+        crop: bool,
+        cancel: Cancel,
+    ) -> Result<Vec<u8>, String> {
         let page_s = page.to_string();
         let mut render = Command::new(&self.tools.pdftoppm);
         render.args(["-gray", "-png", "-singlefile"]);
+        if crop {
+            render.arg("-cropbox");
+        }
         match size {
             Some((w, h)) => render.args(["-r", &dpi_for(w, h).to_string()]),
             // Size unknown: fit the page into the pixel limit instead.
@@ -336,34 +360,35 @@ impl Options {
         )
         .filter(|o| o.success && !o.truncated && !o.stdout.is_empty());
         let Some(png) = png else {
-            if cancelled() {
+            if is_cancelled(cancel) {
                 return Err("cancelled".into());
             }
             say!("warn: {}: could not render page {page}", pdf.display());
             return Err(format!("could not render page {page}"));
         };
-        match self.tesseract(pdf, png.stdout, limit, cancel) {
-            Some(text) => Ok(text),
-            None if cancelled() => Err("cancelled".into()),
-            None => {
-                say!("warn: {}: could not read page {page}", pdf.display());
-                Err(format!("tesseract could not read page {page}"))
-            }
-        }
+        Ok(png.stdout)
     }
 
     /// The number of pages, and the size in points of each of the first
     /// `MAX_PAGES`.
-    fn page_info(&self, pdf: &Path) -> Option<(u32, PageSizes)> {
+    fn page_info(&self, pdf: &Path, cancel: Cancel) -> Option<(u32, PageSizes)> {
         let mut cmd = Command::new(&self.tools.pdfinfo);
         cmd.args(["-f", "1", "-l", &MAX_PAGES.to_string()]).arg(pdf);
-        let out = tools::capture(cmd, "pdfinfo", pdf, 256 * 1024, tools::TIMEOUT)?;
-        let pages = out
-            .stdout
+        let out = tools::capture_with(
+            cmd,
+            "pdfinfo",
+            pdf,
+            256 * 1024,
+            tools::TIMEOUT,
+            None,
+            cancel,
+        )?;
+        let info = String::from_utf8_lossy(&out.stdout);
+        let pages = info
             .lines()
             .find_map(|l| l.strip_prefix("Pages:"))
             .and_then(|n| n.trim().parse().ok())?;
-        Some((pages, page_sizes(&out.stdout)))
+        Some((pages, page_sizes(&info)))
     }
 }
 

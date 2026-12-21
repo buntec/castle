@@ -29,6 +29,7 @@ import {Preview} from './Preview';
 type Props = {
   hash: string;
   onClose: () => void;
+  onExport: (blob: Pick<Blob, 'hash' | 'name'>) => void;
   /** Show another file's details, such as a similar photo's. */
   onSelect?: (hash: string) => void;
   /** Search for photos taken near this one. */
@@ -87,6 +88,7 @@ function viewOf(b: Blob, failed: Failed): View | null {
 export function BlobDetail({
   hash,
   onClose,
+  onExport,
   onSelect,
   onFindNearby,
   onChanged,
@@ -207,6 +209,14 @@ export function BlobDetail({
               />
             )}
           </HStack>
+
+          {blob.ocr?.source === 'pdf' && (
+            <Button
+              label="Export searchable PDF"
+              size="sm"
+              onClick={() => onExport({hash: blob.hash, name: blob.name})}
+            />
+          )}
 
           {view?.as === 'image' && (
             <>

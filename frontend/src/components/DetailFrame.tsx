@@ -9,6 +9,7 @@ import type {Blob} from '../api';
 import {useOcr} from '../ocr';
 import {goneHashes} from '../remove';
 import {BlobDetail} from './BlobDetail';
+import {SearchablePdf} from './Ocr';
 import {RemoveForm} from './Remove';
 
 // A phone has no width to spare for a side panel; it gets a sheet instead.
@@ -60,6 +61,8 @@ export function DetailFrame({
       }),
     [ocr, selected],
   );
+  // Keep the export alive across OCR completion and phone rotation.
+  const [scan, setScan] = useState<Pick<Blob, 'hash' | 'name'> | null>(null);
   // The file being deleted. Its dialog is here, not in the details: those
   // load again (when its OCR finishes, say) without closing it.
   const [deleting, setDeleting] = useState<Blob | null>(null);
@@ -81,6 +84,7 @@ export function DetailFrame({
         key={`${selected}:${revision}:${ocrDone}:${maybeRemoved}`}
         hash={selected}
         onClose={() => onSelect(null)}
+        onExport={setScan}
         onSelect={onSelect}
         onFindNearby={onFindNearby}
         onChanged={onChanged}
@@ -116,6 +120,15 @@ export function DetailFrame({
         padding={0}>
         {detail(true)}
       </BottomSheet>
+      <Dialog
+        isOpen={scan != null}
+        onOpenChange={open => !open && setScan(null)}
+        width={480}
+        purpose="form">
+        {scan != null && (
+          <SearchablePdf blob={scan} onClose={() => setScan(null)} onSignedOut={onSignedOut} />
+        )}
+      </Dialog>
       <Dialog
         isOpen={deleting != null}
         // Stays open while it deletes: its reply belongs to it.

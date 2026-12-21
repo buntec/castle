@@ -389,8 +389,10 @@ first 100 pages of a PDF:
 
 ### OCR only once
 
-A file is OCRed at most once: `castle ocr` and the web UI refuse files that
-already have saved OCR text.
+Castle saves OCR text at most once per file. `castle ocr` and the web OCR
+queue skip files that already have saved OCR text.
+[Searchable PDF export](web-ui.md#searchable-pdf-export) runs OCR separately
+to locate words in a downloaded copy and leaves the saved text alone.
 
 - Re-OCRing (e.g. with different languages) is not supported, because
   `replicate` copies `ocr/` files only where absent and would leave old text on

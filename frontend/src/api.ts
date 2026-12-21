@@ -295,6 +295,16 @@ async function send<T>(
   body: unknown,
   signal?: AbortSignal,
 ): Promise<T> {
+  const res = await sendRequest(method, url, body, signal);
+  return (await res.json()) as T;
+}
+
+async function sendRequest(
+  method: 'POST' | 'PUT',
+  url: string,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<Response> {
   const res = await fetch(url, {
     method,
     signal,
@@ -308,7 +318,7 @@ async function send<T>(
   if (!res.ok) {
     throw new ApiError(res.status, await errorMessage(res));
   }
-  return (await res.json()) as T;
+  return res;
 }
 
 async function errorMessage(res: Response): Promise<string> {
@@ -798,6 +808,11 @@ export function thumbnailUrl(hash: string): string {
 
 export function contentUrl(hash: string, download = false): string {
   return `/api/blobs/${hash}/content${download ? '?download=1' : ''}`;
+}
+
+export async function searchablePdf(hash: string, lang: string, signal: AbortSignal) {
+  const res = await sendRequest('POST', `/api/blobs/${hash}/searchable`, {lang}, signal);
+  return {pdf: await res.blob(), emptyPages: res.headers.get('x-castle-empty-pages') ?? ''};
 }
 
 /** What *Add files* starts with. */

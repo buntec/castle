@@ -82,7 +82,14 @@ export function OcrProvider({children, onSignedOut}: {children: ReactNode; onSig
     ocrLanguages(abort.signal)
       .then(setLanguages)
       .catch((e: unknown) => {
+        if (abort.signal.aborted) return;
         if (e instanceof SignedOut) onSignedOut();
+        else setLanguages({
+          available: false,
+          error: 'Could not check OCR tools. Reload the page to try again.',
+          languages: [],
+          default: '',
+        });
       });
     return () => abort.abort();
   }, [onSignedOut]);
