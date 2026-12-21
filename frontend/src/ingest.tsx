@@ -107,6 +107,8 @@ type Ingest = {
   setDialogOpen: (open: boolean) => void;
   /** Files are dragged over the page. */
   isDragging: boolean;
+  /** Notify views after a scan or an Add files run. */
+  refresh: () => void;
   /** Call `listener` when a run has added files. */
   onFinished: (listener: () => void) => () => void;
 };
@@ -307,6 +309,8 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
 
   // Stop uploading when signed out or gone.
   useEffect(() => () => abort.current?.abort(), []);
+
+  const refresh = useCallback(() => listeners.current.forEach(l => l()), []);
 
   const execute = useCallback(
     async (given: Entry[], options: IngestOptions) => {
@@ -553,7 +557,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
       running.current = false;
       if (abort.current === controller) abort.current = null;
       if (signedOut) onSignedOut();
-      if (state.stored + state.known + state.tagged > 0) listeners.current.forEach(l => l());
+      if (state.stored + state.known + state.tagged > 0) refresh();
       if (state.ocrQueued > 0) ocr?.refresh();
       announce(
         state.phase === 'cancelled'
@@ -562,7 +566,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
         state.failures.length > 0 ? 'assertive' : 'polite',
       );
     },
-    [ocr, onSignedOut, announce],
+    [ocr, onSignedOut, announce, refresh],
   );
 
   const start = useCallback(
@@ -611,6 +615,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
       isDialogOpen,
       setDialogOpen,
       isDragging,
+      refresh,
       onFinished,
     }),
     [
@@ -624,6 +629,7 @@ export function IngestProvider({children, onSignedOut}: {children: ReactNode; on
       retryFailed,
       isDialogOpen,
       isDragging,
+      refresh,
       onFinished,
     ],
   );
