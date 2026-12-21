@@ -47,7 +47,9 @@ castle serve
 
 `castle serve` opens the [web UI](https://buntec.github.io/castle/web-ui/)
 in your browser. Browse the original folder tree, see where you took photos
-on a map, or drag in more files. You can also
+on a map, drag in more files or
+[scan documents](https://buntec.github.io/castle/web-ui/#scanning-pages)
+with a webcam or phone. You can also
 [run it at login](https://buntec.github.io/castle/web-ui/#in-the-background)
 or [connect over Tailscale](https://buntec.github.io/castle/web-ui/#over-tailscale).
 

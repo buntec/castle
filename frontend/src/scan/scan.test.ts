@@ -130,3 +130,34 @@ test('rejecting an automatic exposure skips both encodings and releases the canv
   expect(encodings).toBe(0);
   expect([canvas.width, canvas.height]).toEqual([0, 0]);
 });
+
+test('capture releases the full frame after canvas allocation or encoding fails', async () => {
+  for (const failure of ['context', 'thumbnail', 'jpeg']) {
+    let encoded = false;
+    const frame = {
+      width: 0,
+      height: 0,
+      getContext: () => (failure === 'context' ? null : {drawImage() {}}),
+      toBlob: (done: BlobCallback) => {
+        encoded = true;
+        done(null);
+      },
+    };
+    const thumbnail = {
+      getContext: () => ({drawImage() {}}),
+      toDataURL: () => (failure === 'thumbnail' ? 'data:,' : 'data:image/jpeg;base64,YQ=='),
+    };
+    const canvases = [frame, thumbnail];
+    const video = {
+      videoWidth: 3840,
+      videoHeight: 2160,
+      readyState: 4,
+      ownerDocument: {createElement: () => canvases.shift()},
+    } as unknown as HTMLVideoElement;
+    const result = await capture(video).catch((error: Error) => error.message);
+    expect(result).toBe('Capture failed. Try a lower resolution.');
+    expect(canvases.length).toBe(failure === 'context' ? 1 : 0);
+    expect(encoded).toBe(failure === 'jpeg');
+    expect([frame.width, frame.height]).toEqual([0, 0]);
+  }
+});

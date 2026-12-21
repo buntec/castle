@@ -53,6 +53,7 @@ castle replicate user@nas:castle
 |------|--------|
 | [Installing](install.md) | Release binaries, Homebrew, Nix / Home Manager, from source, optional tools |
 | [Commands](commands.md) | CLI reference, `--near`, JSON output, folder exports, SSH replication |
+| [Scan documents](web-ui.md#scanning-pages) | Webcam, standalone phone or paired camera, batch filing and searchable PDFs |
 | [Web UI](web-ui.md) | `castle serve`, map, timeline, folders, bulk edits, background service, Tailscale |
 | [Metadata and OCR](metadata.md) | Indexed formats, camera RAW EXIF, perceptual hashing, OCR |
 | [Config file](config.md) | `~/.config/castle/config.toml` and `castle config` |

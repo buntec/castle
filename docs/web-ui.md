@@ -110,8 +110,40 @@ running at login, see [In the background](#in-the-background).
 
 ## Scanning pages
 
-Choose **Scan** beside **Add files** to make a PDF. Use your computer’s
-camera, scan directly on a phone or pair a phone for desktop review.
+Scan needs an existing store. If your first scan will be the first file
+in Castle, run [`castle ingest`](commands.md#ingest) on an empty folder
+to create the store. Open the web UI and choose **Scan** beside
+**Add files**. Each document becomes one PDF.
+
+| Where you want to review and save | How to start |
+| --- | --- |
+| Computer with a webcam | Run `castle serve` and choose **This camera** in the browser it opens. |
+| Phone | [Sign in over Tailscale](#over-tailscale) on the phone, open **Scan** and choose **This camera**. This gives the phone full access to Castle. |
+| Computer using a phone camera | Choose **Use phone** on the computer and [pair the phone](#use-a-phone-as-the-desktop-camera). The phone only needs permission to send pages. |
+
+### From a stack of paper to a searchable PDF
+
+1. Try one document first. Turn on **Auto capture**, hold each page
+   steady and wait for the page count to advance before moving on.
+   For similar forms, take the sheet out of view for a second between pages.
+2. Open a thumbnail to [review the pages](#reviewing-a-scan). Check
+   the order, all four edges and the smallest print at high zoom.
+   Retake blurred pages while you still have the paper in front of you.
+3. Choose **Save** to preview the file size. Enter a name or try
+   **Suggest name**. Check the destination and **OCR new scans** if you
+   want to search the text in Castle. [Save the PDF](#saving-a-scan)
+   or choose **Save and scan next** for another document.
+4. Once the [OCR job](#ocr) finishes, open **Search** and try a distinctive
+   word from the page. Open the result and choose
+   [**Export searchable PDF**](#searchable-pdf-export) → **Download copy**
+   to search and select text in a PDF reader. Ordinary **Download** gives
+   you the saved image PDF.
+
+Naming, indexing and exporting each run OCR separately on the computer
+running Castle. You can skip any of them. Check **About** for the
+[optional tools](install.md#optional-tools) before scanning a large batch.
+
+### Capturing pages
 
 - Choose **This camera** and allow camera access. On a phone, open Castle
   [over HTTPS](#over-tailscale) and scan directly with the rear camera.
@@ -157,12 +189,18 @@ camera, scan directly on a phone or pair a phone for desktop review.
 
 ### Use a phone as the desktop camera
 
-1. Run `castle serve --tailscale` and put both devices on the
-   [same tailnet](#over-tailscale). The desktop can use localhost.
+1. Run `castle serve --tailscale` or use the [background service](#in-the-background)
+   with `serve.tailscale = true`. Put both devices on the
+   [same tailnet](#over-tailscale). Enable MagicDNS and HTTPS certificates.
+   Sign in on the desktop. The desktop can use localhost.
    The phone needs the HTTPS address. A localhost-only server cannot pair.
-2. In **Scan** on the desktop choose **Use phone**. Scan that QR code
+2. **Scan** opens on **This camera**. If the desktop asks for camera
+   access, you can deny it and still choose **Use phone**. Scan that QR code
    with the phone and choose **Request pairing**. The code works once
-   and expires in two minutes. Keep it private.
+   and expires in two minutes. Keep it private. The phone page clears
+   the invitation from its address bar, but a QR reader may keep a history.
+   If you started Castle in a terminal, its QR code signs a device in.
+   Use the **Scan** code here.
 3. Compare the six characters on both screens. Choose **Approve** only
    for your own matching phone. Otherwise cancel pairing.
    Allow the camera on the phone. This code gives no store access.
@@ -331,6 +369,36 @@ different content. Choose another name or folder for a collision.
 To restore content you removed, select **Ingest previously removed
 content** and retry. If you removed only the PDF, its old originals
 folder can still occupy the name.
+
+### Scan privacy
+
+- Castle processes the live video in the camera tab. It sends no frames
+  to third-party services. A paired shot transfers the **whole original**
+  to desktop review, including the area outside the detected page.
+- Opening **Save** prepares the PDF locally. **Read header on Castle**
+  sends the header before saving, even if you later cancel. With the
+  **Original** preset this includes the top of the uncropped frame.
+  The host processes that request in memory and discards the result.
+- Only the final save actions file the PDF and any requested originals.
+  Completed indexing OCR stays in the store. A searchable download
+  stays wherever your browser saves it. Discarding a scan clears the
+  review and undo history. It cannot recall uploads or downloads.
+
+### Troubleshooting a scan
+
+| Symptom | What to try |
+| --- | --- |
+| Camera access denied or no permission prompt | Open Castle on localhost on the host or over HTTPS on the phone. Allow the site in the browser and the browser in system camera settings, then choose **Retry**. |
+| Auto capture stalls or skips a similar page | Use a dark, plain background and even light. Move glare off the print, uncover the corners and check the last thumbnail before using **Capture**. |
+| Phone says it sent more pages than the desktop shows | Retakes count as transfers. Check the desktop strip for replacements or deletions. If pairing expired, keep the desktop scan open and choose **New QR code**. |
+| Page processing fails | Go **Back** and check the full frame for private details. For JPEG captures, choose **Original** on the affected pages and **High** quality when saving. Castle can then use those JPEGs directly. This skips all edits, including cropping. |
+| PDF images exceed the size limit | Try **Compact** to compress the images again. This requires working image processing. |
+| The tab runs low on memory | Save while the tab is still open. Use smaller batches and lower camera resolution for future shots. A browser can close the tab before Castle reaches its limits. Unsaved pages cannot be recovered. |
+| Upload stopped | Keep the review open and [retry the same save](#saving-a-scan). Check for a saved PDF before starting over. |
+| No suggestion or wrong heading | Check the first page, orientation and languages. Small print can make a body line look like the title. Enter a name manually. |
+| The saved filename is missing from results | Clear search filters and check the destination in [Folders](#folders). Identical PDFs saved under different names share one search result. |
+| Search misses words in a saved PDF | Check the OCR queue. **OCR new scans** only queues new content. Open the PDF’s details and choose **OCR** if available. Neither naming nor searchable export adds text to the index. |
+| Newly installed OCR tools or languages are missing | Finish saving any open scan and let running jobs finish. Restart `castle serve` or run `castle service restart`, then reopen the web UI. Check **About** for the tools and **OCR** for the languages. |
 
 ## Adding files
 
@@ -813,8 +881,10 @@ castle service uninstall
   `uninstall` are refused while `open`, `status`, `restart`, and `sign-out`
   work.
 - With `serve.tailscale = true` in config, the service serves the
-  [tailnet](#over-tailscale) too and removes its route on stop. It shows no QR
-  code; sign devices in with **Connect a device** in the UI.
+  [tailnet](#over-tailscale) too and removes its route on stop. The service
+  prints no startup QR code. In the UI, use **Connect a device** to sign
+  a device in or [**Use phone**](#use-a-phone-as-the-desktop-camera) in
+  **Scan** to pair a camera.
 
 ## Over Tailscale
 
@@ -900,11 +970,20 @@ may serve something else by now. For port 8071:
   session secret instead, for 400 days: a leaked link stops working at the next
   restart, a signed-in browser does not. `castle service sign-out` ends every
   such session.
-- The tailnet listener answers only the machine's tailnet host and port, and
-  serves the API only to browsers signed in with a one-time code. One-time codes
-  sign browsers in to the tailnet only (not on `127.0.0.1`), and the local
-  startup link does not sign in on the tailnet. Listeners are distinguished by
-  socket, so no forwarded header is trusted.
+- The tailnet listener answers only the machine’s tailnet host and port.
+  Store access requires signing in with a one-time code. Tailnet codes
+  work only on that listener and the local startup link works only on the
+  local listener. Castle distinguishes listeners by socket and ignores
+  forwarded headers.
+- [Phone pairing](#use-a-phone-as-the-desktop-camera) uses
+  `/api/scan/phone` and `/api/scan/page` on the tailnet without a login
+  cookie. The QR contains a single-use 256-bit invitation valid for two
+  minutes. After desktop approval, the phone can send captures to that
+  scan only. Its pairing secret grants no store access. The browsers
+  share an AES-GCM key via the QR fragment and never send it to Castle.
+  Castle holds one encrypted page per scan in memory (up to 16 MiB).
+  Pairing ends after 30 minutes or if either device loses contact with
+  Castle for 30 seconds.
 - One-time codes are 10 random characters (50 bits), work once and briefly, with
   at most 16 pending at once. The cookie (`__Host-castle_tailnet_<port>`) is
   `HttpOnly`, `Secure`, and `SameSite=Strict`; its `__Host-` prefix keeps other
@@ -928,10 +1007,12 @@ may serve something else by now. For port 8071:
 - Deleting is allowed to every signed-in browser, local or tailnet, unless
   `serve.allow_remove = false`. A lost device that is signed in can delete
   files: sign it out with `--tailscale-reset`, or turn deleting off.
-- OCR and searchable export run `pdfinfo`, `pdftotext`, `pdftoppm`,
+- OCR, scan naming and searchable export run `pdfinfo`, `pdftotext`, `pdftoppm`,
   `tesseract` and, for some photos, `ffmpeg` directly without a shell.
-  They use installed language names and local files only. Searchable export
-  also parses stored PDFs inside the Castle process with `lopdf`.
+  They use installed languages and run locally. For scan naming,
+  `POST /api/ocr/scan-header` runs `tesseract` on the header pixels in
+  memory. Searchable export also parses stored PDFs inside the Castle
+  process with `lopdf`.
 - Only images (excluding SVG), video, audio, and PDFs render inline; everything
   else downloads.
 - The UI serves with `Content-Security-Policy: default-src 'self'`.

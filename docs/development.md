@@ -80,6 +80,62 @@ GitHub macOS runners are scarce and frequently queue to timeout, so
   commit the output (`astryx doctor` checks it in `just ci`).
 - `CASTLE_WEB_TOKEN` fixes the sign-in link's token for development only; `serve --service` ignores it.
 
+### Testing Scan on devices
+
+Start with a fresh browser profile and a temporary store. From the
+repository root, run the following in a shell. Ingesting an empty folder
+creates the store. Open the printed sign-in link in the test profile.
+
+```sh
+(
+  set -e
+  work=$(mktemp -d)
+  echo "Test directory: $work"
+  export CASTLE_STORE="$work/store" XDG_DATA_HOME="$work/data"
+  export CASTLE_CONFIG="$work/config.toml"
+  touch "$CASTLE_CONFIG"
+  mkdir "$work/empty"
+  cargo run --locked -- ingest "$work/empty"
+  cargo run --locked -- serve --no-open --no-tailscale
+)
+```
+
+For phone tests, repeat with `--tailscale` in place of `--no-tailscale`
+after [setting up the tailnet](web-ui.md#over-tailscale). Stop the test
+server with Ctrl+C. The printed directory holds the test store and any
+tailnet login secret. Remove it when you finish testing.
+
+Use made-up printed pages. For example, put “Electricity invoice” and
+“2026-12-15” at the top of both sheets. Print “Jasmine” on the first
+and “Cinnamon” on the second in otherwise identical paragraphs.
+Follow [the scanning guide](web-ui.md#scanning-pages).
+Record the camera, actual resolution, OS, browser, assistive
+technology and any simulated conditions with the results.
+
+- On a laptop, deny permission, grant it and retry. Dim the light and
+  check the hint. Hold the first sheet steady for one capture. Move it
+  around, then remove it for a second before presenting the similar page.
+  Check the count, fine print and crop at full zoom.
+- On a signed-in phone, rotate mid-scan. Drag a crop corner and reorder
+  by touch. Repeat with the keyboard using Space, Alt+arrow and Undo.
+  With a screen reader, check that the permission error, capture count,
+  save progress and result are announced. Check focus after cancelling
+  a crop, applying a name and dismissing export.
+- Pair a separate signed-out phone with the **Scan** QR. Verify matching
+  codes and explicit approval. Interrupt a transfer, reconnect and check
+  for a single receipt. Check that review pauses capture and a cancelled
+  retake leaves the old page. Let a tab sleep and check recovery.
+- Try naming, then save with OCR and originals. Interrupt the upload
+  after the PDF arrives. Retry and advance the batch. Check the fresh
+  name, empty history and ended pairing. Search for “Jasmine” and check
+  both words in page order in a searchable download. Repeat without OCR
+  tools and verify ordinary save, download and **Add files** still work.
+- On a low-memory phone, increase batch size gradually. Record where
+  capture, rendering or downloading fails. Discard the scan and check
+  that the camera stops. Reopen and check that the camera starts with
+  an empty strip. Check browser storage for drafts and the network
+  inspector for any requests outside Castle.
+
 ## Docs website
 
 - [buntec.github.io/castle](https://buntec.github.io/castle/), built from
