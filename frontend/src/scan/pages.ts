@@ -1,4 +1,6 @@
 export const MAX_PIXELS = 16_000_000;
+export const MAX_PAGES = 100;
+export const MAX_ORIGINAL_BYTES = 128 * 1024 * 1024;
 
 // Coordinates refer to the unmirrored original, in pixels from its top left.
 export type Point = {x: number; y: number};
@@ -18,16 +20,22 @@ export type Page = {
   width: number;
   height: number;
   thumbnail: string;
+  detectedCorners?: Edits['corners'];
   edits: Edits;
 };
 
-export function appendPage(pages: Page[], page: Page): Page[] {
-  const bytes = pages.reduce((sum, p) => sum + p.original.size, page.original.size);
-  if (pages.length >= 100) throw new Error('100-page limit reached. Start a new scan.');
-  if (bytes > 128 * 1024 * 1024) {
-    throw new Error('This page would exceed 128 MiB. Try a lower resolution or start a new scan.');
-  }
-  return [...pages, page];
+export function insertionLimit(pages: Page[], bytes = 1) {
+  if (pages.length >= MAX_PAGES) return `${MAX_PAGES}-page limit reached. Start a new scan.`;
+  const total = pages.reduce((sum, p) => sum + p.original.size, bytes);
+  if (total > MAX_ORIGINAL_BYTES)
+    return '128 MiB limit reached. Try a lower resolution or start a new scan.';
+  return null;
+}
+
+export function insertPage(pages: Page[], page: Page, index = pages.length): Page[] {
+  const limit = insertionLimit(pages, page.original.size);
+  if (limit) throw new Error(limit);
+  return [...pages.slice(0, index), page, ...pages.slice(index)];
 }
 
 export async function capture(
@@ -64,6 +72,7 @@ export async function capture(
       width,
       height,
       thumbnail,
+      detectedCorners: corners,
       edits: {corners, rotation: 0, preset: 'document', brightness: 0, contrast: 0},
     };
   } catch {
