@@ -189,25 +189,8 @@ impl Options {
             return Ok(false);
         };
         let form_id = layer.trailer.get(b"Root")?.as_reference()?;
-        // Give the page its own resources, including inherited or shared
-        // XObjects. Prepend the isolated form before any scan transforms.
-        let mut resources = inherited(doc, id, b"Resources")?
-            .context("Missing page resources")?
-            .as_dict()?
-            .clone();
-        let mut objects = if resources.has(b"XObject") {
-            resources.get_deref(b"XObject", doc)?.as_dict()?.clone()
-        } else {
-            Dictionary::new()
-        };
-        // Resource names are local to the page. Even an unused name in
-        // this dictionary may match the one we would normally choose.
-        let mut name = String::from("CastleOCR");
-        let mut suffix = 0;
-        while objects.has(name.as_bytes()) {
-            suffix += 1;
-            name = format!("CastleOCR{suffix}");
-        }
+        let (resources, name) = with_form(doc, id, form_id)?;
+        // Prepend the isolated form before any scan transforms.
         let mut contents: Vec<_> = doc
             .get_page_contents(id)
             .into_iter()
@@ -218,8 +201,6 @@ impl Options {
         let update = &mut copy.new_document;
         update.max_id = layer.max_id;
         update.objects.extend(layer.objects);
-        objects.set(name.as_bytes(), form_id);
-        resources.set("XObject", objects);
         let call = Stream::new(Dictionary::new(), format!("q /{name} Do Q\n").into_bytes());
         contents.insert(0, update.add_object(call).into());
         let page = update.get_object_mut(id)?.as_dict_mut()?;
@@ -227,6 +208,35 @@ impl Options {
         page.set("Resources", resources);
         Ok(true)
     }
+}
+
+// Copy shared or inherited resources onto this page alone. An inline
+// image can be self-contained, with no resource dictionary or XObjects.
+fn with_form(doc: &Document, page: ObjectId, form: ObjectId) -> Result<(Dictionary, String)> {
+    let mut resources = inherited(doc, page, b"Resources")?
+        .map(Object::as_dict)
+        .transpose()?
+        .cloned()
+        .unwrap_or_default();
+    let mut objects = match resources.remove(b"XObject") {
+        None => Dictionary::new(),
+        Some(Object::Dictionary(dict)) => dict,
+        Some(value) => match doc.dereference(&value)?.1 {
+            Object::Null => Dictionary::new(),
+            object => object.as_dict()?.clone(),
+        },
+    };
+    // Resource names are local to the page. Even an unused name in
+    // this dictionary may match the one we would normally choose.
+    let mut name = String::from("CastleOCR");
+    let mut suffix = 0;
+    while objects.has(name.as_bytes()) {
+        suffix += 1;
+        name = format!("CastleOCR{suffix}");
+    }
+    objects.set(name.as_bytes(), form);
+    resources.set("XObject", objects);
+    Ok((resources, name))
 }
 
 // Import only the form and its font dependencies. The layer's own page
@@ -389,6 +399,28 @@ mod tests {
             assert_eq!((x, y), origin);
             assert_eq!((x + 400. * a, y + 400. * b), right);
             assert_eq!((x + 500. * c, y + 500. * d), up);
+        }
+    }
+
+    #[test]
+    fn inline_images_need_no_existing_resources() {
+        let mut doc = Document::new();
+        for page in [
+            dictionary! { "Type" => "Page" },
+            dictionary! { "Type" => "Page", "Resources" => dictionary! { "XObject" => Object::Null } },
+        ] {
+            let id = doc.add_object(page);
+            let form = doc.new_object_id();
+            let (resources, name) = with_form(&doc, id, form).unwrap();
+            let objects = resources.get(b"XObject").unwrap().as_dict().unwrap();
+            assert_eq!(
+                objects
+                    .get(name.as_bytes())
+                    .unwrap()
+                    .as_reference()
+                    .unwrap(),
+                form
+            );
         }
     }
 
