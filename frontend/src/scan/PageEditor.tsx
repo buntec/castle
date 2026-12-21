@@ -191,6 +191,7 @@ function Crop({
   onChange: (next: Corners) => void;
 }) {
   const image = useImage(page.original);
+  const grab = useRef<Point>({x: 0, y: 0});
   const [size, setSize] = useState({width: 0, height: 0});
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => setSize(entry.contentRect));
@@ -232,11 +233,26 @@ function Crop({
             transform: 'translate(-50%, -50%)',
             touchAction: 'none',
           }}
-          onPointerDown={(event) => event.currentTarget.setPointerCapture(event.pointerId)}
+          onPointerDown={(event) => {
+            if (!event.isPrimary || event.button !== 0) return;
+            // Keep the corner under the same part of the finger or mouse.
+            const rect = event.currentTarget.getBoundingClientRect();
+            grab.current = {
+              x: event.clientX - rect.left - rect.width / 2,
+              y: event.clientY - rect.top - rect.height / 2,
+            };
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }}
           onPointerMove={(event) => {
             if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
             const {left, top} = image.current!.getBoundingClientRect();
-            move(i, project(inverse(matrix), {x: event.clientX - left, y: event.clientY - top}));
+            move(
+              i,
+              project(inverse(matrix), {
+                x: event.clientX - left - grab.current.x,
+                y: event.clientY - top - grab.current.y,
+              }),
+            );
           }}
           onKeyDown={(event) => {
             const dx = Number(event.key === 'ArrowRight') - Number(event.key === 'ArrowLeft');
