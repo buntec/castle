@@ -34,6 +34,8 @@ struct Scan {
     epoch: u32,
     mode: Mode,
     pending: Option<Bytes>,
+    // Wake stalled body readers when this slot changes or the scan drops.
+    slot: tokio::sync::watch::Sender<()>,
     receipt: Receipt,
     // Suppress the last comparison while its page is absent from review.
     forget: u32,
@@ -171,6 +173,7 @@ pub(super) async fn desktop(
                 epoch: 0,
                 mode: Mode::Pause,
                 pending: None,
+                slot: tokio::sync::watch::Sender::new(()),
                 receipt: Receipt::default(),
                 forget: 0,
             });
@@ -235,6 +238,7 @@ pub(super) async fn desktop(
                 if scan.pending.is_some() {
                     scan.finish(false);
                 }
+                scan.slot.send_replace(());
                 scan.epoch = epoch;
                 scan.mode = mode;
             }
@@ -319,7 +323,10 @@ pub(super) async fn upload(State(app): State<Shared>, req: Request) -> Result<Re
         }
         Ok(index)
     };
-    check(&app.scans.active())?;
+    let mut slot = {
+        let scans = app.scans.active();
+        scans[check(&scans)?].slot.subscribe()
+    };
     let _permit = UPLOADS
         .try_acquire()
         .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
@@ -330,12 +337,15 @@ pub(super) async fn upload(State(app): State<Shared>, req: Request) -> Result<Re
     loop {
         let next =
             std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut stream), cx));
-        let Some(chunk) = tokio::time::timeout(IDLE, next)
-            .await
-            .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "upload stalled"))?
-        else {
-            break;
+        let chunk = tokio::select! {
+            changed = slot.changed() => {
+                changed.map_err(|_| gone())?;
+                return Err(ApiError::new(StatusCode::CONFLICT, "check scan status"));
+            }
+            result = tokio::time::timeout(IDLE, next) =>
+                result.map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "upload stalled"))?,
         };
+        let Some(chunk) = chunk else { break };
         let chunk = chunk.map_err(|_| bad_request("incomplete page"))?;
         if chunk.len() > MAX_PAGE - bytes.len() {
             return Err(ApiError::new(
@@ -343,12 +353,12 @@ pub(super) async fn upload(State(app): State<Shared>, req: Request) -> Result<Re
                 "page too large",
             ));
         }
-        check(&app.scans.active())?;
         bytes.extend_from_slice(&chunk);
     }
     let mut scans = app.scans.active();
     let index = check(&scans)?;
     scans[index].pending = Some(bytes.into());
+    scans[index].slot.send_replace(());
     Ok(no_store(()))
 }
 
@@ -356,9 +366,8 @@ pub(super) async fn upload(State(app): State<Shared>, req: Request) -> Result<Re
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn expire_even_with_pending_frame_and_revoke_from_phone() {
-        let app = Arc::new(
+    fn app() -> Shared {
+        Arc::new(
             App::new(
                 "/nonexistent".into(),
                 "test".into(),
@@ -370,7 +379,57 @@ mod tests {
                 8001,
                 "token",
             ))),
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn closing_scan_interrupts_a_stalled_upload() {
+        let app = app();
+        let _ = desktop(
+            State(app.clone()),
+            axum::Extension(Side::Local),
+            axum::Json(Desktop::Open),
+        )
+        .await
+        .unwrap();
+        let owner = {
+            let mut scans = app.scans.active();
+            let scan = &mut scans[0];
+            scan.approved = true;
+            scan.phone = Some("phone".into());
+            scan.mode = Mode::Append;
+            scan.owner.clone()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(Ok(vec![1; 1024])).await.unwrap();
+        let request = Request::post("/api/scan/page")
+            .header("x-scan-token", "phone")
+            .header("x-scan-epoch", "0")
+            .header("x-scan-seq", "1")
+            .body(Body::from_stream(ChunkStream(rx)))
+            .unwrap();
+        let task = tokio::spawn(upload(State(app.clone()), request));
+        // Wait for the first chunk to be buffered and leave the body open.
+        let _slot = tx.reserve().await.unwrap();
+        let _ = desktop(
+            State(app),
+            axum::Extension(Side::Local),
+            axum::Json(Desktop::Close { owner }),
+        )
+        .await
+        .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("still holding the upload buffer")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::GONE);
+        assert!(tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn expire_even_with_pending_frame_and_revoke_from_phone() {
+        let app = app();
         for reason in ["phone idle", "desktop idle", "expiry", "disconnect"] {
             let _ = desktop(
                 State(app.clone()),
