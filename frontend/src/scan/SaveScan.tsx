@@ -126,8 +126,22 @@ export function SaveScan({
 
   async function save(next: boolean) {
     if (!ready || !paths || !options || !pdf.blob || controller.current) return;
-    const entries =
-      keep && failure?.saved ? failure.saved.entries : scanEntries(paths, pdf.blob, pages);
+    let entries;
+    try {
+      entries = failure?.saved
+        ? failure.saved.entries.slice(0, paths.length)
+        : scanEntries(paths, pdf.blob, pages);
+    } catch {
+      // The browser can refuse to create File objects, e.g. under memory pressure.
+      setFailure({
+        confirmed: 0,
+        total: paths.length,
+        ocr: '',
+        errors: ['Could not prepare the files. Nothing sent. Retry or save fewer pages.'],
+      });
+      if (form.current) form.current.scrollTop = 0;
+      return;
+    }
     const upload = new AbortController();
     controller.current = upload;
     setFailure(null);
