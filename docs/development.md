@@ -80,6 +80,38 @@ GitHub macOS runners are scarce and frequently queue to timeout, so
   commit the output (`astryx doctor` checks it in `just ci`).
 - `CASTLE_WEB_TOKEN` fixes the sign-in link's token for development only; `serve --service` ignores it.
 
+### Testing Scan on devices
+
+Use a temporary store, a fresh browser profile and made-up printed pages.
+For example, put “Electricity invoice” and “2026-12-15” at the top of both
+sheets. Print “Jasmine” on the first and “Cinnamon” on the second in
+otherwise identical paragraphs. Use [the scanning guide](web-ui.md#scanning-pages)
+for setup. Record the camera, actual resolution, OS, browser, assistive
+technology and any simulated conditions with the results.
+
+- On a laptop, deny permission, grant it and retry. Dim the light and
+  check the hint. Hold the first sheet steady for one capture. Move it
+  around, then remove it for a second before presenting the similar page.
+  Check the count, fine print and crop at full zoom.
+- On a signed-in phone, rotate mid-scan. Drag a crop corner and reorder
+  by touch. Repeat with the keyboard using Space, Alt+arrow and Undo.
+  With a screen reader, check that the permission error, capture count,
+  save progress and result are announced. Check focus after cancelling
+  a crop, applying a name and dismissing export.
+- Pair a separate signed-out phone with the **Scan** QR. Verify matching
+  codes and explicit approval. Interrupt a transfer, reconnect and check
+  for a single receipt. Check that review pauses capture and a cancelled
+  retake leaves the old page. Let a tab sleep and check recovery.
+- Try naming, then save with OCR and originals. Interrupt the upload
+  after the PDF arrives. Retry and advance the batch. Check the fresh
+  name, empty history and ended pairing. Search for “Jasmine” and check
+  both words in page order in a searchable download. Repeat without OCR
+  tools and verify ordinary save, download and **Add files** still work.
+- On a low-memory phone, increase batch size gradually. Record where
+  capture, rendering or downloading fails. Discard and reopen. Check
+  for a stopped camera, no restored pages or draft data in browser
+  storage, and only Castle requests in the network inspector.
+
 ## Docs website
 
 - [buntec.github.io/castle](https://buntec.github.io/castle/), built from

@@ -110,8 +110,37 @@ running at login, see [In the background](#in-the-background).
 
 ## Scanning pages
 
-Choose **Scan** beside **Add files** to make a PDF. Use your computer’s
-camera, scan directly on a phone or pair a phone for desktop review.
+Choose **Scan** beside **Add files**. Each document becomes one PDF.
+
+| Where you want to review and save | How to start |
+| --- | --- |
+| Computer with a webcam | Run `castle serve` and choose **This camera** in the browser it opens. |
+| Phone | [Sign in over Tailscale](#over-tailscale) on the phone, open **Scan** and choose **This camera**. This gives the phone full access to Castle. |
+| Computer using a phone camera | Choose **Use phone** on the computer and [pair the phone](#use-a-phone-as-the-desktop-camera). The phone only needs permission to send pages. |
+
+### From a stack of paper to a searchable PDF
+
+1. Try one document first. Turn on **Auto capture**, hold each page
+   steady and wait for the page count to advance before moving on.
+   For similar forms, take the sheet out of view for a second between pages.
+2. Open a thumbnail to [review the pages](#reviewing-a-scan). Check
+   the order, all four edges and the smallest print at high zoom.
+   Retake blurred pages while you still have the paper in front of you.
+3. Choose **Save** to preview the file size. Enter a name or try
+   **Suggest name**. Check the destination and **OCR new scans** if you
+   want to search the text in Castle. [Save the PDF](#saving-a-scan)
+   or choose **Save and scan next** for another document.
+4. Once the [OCR job](#ocr) finishes, open **Search** and try a distinctive
+   word from the page. Open the result and choose
+   [**Export searchable PDF**](#searchable-pdf-export) → **Download copy**
+   to search and select text in a PDF reader. Ordinary **Download** gives
+   you the saved image PDF.
+
+Naming, indexing and exporting each run OCR separately on the computer
+running Castle. You can skip any of them. Check **About** for the
+[optional tools](install.md#optional-tools) before scanning a large batch.
+
+### Capturing pages
 
 - Choose **This camera** and allow camera access. On a phone, open Castle
   [over HTTPS](#over-tailscale) and scan directly with the rear camera.
@@ -158,11 +187,14 @@ camera, scan directly on a phone or pair a phone for desktop review.
 ### Use a phone as the desktop camera
 
 1. Run `castle serve --tailscale` and put both devices on the
-   [same tailnet](#over-tailscale). The desktop can use localhost.
+   [same tailnet](#over-tailscale). Enable MagicDNS and HTTPS certificates.
+   Sign in on the desktop. The desktop can use localhost.
    The phone needs the HTTPS address. A localhost-only server cannot pair.
 2. In **Scan** on the desktop choose **Use phone**. Scan that QR code
    with the phone and choose **Request pairing**. The code works once
-   and expires in two minutes. Keep it private.
+   and expires in two minutes. Keep it private. The phone page clears
+   the invitation from its address bar, but a QR reader may keep a history.
+   Use the **Scan** code here. The terminal QR code signs a device in.
 3. Compare the six characters on both screens. Choose **Approve** only
    for your own matching phone. Otherwise cancel pairing.
    Allow the camera on the phone. This code gives no store access.
@@ -331,6 +363,32 @@ different content. Choose another name or folder for a collision.
 To restore content you removed, select **Ingest previously removed
 content** and retry. If you removed only the PDF, its old originals
 folder can still occupy the name.
+
+### Scan privacy
+
+- Castle processes the live video in the camera tab. It sends no frames
+  to third-party services. A paired shot transfers the **whole original**
+  to desktop review, including the area outside the detected page.
+- Opening **Save** prepares the PDF locally. **Read header on Castle**
+  sends the header before saving, even if you later cancel. With the
+  **Original** preset this includes the top of the uncropped frame.
+  The host processes that request in memory and discards the result.
+- Only the final save actions file the PDF and any requested originals.
+  Completed indexing OCR stays in the store. A searchable download
+  stays wherever your browser saves it. Discarding a scan clears the
+  review and undo history. It cannot recall uploads or downloads.
+
+### Troubleshooting a scan
+
+| Symptom | What to try |
+| --- | --- |
+| Camera access denied or no permission prompt | Open Castle on localhost on the host or over HTTPS on the phone. Allow the site in the browser and the browser in system camera settings, then choose **Retry**. |
+| Auto capture stalls or skips a similar page | Use a dark, plain background and even light. Move glare off the print, uncover the corners and check the last thumbnail before using **Capture**. |
+| Phone says it sent more pages than the desktop shows | Retakes count as transfers. Check the desktop strip for replacements or deletions. If pairing expired, keep the desktop scan open and choose **New QR code**. |
+| A page fails to process or the tab runs low on memory | Keep the tab open. Try **Original** after checking the full frame for private details. Use **Compact** for oversized PDF images. Save smaller batches and lower camera resolution for future shots. A browser can close a tab before Castle reaches its limits. Unsaved pages cannot be recovered. |
+| Upload stopped | Keep the review open and [retry the same save](#saving-a-scan). Check for a saved PDF before starting over. |
+| No suggestion or wrong heading | Check the first page, orientation and languages. Small print can make a body line look like the title. Enter a name manually. |
+| Search misses a saved PDF | Check the OCR queue and clear search filters. If the PDF has no text, open its details and choose **OCR** after installing the tools and languages. Requesting a name or downloading a searchable copy alone leaves the index unchanged. |
 
 ## Adding files
 
