@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import type {Page} from './pages';
 
@@ -34,6 +34,15 @@ export function PageStrip({
   const [destination, setDestination] = useState<number | null>(null);
   const skipClick = useRef(false);
   const dragging = destination !== null;
+
+  // Undo, keyboard reordering or another capture can change the slots
+  // under a held pointer. Cancel before the next move or scroll frame.
+  useLayoutEffect(() => {
+    if (!drag.current) return;
+    skipClick.current = true;
+    drag.current = null;
+    setDestination(null);
+  }, [pages]);
 
   function aim(d: Drag) {
     const row = strip.current!;
