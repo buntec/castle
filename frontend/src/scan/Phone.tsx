@@ -2,7 +2,6 @@ import {useLayoutEffect, useState, useRef} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
-import {access} from '../tailnet';
 import {Guide} from './guidance';
 import {Viewfinder, useCaptureSettings} from './Scanner';
 import {
@@ -206,16 +205,7 @@ function connect(
   return close;
 }
 
-function readCode() {
-  return location.protocol === 'https:' &&
-    access() === 'tailnet' &&
-    /^#[a-f0-9]{64}\.[a-f0-9]{64}$/.test(location.hash)
-    ? location.hash
-    : '';
-}
-
-export default function Phone() {
-  const [fragment, setFragment] = useState(readCode);
+export default function Phone({fragment, clear}: {fragment: string; clear: () => void}) {
   const [message, setMessage] = useState('Scan a new QR code from the desktop.');
   const [camera, setCamera] = useState<Camera | null>(null);
   const [guide] = useState(() => new Guide());
@@ -223,14 +213,12 @@ export default function Phone() {
   const close = useRef<(() => void) | null>(null);
   const [active, setActive] = useState(false);
 
-  useLayoutEffect(() => {
-    if (!fragment) return;
-    const timer = setTimeout(() => {
-      setFragment('');
-      setMessage('Code expired. Get a new QR code on the desktop.');
-    }, 120000);
-    return () => clearTimeout(timer);
-  }, [fragment]);
+  useLayoutEffect(
+    () => () => {
+      close.current?.();
+    },
+    [],
+  );
 
   function finish(message: string) {
     close.current?.();
@@ -241,25 +229,6 @@ export default function Phone() {
     setActive(false);
     setMessage(message);
   }
-  useLayoutEffect(() => {
-    history.replaceState(null, '', '/scanner');
-    function leave() {
-      finish('Disconnected. Check the desktop for the last page.');
-      setFragment('');
-    }
-    function replace() {
-      leave();
-      setFragment(readCode());
-      history.replaceState(null, '', '/scanner');
-    }
-    window.addEventListener('pagehide', leave);
-    window.addEventListener('hashchange', replace);
-    return () => {
-      close.current?.();
-      window.removeEventListener('pagehide', leave);
-      window.removeEventListener('hashchange', replace);
-    };
-  }, []);
   return (
     <main
       style={{
@@ -311,7 +280,7 @@ export default function Phone() {
               label="Request pairing"
               onClick={() => {
                 setMessage('Requesting approval…');
-                setFragment('');
+                clear();
                 setActive(true);
                 close.current = connect(fragment, guide, setCamera, setMessage, finish);
               }}
