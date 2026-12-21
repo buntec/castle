@@ -218,7 +218,7 @@ which ones castle finds and where.
 | `djvutxt` (djvulibre) | DjVu text extraction |
 | `ffprobe` (ffmpeg) | Video capture time, GPS, and camera metadata |
 | `ffmpeg` (8.1+ for HEIC) | Video and HEIC previews, similar HEIC detection, HEIC OCR |
-| poppler + `tesseract` | OCR for scanned PDFs and document photos (`--ocr`, `castle ocr`, web UI) |
+| poppler + `tesseract` | OCR for scanned PDFs and document photos (`--ocr`, `castle ocr`, web UI) and [searchable PDF export](web-ui.md#searchable-pdf-export), which needs `pdftotext`, `pdfinfo`, `pdftoppm` and Tesseract’s `pdf.ttf` |
 | `bsdtar` (libarchive; macOS has it) | [Metadata of RAR comics](metadata.md#comics-cbz-cbr) (CBR) |
 | `restic` (0.17+ to restore) | `castle backup`, `castle restore` (see [Backups](backups.md)) |
 

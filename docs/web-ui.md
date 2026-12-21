@@ -307,7 +307,7 @@ pairing. Use a fresh QR code for the next document.
   originals in the store and vice versa.
 - **OCR new scans** queues [OCR](#ocr) for a new PDF after ingest.
   Search finds the recognized text in Castle. A regular export gives
-  you the image PDF as saved.
+  you the image PDF as saved. For selectable text, [export a searchable copy](#searchable-pdf-export).
 - **Save and scan next** starts another document with a fresh name,
   empty strip and no undo history. It returns to **This camera**.
   The camera settings, preferred preset, filing details, paper, quality,
@@ -618,11 +618,35 @@ Extracts searchable text from scanned PDFs and photos of documents, as
   with per-job cancel and *Cancel waiting*. Stopping `serve` cancels all jobs;
   nothing is kept for unfinished jobs.
 - Completed jobs refresh the search results and the file's details panel.
-- Each file is OCRed at most once (see
+- Castle saves OCR text at most once per file (see
   [OCR only once](metadata.md#ocr-only-once)).
 - Jobs run without the store lock so other commands can write, then take the
   exclusive lock (waiting up to 10 minutes) to save each result, discarding it
   if the file was removed meanwhile.
+
+### Searchable PDF export
+
+Open a scanned PDF’s details, choose **Export searchable PDF**, check the
+languages and select **Download copy**. Keep the dialog open while Castle
+reads the pages. Long scans can take several minutes. Closing the dialog
+cancels the export. **Download** still gives you the exact original.
+
+- Available for image PDFs with or without saved OCR. Castle keeps plain text
+  without word positions, so it runs OCR for each export. The downloaded
+  `-searchable.pdf` adds invisible, selectable text over the scan. Check
+  copied text against the image, especially columns or sideways print.
+- The Castle server processes pages locally in memory, one export at a time.
+  It sends the original bytes followed by the text layer. The browser holds
+  the complete download and keeps its URL for 40 seconds to allow slow starts.
+  The stored PDF, saved OCR and search index stay unchanged. Deleting a scan
+  won’t delete downloaded copies.
+- Requires [Poppler and Tesseract](install.md) with language data and PDF
+  support (`pdf.ttf`). Supports unencrypted scans up to 100 pages and 132 MiB.
+  Allow memory on the server for the PDF, its parsed structure, the text
+  layers and one page of OCR work at a time.
+- Pages with no recognized words stay in the copy and are listed in a warning.
+  If no page yields text or a tool fails, no copy downloads. Check the
+  languages and page orientation or retry after fixing the reported error.
 
 ## Changing many files at once
 
@@ -904,8 +928,10 @@ may serve something else by now. For port 8071:
 - Deleting is allowed to every signed-in browser, local or tailnet, unless
   `serve.allow_remove = false`. A lost device that is signed in can delete
   files: sign it out with `--tailscale-reset`, or turn deleting off.
-- OCR runs `pdftoppm`, `tesseract`, and `ffmpeg` directly without a shell, using
-  installed language names and local files only (no network).
+- OCR and searchable export run `pdfinfo`, `pdftotext`, `pdftoppm`,
+  `tesseract` and, for some photos, `ffmpeg` directly without a shell.
+  They use installed language names and local files only. Searchable export
+  also parses stored PDFs inside the Castle process with `lopdf`.
 - Only images (excluding SVG), video, audio, and PDFs render inline; everything
   else downloads.
 - The UI serves with `Content-Security-Policy: default-src 'self'`.

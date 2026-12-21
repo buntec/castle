@@ -1,4 +1,4 @@
-import {useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {DialogHeader} from '@astryxdesign/core/Dialog';
@@ -9,7 +9,7 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {MultiSelector} from '@astryxdesign/core/MultiSelector';
 import {Section} from '@astryxdesign/core/Section';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {ApiError, isOcrPhoto, SignedOut} from '../api';
+import {ApiError, isOcrPhoto, searchablePdf, SignedOut} from '../api';
 import type {Blob, Hit, OcrLanguages, OcrReply} from '../api';
 import {count} from '../format';
 import {isActive, statusText, useOcr} from '../ocr';
@@ -61,6 +61,130 @@ export function LanguagePicker({
   );
 }
 
+/** Export stays independent of OCR jobs, including when kept text exists. */
+export function SearchablePdf({
+  blob,
+  onClose,
+  onSignedOut,
+}: {
+  blob: Pick<Blob, 'hash' | 'name'>;
+  onClose: () => void;
+  onSignedOut: () => void;
+}) {
+  const languages = useOcr()?.languages;
+  const [langs, setLangs] = useLangs(languages ?? null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [empty, setEmpty] = useState('');
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
+
+  async function download() {
+    if (request.current) return;
+    const abort = new AbortController();
+    request.current = abort;
+    setBusy(true);
+    setError(null);
+    setEmpty('');
+    try {
+      const {pdf, emptyPages} = await searchablePdf(blob.hash, langs.join('+'), abort.signal);
+      if (abort.signal.aborted) return;
+      const link = document.createElement('a');
+      link.download = blob.name.replace(/\.pdf$/i, '') + '-searchable.pdf';
+      const url = URL.createObjectURL(pdf);
+      link.href = url;
+      try {
+        link.click();
+      } finally {
+        // Large downloads may start slowly on phones. The timer keeps
+        // its own URL reference even when success closes the dialog.
+        setTimeout(() => URL.revokeObjectURL(url), 40_000);
+      }
+      setEmpty(emptyPages);
+      if (!emptyPages) onClose();
+    } catch (e) {
+      if (abort.signal.aborted) return;
+      if (e instanceof SignedOut) onSignedOut();
+      else setError(messageOf(e));
+    } finally {
+      if (request.current === abort) {
+        request.current = null;
+        setBusy(false);
+      }
+    }
+  }
+
+  return (
+    <Layout
+      header={
+        <DialogHeader
+          title="Export searchable PDF"
+          subtitle={blob.name}
+          onOpenChange={onClose}
+          endContent={
+            <InfoTip
+              label="About searchable PDFs"
+              content="Castle runs local OCR to position selectable text in a copy. The scan and saved OCR stay unchanged. Long scans can take several minutes. Closing this dialog cancels the export."
+            />
+          }
+        />
+      }
+      content={
+        <LayoutContent>
+          <VStack gap={2}>
+            {languages == null ? (
+              <Text type="supporting">Checking OCR tools…</Text>
+            ) : languages.available ? (
+              <LanguagePicker
+                languages={languages}
+                value={langs}
+                onChange={setLangs}
+                isDisabled={busy}
+              />
+            ) : (
+              <Banner
+                status="error"
+                title="OCR unavailable"
+                description={languages.error ?? undefined}
+              />
+            )}
+            <output aria-live="polite">{busy ? 'Preparing searchable PDF…' : ''}</output>
+            {error != null && (
+              <Banner status="error" title="Could not export PDF" description={error} />
+            )}
+            {empty && (
+              <Banner
+                status="warning"
+                title="Some text may be missing"
+                description={
+                  empty.includes(',')
+                    ? `No text was recognized on pages ${empty}.`
+                    : `No text was recognized on page ${empty}.`
+                }
+              />
+            )}
+          </VStack>
+        </LayoutContent>
+      }
+      footer={
+        <LayoutFooter>
+          <HStack gap={2} hAlign="end">
+            <Button label={busy ? 'Cancel export' : 'Close'} onClick={onClose} />
+            {languages?.available && (
+              <Button
+                label="Download copy"
+                variant="primary"
+                onClick={download}
+                isDisabled={busy || langs.length === 0}
+              />
+            )}
+          </HStack>
+        </LayoutFooter>
+      }
+    />
+  );
+}
+
 /**
  * OCR in a file's details: a scanned PDF or a photo never OCRed can be,
  * once. Shows how its job is doing; the details load again when it is done.
@@ -80,7 +204,7 @@ export function OcrSection({blob, onSignedOut}: {blob: Blob; onSignedOut: () => 
     if (blob.text != null) return null;
     body = (
       <Text type="supporting" color="secondary">
-        OCR found no text in {what}. Files are OCRed only once.
+        Saved OCR found no text in {what}.
       </Text>
     );
   } else {
@@ -132,7 +256,7 @@ export function OcrSection({blob, onSignedOut}: {blob: Blob; onSignedOut: () => 
         blob.ocr.source === 'pdf'
           ? 'This PDF has no text layer, probably a scan. OCR reads its text and makes it searchable.'
           : 'If this photo shows a document, OCR reads its text and makes it searchable.'
-      } Each file is OCRed only once.`;
+      } Castle saves OCR text only once.`;
       body = (
         <VStack gap={2}>
           {job != null && (job.status === 'failed' || job.status === 'cancelled') && (
