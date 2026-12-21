@@ -31,6 +31,7 @@ import {
   type Placement,
   type Review,
 } from './review';
+import {SaveScan, useBatch} from './SaveScan';
 import {PageStrip} from './PageStrip';
 import {usePhone} from './PairPhone';
 import {PageEditor} from './PageEditor';
@@ -50,18 +51,24 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const captureSettings = useCaptureSettings();
   const [review, setReview] = useState<Review>({pages: [], history: []});
   const {pages, history} = review;
-  const [guide] = useState(() => new Guide());
+  const [guide, setGuide] = useState(() => new Guide());
   const [preset, setPreset] = useState(() => preferredPreset(readStored(PRESET_KEY)));
   const [editing, setEditing] = useState<string | null>(null);
   const [placement, setPlacement] = useState<Placement | null>(null);
   const [crop, setCrop] = useState<Edits['corners']>(null);
   const selectedIndex = pages.findIndex((page) => page.id === editing);
   const selected = pages[selectedIndex];
+  const batch = useBatch(() => returnTo(editing));
+  const [capturing, setCapturing] = useState(false);
+  const [receipt, setReceipt] = useState('');
+  const [done, setDone] = useState(false);
   const [phone, setPhone] = useState(false);
   const [discard, setDiscard] = useState(false);
+  // Pausing changes the capture epoch so late uploads cannot change the PDF.
+  const paused = batch.open || done || discard || (selected && !placement);
   const pairing = usePhone(
     phone,
-    discard || (selected && !placement) ? 'pause' : placement ? 'single' : 'append',
+    paused ? 'pause' : placement ? 'single' : 'append',
     pages,
     accept,
     () => setPlacement(null),
@@ -92,9 +99,9 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const workspace = useRef<HTMLElement>(null);
   const refocus = useRef(false);
   useLayoutEffect(() => {
-    if (!refocus.current) return;
+    if (!refocus.current || !workspace.current) return;
     refocus.current = false;
-    const root = workspace.current!;
+    const root = workspace.current;
     (position.current ?? root.querySelector('video') ?? root).focus();
   });
 
@@ -119,6 +126,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
       target,
       phone ? undefined : guide.last,
     );
+    setReceipt('');
     setReview(next);
     if (target) returnTo(page.id);
   }
@@ -142,6 +150,8 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const shortcut = useEffectEvent((event: KeyboardEvent) => {
     if (
       !event.defaultPrevented &&
+      !batch.open &&
+      !done &&
       !placement &&
       !crop &&
       !discard &&
@@ -157,6 +167,33 @@ export default function Scanner({onClose}: {onClose: () => void}) {
     document.addEventListener('keydown', shortcut);
     return () => document.removeEventListener('keydown', shortcut);
   }, []);
+
+  if (batch.open) {
+    return (
+      <SaveScan
+        pages={pages}
+        batch={batch}
+        onSaved={(next, message) => {
+          setReview({pages: [], history: []});
+          setGuide(new Guide());
+          setPhone(false);
+          setReceipt(message);
+          setDone(!next);
+          if (next) returnTo(null);
+        }}
+      />
+    );
+  }
+  if (done) {
+    return (
+      <Dialog isOpen aria-label="Scan saved" onOpenChange={(open) => !open && onClose()}>
+        <VStack gap={3}>
+          <output style={{overflowWrap: 'anywhere'}}>{receipt}</output>
+          <Button label="Done" variant="primary" onClick={onClose} />
+        </VStack>
+      </Dialog>
+    );
+  }
 
   const undoButton = (
     <Button
@@ -216,7 +253,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             </SegmentedControl>
           )}
           {!crop && !placement && (selected || history.length > 0) && undoButton}
-          <InfoTip content="Press Space in the camera preview to capture. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Use phone pairs one camera over Tailscale for this scan only. The preview stays on the phone. Captures transfer encrypted to this tab for review. Saving is not available yet." />
+          <InfoTip content="Press Space in the camera preview to capture. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Use phone pairs a camera over Tailscale for this scan. The preview stays on the phone. Castle relays encrypted captures to this tab for review. Choose Save to prepare a PDF. Files enter the store only when you confirm saving." />
           <Button
             label="Close scan"
             size="sm"
@@ -269,13 +306,32 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             confirming={discard}
             count={pages.length}
             single={!!placement}
+            onBusy={setCapturing}
             onCapture={accept}
           />
         )}
         {!crop &&
           !placement &&
           (pages.length > 0 ? (
-            <PageStrip pages={pages} selected={selected} onSelect={setEditing} onMove={move} />
+            <section
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'minmax(0, 1fr) auto',
+                alignItems: 'center',
+                gap: 'var(--spacing-2)',
+              }}>
+              <PageStrip pages={pages} selected={selected} onSelect={setEditing} onMove={move} />
+              <Button
+                label="Save"
+                variant="primary"
+                isDisabled={capturing || pairing.receiving}
+                onClick={batch.show}
+              />
+            </section>
+          ) : receipt ? (
+            <output style={{overflowWrap: 'anywhere', maxHeight: '20dvh', overflow: 'auto'}}>
+              {receipt}
+            </output>
           ) : (
             history.length > 0 && (
               <HStack vAlign="center" hAlign="center" gap={2}>
@@ -304,6 +360,7 @@ export function Viewfinder({
   pause = 0,
   count,
   single,
+  onBusy,
   onCapture,
 }: {
   guide: Guide;
@@ -313,6 +370,7 @@ export function Viewfinder({
   pause?: number;
   count: number;
   single: boolean;
+  onBusy?: (busy: boolean) => void;
   onCapture: (page: Page) => void;
 }) {
   const {mobile, device, setDevice, resolution, setResolution, mirror, setMirror, timer, setTimer} =
@@ -339,6 +397,12 @@ export function Viewfinder({
   const [request, setRequest] = useState<number | Detection | null>(null);
   const remaining = typeof request === 'number' ? request : 0;
   const busy = request != null;
+  // Opening Save unmounts this camera and cancels an unencoded shot.
+  useLayoutEffect(() => {
+    if (!busy || !onBusy) return;
+    onBusy(true);
+    return () => onBusy(false);
+  }, [busy, onBusy]);
   const guidance = useGuidance(video, stream, guide, auto, busy || confirming, setRequest);
   const {page, state, hint} = guidance;
   const notice =

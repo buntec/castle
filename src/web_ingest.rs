@@ -75,6 +75,9 @@ static PUBLISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub struct Manifest {
     /// Logged as the files' device, as `ingest --device`.
     pub device: String,
+    /// Scan uploads must not silently create a new version of an existing path.
+    #[serde(default)]
+    scan: Option<Scan>,
     /// Ingest content removed from the store before, as `--allow-removed`.
     #[serde(default)]
     pub allow_removed: bool,
@@ -86,6 +89,14 @@ pub struct Manifest {
     #[serde(default)]
     pub tags: Vec<String>,
     pub files: Vec<FileEntry>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Scan {
+    Pdf,
+    PdfWithOriginals,
+    Capture,
 }
 
 /// A file of an upload, or of a check before uploading.
@@ -438,6 +449,65 @@ fn publish(store: &Store, manifest: &Manifest, pending: Vec<Pending>) -> Result<
     })
 }
 
+// Check under the publishing lock, using the staged hash. A timestamp and
+// size match is not proof of equality for generated files. An exact replay
+// after a lost reply needs only the usual idempotent tag handling.
+fn scan_path(
+    store: &Store,
+    tx: &Connection,
+    manifest: &Manifest,
+    path: &str,
+    hash: &str,
+) -> Result<Option<FileReply>> {
+    let latest = |name: &str| db::last_ingest(tx, &manifest.device, name.as_bytes());
+    let has_children = |name: &str| {
+        // All raw paths starting with "name/" precede "name0".
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM provenance WHERE device=?1 AND raw>=?2 AND raw<?3)",
+            (
+                &manifest.device,
+                format!("{name}/").as_bytes(),
+                format!("{name}0").as_bytes(),
+            ),
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    let collision = || {
+        let message = if manifest.scan == Some(Scan::Capture) {
+            "Original path already in use. Turn off Keep original captures to finish without the remaining originals."
+        } else {
+            "Path already in use. Choose another PDF name or folder."
+        };
+        Some(FileReply::failed(None, &anyhow!(message)))
+    };
+    if let Some((_, _, previous)) = latest(path)? {
+        if previous != hash {
+            return Ok(collision());
+        }
+        // Still publish if the blob itself is missing.
+        return Ok(store
+            .has(hash)
+            .then(|| FileReply::of(Status::Known, Some(hash))));
+    }
+    if has_children(path)? {
+        return Ok(collision());
+    }
+    for (i, _) in path.match_indices('/').skip(1) {
+        if latest(&path[..i])?.is_some() {
+            return Ok(collision());
+        }
+    }
+    // An unrelated folder (or captures left after removing just the PDF)
+    // must not be merged into a new scan.
+    if manifest.scan == Some(Scan::PdfWithOriginals)
+        && let Some(folder) = path.strip_suffix(".pdf")
+        && (latest(folder)?.is_some() || has_children(folder)?)
+    {
+        return Ok(collision());
+    }
+    Ok(None)
+}
+
 /// Publish one file. Its own failures are in the reply; the store's (the
 /// log or index cannot be written) are the request's.
 #[allow(clippy::too_many_arguments)]
@@ -456,6 +526,11 @@ fn publish_one(
     let hash = staged.hash.as_str();
     if removed.contains(hash) {
         return Ok(FileReply::of(Status::Removed, Some(hash)));
+    }
+    if manifest.scan.is_some()
+        && let Some(reply) = scan_path(store, tx, manifest, &f.path, hash)?
+    {
+        return Ok(reply);
     }
     let interrupted = || FileReply::of(Status::Interrupted, Some(hash));
     let indexed = db::has_blob(tx, hash)?;
@@ -905,6 +980,31 @@ mod tests {
         let r = tag_unchanged(store.root(), "web", &["a".into()], &["0".repeat(64)]).unwrap();
         assert_eq!((r.tagged.len(), r.already_tagged.len()), (0, 0));
         assert!(!store.log_dir().join("web.jsonl").exists());
+    }
+
+    #[test]
+    fn scans_protect_paths_and_allow_exact_retries() {
+        let (_dir, store, _) = setup("scan-paths");
+        let send = |path: &str, data: &[u8], scan: Option<&str>| {
+            let body = upload(
+                serde_json::json!({"device": "web", "scan": scan,
+                    "files": [file(path, data, Some(123))]}),
+                &[data],
+            );
+            receive(store.root(), &mut &body[..]).unwrap().files[0].status
+        };
+        let pdf = Some("pdf_with_originals");
+        assert_eq!(send("/a.pdf", b"one", pdf), Status::Stored);
+        assert_eq!(send("/a.pdf", b"two", pdf), Status::Failed);
+        assert_eq!(send("/a/001.jpg", b"img", Some("capture")), Status::Stored);
+        assert_eq!(send("/a/001.jpg", b"new", Some("capture")), Status::Failed);
+        assert_eq!(send("/a.pdf", b"one", pdf), Status::Known);
+        assert_eq!(send("/a.pdf/b.pdf", b"two", pdf), Status::Failed);
+        assert_eq!(send("/a", b"two", Some("capture")), Status::Failed);
+        assert_eq!(send("/b/old", b"old", None), Status::Stored);
+        assert_eq!(send("/b.pdf", b"two", pdf), Status::Failed);
+        assert_eq!(send("/b.pdf", b"two", Some("pdf")), Status::Stored);
+        assert_eq!(send("/a.pdf", b"two", None), Status::Known);
     }
 
     #[test]

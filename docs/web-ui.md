@@ -110,8 +110,8 @@ running at login, see [In the background](#in-the-background).
 
 ## Scanning pages
 
-Choose **Scan** beside **Add files**. This capture preview has no save yet.
-Closing it discards the pages. Use **Add files** to store existing images.
+Choose **Scan** beside **Add files** to make a PDF. Use your computer’s
+camera, scan directly on a phone or pair a phone for desktop review.
 
 - Choose **This camera** and allow camera access. On a phone, open Castle
   [over HTTPS](#over-tailscale) and scan directly with the rear camera.
@@ -143,10 +143,10 @@ Closing it discards the pages. Use **Add files** to store existing images.
   connect a camera, close other camera apps and choose **Retry**.
   If the default camera is busy, choose another in **Camera settings**.
   Hiding the tab pauses the camera. Returning to the tab restarts it.
-- Frames are browser captures encoded as JPEG. With **This camera**,
-  originals and thumbnails stay in the tab. Detection always compares
-  small previews locally in memory. A scan can hold 100 pages or 128 MiB of originals,
-  whichever comes first. In a Chromium test with a synthetic 4K document
+- The browser captures full video frames, usually as JPEG. With **This camera**,
+  originals and thumbnails stay in this tab until you save. Detection always
+  compares small previews locally in memory. A scan can hold 100 pages or
+  128 MiB of originals, whichever comes first. In a Chromium test with a synthetic 4K document
   and varying camera noise, 28–36 noisy pages fit. Lower the resolution
   to fit more pages. Each frame can be up to 16 megapixels.
   Castle remembers your desktop camera choice and last preset in this
@@ -167,8 +167,8 @@ Closing it discards the pages. Use **Add files** to store existing images.
    **Connect a device** is separate and grants full access.
 4. Capture on the phone and wait for the desktop receipt. The phone counts
    successful transfers, including replacements. The desktop shows the
-   current page count. Review and
-   arrange the pages on the desktop. Opening a page pauses the phone.
+   current page count. Review and arrange the pages on the desktop.
+   Opening a page pauses the phone.
    **Insert** or **Retake** requests a single manual shot on a connected
    phone. **Back** resumes capture.
 
@@ -181,7 +181,7 @@ If Castle reports that Tailscale is starting, wait and retry **New QR code**.
 If either tab loses contact for 30 seconds, or after 30 minutes paired,
 get a new QR code. Check the desktop thumbnails before repeating a shot.
 Disconnecting, switching to **This camera** or leaving ends pairing.
-Received pages stay in desktop review until discarded. Removing the last
+Received pages stay in desktop review until saved or discarded. Removing the last
 received capture or declining a page pauses Auto capture. Turn it back on
 when ready to capture that sheet again.
 
@@ -262,6 +262,59 @@ New shots use the last preset you chose in **Preset**.
   affects only the current page and keeps your preference for new shots.
 - If highlights have lost detail, try **Colour** or **Original**.
   If processing fails, try **Original** or capture at a lower resolution.
+
+### Saving a scan
+
+Wait for the last thumbnail, then choose **Save** beside the strip. The
+camera stops. With a paired phone, Save waits while the desktop receives
+a page. Opening the save screen pauses the phone and cancels any shots
+that have yet to reach the desktop. Castle builds the PDF in this tab in
+thumbnail order and shows its final size. **Back** or Escape returns to
+your pages without uploading them and keeps the pairing. A successful
+save ends pairing. Use a fresh QR code for the next document.
+
+- Edit the timestamped name. Castle adds `.pdf` if needed. The suggested
+  folder is `/Scans`. Device, folder, tags and OCR work as in
+  [Add files](#adding-files). Press Enter after each tag.
+- **Auto** preserves each page’s proportions with an A4 long edge.
+  **A4**, **Letter** and **Legal** fit the whole page, turning the paper
+  for landscape images. **Quality** sets JPEG compression. Try **High**
+  for fine print or **Compact** for smaller files. The images in a PDF
+  can total up to 128 MiB. Changing paper reuses the prepared images.
+  Changing quality encodes them again.
+- **Save** uploads just the PDF by default. **Keep original captures**
+  also saves the full-resolution images in page order. For `Report.pdf`,
+  look in `Report/001.jpg`, `Report/002.jpg` and so on. Extensions follow
+  the browser format. These are unedited camera images, including anything
+  outside your crop. The browser may compress them. Sensor RAW is not
+  guaranteed. Tags apply to all the files. Removing the PDF leaves the
+  originals in the store and vice versa.
+- **OCR new scans** queues [OCR](#ocr) for a new PDF after ingest.
+  Search finds the recognized text in Castle. A regular export gives
+  you the image PDF as saved.
+- **Save and scan next** starts another document with a fresh name,
+  empty strip and no undo history. It returns to **This camera**.
+  The camera settings, preferred preset, filing details, paper, quality,
+  OCR and choice to keep originals carry over within this batch.
+  The option to restore removed content resets
+  after each document and when you go **Back** to review.
+
+If saving stops, keep this tab open. The PDF goes first. Originals only
+start uploading once Castle confirms the PDF. **Cancel upload** stops
+further uploads. Anything already saved stays in the store, even if the
+reply was lost. If the upload reports that you’re signed out, sign in
+again in another tab. **Retry** sends the files again.
+
+Once the PDF is confirmed, Retry keeps its exact bytes, name, device and
+folder. The paper and quality controls also lock. Turn off **Keep original
+captures** to finish without the remaining originals. To change the PDF
+or destination, go **Back** and start a separate save.
+
+Castle accepts identical content at the same path and refuses to replace
+different content. Choose another name or folder for a collision.
+To restore content you removed, select **Ingest previously removed
+content** and retry. If you removed only the PDF, its old originals
+folder can still occupy the name.
 
 ## Adding files
 

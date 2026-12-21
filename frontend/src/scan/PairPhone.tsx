@@ -26,6 +26,7 @@ function status({message, qr, state}: Pairing, stopped: boolean, mode: Mode) {
   if (!state?.challenge) return stopped ? 'Phone disconnected' : 'Starting pairing…';
   if (!state.connected) return 'Phone disconnected · Reconnecting…';
   if (!state.approved) return 'Approve only if this matches the phone';
+  if (state.pending) return 'Receiving page…';
   return mode === 'single' ? 'Take one photo on the phone' : 'Phone connected';
 }
 
@@ -230,5 +231,5 @@ export function usePhone(
     : connected
       ? 'Phone paused'
       : 'Phone reconnecting…';
-  return {panel, active, connected, editorStatus};
+  return {panel, active, connected, editorStatus, receiving: connected && !!state.pending};
 }
