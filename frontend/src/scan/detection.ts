@@ -14,6 +14,7 @@ export function sampleFrame(
   if (canvas.width !== w) canvas.width = w;
   if (canvas.height !== h) canvas.height = h;
   const ctx = canvas.getContext('2d', {willReadFrequently: true})!;
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(source, 0, 0, w, h);
   return {sample: ctx.getImageData(0, 0, w, h), width, height};
 }
@@ -31,12 +32,25 @@ export function inspectCapture(canvas: HTMLCanvasElement) {
   }
 }
 
+// Sample between pixel centres to keep fine print stable under small shifts.
+function interpolate(gray: Uint8Array, w: number, x: number, y: number) {
+  const k = Math.floor(y) * w + Math.floor(x);
+  const dx = x - Math.floor(x);
+  const dy = y - Math.floor(y);
+  return (
+    (1 - dy) * ((1 - dx) * gray[k] + dx * gray[k + 1]) +
+    dy * ((1 - dx) * gray[k + w] + dx * gray[k + w + 1])
+  );
+}
+
 // Compare print in page-relative cells, ignoring the margins where people
 // hold the sheet. Local contrast survives exposure changes better than RGB.
-export const grid = 12;
+export const grid = 32;
+const samples = 8;
 
 function inspect(gray: Uint8Array, w: number, [a, b, c, d]: Corners) {
   const ink: number[] = [];
+  const means: number[] = [];
   let light = 0;
   let highlights = 0;
   let sharp = 0;
@@ -45,31 +59,51 @@ function inspect(gray: Uint8Array, w: number, [a, b, c, d]: Corners) {
       let sum = 0;
       let peak = 0;
       let clipped = 0;
-      for (let j = 0; j < 10; j++) {
-        const v = 0.1 + (0.8 * (row + (j + 0.5) / 10)) / grid;
+      for (let j = 0; j < samples; j++) {
+        const v = 0.1 + (0.8 * (row + (j + 0.5) / samples)) / grid;
         const left = a.x + v * (d.x - a.x);
         const top = a.y + v * (d.y - a.y);
-        for (let i = 0; i < 10; i++) {
-          const u = 0.1 + (0.8 * (col + (i + 0.5) / 10)) / grid;
+        for (let i = 0; i < samples; i++) {
+          const u = 0.1 + (0.8 * (col + (i + 0.5) / samples)) / grid;
           const x = left + u * (b.x + v * (c.x - b.x) - left);
           const y = top + u * (b.y + v * (c.y - b.y) - top);
           const k = Math.floor(y) * w + Math.floor(x);
           const value = gray[k];
-          sum += value;
+          sum += interpolate(gray, w, x - 0.5, y - 0.5);
           peak = Math.max(peak, value);
           if (value >= 250) clipped++;
           if (Math.abs(value - gray[k + 1]) + Math.abs(value - gray[k + w]) > 55) sharp++;
         }
       }
       light += peak;
-      if (clipped > 80) highlights++;
-      ink.push((peak - sum / 100) / Math.max(peak, 1));
+      if (clipped > samples * samples * 0.8) highlights++;
+      const mean = sum / (samples * samples);
+      ink.push((peak - mean) / Math.max(peak, 1));
+      means.push(mean);
     }
   }
   light /= ink.length;
   // Uniformly white paper is common. Look for a localized blown-out patch.
-  const glare = highlights >= 3 && light < 245;
-  return {ink, light, glare, focused: sharp >= 24};
+  const glare = highlights >= 21 && light < 245;
+  return {ink, means, light, glare, focused: sharp >= 110};
+}
+
+// Subtract the row and column means so matching text baselines and
+// illumination gradients don't hide differences in the words themselves.
+// Limit any single cell's contribution (e.g. a finger at one edge).
+function detail(means: number[], light: number) {
+  const rows = new Float32Array(grid);
+  const cols = new Float32Array(grid);
+  let average = 0;
+  means.forEach((v, i) => {
+    rows[Math.floor(i / grid)] += v / grid;
+    cols[i % grid] += v / grid;
+    average += v / means.length;
+  });
+  return means.map((v, i) => {
+    const value = (v + average - rows[Math.floor(i / grid)] - cols[i % grid]) / Math.max(light, 1);
+    return Math.min(0.04, Math.max(-0.04, value));
+  });
 }
 
 export type Detection = NonNullable<ReturnType<typeof detect>>;
@@ -80,7 +114,7 @@ export function detect({sample, width, height}: Frame) {
   const points = boundary(gray, w, h);
   if (!points) return null;
   const corners = points.map(({x, y}) => ({x: (x * width) / w, y: (y * height) / h})) as Corners;
-  const {ink, light, glare, focused} = inspect(gray, w, points);
+  const {ink, means, light, glare, focused} = inspect(gray, w, points);
   // Use the shorter opposing edge as a conservative estimate of detail
   // available across the entire page after perspective correction.
   const [top, right, bottom, left] = corners.map((p, i) => distance(p, corners[(i + 1) % 4]));
@@ -102,7 +136,18 @@ export function detect({sample, width, height}: Frame) {
     hint = 'Check focus and text contrast';
   }
   const warn = !!hint || Math.min(across, down) < 1000;
-  return {width, height, corners, across, down, ink, light, hint, warn};
+  return {
+    width,
+    height,
+    corners,
+    across,
+    down,
+    ink,
+    detail: detail(means, light),
+    light,
+    hint,
+    warn,
+  };
 }
 
 // Losing a line to a finger or a bad frame isn't removal. Look for the

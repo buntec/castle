@@ -1,7 +1,7 @@
 import {expect, test} from 'bun:test';
 import {boundary, distance, grayscale, type Corners} from './boundary';
 import {analyze, detect, type Detection} from './detection';
-import {Guide} from './guidance';
+import {announceStatus, Guide} from './guidance';
 
 const portrait: Corners = [
   {x: 132, y: 16},
@@ -119,15 +119,13 @@ test('hands, brief loss and pauses do not rearm, changed print or sustained remo
   guide.update(null, true, 1200);
   guide.update(null, false, 1400);
   expect(hold(guide, page, 1600).capture).toBe(false);
-  const similar = scene(portrait);
+  const shortened = scene(portrait);
   for (let y = 100; y < 150; y++) {
-    similar.data.fill(220, (y * similar.width + 142) * 4, (y * similar.width + 230) * 4);
+    shortened.data.fill(220, (y * shortened.width + 142) * 4, (y * shortened.width + 230) * 4);
   }
-  const updated = detect(frame(similar))!;
+  const updated = detect(frame(shortened))!;
   expect(hold(guide, updated, 2600).capture).toBe(true);
-  expect(guide.accepts(updated, updated)).toBe(true);
-  expect(guide.accepts(updated, page)).toBe(false);
-  expect(guide.accepts(updated, null)).toBe(false);
+  expect(guide.accepts(updated, updated, 3400)).toBe(true);
   guide.last = updated;
   const blank = scene(portrait);
   blank.data.fill(72);
@@ -154,4 +152,77 @@ test('rotating the camera with the same sheet in view does not capture again', (
   const status = hold(guide, page);
   expect(status.state).toBe('Ready');
   expect(status.capture).toBe(false);
+});
+
+test('a rejected exposure explains the problem and delays another automatic attempt', () => {
+  const guide = new Guide();
+  const page = detect(frame())!;
+  expect(hold(guide, page).capture).toBe(true);
+  expect(guide.accepts(page, {...page, hint: 'Add more light'}, 810)).toBe(false);
+  guide.reset();
+  for (let t = 900; t < 3300; t += 200) {
+    const status = guide.update(page, false, t);
+    expect(status.hint).toBe('Add more light');
+    expect(status.capture).toBe(false);
+  }
+  expect(hold(guide, page, 3400).capture).toBe(true);
+  expect(guide.accepts(page, detect(frame(scene(landscape))), 4200)).toBe(false);
+  expect(guide.update(page, false, 4400).hint).toBe('Hold still');
+  expect(guide.accepts(page, null, 7000)).toBe(false);
+});
+
+// Two pages of numbers with identical line lengths, spacing and margins.
+// Render tiny 3 × 5 glyphs directly so Bun needs no browser or font files.
+function statement(seed: number, shift = 0) {
+  const digits = [
+    0o75557, 0o26227, 0o71747, 0o71717, 0o55711, 0o74717, 0o74757, 0o71111, 0o75757, 0o75717,
+  ];
+  const width = 448;
+  const height = 252;
+  const data = new Uint8ClampedArray(width * height * 4).fill(50);
+  for (let y = 22; y < 230; y++) {
+    const start = (y * width + 150 + shift) * 4;
+    data.fill(230, start, start + 148 * 4);
+  }
+  for (let y = 40; y < 210; y += 8) {
+    for (let x = 164; x < 284; x += 4) {
+      seed = (seed * 16807) % 2147483647;
+      const glyph = digits[Math.floor((seed / 2147483647) * 10)];
+      for (let i = 0; i < 15; i++) {
+        if (!(glyph & (1 << i))) continue;
+        const k = ((y + 4 - Math.floor(i / 3)) * width + x + shift + 2 - (i % 3)) * 4;
+        data.fill(120, k, k + 3);
+      }
+    }
+  }
+  return detect(frame({width, height, data}))!;
+}
+
+test('a second statement with new text in the same layout needs no removal', () => {
+  const guide = new Guide();
+  guide.last = statement(1);
+  expect(hold(guide, statement(1, 15)).capture).toBe(false);
+  for (let seed = 2; seed <= 7; seed++) {
+    const next = statement(seed, 15);
+    expect(hold(guide, next, seed * 1000).capture).toBe(true);
+    expect(guide.accepts(next, next, seed * 1000 + 800)).toBe(true);
+  }
+  expect(guide.accepts(statement(2, 15), guide.last, 7900)).toBe(false);
+});
+
+test('only stable guidance is announced and capture feedback is immediate', async () => {
+  const messages: string[] = [];
+  const speak = (value: string) => messages.push(value);
+  const cancel = announceStatus('Adjust · Hold still', false, speak);
+  expect(messages).toEqual([]);
+  cancel!();
+  announceStatus('Captured page 1', true, speak);
+  expect(messages).toEqual(['Captured page 1']);
+  await new Promise<void>((resolve) => {
+    announceStatus('Ready', false, (text) => {
+      speak(text);
+      resolve();
+    });
+  });
+  expect(messages).toEqual(['Captured page 1', 'Ready']);
 });

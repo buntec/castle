@@ -9,11 +9,12 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Switch} from '@astryxdesign/core/Switch';
 import {Text} from '@astryxdesign/core/Text';
+import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {Camera, Settings, X} from 'lucide-react';
 import {readStored, writeStored} from '../storage';
 import {CAMERA_KEY, resolutions, useCamera} from './camera';
 import {inspectCapture, type Detection} from './detection';
-import {Guide} from './guidance';
+import {announceStatus, Guide} from './guidance';
 import {useGuidance} from './useGuidance';
 import {appendPage, capture, type Page} from './pages';
 
@@ -159,6 +160,22 @@ function Viewfinder({
   const busy = request != null;
   const guidance = useGuidance(video, stream, guide, auto, busy || confirming, setRequest);
   const {page, state, hint} = guidance;
+  const notice =
+    error ??
+    (paused
+      ? 'Camera paused while the tab was hidden.'
+      : !stream
+        ? 'Starting camera…'
+        : remaining
+          ? String(remaining)
+          : message);
+  const status =
+    notice ||
+    (busy
+      ? 'Capturing…'
+      : [state, hint, page?.warn && 'OCR may miss text'].filter(Boolean).join(' · '));
+  const [announcement, setAnnouncement] = useState('');
+  useEffect(() => announceStatus(status, !!notice, setAnnouncement), [status, notice]);
   const color =
     state === 'Searching'
       ? 'var(--color-text-secondary)'
@@ -188,12 +205,13 @@ function Viewfinder({
     let detected: Detection | null = null;
     capture(video, (canvas) => {
       detected = inspectCapture(canvas);
+      if (automatic && !guide.accepts(request, detected, performance.now())) return false;
       return detected?.corners ?? null;
     })
       .then((page) => {
         if (cancelled || video.srcObject !== stream) return;
         setRequest(null);
-        if (automatic && !guide.accepts(request, detected)) return;
+        if (!page) return;
         const next = appendPage(pages, page);
         if (detected) guide.last = detected;
         onChange(next);
@@ -306,19 +324,15 @@ function Viewfinder({
       </section>
       <VStack gap={1} hAlign="center">
         <output
-          aria-live="polite"
-          aria-atomic="true"
-          style={{textAlign: 'center', color: stream && !busy && !message ? color : undefined}}>
-          {error ??
-            (paused
-              ? 'Camera paused while the tab was hidden.'
-              : !stream
-                ? 'Starting camera…'
-                : busy
-                  ? remaining || 'Capturing…'
-                  : message ||
-                    [state, hint, page?.warn && 'OCR may miss text'].filter(Boolean).join(' · '))}
+          aria-hidden="true"
+          style={{textAlign: 'center', color: !notice && !busy ? color : undefined}}>
+          {status}
         </output>
+        <VisuallyHidden as="section">
+          <output aria-live="polite" aria-atomic="true">
+            {announcement}
+          </output>
+        </VisuallyHidden>
         {stream && (
           <HStack gap={3} hAlign="center" vAlign="center" wrap="wrap">
             <Switch

@@ -128,10 +128,13 @@ store existing images.
   higher resolution. These estimates never disable manual capture.
 - Turn on **Auto capture** to take a page after holding it steady for
   about a second. Switch it off to pause and back on to resume. Castle
-  waits for the page to disappear or the print to change. For similar
-  pages, show the empty background for a second between sheets. Keep
-  fingers at the edges and check the page count. If detection misses
-  a sheet, use **Capture**.
+  can recognize a different layout or substantially different text
+  across a sheet, even when the lines stay in place. Short letters,
+  repeated forms and changes to a few words may look identical.
+  Show a darker background for a second between such sheets or use
+  **Capture**. Keep fingers at the edges and check the page count.
+  If the page moves or the light changes at the shutter, follow the
+  hint and hold steady for a few seconds while Castle retries.
 - Choose **Capture** or press Space with the preview focused. The strip
   shows pages in capture order. Rotate the phone before capturing and
   wait for the preview to settle. Mirroring leaves the capture unchanged.
