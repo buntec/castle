@@ -136,7 +136,9 @@ store existing images.
   If the page moves or the light changes at the shutter, follow the
   hint and hold steady for a few seconds while Castle retries.
 - Choose **Capture** or press Space with the preview focused. The strip
-  shows pages in capture order. Rotate the phone before capturing and
+  shows pages in capture order. If there’s no outline on a manual shot,
+  auto capture switches off to avoid a duplicate. Turn it back on for
+  the next page. Rotate the phone before capturing and
   wait for the preview to settle. Mirroring leaves the capture unchanged.
 - If the camera stops, check the browser and system camera permissions,
   connect a camera, close other camera apps and choose **Retry**.

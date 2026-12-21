@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useEffectEvent, useRef, useState} from 'react';
 import {AlertDialog} from '@astryxdesign/core/AlertDialog';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Button} from '@astryxdesign/core/Button';
@@ -190,6 +190,15 @@ function Viewfinder({
     if (stream) video?.focus();
   }, [stream, video]);
 
+  const reportCapture = useEffectEvent((count: number, detection: Detection | null) => {
+    // With no outline on a manual shot we cannot recognize this sheet
+    // when the detector picks it up again.
+    guide.last = detection;
+    const pause = auto && !detection;
+    if (pause) setAuto(false);
+    setMessage(`Captured page ${count}${pause ? ' · No outline. Auto capture paused.' : ''}`);
+  });
+
   useEffect(() => {
     if (confirming) {
       setRequest(null);
@@ -213,9 +222,8 @@ function Viewfinder({
         setRequest(null);
         if (!page) return;
         const next = appendPage(pages, page);
-        if (detected) guide.last = detected;
         onChange(next);
-        setMessage(`Captured page ${pages.length + 1}`);
+        reportCapture(next.length, detected);
         video.animate([{opacity: 0.35}, {opacity: 1}], 250);
         if (!automatic) video.focus();
       })
