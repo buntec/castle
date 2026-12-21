@@ -56,6 +56,7 @@ export type Outcome = {
   // Keep the submitted files, including their paths and timestamps, once
   // the PDF is confirmed. Even an interrupted retry must keep this snapshot.
   saved?: {entries: Entry[]; device: string; prefix: string};
+  signedOut?: boolean;
   confirmed: number;
   errors: string[];
   ocr: string;
@@ -116,9 +117,10 @@ export async function saveScan(
         result.saved ??= {entries, device, prefix};
       }
     } catch (error) {
+      result.signedOut = error instanceof SignedOut;
       const reason = signal.aborted
         ? 'Upload cancelled.'
-        : error instanceof SignedOut
+        : result.signedOut
           ? 'Signed out. Sign in again in another tab.'
           : error instanceof ApiError && error.status === 503
             ? 'The store is busy.'

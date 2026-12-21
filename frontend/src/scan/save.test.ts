@@ -1,5 +1,5 @@
 import {expect, test} from 'bun:test';
-import type {UploadReply, UploadStatus} from '../api';
+import {SignedOut, type UploadReply, type UploadStatus} from '../api';
 import {encodePages, pdf as assemblePdf, placement} from './pdf';
 import type {Page} from './pages';
 import {renderPage} from './render';
@@ -229,6 +229,23 @@ test('retry keeps the confirmed PDF and paths even across an interrupted retry a
   expect(retry.confirmed).toBe(3);
   expect(await requests[3].arrayBuffer()).toEqual(await requests[0].arrayBuffer());
   expect(await requests[4].arrayBuffer()).toEqual(await requests[1].arrayBuffer());
+});
+
+test('session expiry during originals defers refresh and preserves the retry', async () => {
+  let calls = 0;
+  const partial = await saveScan(entries, options, signal, ignore, null, async () => {
+    if (++calls === 1) return {...reply('stored'), ocr_queued: 1};
+    throw new SignedOut();
+  });
+  expect(partial.signedOut).toBe(true);
+  expect(partial.saved?.entries).toBe(entries);
+  expect(partial.errors[0].includes('Sign in again')).toBe(true);
+  const done = await saveScan(entries, options, signal, ignore, partial, async () =>
+    ++calls === 3 ? reply('known') : reply('stored', 'stored'),
+  );
+  expect(!!done.signedOut).toBe(false);
+  expect(done.confirmed).toBe(3);
+  expect(done.ocr).toBe('OCR queued.');
 });
 
 test('unconfirmed replies keep the document retryable, OCR failure alone does not', async () => {

@@ -258,7 +258,8 @@ uploading them.
 If saving stops, keep this tab open. The PDF goes first. Originals only
 start uploading once Castle confirms the PDF. **Cancel upload** stops
 further uploads. Anything already saved stays in the store, even if the
-reply was lost. **Retry** sends the files again.
+reply was lost. If the upload reports that you’re signed out, sign in
+again in another tab. **Retry** sends the files again.
 
 Once the PDF is confirmed, Retry keeps its exact bytes, name, device and
 folder. The paper and quality controls also lock. Turn off **Keep original
@@ -266,8 +267,8 @@ captures** to finish without the remaining originals. To change the PDF
 or destination, go **Back** and start a separate save.
 
 Castle accepts identical content at the same path and refuses to replace
-different content. Choose
-another name or folder for a collision. To restore content you removed,
+different content. Choose another name or folder for a collision.
+To restore content you removed,
 select **Ingest previously removed content** and retry. If you removed
 only the PDF, its old originals folder can still occupy the name.
 

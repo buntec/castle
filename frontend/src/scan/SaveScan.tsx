@@ -136,8 +136,12 @@ export function SaveScan({
     if (!form.current) return;
     controller.current = null;
     setProgress(null);
-    if (result.confirmed) ingest?.refresh();
-    if (result.ocr) ocr?.refresh();
+    // A 401 from a background refresh would close the scanner, losing
+    // the originals before the user can sign in again and retry.
+    if (!result.signedOut) {
+      if (result.confirmed) ingest?.refresh();
+      if (result.ocr) ocr?.refresh();
+    }
     if (result.errors.length) {
       setFailure({...result, total: entries.length});
       form.current.scrollTop = 0;
