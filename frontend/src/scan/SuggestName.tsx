@@ -57,14 +57,20 @@ export function SuggestName({
   const [result, setResult] = useState<Result>();
   const request = useRef<AbortController | null>(null);
   const suggest = useRef<HTMLButtonElement>(null);
+  const picker = useRef<HTMLElement>(null);
+  const canRead = !!image && !!lang && langs.length <= 8;
   const readButton = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const restore = useRef<'name' | 'suggest' | null>(null);
 
   useLayoutEffect(() => {
     if (open) {
-      readButton.current?.focus();
-      if (document.activeElement !== readButton.current) cancel.current?.focus();
+      // Astryx keeps disabled buttons focusable. Start at the picker when
+      // a language still needs choosing or the page is still rendering.
+      const target = canRead
+        ? readButton.current
+        : picker.current?.querySelector<HTMLElement>('[aria-haspopup="listbox"]');
+      (target ?? cancel.current)?.focus();
     } else if (restore.current === 'name') focusName();
     else if (restore.current === 'suggest') suggest.current?.focus();
     restore.current = null;
@@ -77,7 +83,7 @@ export function SuggestName({
   }, [image, name, lang, open]);
 
   async function read() {
-    if (!image || busy) return;
+    if (!image || !canRead || busy) return;
     const controller = new AbortController();
     request.current = controller;
     const {signal} = controller;
@@ -123,7 +129,9 @@ export function SuggestName({
   return (
     <>
       {languages?.languages.length ? (
-        <LanguagePicker languages={languages} value={langs} onChange={setLangs} />
+        <section ref={picker}>
+          <LanguagePicker languages={languages} value={langs} onChange={setLangs} />
+        </section>
       ) : (
         <Text>OCR languages unavailable</Text>
       )}
@@ -131,7 +139,7 @@ export function SuggestName({
         <Button
           ref={readButton}
           label="Read header on Castle"
-          isDisabled={!image || !lang || langs.length > 8}
+          isDisabled={!canRead}
           isLoading={busy}
           onClick={() => void read()}
         />
