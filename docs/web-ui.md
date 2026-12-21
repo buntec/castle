@@ -110,7 +110,10 @@ running at login, see [In the background](#in-the-background).
 
 ## Scanning pages
 
-Choose **Scan** beside **Add files**. Each document becomes one PDF.
+Scan needs an existing store. If your first scan will be the first file
+in Castle, run [`castle ingest`](commands.md#ingest) on an empty folder
+to create the store. Open the web UI and choose **Scan** beside
+**Add files**. Each document becomes one PDF.
 
 | Where you want to review and save | How to start |
 | --- | --- |
@@ -191,7 +194,8 @@ running Castle. You can skip any of them. Check **About** for the
    [same tailnet](#over-tailscale). Enable MagicDNS and HTTPS certificates.
    Sign in on the desktop. The desktop can use localhost.
    The phone needs the HTTPS address. A localhost-only server cannot pair.
-2. In **Scan** on the desktop choose **Use phone**. Scan that QR code
+2. **Scan** opens on **This camera**. If the desktop asks for camera
+   access, you can deny it and still choose **Use phone**. Scan that QR code
    with the phone and choose **Request pairing**. The code works once
    and expires in two minutes. Keep it private. The phone page clears
    the invitation from its address bar, but a QR reader may keep a history.
