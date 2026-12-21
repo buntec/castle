@@ -29,6 +29,15 @@ XDG specification).
   an existing file.
 - See [Config file](config.md) for all options.
 
+## skill
+
+- `castle skill install` installs or updates the [agent skill](agent-skill.md) shortcut.
+- `castle skill show` prints the guide embedded in this version of Castle.
+- `castle skill remove` removes an unchanged shortcut and its Claude Code link.
+
+These commands skip the config file and store. Install and remove require
+an absolute `HOME`.
+
 ## info
 
 - `castle info`: what this castle is and how it is set up:
@@ -637,7 +646,8 @@ castle mount ~/archive --layout tags=taxes,travel --tag family
   runs, and takes the exclusive lock to save each result.
 - `replicate` takes a shared lock on the source and an exclusive lock on the
   destination (tried without waiting over SSH).
-- `info` and `config` read no store and take no lock.
+- `info`, `config` and `skill` read no store and take no store lock.
+  `skill install` and `skill remove` lock `~/.agents/skills` while making changes.
 - Read-only CLI commands (including `ingest --dry-run` and
   `replicate --dry-run`) take a shared lock, open SQLite read-only, and write
   nothing, so they work on a read-only copy.

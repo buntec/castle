@@ -5,12 +5,15 @@
 //! checked in castle commands only.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::process::Command;
 
 const SKILL: &str = include_str!("../skills/castle/SKILL.md");
 
 fn help(args: &[&str]) -> Option<String> {
+    let home = Home::new();
     let out = Command::new(env!("CARGO_BIN_EXE_castle"))
+        .env("HOME", &home.0)
         .args(args)
         .arg("--help")
         .output()
@@ -141,5 +144,207 @@ fn skill_names_real_commands_and_flags() {
             lists(&top, &f) || helps.iter().any(|h| lists(h, &f)),
             "no command has the option {f}"
         );
+    }
+}
+
+const STUB: &str = ".agents/skills/castle/SKILL.md";
+const LINK: &str = ".claude/skills/castle";
+
+struct Home(std::path::PathBuf);
+
+impl Home {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("castle-skill-{}", getrandom::u64().unwrap()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_castle"));
+        cmd.env("HOME", &self.0)
+            .arg("--config")
+            .arg(&self.0) // Reading a directory as config would fail.
+            .arg("--store")
+            .arg(self.0.join("store"))
+            .arg("skill");
+        cmd
+    }
+
+    fn run(&self, action: &str) -> String {
+        let out = self.command().arg(action).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!self.0.join("store").exists());
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn refuses_changes(&self) {
+        for action in ["install", "remove"] {
+            let out = self.command().arg(action).output().unwrap();
+            assert!(!out.status.success());
+            if action == "install" {
+                assert!(String::from_utf8_lossy(&out.stderr).contains("npx skills remove castle"));
+            }
+        }
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn show_prints_the_guide_verbatim() {
+    let home = Home::new();
+    assert_eq!(home.run("show"), SKILL);
+    assert!(!home.0.join(".agents").exists());
+}
+
+#[test]
+fn install_twice_and_remove_without_claude() {
+    let home = Home::new();
+    let path = home.0.join(STUB);
+    assert!(home.run("remove").contains("Already absent"));
+    let installed = home.run("install");
+    assert!(installed.contains("Installed"));
+    assert!(installed.contains(path.to_str().unwrap()));
+    let stub = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        stub.split_once("\n---\n").unwrap().0,
+        SKILL.split_once("\n---\n").unwrap().0
+    );
+    assert!(stub.contains("castle skill show"));
+    assert!(home.run("install").contains("Already up to date"));
+    assert!(!home.0.join(".claude").exists());
+    assert!(home.run("remove").contains("Removed"));
+    assert!(!path.exists());
+    assert!(home.run("remove").contains("Already absent"));
+}
+
+#[test]
+fn updates_an_older_shortcut() {
+    let home = Home::new();
+    let path = home.0.join(STUB);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let body = "Earlier guide";
+    let hash = blake3::hash(body.as_bytes());
+    fs::write(
+        &path,
+        format!("{body}\n<!-- castle skill install blake3:{hash} -->\n"),
+    )
+    .unwrap();
+    assert!(home.run("install").contains("Updated"));
+    assert!(
+        fs::read_to_string(path)
+            .unwrap()
+            .contains("castle skill show")
+    );
+}
+
+#[test]
+fn preserves_manual_and_edited_files() {
+    let home = Home::new();
+    fs::create_dir(home.0.join(".claude")).unwrap();
+    home.run("install");
+    let path = home.0.join(STUB);
+    let edited = fs::read_to_string(&path)
+        .unwrap()
+        .replace("name: castle", "name: custom");
+    for content in [&edited[..], "Hand-written skill", SKILL] {
+        fs::write(&path, content).unwrap();
+        home.refuses_changes();
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        #[cfg(unix)]
+        assert!(home.0.join(LINK).is_symlink());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlinked_directory_or_file() {
+    use std::os::unix::fs::symlink;
+    let home = Home::new();
+    home.run("install");
+    let path = home.0.join(STUB);
+    for entry in [path.parent().unwrap(), &path] {
+        let target = entry.with_extension("saved");
+        fs::rename(entry, &target).unwrap();
+        symlink(&target, entry).unwrap();
+        home.refuses_changes();
+        assert_eq!(fs::read_link(entry).unwrap(), target);
+        fs::remove_file(entry).unwrap();
+        fs::rename(target, entry).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn manages_only_our_claude_link() {
+    let home = Home::new();
+    home.run("install");
+    fs::create_dir(home.0.join(".claude")).unwrap();
+    home.run("install");
+    let link = home.0.join(LINK);
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        std::path::Path::new("../../.agents/skills/castle")
+    );
+    assert!(link.join("SKILL.md").is_file());
+    home.run("remove");
+    assert!(!link.is_symlink());
+
+    fs::create_dir(&link).unwrap();
+    let out = home.command().arg("install").output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Leaving existing"));
+    home.run("remove");
+    assert!(link.is_dir());
+}
+
+#[test]
+fn management_requires_absolute_home() {
+    let home = Home::new();
+    for action in ["install", "remove"] {
+        let out = home
+            .command()
+            .current_dir(&home.0)
+            .env("HOME", ".")
+            .arg(action)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("absolute"));
+    }
+}
+
+#[test]
+fn concurrent_installs_and_removals_are_idempotent() {
+    let home = Home::new();
+    fs::create_dir(home.0.join(".claude")).unwrap();
+    for (action, change) in [("install", "Installed"), ("remove", "Removed")] {
+        let children: Vec<_> = (0..8)
+            .map(|_| {
+                home.command()
+                    .arg(action)
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let mut changes = 0;
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            if out.stdout.starts_with(change.as_bytes()) {
+                changes += 1;
+            }
+        }
+        assert_eq!(changes, 1);
+        assert_eq!(home.0.join(STUB).exists(), action == "install");
     }
 }
