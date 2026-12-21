@@ -237,7 +237,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             </SegmentedControl>
           )}
           {!crop && !placement && (selected || history.length > 0) && undoButton}
-          <InfoTip content="Press Space in the camera preview to capture. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Choose Save to prepare a PDF in this tab. Requesting a name sends the first page to Castle for temporary OCR. Saving sends the document." />
+          <InfoTip content="Press Space in the camera preview to capture. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Choose Save to prepare a PDF in this tab. Requesting a name sends the top 40% of the first page to Castle for temporary OCR. Saving sends the document." />
           <Button
             label="Close scan"
             size="sm"

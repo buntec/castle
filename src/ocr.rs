@@ -457,12 +457,13 @@ pub fn check_langs(langs: &str, installed: &[String], origin: &str) -> Result<St
 }
 
 /// Read only the header lines of a reviewed scan for a transient name suggestion.
+/// The browser sends the top 40% at a maximum full-page long side of 4000.
 /// Decode as bounded JPEG here so the OCR process only sees pixel data.
 pub fn scan_header(jpeg: &[u8], langs: &str, cancel: &AtomicBool) -> Option<Vec<String>> {
     use image::ImageDecoder;
     let decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg)).ok()?;
     let (w, h) = decoder.dimensions();
-    if w.saturating_mul(h) > 16_000_000 || w.max(h) > 16384 {
+    if w > 4000 || h > 1600 {
         return None;
     }
     let gray = image::DynamicImage::from_decoder(decoder)
@@ -553,6 +554,14 @@ pub fn parse_langs(list: &str) -> Vec<String> {
 
 #[cfg(test)]
 pub mod tests {
+    use super::*;
+    use crate::extract;
+    use crate::ingest::tests::{count, opts, setup};
+    use crate::maintenance;
+    use crate::query::{FilterArgs, FindArgs, search};
+    use crate::store::tests::mode;
+    use crate::tools::tests::scanned_pdf;
+
     #[test]
     fn uncertain_words_discard_the_whole_header_line() {
         let word = |score, text| format!("5\t1\t1\t1\t1\t1\t0\t0\t50\t10\t{score}\t{text}\n");
@@ -569,14 +578,6 @@ pub mod tests {
         assert_eq!(header_lines(&tsv), ["Green Energy", ""]);
         assert!(scan_header(b"bad jpeg", "eng", &AtomicBool::new(false)).is_none());
     }
-
-    use super::*;
-    use crate::extract;
-    use crate::ingest::tests::{count, opts, setup};
-    use crate::maintenance;
-    use crate::query::{FilterArgs, FindArgs, search};
-    use crate::store::tests::mode;
-    use crate::tools::tests::scanned_pdf;
 
     /// Real OCR options, or None (the test is skipped) where the tools are
     /// missing. CI installs them on Linux, so there they must be present.

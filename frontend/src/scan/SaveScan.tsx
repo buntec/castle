@@ -7,6 +7,7 @@ import {Selector} from '@astryxdesign/core/Selector';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
+import {useLangs} from '../components/Ocr';
 import {InfoCheckbox} from '../components/InfoCheckbox';
 import {useFiling} from '../components/useFiling';
 import {bytes} from '../format';
@@ -38,6 +39,7 @@ export function useBatch(onBack: () => void) {
   const [paper, setPaper] = useState<Paper>('Auto');
   const [quality, setQuality] = useState<Quality>('High');
   const [keep, setKeep] = useState(false);
+  const namingLanguages = useLangs(useOcr()?.languages ?? null);
   const filing = useFiling('/Scans', open);
   return {
     open,
@@ -50,6 +52,7 @@ export function useBatch(onBack: () => void) {
     keep,
     setKeep,
     filing,
+    namingLanguages,
     show: () => {
       if (name == null) setName(scanName());
       setOpen(true);
@@ -94,7 +97,7 @@ function usePdf(pages: Page[], paper: Paper, quality: Quality) {
       return {error: 'Could not assemble the PDF. Try saving fewer pages.'};
     }
   }, [result, paper]);
-  return {...document, first: result.images?.[0]?.blob, page, retry: () => setAttempt((n) => n + 1)};
+  return {...document, first: result.images?.[0], page, retry: () => setAttempt((n) => n + 1)};
 }
 
 export function SaveScan({
@@ -116,8 +119,9 @@ export function SaveScan({
   const locked = !!failure?.saved;
   const controller = useRef<AbortController | null>(null);
   const form = useRef<HTMLElement>(null);
+  const focusName = () => form.current?.querySelector('input')?.focus();
   useLayoutEffect(() => {
-    form.current?.querySelector('input')?.focus();
+    focusName();
     return () => controller.current?.abort();
   }, []);
   const originals = keep ? pages : [];
@@ -231,11 +235,17 @@ export function SaveScan({
               value={batch.name ?? ''}
               onChange={batch.setName}
               autoComplete="off"
-              labelTooltip="Castle adds .pdf if needed. Suggest name lets you send the first PDF page to Castle for in-memory OCR. Its language choices apply only to naming. Use a different name if this device and folder already have another document at that path."
+              labelTooltip="Castle adds .pdf if needed. Suggest name lets you send the top 40% of the first PDF page to Castle for in-memory OCR. Its language choices apply only to naming. Use a different name if this device and folder already have another document at that path."
               status={error ? {type: 'error', message: error} : undefined}
             />
             {!locked && !progress && (
-              <SuggestName image={pdf.first} name={batch.name} apply={batch.setName} />
+              <SuggestName
+                image={pdf.first}
+                name={batch.name}
+                choice={batch.namingLanguages}
+                apply={batch.setName}
+                focusName={focusName}
+              />
             )}
             <section
               style={{
