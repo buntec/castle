@@ -29,6 +29,8 @@ export function useFiling(initialFolder: string, active: boolean, onSignedOut?: 
 
   useEffect(() => {
     if (!active) {
+      // Leaving Save ends this attempt. Back can lead to different pages.
+      setAllowRemoved(false);
       setTagQuery('');
       return;
     }
@@ -128,9 +130,6 @@ export function useFiling(initialFolder: string, active: boolean, onSignedOut?: 
     info,
     options,
     rememberDevice: () => writeStored(DEVICE_KEY, device),
-    nextDocument: () => {
-      setAllowRemoved(false);
-      setOcr(isOcr);
-    },
+    nextDocument: () => setOcr(isOcr),
   };
 }

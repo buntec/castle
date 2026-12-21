@@ -226,9 +226,9 @@ New shots use the last preset you chose in **Preset**.
 ### Saving a scan
 
 Wait for the last thumbnail, then choose **Save** beside the strip. The
-camera stops. Castle builds the
-PDF in this tab in thumbnail order and shows its final size. **Back** or
-Escape returns to your pages without uploading them.
+camera stops. Castle builds the PDF in this tab in thumbnail order and
+shows its final size. **Back** or Escape returns to your pages without
+uploading them.
 
 - Edit the timestamped name. Castle adds `.pdf` if needed. The suggested
   folder is `/Scans`. Device, folder, tags and OCR work as in
@@ -253,7 +253,7 @@ Escape returns to your pages without uploading them.
   empty strip and no undo history. The camera settings, preferred preset,
   filing details, paper, quality, OCR and choice to keep originals carry
   over within this batch. The option to restore removed content resets
-  after each document.
+  after each document and when you go **Back** to review.
 
 If saving stops, keep this tab open. The PDF goes first. Originals only
 start uploading once Castle confirms the PDF. **Cancel upload** stops
@@ -265,8 +265,8 @@ folder. The paper and quality controls also lock. Turn off **Keep original
 captures** to finish without the remaining originals. To change the PDF
 or destination, go **Back** and start a separate save.
 
-Castle accepts identical
-content at the same path and refuses to replace different content. Choose
+Castle accepts identical content at the same path and refuses to replace
+different content. Choose
 another name or folder for a collision. To restore content you removed,
 select **Ingest previously removed content** and retry. If you removed
 only the PDF, its old originals folder can still occupy the name.
