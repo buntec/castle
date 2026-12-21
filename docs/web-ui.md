@@ -137,9 +137,12 @@ store existing images.
 
 ### Correcting a page
 
-Select a thumbnail to pause the camera and edit that page. **Back**
-returns to capture. The strip shows the original captures. Processing
-uses the full camera image and stays in memory in this tab. Each edit
+Select a thumbnail to stop the camera and edit that page. **Back**
+returns to the selected source. Castle remembers the device, resolution
+request, mirror and timer settings for this scan. Turn the torch on
+again if needed. The strip shows the original captures.
+
+Processing uses the full camera image and stays in memory in this tab. Each edit
 starts from the same original, so changing presets keeps earlier edits.
 While **Processing…** is visible, the preview shows the last completed
 edit for that page.

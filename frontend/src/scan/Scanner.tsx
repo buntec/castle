@@ -15,7 +15,19 @@ import {CAMERA_KEY, resolutions, useCamera} from './camera';
 import {appendPage, capture, type Page} from './pages';
 import {PageEditor} from './PageEditor';
 
+// Keep capture choices for this scan across editor visits. The stream,
+// torch and any pending countdown still end with the viewfinder.
+function useCaptureSettings() {
+  const [mobile] = useState(() => matchMedia('(pointer: coarse)').matches);
+  const [device, setDevice] = useState(() => (mobile ? '' : (readStored(CAMERA_KEY) ?? '')));
+  const [resolution, setResolution] = useState(resolutions[0]);
+  const [mirror, setMirror] = useState(false);
+  const [timer, setTimer] = useState(false);
+  return {mobile, device, setDevice, resolution, setResolution, mirror, setMirror, timer, setTimer};
+}
+
 export default function Scanner({onClose}: {onClose: () => void}) {
+  const captureSettings = useCaptureSettings();
   const [pages, setPages] = useState<Page[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
   const selectedIndex = pages.findIndex((page) => page.id === editing);
@@ -109,7 +121,12 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             </Text>
           </VStack>
         ) : (
-          <Viewfinder confirming={discard} pages={pages} onChange={setPages} />
+          <Viewfinder
+            captureSettings={captureSettings}
+            confirming={discard}
+            pages={pages}
+            onChange={setPages}
+          />
         )}
         {pages.length > 0 && (
           <section
@@ -147,17 +164,18 @@ export default function Scanner({onClose}: {onClose: () => void}) {
 }
 
 function Viewfinder({
+  captureSettings,
   confirming,
   pages,
   onChange,
 }: {
+  captureSettings: ReturnType<typeof useCaptureSettings>;
   confirming: boolean;
   pages: Page[];
   onChange: (pages: Page[]) => void;
 }) {
-  const [mobile] = useState(() => matchMedia('(pointer: coarse)').matches);
-  const [device, setDevice] = useState(() => (mobile ? '' : (readStored(CAMERA_KEY) ?? '')));
-  const [resolution, setResolution] = useState(resolutions[0]);
+  const {mobile, device, setDevice, resolution, setResolution, mirror, setMirror, timer, setTimer} =
+    captureSettings;
   const [attempt, setAttempt] = useState(0);
   const [video, setVideo] = useState<HTMLVideoElement | null>(null);
   const {stream, error, permanent, paused, devices, torch} = useCamera(
@@ -172,8 +190,6 @@ function Viewfinder({
   useEffect(() => {
     if (error && devices.length) setSettings(true);
   }, [error, devices.length]);
-  const [mirror, setMirror] = useState(false);
-  const [timer, setTimer] = useState(false);
   const [lit, setLit] = useState(false);
   const [message, setMessage] = useState('');
   const [size, setSize] = useState('');
