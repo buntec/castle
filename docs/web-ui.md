@@ -136,7 +136,7 @@ store existing images.
   If the page moves or the light changes at the shutter, follow the
   hint and hold steady for a few seconds while Castle retries.
 - Choose **Capture** or press Space with the preview focused. The strip
-  shows pages in capture order. If there’s no outline on a manual shot,
+  shows pages in their current order. If there’s no outline on a manual shot,
   auto capture switches off to avoid a duplicate. Turn it back on for
   the next page. Rotate the phone before capturing and
   wait for the preview to settle. Mirroring leaves the capture unchanged.
@@ -150,20 +150,41 @@ store existing images.
   whichever comes first. In a Chromium test with a synthetic 4K document
   and varying camera noise, 28–36 noisy pages fit. Lower the resolution
   to fit more pages. Each frame can be up to 16 megapixels.
-  Only an explicit desktop camera selection is remembered.
-  Closing the scanner or reloading loses the scan.
+  Castle remembers your desktop camera choice and last preset in this
+  browser. It keeps no drafts. Closing the scanner asks before discarding
+  pages and undo history. Reloading or leaving the site loses the scan.
 
-### Correcting a page
+### Reviewing a scan
 
 Select a thumbnail to stop the camera and edit that page. **Back**
 returns to the selected source. Castle remembers the device, resolution
 request, mirror and timer settings for this scan. Turn **Auto capture**
 and the torch back on if needed. The strip shows the original captures.
 
+- Drag the selected thumbnail to move a page. Hold it near an edge to
+  scroll. With a thumbnail focused, press Alt and Left or Right arrow.
+  **Pages** also has move buttons.
+- In **Pages**, choose **Insert before**, **Insert after** or **Retake**.
+  Take one shot with this camera to return to review. **Cancel** keeps
+  the scan unchanged. **Retake** replaces the selected capture and its
+  edits in place. **Delete** removes the selected page.
+- Use the zoom buttons to enlarge the preview up to eight times its
+  fitted size. Scroll, swipe or focus the enlarged image and use arrow
+  keys to pan. Press the zoom level to fit the page again.
+  **Show original** and **Show edits** compare the capture and preview
+  without changing the preset.
+- **Undo** (Ctrl+Z or Command+Z) reverses the most recent action across
+  the scan, including captures. Up to 40 actions stay in memory.
+  Deleted and replaced frames in undo history count toward the 128 MiB
+  limit. New shots can shorten history, including losing the option to
+  undo a retake near the limit.
+
+### Correcting a page
+
 Processing uses the full camera image and stays in memory in this tab. Each edit
 starts from the same original, so changing presets keeps earlier edits.
 While **Processing…** is visible, the preview shows the last completed
-edit for that page.
+edit for that page. A new shot uses the last chosen preset.
 
 | Preset | Result |
 | --- | --- |
@@ -175,7 +196,8 @@ edit for that page.
 
 - **Crop** starts with the detected outline, or the full frame if no
   outline was found. Drag the handles to the page corners on the
-  original. Arrow keys move a handle one pixel on screen. Hold Shift
+  original. A magnifier shows the selected corner while you drag or
+  use the keyboard. Arrow keys move it one pixel on screen. Hold Shift
   to move ten. **Apply crop** straightens the page and corrects
   perspective. **Full frame** restores the outer corners.
 - **Auto rotate** estimates which way is up from lines of print.
@@ -184,6 +206,11 @@ edit for that page.
   especially for graphics, tables, sparse pages or scripts other than
   mixed-case Latin text. **Rotate clockwise** turns the page a quarter
   turn and switches off **Auto rotate**.
+- Use **Adjust** to change brightness and contrast. **Apply to all**
+  copies these settings and the preset to every page, preserving each
+  page’s crop, rotation and deskew settings.
+- **Reset** restores Document, the detected outline (or full frame),
+  automatic corrections and neutral brightness and contrast.
 - If highlights have lost detail, try **Colour** or **Original**.
   If processing fails, try **Original** or capture at a lower resolution.
 

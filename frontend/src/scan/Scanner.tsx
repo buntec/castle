@@ -1,4 +1,5 @@
-import {useEffect, useEffectEvent, useRef, useState} from 'react';
+import {useEffect, useEffectEvent, useState} from 'react';
+import {flushSync} from 'react-dom';
 import {AlertDialog} from '@astryxdesign/core/AlertDialog';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Button} from '@astryxdesign/core/Button';
@@ -10,13 +11,27 @@ import {Selector} from '@astryxdesign/core/Selector';
 import {Switch} from '@astryxdesign/core/Switch';
 import {Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
-import {Camera, Settings, X} from 'lucide-react';
+import {Camera, Settings, Undo2, X} from 'lucide-react';
 import {readStored, writeStored} from '../storage';
 import {CAMERA_KEY, resolutions, useCamera} from './camera';
 import {inspectCapture, type Detection} from './detection';
 import {announceStatus, Guide} from './guidance';
 import {useGuidance} from './useGuidance';
-import {appendPage, capture, type Page} from './pages';
+import {capture, type Edits, type Page} from './pages';
+import {
+  addCapture,
+  applyToAll,
+  deletePage,
+  editPage,
+  movePage,
+  preferredPreset,
+  PRESET_KEY,
+  sameTone,
+  undo,
+  type Placement,
+  type Review,
+} from './review';
+import {PageStrip} from './PageStrip';
 import {PageEditor} from './PageEditor';
 
 // Keep capture choices for this scan across editor visits. The stream,
@@ -32,42 +47,74 @@ function useCaptureSettings() {
 
 export default function Scanner({onClose}: {onClose: () => void}) {
   const captureSettings = useCaptureSettings();
-  const [pages, setPages] = useState<Page[]>([]);
+  const [review, setReview] = useState<Review>({pages: [], history: []});
+  const {pages, history} = review;
   const [guide] = useState(() => new Guide());
+  const [preset, setPreset] = useState(() => preferredPreset(readStored(PRESET_KEY)));
   const [editing, setEditing] = useState<string | null>(null);
+  const [placement, setPlacement] = useState<Placement | null>(null);
+  const [crop, setCrop] = useState<Edits['corners']>(null);
   const selectedIndex = pages.findIndex((page) => page.id === editing);
   const selected = pages[selectedIndex];
-  const strip = useRef<HTMLElement>(null);
-  useEffect(() => {
-    const row = strip.current;
-    if (!row) return;
-    const target = selectedIndex < 0 ? row.lastElementChild : row.children[selectedIndex];
-    if (!target) return;
-    // The new image may still be decoding when React commits the row.
-    // Its width and the available space can also change on rotation.
-    const observer = new ResizeObserver(() => {
-      if (selectedIndex < 0) {
-        row.scrollLeft = row.scrollWidth;
-      } else {
-        target.scrollIntoView({block: 'nearest', inline: 'nearest'});
-      }
-    });
-    observer.observe(target);
-    observer.observe(row);
-    return () => observer.disconnect();
-  }, [pages.length, selectedIndex]);
   const [phone, setPhone] = useState(false);
   const [discard, setDiscard] = useState(false);
+  const unsaved = pages.length > 0 || history.length > 0;
   const close = () => {
-    if (pages.length) setDiscard(true);
+    if (unsaved) setDiscard(true);
     else onClose();
   };
   useEffect(() => {
-    if (!pages.length) return;
+    if (!unsaved) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [pages.length]);
+  }, [unsaved]);
+
+  // A completed navigation may freeze this tab in the back/forward cache.
+  // Unmount immediately so going back cannot restore discarded captures.
+  useEffect(() => {
+    const leave = () => flushSync(onClose);
+    window.addEventListener('pagehide', leave);
+    return () => window.removeEventListener('pagehide', leave);
+  }, [onClose]);
+
+  function accept(page: Page) {
+    const target = selected && placement ? {id: selected.id, placement} : null;
+    const next = addCapture(review, {...page, edits: {...page.edits, preset}}, target);
+    setReview(next);
+    if (target) {
+      setPlacement(null);
+      setEditing(page.id);
+    }
+  }
+
+  function move(id: string, to: number) {
+    const next = movePage(review, id, to);
+    if (next === review) return;
+    setReview(next);
+    setEditing(id);
+  }
+
+  function restore() {
+    if (!history.length) return;
+    const previous = undo(review);
+    setReview(previous.review);
+    setEditing(previous.editing);
+    if (!previous.review.pages.length) guide.last = null;
+  }
+
+  const undoButton = (
+    <Button
+      label="Undo"
+      aria-keyshortcuts="Control+z Meta+z"
+      tooltip={history[0]?.focus === null ? 'Undo last capture' : 'Undo'}
+      size="sm"
+      isIconOnly
+      icon={<Icon icon={Undo2} />}
+      isDisabled={!history.length}
+      onClick={restore}
+    />
+  );
 
   return (
     <Dialog
@@ -77,6 +124,19 @@ export default function Scanner({onClose}: {onClose: () => void}) {
       padding={0}
       onOpenChange={(open) => !open && close()}>
       <section
+        onKeyDown={(event) => {
+          if (
+            !placement &&
+            !crop &&
+            !discard &&
+            (event.ctrlKey || event.metaKey) &&
+            !event.shiftKey &&
+            event.key.toLowerCase() === 'z'
+          ) {
+            event.preventDefault();
+            restore();
+          }
+        }}
         style={{
           height: '100dvh',
           display: 'grid',
@@ -86,8 +146,21 @@ export default function Scanner({onClose}: {onClose: () => void}) {
           gap: 'var(--spacing-2)',
         }}>
         <HStack vAlign="center" gap={1} hAlign="between">
-          {selected ? (
-            <Button label="Back" onClick={() => setEditing(null)} />
+          {placement ? (
+            <>
+              <Button label="Cancel" onClick={() => setPlacement(null)} />
+              <Text>
+                {placement === 'retake' ? 'Retake' : 'Insert ' + placement} page {selectedIndex + 1}
+              </Text>
+            </>
+          ) : selected ? (
+            <>
+              {crop ? <Text>Crop</Text> : <Button label="Back" onClick={() => setEditing(null)} />}
+              <output>
+                Page {selectedIndex + 1} of {pages.length}
+              </output>
+              {!crop && undoButton}
+            </>
           ) : (
             <SegmentedControl
               label="Scan source"
@@ -98,7 +171,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
               <SegmentedControlItem value="phone" label="Use phone" />
             </SegmentedControl>
           )}
-          <InfoTip content="Press Space in the preview to capture. Select a thumbnail to edit. Pages stay in this tab until closed. Saving is not available yet." />
+          <InfoTip content="Press Space in the camera preview to capture. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Pages stay in this tab until closed. Saving is not available yet." />
           <Button
             label="Close scan"
             size="sm"
@@ -108,17 +181,33 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             onClick={close}
           />
         </HStack>
-        {selected ? (
+        {selected && !placement ? (
           <PageEditor
             key={selected.id}
             page={selected}
-            onChange={(edits) =>
-              setPages((current) =>
-                current.map((page) => (page.id === selected.id ? {...page, edits} : page)),
-              )
-            }
+            crop={crop}
+            setCrop={setCrop}
+            index={selectedIndex}
+            count={pages.length}
+            onMove={(to) => move(selected.id, to)}
+            onCapture={setPlacement}
+            onDelete={() => {
+              const next = deletePage(review, selected.id);
+              setReview(next);
+              setEditing((next.pages[selectedIndex] ?? next.pages.at(-1))?.id ?? null);
+              if (!next.pages.length) guide.last = null;
+            }}
+            onChange={(edits, group) => {
+              if (edits.preset !== selected.edits.preset) {
+                setPreset(edits.preset);
+                writeStored(PRESET_KEY, edits.preset);
+              }
+              setReview((current) => editPage(current, selected, edits, group));
+            }}
+            allMatch={pages.every((page) => sameTone(page.edits, selected.edits))}
+            onApply={() => setReview(applyToAll(review, selected))}
           />
-        ) : phone ? (
+        ) : phone && !placement ? (
           <VStack vAlign="center" hAlign="center">
             <Text>
               Phone pairing is unavailable. Open Castle over HTTPS on your phone and choose Scan →
@@ -130,38 +219,29 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             guide={guide}
             captureSettings={captureSettings}
             confirming={discard}
-            pages={pages}
-            onChange={setPages}
+            count={pages.length}
+            single={!!placement}
+            onCapture={accept}
           />
         )}
-        {pages.length > 0 && (
-          <section
-            ref={strip}
-            aria-label="Scanned pages"
-            style={{display: 'flex', overflowX: 'auto', gap: 'var(--spacing-2)'}}>
-            {pages.map((page, i) => (
-              <Button
-                key={page.id}
-                label={`Edit page ${i + 1}`}
-                aria-current={page === selected ? 'page' : undefined}
-                variant={page === selected ? 'primary' : 'ghost'}
-                onClick={() => setEditing(page.id)}
-                style={{height: 'auto', padding: 'var(--spacing-1)', flex: 'none'}}>
-                <img
-                  src={page.thumbnail}
-                  alt={`Page ${i + 1}`}
-                  style={{height: 'min(10dvh, 5rem)'}}
-                />
-              </Button>
-            ))}
-          </section>
-        )}
+        {!crop &&
+          !placement &&
+          (pages.length > 0 ? (
+            <PageStrip pages={pages} selected={selected} onSelect={setEditing} onMove={move} />
+          ) : (
+            history.length > 0 && (
+              <HStack vAlign="center" hAlign="center" gap={2}>
+                <Text>All pages deleted</Text>
+                {undoButton}
+              </HStack>
+            )
+          ))}
       </section>
       <AlertDialog
         isOpen={discard}
         onOpenChange={setDiscard}
         title="Discard all scanned pages?"
-        description="Closing this scan permanently discards the pages in this tab."
+        description="Closing this scan permanently discards the pages and undo history in this tab."
         actionLabel="Discard"
         onAction={onClose}
       />
@@ -173,14 +253,16 @@ function Viewfinder({
   guide,
   captureSettings,
   confirming,
-  pages,
-  onChange,
+  count,
+  single,
+  onCapture,
 }: {
   guide: Guide;
   captureSettings: ReturnType<typeof useCaptureSettings>;
   confirming: boolean;
-  pages: Page[];
-  onChange: (pages: Page[]) => void;
+  count: number;
+  single: boolean;
+  onCapture: (page: Page) => void;
 }) {
   const {mobile, device, setDevice, resolution, setResolution, mirror, setMirror, timer, setTimer} =
     captureSettings;
@@ -239,13 +321,14 @@ function Viewfinder({
     if (stream) video?.focus();
   }, [stream, video]);
 
-  const reportCapture = useEffectEvent((count: number, detection: Detection | null) => {
+  const reportCapture = useEffectEvent((page: Page, detection: Detection | null) => {
+    onCapture(page);
     // With no outline on a manual shot we cannot recognize this sheet
     // when the detector picks it up again.
     guide.last = detection;
     const pause = auto && !detection;
     if (pause) setAuto(false);
-    setFeedback(`Captured page ${count}${pause ? ' · No outline. Auto capture paused.' : ''}`);
+    setFeedback(`Captured page ${count + 1}${pause ? ' · No outline. Auto capture paused.' : ''}`);
   });
 
   useEffect(() => {
@@ -272,9 +355,7 @@ function Viewfinder({
         if (cancelled || video.srcObject !== stream) return;
         setRequest(null);
         if (!page) return;
-        const next = appendPage(pages, page);
-        onChange(next);
-        reportCapture(next.length, detected);
+        reportCapture(page, detected);
         video.animate([{opacity: 0.35}, {opacity: 1}], 250);
         if (!automatic) video.focus();
       })
@@ -287,7 +368,7 @@ function Viewfinder({
     return () => {
       cancelled = true;
     };
-  }, [confirming, remaining, request, video, stream, pages, onChange, guide]);
+  }, [confirming, remaining, request, video, stream, guide]);
 
   useEffect(() => {
     if (!feedback) return;
@@ -399,15 +480,17 @@ function Viewfinder({
         )}
         {stream && (
           <HStack gap={3} hAlign="center" vAlign="center" wrap="wrap">
-            <Switch
-              label="Auto capture"
-              value={auto}
-              onChange={(value) => {
-                setAuto(value);
-                if (!value && typeof request === 'object') setRequest(null);
-              }}
-              labelTooltip="Turn on for continuous capture once steady. Turn off to pause. Remove each page before showing the next. The timer applies only to manual shots. For sharper text, move closer or raise the resolution."
-            />
+            {!single && (
+              <Switch
+                label="Auto capture"
+                value={auto}
+                onChange={(value) => {
+                  setAuto(value);
+                  if (!value && typeof request === 'object') setRequest(null);
+                }}
+                labelTooltip="Turn on for continuous capture once steady. Turn off to pause. Remove each page before showing the next. The timer applies only to manual shots. For sharper text, move closer or raise the resolution."
+              />
+            )}
             <Text>
               {page ? `Page ≈ ${page.across} × ${page.down}` : `${size.width} × ${size.height}`}
             </Text>
@@ -473,7 +556,7 @@ function Viewfinder({
             />
           )}
           <Text>
-            {pages.length} {pages.length === 1 ? 'page' : 'pages'}
+            {count} {count === 1 ? 'page' : 'pages'}
           </Text>
         </HStack>
       )}

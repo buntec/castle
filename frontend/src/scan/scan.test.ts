@@ -1,6 +1,6 @@
 import {expect, test} from 'bun:test';
 import {constraints, cameraError, openCamera} from './camera';
-import {appendPage, capture, type Page} from './pages';
+import {insertPage, capture, type Page} from './pages';
 
 test('use browser preference on desktop and prefer the rear camera on mobile', () => {
   expect(constraints('', 'Default', false)).toEqual({});
@@ -25,7 +25,7 @@ function page(id: string, size = 1) {
 
 test('append preserves order and identity and enforces both session limits', () => {
   const first = page('a');
-  const pages = appendPage([first], page('b'));
+  const pages = insertPage([first], page('b'));
   expect(pages[0]).toBe(first);
   expect(pages.map((p) => p.id)).toEqual(['a', 'b']);
   for (const [full, limit] of [
@@ -34,7 +34,7 @@ test('append preserves order and identity and enforces both session limits', () 
   ] as const) {
     let message = '';
     try {
-      appendPage([...full], first);
+      insertPage([...full], first);
     } catch (error) {
       message = (error as Error).message;
     }
