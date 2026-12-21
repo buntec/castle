@@ -110,9 +110,8 @@ running at login, see [In the background](#in-the-background).
 
 ## Scanning pages
 
-Choose **Scan** beside **Add files**. This capture preview has no save or
-phone pairing yet. Closing it discards the pages. Use **Add files** to
-store existing images.
+Choose **Scan** beside **Add files** to make a PDF. Phone pairing is
+not available yet. You can scan directly on your phone.
 
 - Choose **This camera** and allow camera access. On a phone, open Castle
   [over HTTPS](#over-tailscale) and scan directly with the rear camera.
@@ -144,8 +143,8 @@ store existing images.
   connect a camera, close other camera apps and choose **Retry**.
   If the default camera is busy, choose another in **Camera settings**.
   Hiding the tab pauses the camera. Returning to the tab restarts it.
-- Frames are browser captures encoded as JPEG. Originals and thumbnails
-  stay in the tab. Detection compares small previews in memory and
+- The browser captures full video frames, usually as JPEG. Pages and
+  thumbnails stay in the tab until you save. Detection compares small previews in memory and
   sends nothing to a server. A scan can hold 100 pages or 128 MiB of originals,
   whichever comes first. In a Chromium test with a synthetic 4K document
   and varying camera noise, 28–36 noisy pages fit. Lower the resolution
@@ -223,6 +222,45 @@ New shots use the last preset you chose in **Preset**.
   affects only the current page and keeps your preference for new shots.
 - If highlights have lost detail, try **Colour** or **Original**.
   If processing fails, try **Original** or capture at a lower resolution.
+
+### Saving a scan
+
+Choose **Save** beside the thumbnails. The camera stops. Castle builds the
+PDF in this tab in thumbnail order and shows its final size. **Back** or
+Escape returns to your pages without uploading them.
+
+- Edit the timestamped name. Castle adds `.pdf` if needed. The suggested
+  folder is `/Scans`. Device, folder, tags and OCR work as in
+  [Add files](#adding-files). Press Enter after each tag.
+- **Auto** preserves each page’s proportions with an A4 long edge.
+  **A4**, **Letter** and **Legal** fit the whole page, turning the paper
+  for landscape images. **Quality** sets JPEG compression. Try **High**
+  for fine print or **Compact** for smaller files. The images in a PDF
+  can total up to 128 MiB.
+- **Save** uploads just the PDF by default. **Keep original captures**
+  also saves the full-resolution images in page order. For `Report.pdf`,
+  look in `Report/001.jpg`, `Report/002.jpg` and so on. Extensions follow
+  the browser format. These are unedited camera images, including anything
+  outside your crop. The browser may compress them. Sensor RAW is not
+  guaranteed. Tags apply to all the files. Removing the PDF leaves the
+  originals in the store and vice versa.
+- **OCR new scans** queues [OCR](#ocr) for a new PDF after ingest.
+  Search finds the recognized text in Castle. A regular export gives
+  you the image PDF as saved.
+- **Save and scan next** starts another document with a fresh name,
+  empty strip and no undo history. The camera settings, preferred preset,
+  filing details, paper, quality, OCR and choice to keep originals carry
+  over within this batch. The option to restore removed content resets
+  after each document.
+
+If saving stops, keep this tab open. The PDF goes first. Originals only
+start uploading once Castle confirms the PDF. **Cancel upload** stops
+further uploads. Anything already saved stays in the store, even if the
+reply was lost. **Retry** sends the files again. Castle accepts identical
+content at the same path and refuses to replace different content. Choose
+another name or folder for a collision. To restore content you removed,
+select **Ingest previously removed content** and retry. If you removed
+only the PDF, its old originals folder can still occupy the name.
 
 ## Adding files
 

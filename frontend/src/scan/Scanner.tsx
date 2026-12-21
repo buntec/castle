@@ -31,6 +31,7 @@ import {
   type Placement,
   type Review,
 } from './review';
+import {SaveScan, useBatch} from './SaveScan';
 import {PageStrip} from './PageStrip';
 import {PageEditor} from './PageEditor';
 
@@ -49,13 +50,16 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const captureSettings = useCaptureSettings();
   const [review, setReview] = useState<Review>({pages: [], history: []});
   const {pages, history} = review;
-  const [guide] = useState(() => new Guide());
+  const [guide, setGuide] = useState(() => new Guide());
   const [preset, setPreset] = useState(() => preferredPreset(readStored(PRESET_KEY)));
   const [editing, setEditing] = useState<string | null>(null);
   const [placement, setPlacement] = useState<Placement | null>(null);
   const [crop, setCrop] = useState<Edits['corners']>(null);
   const selectedIndex = pages.findIndex((page) => page.id === editing);
   const selected = pages[selectedIndex];
+  const batch = useBatch(() => returnTo(editing));
+  const [receipt, setReceipt] = useState('');
+  const [done, setDone] = useState(false);
   const [phone, setPhone] = useState(false);
   const [discard, setDiscard] = useState(false);
   const unsaved = pages.length > 0 || history.length > 0;
@@ -84,9 +88,9 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const workspace = useRef<HTMLElement>(null);
   const refocus = useRef(false);
   useLayoutEffect(() => {
-    if (!refocus.current) return;
+    if (!refocus.current || !workspace.current) return;
     refocus.current = false;
-    const root = workspace.current!;
+    const root = workspace.current;
     (position.current ?? root.querySelector('video') ?? root).focus();
   });
 
@@ -106,6 +110,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   function accept(page: Page) {
     const target = selected && placement ? {id: selected.id, placement} : null;
     const next = addCapture(review, {...page, edits: {...page.edits, preset}}, target, guide.last);
+    setReceipt('');
     setReview(next);
     if (target) returnTo(page.id);
   }
@@ -129,6 +134,8 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const shortcut = useEffectEvent((event: KeyboardEvent) => {
     if (
       !event.defaultPrevented &&
+      !batch.open &&
+      !done &&
       !placement &&
       !crop &&
       !discard &&
@@ -144,6 +151,32 @@ export default function Scanner({onClose}: {onClose: () => void}) {
     document.addEventListener('keydown', shortcut);
     return () => document.removeEventListener('keydown', shortcut);
   }, []);
+
+  if (batch.open) {
+    return (
+      <SaveScan
+        pages={pages}
+        batch={batch}
+        onSaved={(next, message) => {
+          setReview({pages: [], history: []});
+          setGuide(new Guide());
+          setReceipt(message);
+          setDone(!next);
+          if (next) returnTo(null);
+        }}
+      />
+    );
+  }
+  if (done) {
+    return (
+      <Dialog isOpen aria-label="Scan saved" onOpenChange={(open) => !open && onClose()}>
+        <VStack gap={3}>
+          <output style={{overflowWrap: 'anywhere'}}>{receipt}</output>
+          <Button label="Done" variant="primary" onClick={onClose} />
+        </VStack>
+      </Dialog>
+    );
+  }
 
   const undoButton = (
     <Button
@@ -202,7 +235,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             </SegmentedControl>
           )}
           {!crop && !placement && (selected || history.length > 0) && undoButton}
-          <InfoTip content="Press Space in the camera preview to capture. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Pages stay in this tab until closed. Saving is not available yet." />
+          <InfoTip content="Press Space in the camera preview to capture. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Choose Save to prepare a PDF in this tab. Only saving sends the document to Castle." />
           <Button
             label="Close scan"
             size="sm"
@@ -262,7 +295,20 @@ export default function Scanner({onClose}: {onClose: () => void}) {
         {!crop &&
           !placement &&
           (pages.length > 0 ? (
-            <PageStrip pages={pages} selected={selected} onSelect={setEditing} onMove={move} />
+            <section
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'minmax(0, 1fr) auto',
+                alignItems: 'center',
+                gap: 'var(--spacing-2)',
+              }}>
+              <PageStrip pages={pages} selected={selected} onSelect={setEditing} onMove={move} />
+              <Button label="Save" variant="primary" onClick={batch.show} />
+            </section>
+          ) : receipt ? (
+            <output style={{overflowWrap: 'anywhere', maxHeight: '20dvh', overflow: 'auto'}}>
+              {receipt}
+            </output>
           ) : (
             history.length > 0 && (
               <HStack vAlign="center" hAlign="center" gap={2}>

@@ -133,8 +133,10 @@ export function uploadBody(
   entries: Entry[],
   prefix: string,
   options: {device: string; allowRemoved: boolean; ocr: boolean; tags: string[]},
+  scan?: 'pdf' | 'pdf_with_originals' | 'capture',
 ): Blob {
   const manifest = {
+    scan,
     device: options.device,
     allow_removed: options.allowRemoved,
     ocr: options.ocr,

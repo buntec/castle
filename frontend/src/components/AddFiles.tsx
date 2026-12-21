@@ -1,4 +1,3 @@
-import {useEffect, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
@@ -11,24 +10,14 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
-import {Tokenizer} from '@astryxdesign/core/Tokenizer';
 import {Upload} from 'lucide-react';
-import {SignedOut, ingestInfo} from '../api';
-import type {IngestInfo} from '../api';
 import {bytes, count} from '../format';
 import {isRunning, useIngest} from '../ingest';
 import type {Run} from '../ingest';
-import {deviceProblem, folderPrefix, isExcluded} from '../ingestFiles';
-import {readStored, writeStored} from '../storage';
-import {distinctTags, tagProblem, taggedText} from '../tags';
-import {tagSource} from '../tagSource';
-import type {TagItem} from '../tagSource';
-import {InfoCheckbox} from './InfoCheckbox';
+import {isExcluded} from '../ingestFiles';
+import {taggedText} from '../tags';
+import {useFiling} from './useFiling';
 
-/** The device name last used, a UI preference like the theme. */
-const DEVICE_KEY = 'castle-ingest-device';
-const DEFAULT_DEVICE = 'web';
 /** Failed files listed at most; the rest are counted. */
 const FAILURES_SHOWN = 100;
 
@@ -137,51 +126,20 @@ export function AddFilesDialog({onSignedOut}: {onSignedOut: () => void}) {
 
 function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => void}) {
   const ingest = useIngest();
-  const [info, setInfo] = useState<IngestInfo | null>(null);
-  const [device, setDevice] = useState(() => readStored(DEVICE_KEY) ?? DEFAULT_DEVICE);
-  const [folder, setFolder] = useState('');
-  const [ocr, setOcr] = useState<boolean | null>(null);
-  const [allowRemoved, setAllowRemoved] = useState(false);
-  // Not remembered, unlike the device: old tags are not given by mistake.
-  const [tags, setTags] = useState<TagItem[]>([]);
-  // Typed, not yet confirmed with Enter: not a tag yet, and not to be lost.
-  const [tagQuery, setTagQuery] = useState('');
-
-  useEffect(() => {
-    const abort = new AbortController();
-    ingestInfo(abort.signal)
-      .then(setInfo)
-      .catch((e: unknown) => {
-        if (e instanceof SignedOut) onSignedOut();
-        // Otherwise: no free space known, OCR off; the upload says the rest.
-      });
-    return () => abort.abort();
-  }, [onSignedOut]);
+  const filing = useFiling('', true, onSignedOut);
 
   if (ingest == null) return null;
   const {selection} = ingest;
   const total = selection.reduce((n, e) => n + e.file.size, 0);
-  const deviceError = deviceProblem(device);
-  const prefix = folderPrefix(folder);
-  // As the server checks it: with the folder put before it.
+  const {options, info, prefix} = filing;
   const skipped = selection.filter(e => isExcluded((prefix ?? '') + e.path)).length;
-  const isOcr = ocr ?? info?.ocr_on_ingest ?? false;
   const isTight = info?.free_bytes != null && total > info.free_bytes;
-  const tagNames = distinctTags(tags.map(t => t.label));
-  const tagError = tagNames.map(tagProblem).find(p => p != null) ?? null;
-  const isTagPending = tagQuery.trim() !== '';
-  const canStart =
-    selection.length > 0 &&
-    deviceError == null &&
-    prefix != null &&
-    tagError == null &&
-    !isTagPending &&
-    !ingest.isReading;
+  const canStart = selection.length > 0 && options != null && !ingest.isReading;
 
   const start = () => {
-    if (!canStart || prefix == null) return;
-    writeStored(DEVICE_KEY, device);
-    ingest.start({device, prefix, allowRemoved, ocr: isOcr, tags: tagNames});
+    if (!canStart) return;
+    filing.rememberDevice();
+    ingest.start(options);
   };
 
   return (
@@ -253,63 +211,7 @@ function Pick({onClose, onSignedOut}: {onClose: () => void; onSignedOut: () => v
                 description={`The store's disk has ${bytes(info.free_bytes)} free. Files the store has already take no more space.`}
               />
             )}
-            <TextInput
-              label="Device"
-              labelTooltip="Logged as where the files come from, as castle ingest --device. Shown at the top of the Folders view."
-              value={device}
-              onChange={setDevice}
-              status={deviceError != null ? {type: 'error', message: deviceError} : undefined}
-            />
-            <TextInput
-              label="Folder"
-              isOptional
-              placeholder="/Users/sam"
-              labelTooltip="Logged paths start with this folder, such as /Users/sam; otherwise with the folder picked or dropped."
-              value={folder}
-              onChange={setFolder}
-              status={
-                prefix == null
-                  ? {type: 'error', message: 'An absolute path, such as /Users/sam'}
-                  : undefined
-              }
-            />
-            <Tokenizer
-              label="Tags"
-              isOptional
-              labelTooltip="Given to every file added, including those already in the store or unchanged since they were last added, as castle ingest --tag. Type a tag and press Enter; a tag may contain spaces."
-              placeholder={tags.length === 0 ? 'Type a tag' : 'Add another'}
-              searchSource={tagSource}
-              value={tags}
-              onChange={items => {
-                // Tags that differ only in case or spacing are one.
-                const distinct = distinctTags(items.map(i => i.label));
-                setTags(items.filter(i => distinct.includes(i.label)));
-              }}
-              onChangeQuery={setTagQuery}
-              hasCreate
-              hasEntriesOnFocus
-              emptySearchText="Type a new tag and press Enter"
-              status={
-                tagError != null
-                  ? {type: 'error', message: tagError}
-                  : isTagPending
-                    ? {type: 'warning', message: 'Press Enter to add this tag'}
-                    : undefined
-              }
-              width="100%"
-            />
-            <InfoCheckbox
-              label="OCR new scans"
-              info="Queues OCR of new PDFs without text, as castle ingest --ocr."
-              value={isOcr}
-              onChange={setOcr}
-            />
-            <InfoCheckbox
-              label="Ingest previously removed content"
-              info="As castle ingest --allow-removed. Otherwise files whose content was deleted from the store, here or by castle remove, are skipped."
-              value={allowRemoved}
-              onChange={setAllowRemoved}
-            />
+            {filing.fields}
           </VStack>
         </LayoutContent>
       }

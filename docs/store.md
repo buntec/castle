@@ -122,6 +122,12 @@ How [*Add files*](web-ui.md#adding-files) writes uploads (`src/web_ingest.rs`):
 
 - Each request carries a JSON line naming its files (device, paths, sizes,
   times), then their bytes.
+- [Scan](web-ui.md#saving-a-scan) uses the same uploads. It sends the PDF
+  before optional originals and skips the size and modification time
+  shortcut. Under the publishing lock Castle compares the staged hash to
+  the current content at the exact device and path. A different hash
+  fails that file. An exact retry can still apply tags. A new PDF with
+  originals also needs an unused folder matching its basename.
 - Without the store lock, each file is written to `tmp/`, made read-only,
   fsynced and hashed, all through the file kept open (never its path).
   Files whose content the store lacks are also analysed there. A file that
