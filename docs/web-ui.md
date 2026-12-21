@@ -144,7 +144,7 @@ not available yet. You can scan directly on your phone.
   If the default camera is busy, choose another in **Camera settings**.
   Hiding the tab pauses the camera. Returning to the tab restarts it.
 - The browser captures full video frames, usually as JPEG. Pages and
-  thumbnails stay in the tab until you save. Detection compares small previews in memory and
+  thumbnails stay in the tab until you request OCR for a name or save. Detection compares small previews in memory and
   sends nothing to a server. A scan can hold 100 pages or 128 MiB of originals,
   whichever comes first. In a Chromium test with a synthetic 4K document
   and varying camera noise, 28–36 noisy pages fit. Lower the resolution
@@ -227,12 +227,21 @@ New shots use the last preset you chose in **Preset**.
 
 Wait for the last thumbnail, then choose **Save** beside the strip. The
 camera stops. Castle builds the PDF in this tab in thumbnail order and
-shows its final size. **Back** or Escape returns to your pages without
-uploading them.
+shows its final size. **Back** or Escape returns to your pages without saving.
 
 - Edit the timestamped name. Castle adds `.pdf` if needed. The suggested
   folder is `/Scans`. Device, folder, tags and OCR work as in
   [Add files](#adding-files). Press Enter after each tag.
+- For a name like `2026-12-15 Electricity invoice.pdf`, choose **Suggest name**,
+  check the languages and choose **Read first page on Castle**. This sends
+  the first reviewed PDF page to the computer running Castle. Tesseract
+  reads it in memory. Castle keeps neither the page nor the result as a
+  draft. This is separate from **OCR new scans**, which runs after saving.
+- Check the heading and date before choosing **Use suggested name**.
+  You can edit the name or save immediately, even while OCR runs.
+  If Tesseract is missing or the header lacks a clear numeric date and
+  title, the timestamp or your own name stays in place. Go Back to edit
+  the pages and request a fresh suggestion. An accepted name stays editable.
 - **Auto** preserves each page’s proportions with an A4 long edge.
   **A4**, **Letter** and **Legal** fit the whole page, turning the paper
   for landscape images. **Quality** sets JPEG compression. Try **High**

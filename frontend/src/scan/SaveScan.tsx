@@ -21,6 +21,7 @@ import {
   type Paper,
   type Quality,
 } from './pdf';
+import {SuggestName} from './SuggestName';
 import type {Page} from './pages';
 import {
   destinations,
@@ -93,7 +94,7 @@ function usePdf(pages: Page[], paper: Paper, quality: Quality) {
       return {error: 'Could not assemble the PDF. Try saving fewer pages.'};
     }
   }, [result, paper]);
-  return {...document, page, retry: () => setAttempt((n) => n + 1)};
+  return {...document, first: result.images?.[0]?.blob, page, retry: () => setAttempt((n) => n + 1)};
 }
 
 export function SaveScan({
@@ -230,9 +231,12 @@ export function SaveScan({
               value={batch.name ?? ''}
               onChange={batch.setName}
               autoComplete="off"
-              labelTooltip="Castle adds .pdf if needed. Use a different name if this device and folder already have another document at that path."
+              labelTooltip="Castle adds .pdf if needed. Suggest name lets you send the first PDF page to Castle for in-memory OCR. Its language choices apply only to naming. Use a different name if this device and folder already have another document at that path."
               status={error ? {type: 'error', message: error} : undefined}
             />
+            {!locked && !progress && (
+              <SuggestName image={pdf.first} name={batch.name} apply={batch.setName} />
+            )}
             <section
               style={{
                 display: 'grid',

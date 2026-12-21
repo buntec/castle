@@ -456,6 +456,72 @@ pub fn check_langs(langs: &str, installed: &[String], origin: &str) -> Result<St
     Ok(distinct.join("+"))
 }
 
+/// Read only the header lines of a reviewed scan for a transient name suggestion.
+/// Decode as bounded JPEG here so the OCR process only sees pixel data.
+pub fn scan_header(jpeg: &[u8], langs: &str, cancel: &AtomicBool) -> Option<Vec<String>> {
+    use image::ImageDecoder;
+    let decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg)).ok()?;
+    let (w, h) = decoder.dimensions();
+    if w.saturating_mul(h) > 16_000_000 || w.max(h) > 16384 {
+        return None;
+    }
+    let gray = image::DynamicImage::from_decoder(decoder)
+        .ok()?
+        .into_luma8();
+    let mut pgm = format!("P5\n{w} {h}\n255\n").into_bytes();
+    pgm.extend_from_slice(gray.as_raw());
+    drop(gray);
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut read = Command::new(TESSERACT.path()?);
+    read.args(["stdin", "-", "-l", langs, "-c", "tessedit_create_tsv=1"]);
+    read.env("OMP_THREAD_LIMIT", "1");
+    let out = tools::capture_with(
+        read,
+        "tesseract",
+        Path::new("scan"),
+        1 << 20,
+        Duration::from_secs(15),
+        Some(pgm),
+        Some(cancel),
+    )?;
+    out.success
+        .then(|| header_lines(&String::from_utf8_lossy(&out.stdout)))
+}
+
+// TSV level 4 starts a line, level 5 carries each word and its confidence.
+// Keep a blank in place of an uncertain line, never splice its words together.
+fn header_lines(tsv: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut confident = false;
+    for row in tsv.lines() {
+        if row.starts_with("4\t") {
+            if lines.len() == 16 {
+                break;
+            }
+            lines.push(String::new());
+            confident = true;
+        } else if confident && row.starts_with("5\t") {
+            let mut fields = row.splitn(12, '\t');
+            let score = fields.nth(10).and_then(|s| s.parse::<f32>().ok());
+            let word = fields.next().unwrap_or_default().trim();
+            let line = lines.last_mut().unwrap();
+            if !score.is_some_and(|s| s >= 75.) || word.is_empty() || line.len() + word.len() > 512
+            {
+                confident = false;
+                line.clear();
+            } else {
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(word);
+            }
+        }
+    }
+    lines
+}
+
 /// The languages the installed tesseract has data for, sorted.
 pub fn installed_languages() -> Result<Vec<String>> {
     let Some(tesseract) = TESSERACT.path() else {
@@ -487,6 +553,23 @@ pub fn parse_langs(list: &str) -> Vec<String> {
 
 #[cfg(test)]
 pub mod tests {
+    #[test]
+    fn uncertain_words_discard_the_whole_header_line() {
+        let word = |score, text| format!("5\t1\t1\t1\t1\t1\t0\t0\t50\t10\t{score}\t{text}\n");
+        let tsv = [
+            "4\t1\n",
+            &word(96, "Green"),
+            &word(88, "Energy"),
+            "4\t2\n",
+            &word(95, "Total"),
+            &word(31, "123"),
+            &word(99, "USD"),
+        ]
+        .concat();
+        assert_eq!(header_lines(&tsv), ["Green Energy", ""]);
+        assert!(scan_header(b"bad jpeg", "eng", &AtomicBool::new(false)).is_none());
+    }
+
     use super::*;
     use crate::extract;
     use crate::ingest::tests::{count, opts, setup};

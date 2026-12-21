@@ -519,6 +519,7 @@ fn router_for(app: Shared, side: Side) -> Router {
         .route("/dups/similar", get(similar))
         .route("/ocr", get(ocr_list).post(ocr_start))
         .route("/ocr/languages", get(ocr_languages))
+        .route("/ocr/scan-header", post(scan_header))
         .route("/ocr/cancel-waiting", post(ocr_cancel_waiting))
         .route("/ocr/{id}/cancel", post(ocr_cancel))
         .route(
@@ -2180,6 +2181,51 @@ async fn installed_langs(app: &Shared) -> Result<Vec<String>, String> {
             .await
             .unwrap_or_else(|e| Err(e.to_string()))?;
     Ok(app.ocr_installed.get_or_init(|| found).clone())
+}
+
+#[derive(Deserialize)]
+struct ScanLanguage {
+    lang: String,
+}
+
+// Independent of the queue, store locks and upload permits. Bound even the
+// body reads and keep the permit until a disconnected client's worker exits.
+async fn scan_header(
+    State(app): State<Shared>,
+    Query(q): Query<ScanLanguage>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let unavailable = || ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Scan naming unavailable");
+    let permit = SLOT.try_acquire().map_err(|_| unavailable())?;
+    let installed = installed_langs(&app).await.map_err(|_| unavailable())?;
+    let langs = ocr::check_langs(&q.lang, &installed, "scan languages").map_err(bad_request)?;
+    let jpeg = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        axum::body::to_bytes(req.into_body(), 16 << 20),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| bad_request("Cannot read scan"))?;
+
+    #[derive(Default)]
+    struct Cancel(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let guard = Cancel::default();
+    let cancel = guard.0.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        ocr::scan_header(&jpeg, &langs, &cancel)
+    })
+    .await
+    .ok()
+    .flatten()
+    .map(no_store)
+    .ok_or_else(unavailable)
 }
 
 async fn ocr_languages(State(app): State<Shared>) -> Result<Response, ApiError> {
