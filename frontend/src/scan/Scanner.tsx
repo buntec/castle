@@ -18,7 +18,17 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const [pages, setPages] = useState<Page[]>([]);
   const strip = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (strip.current) strip.current.scrollLeft = strip.current.scrollWidth;
+    const row = strip.current;
+    const newest = row?.lastElementChild;
+    if (!row || !newest) return;
+    // The new image may still be decoding when React commits the row.
+    // Its width and the available space can also change on rotation.
+    const observer = new ResizeObserver(() => {
+      row.scrollLeft = row.scrollWidth;
+    });
+    observer.observe(newest);
+    observer.observe(row);
+    return () => observer.disconnect();
   }, [pages.length]);
   const [phone, setPhone] = useState(false);
   const [discard, setDiscard] = useState(false);
