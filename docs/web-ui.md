@@ -250,9 +250,10 @@ uploading them.
   Search finds the recognized text in Castle. A regular export gives
   you the image PDF as saved.
 - **Save and scan next** starts another document with a fresh name,
-  empty strip and no undo history. The camera settings, preferred preset,
-  filing details, paper, quality, OCR and choice to keep originals carry
-  over within this batch. The option to restore removed content resets
+  empty strip and no undo history. It returns to **This camera**.
+  The camera settings, preferred preset, filing details, paper, quality,
+  OCR and choice to keep originals carry over within this batch.
+  The option to restore removed content resets
   after each document and when you go **Back** to review.
 
 If saving stops, keep this tab open. The PDF goes first. Originals only
@@ -268,9 +269,9 @@ or destination, go **Back** and start a separate save.
 
 Castle accepts identical content at the same path and refuses to replace
 different content. Choose another name or folder for a collision.
-To restore content you removed,
-select **Ingest previously removed content** and retry. If you removed
-only the PDF, its old originals folder can still occupy the name.
+To restore content you removed, select **Ingest previously removed
+content** and retry. If you removed only the PDF, its old originals
+folder can still occupy the name.
 
 ## Adding files
 

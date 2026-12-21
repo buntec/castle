@@ -161,6 +161,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
         onSaved={(next, message) => {
           setReview({pages: [], history: []});
           setGuide(new Guide());
+          setPhone(false);
           setReceipt(message);
           setDone(!next);
           if (next) returnTo(null);
