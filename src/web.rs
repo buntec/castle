@@ -526,6 +526,7 @@ fn router_for(app: Shared, side: Side) -> Router {
         .route("/dups/similar", get(similar))
         .route("/ocr", get(ocr_list).post(ocr_start))
         .route("/ocr/languages", get(ocr_languages))
+        .route("/ocr/scan-header", post(scan_header))
         .route("/ocr/cancel-waiting", post(ocr_cancel_waiting))
         .route("/ocr/{id}/cancel", post(ocr_cancel))
         .route(
@@ -2198,6 +2199,51 @@ async fn installed_langs(app: &Shared) -> Result<Vec<String>, String> {
             .await
             .unwrap_or_else(|e| Err(e.to_string()))?;
     Ok(app.ocr_installed.get_or_init(|| found).clone())
+}
+
+#[derive(Deserialize)]
+struct ScanLanguage {
+    lang: String,
+}
+
+// Independent of the queue, store locks and upload permits. Bound even the
+// body reads and keep the permit until a disconnected client's worker exits.
+async fn scan_header(
+    State(app): State<Shared>,
+    Query(q): Query<ScanLanguage>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let unavailable = || ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Scan naming unavailable");
+    let permit = SLOT.try_acquire().map_err(|_| unavailable())?;
+    let installed = installed_langs(&app).await.map_err(|_| unavailable())?;
+    let langs = ocr::check_langs(&q.lang, &installed, "scan languages").map_err(bad_request)?;
+    let jpeg = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        axum::body::to_bytes(req.into_body(), 16 << 20),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| bad_request("Cannot read scan"))?;
+
+    #[derive(Default)]
+    struct Cancel(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let guard = Cancel::default();
+    let cancel = guard.0.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        ocr::scan_header(&jpeg, &langs, &cancel)
+    })
+    .await
+    .ok()
+    .flatten()
+    .map(no_store)
+    .ok_or_else(unavailable)
 }
 
 async fn ocr_languages(State(app): State<Shared>) -> Result<Response, ApiError> {
@@ -4359,6 +4405,69 @@ mod tests {
         let _shared = store.lock_exclusive().unwrap();
         let req = send("PUT", &tags_uri, r#"{"tags":["x"]}"#, own);
         assert_eq!(call(&app, req).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn scan_header_is_private_bounded_and_transient() {
+        let (_dir, store, _conn) = crate::ingest::tests::setup("web-scan-header");
+        let state = App::new(
+            store.root().to_path_buf(),
+            "web".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        );
+        // Exercise validation even on systems without Tesseract.
+        state.ocr_installed.set(vec!["eng".into()]).unwrap();
+        let app = router(Arc::new(state));
+        let post = |lang: &str, body: Body| {
+            Request::post(format!("/api/ocr/scan-header?lang={lang}"))
+                .header(header::HOST, "localhost:1")
+                .header(header::COOKIE, "castle_session_1=secret")
+                .header(header::ORIGIN, "http://localhost:1")
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .body(body)
+                .unwrap()
+        };
+        let mut signed_out = post("eng", Body::empty());
+        signed_out.headers_mut().remove(header::COOKIE);
+        assert_eq!(call(&app, signed_out).await.0, StatusCode::UNAUTHORIZED);
+        let mut foreign = post("eng", Body::empty());
+        foreign.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://evil.example"),
+        );
+        assert_eq!(call(&app, foreign).await.0, StatusCode::FORBIDDEN);
+        for lang in ["", "unknown"] {
+            assert_eq!(
+                call(&app, post(lang, Body::empty())).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            call(&app, post("eng", Body::from("not jpeg"))).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let blank = |width, height| {
+            let mut jpeg = std::io::Cursor::new(Vec::new());
+            image::GrayImage::from_pixel(width, height, image::Luma([255]))
+                .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+                .unwrap();
+            Body::from(jpeg.into_inner())
+        };
+        if !ocr::installed_languages().is_ok_and(|langs| langs.iter().any(|l| l == "eng")) {
+            return;
+        }
+        for oversized in [blank(4001, 100), blank(100, 1601)] {
+            assert_eq!(
+                call(&app, post("eng", oversized)).await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        let (status, headers, body) = call(&app, post("eng", blank(400, 200))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers[header::CACHE_CONTROL], NO_STORE);
+        assert_eq!(body, "[]");
     }
 
     #[tokio::test(flavor = "multi_thread")]

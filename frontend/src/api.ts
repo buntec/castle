@@ -311,7 +311,7 @@ async function send<T>(
   return (await res.json()) as T;
 }
 
-async function errorMessage(res: Response): Promise<string> {
+export async function errorMessage(res: Response): Promise<string> {
   try {
     const body = (await res.json()) as {error?: string};
     return body.error ?? res.statusText;

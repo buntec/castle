@@ -144,11 +144,13 @@ camera, scan directly on a phone or pair a phone for desktop review.
   If the default camera is busy, choose another in **Camera settings**.
   Hiding the tab pauses the camera. Returning to the tab restarts it.
 - The browser captures full video frames, usually as JPEG. With **This camera**,
-  originals and thumbnails stay in this tab until you save. Detection always
-  compares small previews locally in memory. A scan can hold 100 pages or
-  128 MiB of originals, whichever comes first. In a Chromium test with a synthetic 4K document
-  and varying camera noise, 28–36 noisy pages fit. Lower the resolution
-  to fit more pages. Each frame can be up to 16 megapixels.
+  pages stay in this tab until you request OCR for a name or save. Naming
+  sends only the top 40% of the first reviewed page to Castle. Detection
+  always compares small previews locally in memory. A scan can hold 100
+  pages or 128 MiB of originals, whichever comes first. In a Chromium
+  test with a synthetic 4K document and varying camera noise, 28–36 noisy
+  pages fit. Lower the resolution to fit more pages. Each frame can be up
+  to 16 megapixels.
   Castle remembers your desktop camera choice and last preset in this
   browser. It keeps no drafts. Closing the scanner asks before discarding
   pages and undo history. Reloading or leaving the site loses the scan.
@@ -270,12 +272,26 @@ camera stops. With a paired phone, Save waits while the desktop receives
 a page. Opening the save screen pauses the phone and cancels any shots
 that have yet to reach the desktop. Castle builds the PDF in this tab in
 thumbnail order and shows its final size. **Back** or Escape returns to
-your pages without uploading them and keeps the pairing. A successful
-save ends pairing. Use a fresh QR code for the next document.
+your pages without saving and keeps the pairing. A successful save ends
+pairing. Use a fresh QR code for the next document.
 
 - Edit the timestamped name. Castle adds `.pdf` if needed. The suggested
   folder is `/Scans`. Device, folder, tags and OCR work as in
   [Add files](#adding-files). Press Enter after each tag.
+- For a name like `2026-12-15 Electricity invoice.pdf`, choose **Suggest name**,
+  check the languages and choose **Read header on Castle**. The browser
+  sends only the top 40% of the first reviewed PDF page to the computer
+  running Castle. Tesseract reads it in memory. Castle keeps no draft.
+  The naming languages carry over within this batch, independently of
+  **OCR new scans**, which runs after saving.
+- Check the heading and date before choosing **Use suggested name**.
+  You can edit the name or save immediately, even while OCR runs.
+  Castle looks for a heading and a single date with a four-digit year.
+  It reads numeric dates and recognizes month names in English, German,
+  French, Italian and Spanish when you select those languages.
+  Date ranges, uncertain results and OCR failures leave the timestamp or
+  your own name in place. Go Back to edit the pages and request a fresh
+  suggestion. An accepted name stays editable.
 - **Auto** preserves each page’s proportions with an A4 long edge.
   **A4**, **Letter** and **Legal** fit the whole page, turning the paper
   for landscape images. **Quality** sets JPEG compression. Try **High**
