@@ -109,6 +109,9 @@ export function usePhone(
             if (!closed && result) setPair((prev) => ({...prev, result}));
           });
       }
+      // One missed status response is recoverable. Keep the same target
+      // through the relay's six-second reconnect window.
+      let lastStatus = performance.now();
       stop = watch(
         async (signal) => {
           const intent = current.current;
@@ -126,6 +129,7 @@ export function usePhone(
           );
           const state: State = await res.json();
           signal.throwIfAborted();
+          lastStatus = performance.now();
           if (state.challenge && !state.connected) lost();
           setPair((prev) => ({
             ...prev,
@@ -138,7 +142,7 @@ export function usePhone(
           return state.seconds;
         },
         () => {
-          lost();
+          if (performance.now() - lastStatus >= 6000) lost();
           setPair((prev) => ({
             ...prev,
             state: prev.state && {...prev.state, connected: false},
