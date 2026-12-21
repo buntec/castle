@@ -67,10 +67,12 @@ Tap automation:
 - Each release workflow renders `castle.rb` from
   [`packaging/homebrew/castle.rb`](../packaging/homebrew/castle.rb) using
   `packaging/homebrew/render.sh <version> SHA256SUMS` and commits
-  `Formula/castle.rb` to the tap via the `HOMEBREW_TAP_TOKEN` secret.
+  `Formula/castle.rb` to the tap with the `HOMEBREW_TAP_DEPLOY_KEY` secret:
+  the private half of a deploy key that has write access to the tap.
   Pre-releases leave the tap alone.
-- `HOMEBREW_TAP` overrides the tap repository. Without the token, copy
-  `castle.rb` from the release into the tap manually.
+- `HOMEBREW_TAP` overrides the tap repository, which then needs a deploy key
+  of its own. Without the secret, copy `castle.rb` from the release into the
+  tap manually.
 
 ## Nix
 

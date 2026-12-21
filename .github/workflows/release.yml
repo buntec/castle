@@ -211,31 +211,32 @@ jobs:
             --title "castle $GITHUB_REF_NAME" "${prerelease[@]}" \
             dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS dist/castle.rb
 
-  # Optional: with a HOMEBREW_TAP_TOKEN secret (a token that can push to the
-  # tap repository), update the formula in the tap. The tap defaults to
-  # <owner>/homebrew-tap; set the HOMEBREW_TAP variable to change it. Its own
-  # job, so it can be re-run without re-creating the release.
+  # Optional: with a HOMEBREW_TAP_DEPLOY_KEY secret (the private half of a
+  # deploy key with write access to the tap repository), update the formula
+  # in the tap. The tap defaults to <owner>/homebrew-tap; set the HOMEBREW_TAP
+  # variable to change it. Its own job, so it can be re-run without
+  # re-creating the release.
   tap:
     needs: [package, publish]
     if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')
     runs-on: ubuntu-latest
     env:
-      HAS_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+      HAS_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
     steps:
-      - if: env.HAS_TOKEN != 'true'
-        run: echo "No HOMEBREW_TAP_TOKEN secret; copy castle.rb from the release into the tap by hand."
-      - if: env.HAS_TOKEN == 'true'
+      - if: env.HAS_KEY != 'true'
+        run: echo "No HOMEBREW_TAP_DEPLOY_KEY secret; copy castle.rb from the release into the tap by hand."
+      - if: env.HAS_KEY == 'true'
         uses: actions/download-artifact@v8
         with:
           name: release-files
           path: dist
-      - if: env.HAS_TOKEN == 'true'
+      - if: env.HAS_KEY == 'true'
         uses: actions/checkout@v7
         with:
           repository: ${{ vars.HOMEBREW_TAP || format('{0}/homebrew-tap', github.repository_owner) }}
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           path: tap
-      - if: env.HAS_TOKEN == 'true'
+      - if: env.HAS_KEY == 'true'
         name: Commit and push the formula
         working-directory: tap
         run: |
