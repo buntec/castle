@@ -225,7 +225,8 @@ New shots use the last preset you chose in **Preset**.
 
 ### Saving a scan
 
-Choose **Save** beside the thumbnails. The camera stops. Castle builds the
+Wait for the last thumbnail, then choose **Save** beside the strip. The
+camera stops. Castle builds the
 PDF in this tab in thumbnail order and shows its final size. **Back** or
 Escape returns to your pages without uploading them.
 

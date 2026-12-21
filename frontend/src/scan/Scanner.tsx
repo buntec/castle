@@ -58,6 +58,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const selectedIndex = pages.findIndex((page) => page.id === editing);
   const selected = pages[selectedIndex];
   const batch = useBatch(() => returnTo(editing));
+  const [capturing, setCapturing] = useState(false);
   const [receipt, setReceipt] = useState('');
   const [done, setDone] = useState(false);
   const [phone, setPhone] = useState(false);
@@ -289,6 +290,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             confirming={discard}
             count={pages.length}
             single={!!placement}
+            onBusy={setCapturing}
             onCapture={accept}
           />
         )}
@@ -303,7 +305,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
                 gap: 'var(--spacing-2)',
               }}>
               <PageStrip pages={pages} selected={selected} onSelect={setEditing} onMove={move} />
-              <Button label="Save" variant="primary" onClick={batch.show} />
+              <Button label="Save" variant="primary" isDisabled={capturing} onClick={batch.show} />
             </section>
           ) : receipt ? (
             <output style={{overflowWrap: 'anywhere', maxHeight: '20dvh', overflow: 'auto'}}>
@@ -335,6 +337,7 @@ function Viewfinder({
   confirming,
   count,
   single,
+  onBusy,
   onCapture,
 }: {
   guide: Guide;
@@ -342,6 +345,7 @@ function Viewfinder({
   confirming: boolean;
   count: number;
   single: boolean;
+  onBusy: (busy: boolean) => void;
   onCapture: (page: Page) => void;
 }) {
   const {mobile, device, setDevice, resolution, setResolution, mirror, setMirror, timer, setTimer} =
@@ -368,6 +372,12 @@ function Viewfinder({
   const [request, setRequest] = useState<number | Detection | null>(null);
   const remaining = typeof request === 'number' ? request : 0;
   const busy = request != null;
+  // Opening Save unmounts this camera and cancels an unencoded shot.
+  useLayoutEffect(() => {
+    if (!busy) return;
+    onBusy(true);
+    return () => onBusy(false);
+  }, [busy, onBusy]);
   const guidance = useGuidance(video, stream, guide, auto, busy || confirming, setRequest);
   const {page, state, hint} = guidance;
   const notice =
