@@ -6,7 +6,9 @@ test('prefers a document heading and normalizes a single distinct date', () => {
   expect(
     suggestedName(['North Valley', 'Electricity invoice', 'Date: 2026-12-15', '15.12.2026']),
   ).toBe('2026-12-15 Electricity invoice.pdf');
-  expect(suggestedName(['2026-12-15 Electricity invoice'])).toBe('2026-12-15 Electricity invoice.pdf');
+  expect(suggestedName(['2026-12-15 Electricity invoice'])).toBe(
+    '2026-12-15 Electricity invoice.pdf',
+  );
   expect(suggestedName(['Rechnung', 'Datum: 03.04.2026'])).toBe('2026-04-03 Rechnung.pdf');
   expect(suggestedName(['Water bill', '12/15/2026'])).toBe('2026-12-15 Water bill.pdf');
 });
@@ -22,4 +24,38 @@ test('a suggestion is one portable filename with no controls or hidden extension
   const name = suggestedName(['../Énergie: *eau?\\gaz\u202e', '2024-02-29']);
   expect(name).toBe('2024-02-29 Énergie eau gaz.pdf');
   expect(destinations(name!, '/Scans', []).paths).toEqual(['/' + name]);
+});
+
+test('date labels never outrank a real heading', () => {
+  for (const label of [
+    'Invoice date: 15.12.2026',
+    'Statement date 2026-12-15',
+    '15.12.2026 Rechnungsdatum',
+    'Invoice date: 15 December 2026',
+  ]) {
+    expect(suggestedName(['North Valley Energy', label])).toBe(
+      '2026-12-15 North Valley Energy.pdf',
+    );
+    expect(suggestedName([label])).toBeNull();
+  }
+});
+
+test('unrelated numeric triples do not veto a clear date', () => {
+  const header = ['Statement', '2026-12-15'];
+  for (const triple of ['Sort code 12-34-56', 'Section 1.2.3', '15.12.26', '31/02/2026'])
+    expect(suggestedName([...header, triple])).toBe('2026-12-15 Statement.pdf');
+  expect(suggestedName([...header, '03/04/2026'])).toBeNull();
+  expect(suggestedName([...header, 'December 16, 2026'])).toBeNull();
+});
+
+test('written months follow the selected OCR languages', () => {
+  for (const [lang, date] of [
+    ['eng', 'Apr 3, 2026'],
+    ['deu', '3. April 2026'],
+    ['fra', '3 avril 2026'],
+    ['ita', '3 aprile 2026'],
+    ['spa', '3 de abril de 2026'],
+  ])
+    expect(suggestedName(['Statement', date], [lang])).toBe('2026-04-03 Statement.pdf');
+  expect(suggestedName(['Statement', '3 avril 2026'], ['eng'])).toBeNull();
 });
