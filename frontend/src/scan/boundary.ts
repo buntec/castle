@@ -91,14 +91,27 @@ function intersect(a: Line, b: Line): Point {
 
 // Reject text rules and accidental intersections. Require sustained contrast
 // across each side, measured away from the corners and in the expected direction.
-function support(gray: Uint8Array, w: number, a: Point, b: Point, normal: Line) {
-  let count = 0;
+function support(gray: Uint8Array, w: number, a: Point, b: Point, normal: Point, fitted = false) {
+  let count = 0,
+    first = 0,
+    last = 0;
   for (let i = 1; i < 24; i++) {
     const x = a.x + ((b.x - a.x) * i) / 24;
     const y = a.y + ((b.y - a.y) * i) / 24;
     const at = (d: number) => gray[Math.floor(y + d * normal.y) * w + Math.floor(x + d * normal.x)];
-    if (at(4) - at(-4) > 20) count++;
+    // The initial line can be off by several pixels. After fitting, require
+    // a sustained transition near both ends so a curved obstruction and
+    // isolated ink strokes can't masquerade as the edge of the sheet.
+    const contrast = fitted
+      ? Math.max(at(1), at(2), at(3)) - Math.max(at(-1), at(-2), at(-3), at(-4))
+      : at(4) - at(-4);
+    if (contrast > 20) {
+      count++;
+      if (i <= 6) first++;
+      if (i >= 18) last++;
+    }
   }
+  if (fitted && (first < 2 || last < 2)) return 0;
   return count / 23;
 }
 
@@ -156,11 +169,13 @@ function refine(gray: Uint8Array, w: number, a: Point, b: Point, n: Line) {
 }
 
 export function boundary(gray: Uint8Array, w: number, h: number): Corners | null {
+  // Contrast probes extend four sample pixels to either side of the edge.
+  const inside = (p: Point) => p.x >= 4 && p.y >= 4 && p.x < w - 4 && p.y < h - 4;
   let best: Corners | null = null;
   let score = 0;
   for (const sides of quadrilaterals(lines(gray, w, h))) {
     const points = sides.map((s, i) => intersect(sides[(i + 3) % 4], s));
-    if (points.some((p) => p.x < 4 || p.y < 4 || p.x > w - 4 || p.y > h - 4)) continue;
+    if (!points.every(inside)) continue;
     let area = 0;
     let weakest = 1;
     for (let i = 0; i < 4; i++) {
@@ -189,11 +204,21 @@ export function boundary(gray: Uint8Array, w: number, h: number): Corners | null
       const q = refined[(i + 1) % 4];
       const r = refined[(i + 2) % 4];
       return (
-        distance(p, points[i]) < 4 && (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) > 0
+        inside(p) &&
+        distance(p, points[i]) < 4 &&
+        (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) > 0
       );
     });
     const corners = valid ? refined : points;
     best = [...corners.slice(first), ...corners.slice(0, first)] as Corners;
+  }
+  if (!best) return null;
+  for (let i = 0; i < 4; i++) {
+    const a = best[i],
+      b = best[(i + 1) % 4];
+    const length = distance(a, b);
+    const normal = {x: (a.y - b.y) / length, y: (b.x - a.x) / length};
+    if (support(gray, w, a, b, normal, true) < 0.58) return null;
   }
   return best;
 }

@@ -173,7 +173,7 @@ test('a rejected exposure explains the problem and delays another automatic atte
 
 // Two pages of numbers with identical line lengths, spacing and margins.
 // Render tiny 3 × 5 glyphs directly so Bun needs no browser or font files.
-function statement(seed: number, shift = 0) {
+function statementFrame(seed: number, shift = 0, cover = 0) {
   const digits = [
     0o75557, 0o26227, 0o71747, 0o71717, 0o55711, 0o74717, 0o74757, 0o71111, 0o75757, 0o75717,
   ];
@@ -195,8 +195,27 @@ function statement(seed: number, shift = 0) {
       }
     }
   }
-  return detect(frame({width, height, data}))!;
+  if (cover) {
+    for (let y = 0; y < 125; y++) {
+      for (let x = 150; x < 298; x++) {
+        if (Math.hypot(x - 224, y + 37) < cover)
+          data.fill(50, (y * width + x) * 4, (y * width + x) * 4 + 3);
+      }
+    }
+  }
+  return frame({width, height, data});
 }
+
+function statement(seed: number, shift = 0) {
+  return detect(statementFrame(seed, shift))!;
+}
+
+test('a curved obstruction across the top cannot substitute for a page edge', () => {
+  for (const radius of [80, 90, 100, 120, 130, 140, 148]) {
+    const page = detect(statementFrame(1, 0, radius));
+    expect(page === null || !!page.hint).toBe(true);
+  }
+});
 
 test('a second statement with new text in the same layout needs no removal', () => {
   const guide = new Guide();
