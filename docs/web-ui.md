@@ -153,6 +153,40 @@ store existing images.
   Only an explicit desktop camera selection is remembered.
   Closing the scanner or reloading loses the scan.
 
+### Correcting a page
+
+Select a thumbnail to stop the camera and edit that page. **Back**
+returns to the selected source. Castle remembers the device, resolution
+request, mirror and timer settings for this scan. Turn **Auto capture**
+and the torch back on if needed. The strip shows the original captures.
+
+Processing uses the full camera image and stays in memory in this tab. Each edit
+starts from the same original, so changing presets keeps earlier edits.
+While **Processing…** is visible, the preview shows the last completed
+edit for that page.
+
+| Preset | Result |
+| --- | --- |
+| Original | Untouched capture, temporarily ignoring every edit |
+| Colour | Light colour and lighting correction |
+| Document (default) | Evens out shadows, balances paper colour and sharpens print while keeping coloured ink |
+| Grayscale | Document enhancement in shades of grey |
+| Black & white | Local thresholds for dark text against uneven paper |
+
+- **Crop** starts with the detected outline, or the full frame if no
+  outline was found. Drag the handles to the page corners on the
+  original. Arrow keys move a handle one pixel on screen. Hold Shift
+  to move ten. **Apply crop** straightens the page and corrects
+  perspective. **Full frame** restores the outer corners.
+- **Auto rotate** estimates which way is up from lines of print.
+  Turn it off to keep the current orientation through further edits.
+  **Deskew** corrects small tilts up to about 10°. Check the result,
+  especially for graphics, tables, sparse pages or scripts other than
+  mixed-case Latin text. **Rotate clockwise** turns the page a quarter
+  turn and switches off **Auto rotate**.
+- If highlights have lost detail, try **Colour** or **Original**.
+  If processing fails, try **Original** or capture at a lower resolution.
+
 ## Adding files
 
 Click **Add files** in the header, or drop files or folders anywhere on the
