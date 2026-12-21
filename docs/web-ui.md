@@ -108,6 +108,33 @@ running at login, see [In the background](#in-the-background).
   uncheck it and check the other **shown** photos in that group. Other
   groups keep their selections.
 
+## Scanning pages
+
+Choose **Scan** beside **Add files**. This capture preview has no save or
+phone pairing yet. Closing it discards the pages. Use **Add files** to
+store existing images.
+
+- Choose **This camera** and allow camera access. On a phone, open Castle
+  [over HTTPS](#over-tailscale) and scan directly with the rear camera.
+  On desktop, Castle requests the last camera you chose if available.
+- **Camera settings** lets you change camera, request a resolution (the
+  browser picks the closest available size), mirror the preview, set a
+  three-second timer or use the torch on supported devices.
+- Choose **Capture** or press Space with the preview focused. The strip
+  shows pages in capture order. Rotate the phone before capturing and
+  wait for the preview to settle. Mirroring leaves the capture unchanged.
+- If the camera stops, check the browser and system camera permissions,
+  connect a camera, close other camera apps and choose **Retry**.
+  If the default camera is busy, choose another in **Camera settings**.
+  Hiding the tab pauses the camera. Returning to the tab restarts it.
+- Frames are browser captures encoded as JPEG. Originals and thumbnails
+  stay in the tab. A scan can hold 100 pages or 128 MiB of originals,
+  whichever comes first. In a Chromium test with a synthetic 4K document
+  and varying camera noise, 28–36 noisy pages fit. Lower the resolution
+  to fit more pages. Each frame can be up to 16 megapixels.
+  Only an explicit desktop camera selection is remembered.
+  Closing the scanner or reloading loses the scan.
+
 ## Adding files
 
 Click **Add files** in the header, or drop files or folders anywhere on the

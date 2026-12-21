@@ -16,6 +16,7 @@ import {StatsPage} from './pages/StatsPage';
 import {AboutButton} from './components/About';
 import {AddFilesButton, AddFilesDialog} from './components/AddFiles';
 import {ConnectDevice} from './components/ConnectDevice';
+import {ScanButton, ScanDialog} from './components/ScanButton';
 import {SignedOut} from './components/SignedOut';
 import {TailnetSignIn} from './components/TailnetSignIn';
 import {ThemeToggle} from './components/ThemeToggle';
@@ -162,7 +163,13 @@ export function App({
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  const onSignedOut = useCallback(() => setSession('signed-out'), []);
+  // The responsive header remounts its buttons across breakpoints. Keep the
+  // scanner outside the shell so rotating a phone preserves pages and video.
+  const [scanning, setScanning] = useState(false);
+  const onSignedOut = useCallback(() => {
+    setScanning(false);
+    setSession('signed-out');
+  }, []);
   const showSearch = useCallback((f: Partial<Filters>) => {
     setFilters({...NO_FILTERS, ...f});
     go('search');
@@ -188,6 +195,7 @@ export function App({
       endContent={
         <HStack gap={2} vAlign="center">
           {session === 'ready' && <AddFilesButton />}
+          {session === 'ready' && <ScanButton onOpen={() => setScanning(true)} />}
           {session === 'ready' && <ConnectDevice onSignedOut={onSignedOut} />}
           {session === 'ready' && <AboutButton onSignedOut={onSignedOut} />}
           <ThemeToggle value={theme} onChange={onThemeChange} />
@@ -255,6 +263,7 @@ export function App({
           {body}
           <AddFilesDialog onSignedOut={onSignedOut} />
         </AppShell>
+        {scanning && <ScanDialog onClose={() => setScanning(false)} />}
       </IngestProvider>
     </OcrProvider>
   );
