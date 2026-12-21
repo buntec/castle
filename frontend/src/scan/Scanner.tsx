@@ -152,7 +152,8 @@ function Viewfinder({
   const [mirror, setMirror] = useState(false);
   const [timer, setTimer] = useState(false);
   const [lit, setLit] = useState(false);
-  const [message, setMessage] = useState('');
+  const [feedback, setFeedback] = useState('');
+  const [warning, setWarning] = useState('');
   const [size, setSize] = useState({width: 0, height: 0});
   const [auto, setAuto] = useState(false);
   const [request, setRequest] = useState<number | Detection | null>(null);
@@ -168,7 +169,7 @@ function Viewfinder({
         ? 'Starting camera…'
         : remaining
           ? String(remaining)
-          : message);
+          : feedback);
   const status =
     notice ||
     (busy
@@ -185,7 +186,8 @@ function Viewfinder({
 
   useEffect(() => {
     setLit(false);
-    setMessage('');
+    setFeedback('');
+    setWarning('');
     setRequest(null);
     if (stream) video?.focus();
   }, [stream, video]);
@@ -196,7 +198,7 @@ function Viewfinder({
     guide.last = detection;
     const pause = auto && !detection;
     if (pause) setAuto(false);
-    setMessage(`Captured page ${count}${pause ? ' · No outline. Auto capture paused.' : ''}`);
+    setFeedback(`Captured page ${count}${pause ? ' · No outline. Auto capture paused.' : ''}`);
   });
 
   useEffect(() => {
@@ -205,6 +207,8 @@ function Viewfinder({
       return;
     }
     if (request == null || !stream || !video || video.srcObject !== stream) return;
+    setWarning('');
+    setFeedback('');
     if (remaining > 0) {
       const timeout = window.setTimeout(() => setRequest(remaining - 1), 1000);
       return () => clearTimeout(timeout);
@@ -231,7 +235,7 @@ function Viewfinder({
         if (cancelled) return;
         setRequest(null);
         setAuto(false);
-        setMessage(e.message);
+        setWarning(e.message);
       });
     return () => {
       cancelled = true;
@@ -239,10 +243,10 @@ function Viewfinder({
   }, [confirming, remaining, request, video, stream, pages, onChange, guide]);
 
   useEffect(() => {
-    if (!message.startsWith('Captured page')) return;
-    const timeout = window.setTimeout(() => setMessage(''), 1800);
+    if (!feedback) return;
+    const timeout = window.setTimeout(() => setFeedback(''), 1800);
     return () => clearTimeout(timeout);
-  }, [message]);
+  }, [feedback]);
 
   const shoot = () => {
     if (!busy && stream) setRequest(timer ? 3 : 0);
@@ -254,9 +258,9 @@ function Viewfinder({
       if (track.readyState !== 'live') return;
       const actual = (track.getSettings() as {torch?: boolean}).torch ?? value;
       setLit(actual);
-      setMessage(actual === value ? '' : 'Torch setting was unavailable.');
+      setWarning(actual === value ? '' : 'Torch setting was unavailable.');
     } catch {
-      setMessage('Torch unavailable. Retry with another camera.');
+      setWarning('Torch unavailable. Retry with another camera.');
     }
   }
 
@@ -341,6 +345,11 @@ function Viewfinder({
             {announcement}
           </output>
         </VisuallyHidden>
+        {warning && (
+          <output role="alert" style={{textAlign: 'center'}}>
+            {warning}
+          </output>
+        )}
         {stream && (
           <HStack gap={3} hAlign="center" vAlign="center" wrap="wrap">
             <Switch
