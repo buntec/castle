@@ -299,6 +299,8 @@ function Preview({
 }) {
   const [zoom, setZoom] = useState(1);
   const [compare, setCompare] = useState<Page | null>(null);
+  // An edit ends comparison. Undo can later restore the exact Page object.
+  if (compare && compare !== page) setCompare(null);
   const comparing = compare === page;
   const source = comparing ? page : preview;
   const image = useImage(comparing ? page.original : preview?.blob);
