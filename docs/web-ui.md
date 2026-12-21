@@ -189,8 +189,9 @@ to the source. At the source, Escape asks before discarding unsaved work.
 
 Processing uses the full camera image and stays in memory in this tab. Each edit
 starts from the same original, so changing presets keeps earlier edits.
-While **Processing…** is visible, Castle shows the last completed edit
-with an approximate preview of brightness and contrast changes. Wait for
+While **Processing…** is visible, Castle shows the capture thumbnail
+until the first edit is ready, then the last completed preview.
+Brightness and contrast changes appear immediately as an approximation. Wait for
 processing to finish to judge the final result, especially in Black & white.
 New shots use the last preset you chose in **Preset**.
 

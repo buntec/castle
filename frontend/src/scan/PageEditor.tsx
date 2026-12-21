@@ -305,7 +305,13 @@ function Preview({
   // An edit ends comparison. Undo can later restore the exact Page object.
   if (compare && compare !== page) setCompare(null);
   const comparing = compare === page;
-  const source = comparing ? page : preview;
+  // A slider can interrupt even the first render. The thumbnail provides
+  // immediate feedback without decoding a second full-size capture.
+  const thumbnail = !comparing && pending && !preview;
+  const source = comparing || thumbnail ? page : preview;
+  const adjustment = thumbnail
+    ? toneFilter({...page.edits, brightness: 0, contrast: 0}, page.edits)
+    : filter;
   const image = useImage(comparing ? page.original : preview?.blob);
   const viewport = useRef<HTMLElement>(null);
   const [size, setSize] = useState({width: 0, height: 0});
@@ -357,11 +363,14 @@ function Preview({
           <img
             ref={image}
             draggable={false}
-            alt={comparing ? 'Original capture' : 'Processed page'}
+            src={thumbnail ? page.thumbnail : undefined}
+            alt={
+              comparing ? 'Original capture' : thumbnail ? 'Capture thumbnail' : 'Processed page'
+            }
             style={{
               width,
               height,
-              filter: comparing ? undefined : filter,
+              filter: comparing ? undefined : adjustment,
               maxWidth: 'none',
               maxHeight: 'none',
               flex: 'none',
