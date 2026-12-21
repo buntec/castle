@@ -36,12 +36,17 @@ const numeric = /\b(\d{4}|\d{1,2})([./-])(\d{1,2})\2(\d{4}|\d{1,2})\b/g;
 const written =
   /(?:\b(\d{1,2})\.?\s+(?:de\s+)?(\p{L}+)\.?\s+(?:de\s+)?|(?<!\p{L})(\p{L}+)\.?\s+(\d{1,2}),?\s+)(\d{4})\b/giu;
 
+// Field values in an invoice header can look like headings after removing
+// punctuation and dates. Reject the labels before ranking document types.
+const field =
+  /^(?:date|datum|page|total|phone|tel|address|due date|sort code|bill to|ship to|(?:account|customer|invoice|statement) (?:no|number|id|ref|reference)|(?:invoice|statement) date|rechnungsnummer|kundennummer)\b/i;
+
 export function suggestedName(lines: string[], languages = ['eng']) {
   const months = monthNames(languages);
   const dates = new Set<string>();
   const titles: string[] = [];
   for (const [index, raw] of lines.entries()) {
-    let line = raw.normalize('NFKC');
+    let line = raw.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, ' ');
     // Ignore unrelated triples like sort codes. For an ambiguous date,
     // record both interpretations so neither can win.
     const numbers = [...line.matchAll(numeric)];
@@ -65,7 +70,7 @@ export function suggestedName(lines: string[], languages = ['eng']) {
       if (date) dates.add(date);
       line = line.replace(text, ' ');
     }
-    if (index >= 5 || /[@=]|https?:|www\./i.test(line)) continue;
+    if (index >= 5 || /[@=#]|https?:|www\.|\b\d{1,2}:\d{2}\b/i.test(line)) continue;
     const title = line
       .replace(numeric, ' ')
       .replace(/[^\p{L}\p{M}\p{N} '&-]+/gu, ' ')
@@ -77,7 +82,8 @@ export function suggestedName(lines: string[], languages = ['eng']) {
       );
     if (
       (title.match(/\p{L}/gu)?.length ?? 0) < 4 ||
-      /\d{4}|^(date|datum|page|total|phone|tel|address|due date)\b/i.test(title) ||
+      field.test(title) ||
+      /\d{4}/.test(title) ||
       title.split(' ').length > 9 ||
       new TextEncoder().encode(title).length > 180
     )

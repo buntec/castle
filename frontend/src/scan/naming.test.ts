@@ -59,3 +59,20 @@ test('written months follow the selected OCR languages', () => {
     expect(suggestedName(['Statement', date], [lang])).toBe('2026-04-03 Statement.pdf');
   expect(suggestedName(['Statement', '3 avril 2026'], ['eng'])).toBeNull();
 });
+
+test('field labels, identifiers and timestamps are not document headings', () => {
+  for (const field of [
+    'Invoice date 2026-12-15 10:30',
+    'Statement date: December 15, 2026 14:00',
+    'Invoice number: 123',
+    'Customer ID 123',
+    'Invoice #321',
+    'Sort code: 12-34-56',
+    'Bill to:',
+    'Rechnungsnummer: 123',
+    '\u3164'.repeat(4),
+  ]) {
+    expect(suggestedName([field, '2026-12-15'])).toBeNull();
+    expect(suggestedName([field, 'Gas bill', '2026-12-15'])).toBe('2026-12-15 Gas bill.pdf');
+  }
+});
