@@ -50,7 +50,7 @@ export function DetailFrame({
   onRemoved,
   onSignedOut,
 }: Props) {
-  const isCompact = useMediaQuery(COMPACT_QUERY);
+  const compactViewport = useMediaQuery(COMPACT_QUERY);
   // The open file's OCR finished: its details load again, with its text.
   const ocr = useOcr();
   const [ocrDone, setOcrDone] = useState(0);
@@ -61,8 +61,10 @@ export function DetailFrame({
       }),
     [ocr, selected],
   );
-  // Keep the export alive across OCR completion and phone rotation.
-  const [scan, setScan] = useState<Pick<Blob, 'hash' | 'name'> | null>(null);
+  // Keep the export alive across OCR refreshes. Defer layout switches
+  // until it closes so a newly opened bottom sheet cannot cover the dialog.
+  const [scan, setScan] = useState<(Pick<Blob, 'hash' | 'name'> & {compact: boolean}) | null>(null);
+  const isCompact = scan?.compact ?? compactViewport;
   // The file being deleted. Its dialog is here, not in the details: those
   // load again (when its OCR finishes, say) without closing it.
   const [deleting, setDeleting] = useState<Blob | null>(null);
@@ -84,7 +86,7 @@ export function DetailFrame({
         key={`${selected}:${revision}:${ocrDone}:${maybeRemoved}`}
         hash={selected}
         onClose={() => onSelect(null)}
-        onExport={setScan}
+        onExport={blob => setScan({...blob, compact})}
         onSelect={onSelect}
         onFindNearby={onFindNearby}
         onChanged={onChanged}
