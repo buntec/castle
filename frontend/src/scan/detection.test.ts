@@ -226,3 +226,38 @@ test('only stable guidance is announced and capture feedback is immediate', asyn
   });
   expect(messages).toEqual(['Captured page 1', 'Ready']);
 });
+
+// Render a sheet with repeated high-contrast rows. Shorten its top edge
+// by the given fraction and project the print with the same perspective.
+function patternedSheet(tilt: number, degrees: number) {
+  const width = 448;
+  const height = 336;
+  const data = new Uint8ClampedArray(width * height * 4);
+  const angle = (degrees * Math.PI) / 180;
+  for (let i = 0; i < width * height; i++) {
+    const x = (i % width) - width / 2;
+    const y = Math.floor(i / width) - height / 2;
+    const v = Math.sin(angle) * x + Math.cos(angle) * y + 118;
+    const scale = 1 - tilt + (tilt * v) / 236;
+    const across = (Math.cos(angle) * x - Math.sin(angle) * y) / scale;
+    const down = v / scale - 118;
+    if (Math.abs(across) >= 79 || Math.abs(down) >= 118) continue;
+    const print =
+      Math.abs(across) < 65 &&
+      Math.abs(down) < 94 &&
+      (down + 200) % 9 < 2 &&
+      (across + 100) % 25 < 21;
+    data.fill(print ? 48 : 215, i * 4, i * 4 + 3);
+  }
+  return detect(frame({width, height, data}))!;
+}
+
+test('small rotations of high-contrast rows do not change the layout', () => {
+  const guide = new Guide();
+  guide.last = patternedSheet(0, 0);
+  for (const angle of [1, 3, 7, 12, 33]) {
+    const page = patternedSheet(0, angle);
+    expect(page.hint).toBe('');
+    expect(guide.accepts(page, page, 0)).toBe(false);
+  }
+});

@@ -29,6 +29,10 @@ function rotated(i: number, turn: number) {
 }
 
 function different(a: Detection, b: Detection, turn = 0) {
+  // Average neighbouring cells for the layout test. A slight change in
+  // pose can move a high-contrast stroke from one cell into the next.
+  const side = grid / 2;
+  const blocks = new Float32Array(side * side);
   let count = 0;
   const rows = new Set<number>();
   const cols = new Set<number>();
@@ -42,13 +46,17 @@ function different(a: Detection, b: Detection, turn = 0) {
     aa += x * x;
     bb += y * y;
     ab += x * y;
-    if (Math.abs(a.ink[i] - b.ink[j]) < 0.1) continue;
-    rows.add(Math.floor(i / grid));
-    cols.add(i % grid);
+    const block = Math.floor(i / (grid * 2)) * side + Math.floor((i % grid) / 2);
+    blocks[block] += (a.ink[i] - b.ink[j]) / 4;
+  }
+  for (let i = 0; i < blocks.length; i++) {
+    if (Math.abs(blocks[i]) < 0.1) continue;
+    rows.add(Math.floor(i / side));
+    cols.add(i % side);
     count++;
   }
   // Detect large changes in layout even on a sparsely printed sheet.
-  if (count >= 70 && rows.size >= 8 && cols.size >= 10) return true;
+  if (count >= 18 && rows.size >= 4 && cols.size >= 5) return true;
   // For similar layouts require weak correlation across the interior
   // and enough detail on both sheets to distinguish print from noise.
   return Math.min(aa, bb) > a.detail.length * 0.008 ** 2 && ab < 0.24 * Math.sqrt(aa * bb);
