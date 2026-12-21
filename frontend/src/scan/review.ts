@@ -40,9 +40,11 @@ function record(review: Review, pages: Page[], focus: string | null, group?: sym
   return {pages, history};
 }
 
-export function undo({history}: Review) {
+export function undo({history}: Review, selected: string | null = null) {
   const [last, ...rest] = history;
-  return {review: {pages: last.pages, history: rest}, editing: last.focus};
+  // An ordinary append has no focus of its own. Keep reviewing a surviving page.
+  const editing = last.focus ?? (last.pages.some((p) => p.id === selected) ? selected : null);
+  return {review: {pages: last.pages, history: rest}, editing};
 }
 
 export function addCapture(review: Review, page: Page, target: Target | null) {
@@ -80,6 +82,7 @@ export function editPage(review: Review, page: Page, edits: Edits, group?: symbo
   const current = review.pages.find((item) => item.id === page.id);
   if (!current || (current !== page && !(group && review.history[0]?.group === group)))
     return review;
+  if (sameEdits(current.edits, edits)) return review;
   const pages = review.pages.map((item) => (item === current ? {...current, edits} : item));
   return record(review, pages, page.id, group);
 }
@@ -96,6 +99,29 @@ export function resetEdits(page: Page): Edits {
 
 export function sameTone(a: Edits, b: Edits) {
   return a.preset === b.preset && a.brightness === b.brightness && a.contrast === b.contrast;
+}
+
+export function sameEdits(a: Edits, b: Edits) {
+  const other = b.corners;
+  const sameCorners =
+    a.corners === other ||
+    (a.corners && other && a.corners.every(({x, y}, i) => x === other[i].x && y === other[i].y));
+  return (
+    !!sameCorners &&
+    sameTone(a, b) &&
+    a.rotation === b.rotation &&
+    (a.autoRotate ?? a.rotation === 0) === (b.autoRotate ?? b.rotation === 0) &&
+    (a.deskew ?? true) === (b.deskew ?? true)
+  );
+}
+
+// Approximate the change from the last completed frame while the worker
+// recomputes lighting, clipping and thresholds from the original pixels.
+export function toneFilter(from: Edits, to: Edits) {
+  if (to.preset === 'original' || from.preset !== to.preset || sameTone(from, to)) return;
+  const contrast = 2 ** ((to.contrast - from.contrast) / 100);
+  const brightness = 2 ** ((to.brightness - from.brightness) / 100);
+  return `contrast(${contrast}) brightness(${brightness})`;
 }
 
 export function applyToAll(review: Review, page: Page) {

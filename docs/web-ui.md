@@ -160,6 +160,9 @@ Select a thumbnail to stop the camera and edit that page. **Back**
 returns to the selected source. Castle remembers the device, resolution
 request, mirror and timer settings for this scan. Turn **Auto capture**
 and the torch back on if needed. The strip shows the original captures.
+Escape cancels a crop or one-shot capture, then returns from the editor
+to the source. At the source, Escape asks before discarding unsaved work.
+**Close scan** goes directly to that prompt.
 
 - Drag the selected thumbnail to move a page. Hold it near an edge to
   scroll. With a thumbnail focused, press Alt and Left or Right arrow.
@@ -167,14 +170,17 @@ and the torch back on if needed. The strip shows the original captures.
 - In **Pages**, choose **Insert before**, **Insert after** or **Retake**.
   Take one shot with this camera to return to review. **Cancel** keeps
   the scan unchanged. **Retake** replaces the selected capture and its
-  edits in place. **Delete** removes the selected page.
+  edits in place. At 100 pages you can still retake a page. Delete a
+  page to make room for an insertion. **Delete** removes the selected page.
 - Use the zoom buttons to enlarge the preview up to eight times its
   fitted size. Scroll, swipe or focus the enlarged image and use arrow
   keys to pan. Press the zoom level to fit the page again.
   **Show original** and **Show edits** compare the capture and preview
   without changing the preset.
 - **Undo** (Ctrl+Z or Command+Z) reverses the most recent action across
-  the scan, including captures. Up to 40 actions stay in memory.
+  the scan, including captures. You can undo directly from the camera,
+  which also pauses auto capture. Undoing an appended shot keeps the
+  editor open if the selected page remains. Up to 40 actions stay in memory.
   Deleted and replaced frames in undo history count toward the 128 MiB
   limit. New shots can shorten history, including losing the option to
   undo a retake near the limit.
@@ -183,8 +189,10 @@ and the torch back on if needed. The strip shows the original captures.
 
 Processing uses the full camera image and stays in memory in this tab. Each edit
 starts from the same original, so changing presets keeps earlier edits.
-While **Processing…** is visible, the preview shows the last completed
-edit for that page. A new shot uses the last chosen preset.
+While **Processing…** is visible, Castle shows the last completed edit
+with an approximate preview of brightness and contrast changes. Wait for
+processing to finish to judge the final result, especially in Black & white.
+New shots use the last preset you chose in **Preset**.
 
 | Preset | Result |
 | --- | --- |
@@ -210,7 +218,8 @@ edit for that page. A new shot uses the last chosen preset.
   copies these settings and the preset to every page, preserving each
   page’s crop, rotation and deskew settings.
 - **Reset** restores Document, the detected outline (or full frame),
-  automatic corrections and neutral brightness and contrast.
+  automatic corrections and neutral brightness and contrast. Reset
+  affects only the current page and keeps your preference for new shots.
 - If highlights have lost detail, try **Colour** or **Original**.
   If processing fails, try **Original** or capture at a lower resolution.
 

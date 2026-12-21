@@ -1,4 +1,5 @@
 export const MAX_PIXELS = 16_000_000;
+export const MAX_PAGES = 100;
 export const MAX_ORIGINAL_BYTES = 128 * 1024 * 1024;
 
 // Coordinates refer to the unmirrored original, in pixels from its top left.
@@ -23,12 +24,17 @@ export type Page = {
   edits: Edits;
 };
 
+export function insertionLimit(pages: Page[], bytes = 1) {
+  if (pages.length >= MAX_PAGES) return `${MAX_PAGES}-page limit reached. Start a new scan.`;
+  const total = pages.reduce((sum, p) => sum + p.original.size, bytes);
+  if (total > MAX_ORIGINAL_BYTES)
+    return '128 MiB limit reached. Try a lower resolution or start a new scan.';
+  return null;
+}
+
 export function insertPage(pages: Page[], page: Page, index = pages.length): Page[] {
-  const bytes = pages.reduce((sum, p) => sum + p.original.size, page.original.size);
-  if (pages.length >= 100) throw new Error('100-page limit reached. Start a new scan.');
-  if (bytes > MAX_ORIGINAL_BYTES) {
-    throw new Error('This page would exceed 128 MiB. Try a lower resolution or start a new scan.');
-  }
+  const limit = insertionLimit(pages, page.original.size);
+  if (limit) throw new Error(limit);
   return [...pages.slice(0, index), page, ...pages.slice(index)];
 }
 

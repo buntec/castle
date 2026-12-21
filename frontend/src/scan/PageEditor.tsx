@@ -21,7 +21,14 @@ import {
 } from './geometry';
 import type {Edits, Page, Point} from './pages';
 import {renderPage, type Rendered} from './render';
-import {preferredPreset, presets, resetEdits, type Placement} from './review';
+import {
+  preferredPreset,
+  presets,
+  resetEdits,
+  sameEdits,
+  toneFilter,
+  type Placement,
+} from './review';
 
 // The displayed image owns its URL independently of the next render job.
 // Keep the same img in place so it displays the last frame during a change.
@@ -62,6 +69,7 @@ function usePreview(page: Page, cropping: boolean) {
   return {
     pending: !cropping && result?.page !== page,
     preview: result?.page.original === page.original ? result.preview : undefined,
+    filter: result && toneFilter(result.page.edits, page.edits),
   };
 }
 
@@ -71,6 +79,8 @@ type EditorProps = {
   setCrop: (corners: Corners | null) => void;
   index: number;
   count: number;
+  insertionLimit: string | null;
+  onPreset: (preset: Edits['preset']) => void;
   onChange: (edits: Edits, group?: symbol) => void;
   onMove: (to: number) => void;
   onCapture: (placement: Placement) => void;
@@ -85,6 +95,8 @@ export function PageEditor({
   setCrop,
   index,
   count,
+  insertionLimit,
+  onPreset,
   onChange,
   onMove,
   onCapture,
@@ -94,7 +106,8 @@ export function PageEditor({
 }: EditorProps) {
   const {edits} = page;
   const [panel, setPanel] = useState('edit');
-  const {pending, preview} = usePreview(page, !!crop);
+  const {pending, preview, filter} = usePreview(page, !!crop);
+  const defaults = resetEdits(page);
   const original = edits.preset === 'original';
   const auto = edits.autoRotate ?? edits.rotation === 0;
   // Count rapid manual turns from the latest edit even while rendering.
@@ -116,7 +129,7 @@ export function PageEditor({
       {crop ? (
         <Crop page={page} corners={crop} onChange={setCrop} />
       ) : (
-        <Preview page={page} pending={pending} preview={preview} />
+        <Preview page={page} pending={pending} preview={preview} filter={filter} />
       )}
       <VStack gap={2} hAlign="center">
         {crop ? (
@@ -141,7 +154,12 @@ export function PageEditor({
                 <SegmentedControlItem value="adjust" label="Adjust" />
                 <SegmentedControlItem value="pages" label="Pages" />
               </SegmentedControl>
-              <Button label="Reset" size="sm" onClick={() => onChange(resetEdits(page))} />
+              <Button
+                label="Reset"
+                size="sm"
+                isDisabled={sameEdits(edits, defaults)}
+                onClick={() => onChange(defaults)}
+              />
             </HStack>
             {panel === 'edit' && (
               <HStack hAlign="center" vAlign="center" wrap="wrap" gap={2}>
@@ -151,7 +169,11 @@ export function PageEditor({
                   width="10rem"
                   options={presets}
                   value={edits.preset}
-                  onChange={(preset) => update({preset: preferredPreset(preset)})}
+                  onChange={(value) => {
+                    const preset = preferredPreset(value);
+                    onPreset(preset);
+                    update({preset});
+                  }}
                 />
                 {!original && (
                   <>
@@ -226,6 +248,7 @@ export function PageEditor({
                 </HStack>
               </HStack>
             )}
+            {panel === 'pages' && insertionLimit && <output>{insertionLimit}</output>}
             {panel === 'pages' && (
               <HStack hAlign="center" vAlign="center" wrap="wrap" gap={2}>
                 <Button
@@ -242,8 +265,16 @@ export function PageEditor({
                   isDisabled={index === count - 1}
                   onClick={() => onMove(index + 1)}
                 />
-                <Button label="Insert before" onClick={() => onCapture('before')} />
-                <Button label="Insert after" onClick={() => onCapture('after')} />
+                <Button
+                  label="Insert before"
+                  isDisabled={!!insertionLimit}
+                  onClick={() => onCapture('before')}
+                />
+                <Button
+                  label="Insert after"
+                  isDisabled={!!insertionLimit}
+                  onClick={() => onCapture('after')}
+                />
                 <Button label="Retake" onClick={() => onCapture('retake')} />
                 <Button label="Delete" variant="destructive" onClick={onDelete} />
               </HStack>
@@ -255,7 +286,17 @@ export function PageEditor({
   );
 }
 
-function Preview({page, preview, pending}: {page: Page; preview?: Rendered; pending: boolean}) {
+function Preview({
+  page,
+  preview,
+  pending,
+  filter,
+}: {
+  page: Page;
+  preview?: Rendered;
+  pending: boolean;
+  filter?: string;
+}) {
   const [zoom, setZoom] = useState(1);
   const [compare, setCompare] = useState<Page | null>(null);
   const comparing = compare === page;
@@ -315,6 +356,7 @@ function Preview({page, preview, pending}: {page: Page; preview?: Rendered; pend
             style={{
               width,
               height,
+              filter: comparing ? undefined : filter,
               maxWidth: 'none',
               maxHeight: 'none',
               flex: 'none',

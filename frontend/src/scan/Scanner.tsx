@@ -1,4 +1,4 @@
-import {useEffect, useEffectEvent, useState} from 'react';
+import {useEffect, useEffectEvent, useLayoutEffect, useRef, useState} from 'react';
 import {flushSync} from 'react-dom';
 import {AlertDialog} from '@astryxdesign/core/AlertDialog';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
@@ -17,7 +17,7 @@ import {CAMERA_KEY, resolutions, useCamera} from './camera';
 import {inspectCapture, type Detection} from './detection';
 import {announceStatus, Guide} from './guidance';
 import {useGuidance} from './useGuidance';
-import {capture, type Edits, type Page} from './pages';
+import {capture, insertionLimit, type Edits, type Page} from './pages';
 import {
   addCapture,
   applyToAll,
@@ -78,14 +78,36 @@ export default function Scanner({onClose}: {onClose: () => void}) {
     return () => window.removeEventListener('pagehide', leave);
   }, [onClose]);
 
+  // A keyed editor or one-shot viewfinder can take the focused control
+  // with it. Return to the page position, or the camera if review ended.
+  const position = useRef<HTMLOutputElement>(null);
+  const workspace = useRef<HTMLElement>(null);
+  const refocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!refocus.current) return;
+    refocus.current = false;
+    const root = workspace.current!;
+    (position.current ?? root.querySelector('video') ?? root).focus();
+  });
+
+  function returnTo(id: string | null) {
+    refocus.current = true;
+    setPlacement(null);
+    setCrop(null);
+    setEditing(id);
+  }
+
+  function stepBack() {
+    if (crop || placement) returnTo(editing);
+    else if (editing) returnTo(null);
+    else close();
+  }
+
   function accept(page: Page) {
     const target = selected && placement ? {id: selected.id, placement} : null;
     const next = addCapture(review, {...page, edits: {...page.edits, preset}}, target);
     setReview(next);
-    if (target) {
-      setPlacement(null);
-      setEditing(page.id);
-    }
+    if (target) returnTo(page.id);
   }
 
   function move(id: string, to: number) {
@@ -97,11 +119,31 @@ export default function Scanner({onClose}: {onClose: () => void}) {
 
   function restore() {
     if (!history.length) return;
-    const previous = undo(review);
+    const previous = undo(review, editing);
     setReview(previous.review);
-    setEditing(previous.editing);
+    returnTo(previous.editing);
     if (!previous.review.pages.length) guide.last = null;
   }
+
+  // Native dialogs can leave focus on body when a control unmounts.
+  const shortcut = useEffectEvent((event: KeyboardEvent) => {
+    if (
+      !event.defaultPrevented &&
+      !placement &&
+      !crop &&
+      !discard &&
+      (event.ctrlKey || event.metaKey) &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 'z'
+    ) {
+      event.preventDefault();
+      restore();
+    }
+  });
+  useEffect(() => {
+    document.addEventListener('keydown', shortcut);
+    return () => document.removeEventListener('keydown', shortcut);
+  }, []);
 
   const undoButton = (
     <Button
@@ -122,21 +164,10 @@ export default function Scanner({onClose}: {onClose: () => void}) {
       aria-label="Scan"
       variant="fullscreen"
       padding={0}
-      onOpenChange={(open) => !open && close()}>
+      onOpenChange={(open) => !open && stepBack()}>
       <section
-        onKeyDown={(event) => {
-          if (
-            !placement &&
-            !crop &&
-            !discard &&
-            (event.ctrlKey || event.metaKey) &&
-            !event.shiftKey &&
-            event.key.toLowerCase() === 'z'
-          ) {
-            event.preventDefault();
-            restore();
-          }
-        }}
+        ref={workspace}
+        tabIndex={-1}
         style={{
           height: '100dvh',
           display: 'grid',
@@ -148,18 +179,17 @@ export default function Scanner({onClose}: {onClose: () => void}) {
         <HStack vAlign="center" gap={1} hAlign="between">
           {placement ? (
             <>
-              <Button label="Cancel" onClick={() => setPlacement(null)} />
+              <Button label="Cancel" onClick={stepBack} />
               <Text>
                 {placement === 'retake' ? 'Retake' : 'Insert ' + placement} page {selectedIndex + 1}
               </Text>
             </>
           ) : selected ? (
             <>
-              {crop ? <Text>Crop</Text> : <Button label="Back" onClick={() => setEditing(null)} />}
-              <output>
+              {crop ? <Text>Crop</Text> : <Button label="Back" onClick={stepBack} />}
+              <output tabIndex={-1} ref={position}>
                 Page {selectedIndex + 1} of {pages.length}
               </output>
-              {!crop && undoButton}
             </>
           ) : (
             <SegmentedControl
@@ -171,6 +201,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
               <SegmentedControlItem value="phone" label="Use phone" />
             </SegmentedControl>
           )}
+          {!crop && !placement && (selected || history.length > 0) && undoButton}
           <InfoTip content="Press Space in the camera preview to capture. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Pages stay in this tab until closed. Saving is not available yet." />
           <Button
             label="Close scan"
@@ -186,22 +217,26 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             key={selected.id}
             page={selected}
             crop={crop}
-            setCrop={setCrop}
+            setCrop={(corners) => {
+              if (corners) setCrop(corners);
+              else returnTo(editing);
+            }}
             index={selectedIndex}
+            insertionLimit={insertionLimit(pages)}
             count={pages.length}
             onMove={(to) => move(selected.id, to)}
             onCapture={setPlacement}
             onDelete={() => {
               const next = deletePage(review, selected.id);
               setReview(next);
-              setEditing((next.pages[selectedIndex] ?? next.pages.at(-1))?.id ?? null);
+              returnTo((next.pages[selectedIndex] ?? next.pages.at(-1))?.id ?? null);
               if (!next.pages.length) guide.last = null;
             }}
+            onPreset={(value) => {
+              setPreset(value);
+              writeStored(PRESET_KEY, value);
+            }}
             onChange={(edits, group) => {
-              if (edits.preset !== selected.edits.preset) {
-                setPreset(edits.preset);
-                writeStored(PRESET_KEY, edits.preset);
-              }
               setReview((current) => editPage(current, selected, edits, group));
             }}
             allMatch={pages.every((page) => sameTone(page.edits, selected.edits))}
@@ -232,7 +267,6 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             history.length > 0 && (
               <HStack vAlign="center" hAlign="center" gap={2}>
                 <Text>All pages deleted</Text>
-                {undoButton}
               </HStack>
             )
           ))}
@@ -320,6 +354,17 @@ function Viewfinder({
     setRequest(null);
     if (stream) video?.focus();
   }, [stream, video]);
+
+  // Undo in the camera can remove the shot still named in the status.
+  const previousCount = useRef(count);
+  useEffect(() => {
+    if (count < previousCount.current) {
+      setFeedback(auto ? 'Capture undone · Auto capture paused.' : 'Capture undone');
+      setRequest(null);
+      setAuto(false);
+    }
+    previousCount.current = count;
+  }, [count, auto]);
 
   const reportCapture = useEffectEvent((page: Page, detection: Detection | null) => {
     onCapture(page);

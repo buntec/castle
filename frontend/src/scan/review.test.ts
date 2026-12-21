@@ -1,6 +1,6 @@
 import {expect, test} from 'bun:test';
 import {frame} from './geometry';
-import {MAX_ORIGINAL_BYTES, type Page} from './pages';
+import {insertionLimit, MAX_ORIGINAL_BYTES, MAX_PAGES, type Page} from './pages';
 import {
   addCapture,
   applyToAll,
@@ -9,6 +9,7 @@ import {
   movePage,
   preferredPreset,
   resetEdits,
+  toneFilter,
   undo,
   type Review,
 } from './review';
@@ -121,4 +122,45 @@ test('only known preset names can override Document', () => {
   expect(preferredPreset('original')).toBe('original');
   expect(preferredPreset(null)).toBe('document');
   expect(preferredPreset('invalid')).toBe('document');
+});
+
+test('undoing an append keeps a surviving selection and otherwise returns to the camera', () => {
+  const captured = addCapture(initial, page('d'), null);
+  expect(undo(captured, b.id).editing).toBe(b.id);
+  expect(undo(captured, 'd').editing).toBeNull();
+  expect(undo(captured).editing).toBeNull();
+  expect(undo(deletePage(captured, b.id), a.id).editing).toBe(b.id);
+});
+
+test('reset and equivalent explicit defaults do not invalidate the preview or add undo steps', () => {
+  expect(editPage(initial, a, resetEdits(a))).toBe(initial);
+  const defaults = {
+    ...a.edits,
+    corners: frame({width: 900, height: 640}),
+    autoRotate: true,
+    deskew: true,
+  };
+  expect(editPage(initial, a, defaults)).toBe(initial);
+  const manual = editPage(initial, a, {...defaults, autoRotate: false});
+  expect(manual.history.length).toBe(1);
+  const reset = editPage(manual, manual.pages[0], resetEdits(a));
+  expect(reset.history.length).toBe(2);
+  expect(undo(reset).review.pages[0].edits.autoRotate).toBe(false);
+});
+
+test('tone feedback is relative to completed edits and clears on final render or preset change', () => {
+  const completed = {...b.edits, brightness: 50, contrast: -50};
+  const next = {...completed, brightness: -50, contrast: 50};
+  expect(toneFilter(completed, next)).toBe('contrast(2) brightness(0.5)');
+  expect(toneFilter(next, next)).toBe(undefined);
+  expect(toneFilter(completed, {...next, preset: 'original'})).toBe(undefined);
+  expect(toneFilter(completed, {...next, preset: 'grayscale'})).toBe(undefined);
+});
+
+test('warn before insertion when there is no room even for a one-byte capture', () => {
+  const pages = Array.from({length: MAX_PAGES}, (_, i) => page(String(i)));
+  expect(insertionLimit(pages)?.includes('100-page')).toBe(true);
+  expect(insertionLimit(pages.slice(1))).toBeNull();
+  expect(insertionLimit([page('full', MAX_ORIGINAL_BYTES)])?.includes('128 MiB')).toBe(true);
+  expect(insertionLimit([page('almost', MAX_ORIGINAL_BYTES - 1)])).toBeNull();
 });
