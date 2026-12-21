@@ -1,4 +1,4 @@
-import {StrictMode, useCallback, useEffect, useState} from 'react';
+import {lazy, Suspense, StrictMode, useCallback, useEffect, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {Theme} from '@astryxdesign/core/theme';
 import '@astryxdesign/core/reset.css';
@@ -8,6 +8,8 @@ import {App} from './App';
 import {readStored, writeStored} from './storage';
 import {THEME_KEY, configuredTheme, themeChoice} from './theme';
 import type {ThemeChoice} from './theme';
+
+const Phone = lazy(() => import('./scan/Phone'));
 
 function Root() {
   // The same choice public/theme-init.js applied before the first paint.
@@ -33,7 +35,13 @@ function Root() {
   }, []);
   return (
     <Theme theme={themes[defaultThemeSlug]} mode={theme}>
-      <App theme={theme} onThemeChange={changeTheme} />
+      {location.pathname === '/scanner' ? (
+        <Suspense fallback="Opening phone scanner…">
+          <Phone />
+        </Suspense>
+      ) : (
+        <App theme={theme} onThemeChange={changeTheme} />
+      )}
     </Theme>
   );
 }

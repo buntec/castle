@@ -32,12 +32,13 @@ import {
   type Review,
 } from './review';
 import {PageStrip} from './PageStrip';
+import {usePhone} from './PairPhone';
 import {PageEditor} from './PageEditor';
 
 // Keep capture choices for this scan across editor visits. The stream,
 // torch and any pending countdown still end with the viewfinder.
-function useCaptureSettings() {
-  const [mobile] = useState(() => matchMedia('(pointer: coarse)').matches);
+export function useCaptureSettings(phone = false) {
+  const [mobile] = useState(() => phone || matchMedia('(pointer: coarse)').matches);
   const [device, setDevice] = useState(() => (mobile ? '' : (readStored(CAMERA_KEY) ?? '')));
   const [resolution, setResolution] = useState(resolutions[0]);
   const [mirror, setMirror] = useState(false);
@@ -58,6 +59,12 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const selected = pages[selectedIndex];
   const [phone, setPhone] = useState(false);
   const [discard, setDiscard] = useState(false);
+  const pairing = usePhone(
+    phone,
+    discard || (selected && !placement) ? 'pause' : placement ? 'single' : 'append',
+    accept,
+    () => setPlacement(null),
+  );
   const unsaved = pages.length > 0 || history.length > 0;
   const close = () => {
     if (unsaved) setDiscard(true);
@@ -105,7 +112,12 @@ export default function Scanner({onClose}: {onClose: () => void}) {
 
   function accept(page: Page) {
     const target = selected && placement ? {id: selected.id, placement} : null;
-    const next = addCapture(review, {...page, edits: {...page.edits, preset}}, target, guide.last);
+    const next = addCapture(
+      review,
+      {...page, edits: {...page.edits, preset}},
+      target,
+      phone ? undefined : guide.last,
+    );
     setReview(next);
     if (target) returnTo(page.id);
   }
@@ -189,6 +201,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
               {crop ? <Text>Crop</Text> : <Button label="Back" onClick={stepBack} />}
               <output tabIndex={-1} ref={position}>
                 Page {selectedIndex + 1} of {pages.length}
+                {phone && (pairing.connected ? ' · Phone paused' : ' · Phone offline')}
               </output>
             </>
           ) : (
@@ -202,7 +215,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             </SegmentedControl>
           )}
           {!crop && !placement && (selected || history.length > 0) && undoButton}
-          <InfoTip content="Press Space in the camera preview to capture. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Pages stay in this tab until closed. Saving is not available yet." />
+          <InfoTip content="Press Space in the camera preview to capture. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Use phone pairs one camera over Tailscale for this scan only. The preview stays on the phone. Captures transfer encrypted to this tab for review. Saving is not available yet." />
           <Button
             label="Close scan"
             size="sm"
@@ -225,7 +238,10 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             insertionLimit={insertionLimit(pages)}
             count={pages.length}
             onMove={(to) => move(selected.id, to)}
-            onCapture={setPlacement}
+            onCapture={(where) => {
+              if (!pairing.connected) setPhone(false);
+              setPlacement(where);
+            }}
             onDelete={() => {
               const next = deletePage(review, selected.id, guide.last);
               setReview(next);
@@ -242,13 +258,8 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             allMatch={pages.every((page) => sameTone(page.edits, selected.edits))}
             onApply={() => setReview(applyToAll(review, selected))}
           />
-        ) : phone && !placement ? (
-          <VStack vAlign="center" hAlign="center">
-            <Text>
-              Phone pairing is unavailable. Open Castle over HTTPS on your phone and choose Scan →
-              This camera.
-            </Text>
-          </VStack>
+        ) : phone ? (
+          pairing.panel
         ) : (
           <Viewfinder
             guide={guide}
@@ -283,7 +294,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   );
 }
 
-function Viewfinder({
+export function Viewfinder({
   guide,
   captureSettings,
   confirming,
@@ -422,7 +433,7 @@ function Viewfinder({
   }, [feedback]);
 
   const shoot = () => {
-    if (!busy && stream) setRequest(timer ? 3 : 0);
+    if (!confirming && !busy && stream) setRequest(timer ? 3 : 0);
   };
   async function toggleTorch(value: boolean) {
     if (!track) return;
@@ -596,7 +607,7 @@ function Viewfinder({
               variant="primary"
               size="lg"
               icon={<Icon icon={Camera} />}
-              isDisabled={!stream || (busy && remaining === 0)}
+              isDisabled={confirming || !stream || (busy && remaining === 0)}
               onClick={() => (remaining ? setRequest(null) : shoot())}
             />
           )}

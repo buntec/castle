@@ -110,9 +110,8 @@ running at login, see [In the background](#in-the-background).
 
 ## Scanning pages
 
-Choose **Scan** beside **Add files**. This capture preview has no save or
-phone pairing yet. Closing it discards the pages. Use **Add files** to
-store existing images.
+Choose **Scan** beside **Add files**. This capture preview has no save yet.
+Closing it discards the pages. Use **Add files** to store existing images.
 
 - Choose **This camera** and allow camera access. On a phone, open Castle
   [over HTTPS](#over-tailscale) and scan directly with the rear camera.
@@ -144,15 +143,45 @@ store existing images.
   connect a camera, close other camera apps and choose **Retry**.
   If the default camera is busy, choose another in **Camera settings**.
   Hiding the tab pauses the camera. Returning to the tab restarts it.
-- Frames are browser captures encoded as JPEG. Originals and thumbnails
-  stay in the tab. Detection compares small previews in memory and
-  sends nothing to a server. A scan can hold 100 pages or 128 MiB of originals,
+- Frames are browser captures encoded as JPEG. With **This camera**,
+  originals and thumbnails stay in the tab. Detection always compares
+  small previews locally in memory. A scan can hold 100 pages or 128 MiB of originals,
   whichever comes first. In a Chromium test with a synthetic 4K document
   and varying camera noise, 28–36 noisy pages fit. Lower the resolution
   to fit more pages. Each frame can be up to 16 megapixels.
   Castle remembers your desktop camera choice and last preset in this
   browser. It keeps no drafts. Closing the scanner asks before discarding
   pages and undo history. Reloading or leaving the site loses the scan.
+
+### Use a phone as the desktop camera
+
+1. Run `castle serve --tailscale` and put both devices on the
+   [same tailnet](#over-tailscale). The desktop can use localhost.
+   The phone needs the HTTPS address. A localhost-only server cannot pair.
+2. In **Scan** on the desktop choose **Use phone**. Scan that QR code
+   with the phone and choose **Request pairing**. The code works once
+   and expires in two minutes. Keep it private.
+3. Compare the six characters on both screens. Choose **Approve** only
+   for your own matching phone. Otherwise cancel pairing.
+   Allow the camera on the phone. This code gives no store access.
+   **Connect a device** is separate and grants full access.
+4. Capture on the phone and wait for the desktop receipt. Review and
+   arrange the pages on the desktop. Opening a page pauses the phone.
+   **Insert** or **Retake** requests a single manual shot on a connected
+   phone. **Back** resumes capture.
+
+Keep both tabs open. Short interruptions retry the pending page automatically.
+If either tab loses contact for 30 seconds, or after 30 minutes paired,
+get a new QR code. Check the desktop thumbnails before repeating a shot.
+Disconnecting, switching to **This camera** or leaving ends pairing.
+Received pages stay in desktop review until discarded.
+
+The live preview and detection stay on the phone. Each shot sends only
+the original JPEG and detected outline, encrypted in the browser with a
+key in the QR fragment. The phone uses HTTPS. Castle relays one encrypted
+page at a time in memory, up to 16 MiB per page including framing. Lower
+the camera resolution if needed. The relay drops it on receipt, cancellation
+or expiry. Pairing uses no external QR or image processing service.
 
 ### Reviewing a scan
 
