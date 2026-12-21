@@ -247,7 +247,7 @@ fn text_form(bytes: &[u8], start: u32, area: &Area) -> Result<Option<Document>> 
         .any(|op| op.operator == "Tr" && matches!(op.operands.as_slice(), [Object::Integer(3)]));
     ensure!(invisible, "Tesseract did not produce invisible text");
     let bbox = layer.get_dictionary(page)?.get(b"MediaBox")?.clone();
-    let [_, _, w, h] = rectangle(&bbox)?;
+    let [_, _, w, h] = rectangle(&layer, &bbox)?;
     ensure!(w > 0.0 && h > 0.0, "Invalid text layer dimensions");
     let resources = layer.get_dictionary(page)?.get(b"Resources")?.clone();
     let mut form = Stream::new(
@@ -269,7 +269,11 @@ fn inherited<'a>(doc: &'a Document, id: ObjectId, key: &[u8]) -> Result<Option<&
     let mut node = doc.get_dictionary(id)?;
     for _ in 0..64 {
         if node.has(key) {
-            return Ok(Some(node.get_deref(key, doc)?));
+            // A null dictionary value is equivalent to an absent entry.
+            let value = node.get_deref(key, doc)?;
+            if !matches!(value, Object::Null) {
+                return Ok(Some(value));
+            }
         }
         if !node.has(b"Parent") {
             return Ok(None);
@@ -279,16 +283,15 @@ fn inherited<'a>(doc: &'a Document, id: ObjectId, key: &[u8]) -> Result<Option<&
     anyhow::bail!("Invalid PDF page tree")
 }
 
-fn rectangle(obj: &Object) -> Result<[f64; 4]> {
-    let [x, y, right, top] = obj.as_array()?.as_slice() else {
+// PDF rectangles specify opposite corners in either order. Poppler
+// normalizes them before rendering, including for an offset CropBox.
+fn rectangle(doc: &Document, obj: &Object) -> Result<[f64; 4]> {
+    let [x1, y1, x2, y2] = obj.as_array()?.as_slice() else {
         anyhow::bail!("Invalid page box")
     };
-    Ok([
-        x.as_float_f64()?,
-        y.as_float_f64()?,
-        right.as_float_f64()?,
-        top.as_float_f64()?,
-    ])
+    let number = |n| doc.dereference(n)?.1.as_float_f64();
+    let (x1, y1, x2, y2) = (number(x1)?, number(y1)?, number(x2)?, number(y2)?);
+    Ok([x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)])
 }
 
 struct Area {
@@ -301,10 +304,12 @@ struct Area {
 
 impl Area {
     fn read(doc: &Document, id: ObjectId) -> Result<Self> {
-        let [mut left, mut bottom, mut right, mut top] =
-            rectangle(inherited(doc, id, b"MediaBox")?.context("Missing MediaBox")?)?;
+        let [mut left, mut bottom, mut right, mut top] = rectangle(
+            doc,
+            inherited(doc, id, b"MediaBox")?.context("Missing MediaBox")?,
+        )?;
         if let Some(crop) = inherited(doc, id, b"CropBox")? {
-            let [x, y, r, t] = rectangle(crop)?;
+            let [x, y, r, t] = rectangle(doc, crop)?;
             left = left.max(x);
             bottom = bottom.max(y);
             right = right.min(r);
@@ -386,7 +391,14 @@ mod tests {
     fn mixed_scan(dir: &Path) -> std::path::PathBuf {
         let scan = scanned_pdf(dir, "Market Square").unwrap();
         let mut doc = Document::load_mem(&scan).unwrap();
-        let page = doc.get_dictionary((3, 0)).unwrap().clone();
+        let width = doc.add_object(612);
+        let page = doc.get_object_mut((3, 0)).unwrap().as_dict_mut().unwrap();
+        page.set(
+            "MediaBox",
+            vec![width.into(), 792.into(), 0.into(), 0.into()],
+        );
+        page.set("CropBox", Object::Null);
+        let resources = page.get(b"Resources").unwrap().clone();
         let draw = doc.add_object(Stream::new(
             Dictionary::new(),
             b"0 306 -396 0 408 24 cm /Im1 Do".to_vec(),
@@ -394,7 +406,7 @@ mod tests {
         let rotated = doc.add_object(dictionary! {
             "Type" => "Page", "Parent" => (2,0), "Rotate" => -270,
             "MediaBox" => vec![0.into(), 0.into(), 420.into(), 360.into()],
-            "CropBox" => vec![12.into(), 24.into(), 408.into(), 330.into()],
+            "CropBox" => vec![408.into(), 330.into(), 12.into(), 24.into()],
             "Contents" => draw,
         });
         let blank = doc.add_object(dictionary! {
@@ -402,7 +414,7 @@ mod tests {
             "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
         });
         let tree = doc.get_object_mut((2, 0)).unwrap().as_dict_mut().unwrap();
-        tree.set("Resources", page.get(b"Resources").unwrap().clone());
+        tree.set("Resources", resources);
         tree.set("Kids", vec![(3, 0).into(), rotated.into(), blank.into()]);
         tree.set("Count", 3);
         let path = dir.join("mixed.pdf");
