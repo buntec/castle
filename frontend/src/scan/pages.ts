@@ -1,7 +1,11 @@
+export const MAX_PIXELS = 16_000_000;
+
 // Coordinates refer to the unmirrored original, in pixels from its top left.
 export type Point = {x: number; y: number};
 export type Edits = {
   corners: [Point, Point, Point, Point] | null; // clockwise from top left
+  autoRotate?: boolean; // Defaults on. Manual rotation is absolute.
+  deskew?: boolean;
   rotation: 0 | 90 | 180 | 270;
   preset: 'original' | 'colour' | 'document' | 'grayscale' | 'bw';
   brightness: number;
@@ -29,7 +33,7 @@ export function appendPage(pages: Page[], page: Page): Page[] {
 export async function capture(video: HTMLVideoElement): Promise<Page> {
   const {videoWidth: width, videoHeight: height} = video;
   if (!width || !height || video.readyState < 2) throw new Error('Waiting for camera. Try again.');
-  if (width * height > 16_000_000) throw new Error('Choose a lower resolution.');
+  if (width * height > MAX_PIXELS) throw new Error('Choose a lower resolution.');
   const canvas = video.ownerDocument.createElement('canvas');
   try {
     canvas.width = width;

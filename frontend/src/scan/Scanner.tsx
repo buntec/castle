@@ -13,23 +13,44 @@ import {Camera, Settings, X} from 'lucide-react';
 import {readStored, writeStored} from '../storage';
 import {CAMERA_KEY, resolutions, useCamera} from './camera';
 import {appendPage, capture, type Page} from './pages';
+import {PageEditor} from './PageEditor';
+
+// Keep capture choices for this scan across editor visits. The stream,
+// torch and any pending countdown still end with the viewfinder.
+function useCaptureSettings() {
+  const [mobile] = useState(() => matchMedia('(pointer: coarse)').matches);
+  const [device, setDevice] = useState(() => (mobile ? '' : (readStored(CAMERA_KEY) ?? '')));
+  const [resolution, setResolution] = useState(resolutions[0]);
+  const [mirror, setMirror] = useState(false);
+  const [timer, setTimer] = useState(false);
+  return {mobile, device, setDevice, resolution, setResolution, mirror, setMirror, timer, setTimer};
+}
 
 export default function Scanner({onClose}: {onClose: () => void}) {
+  const captureSettings = useCaptureSettings();
   const [pages, setPages] = useState<Page[]>([]);
+  const [editing, setEditing] = useState<string | null>(null);
+  const selectedIndex = pages.findIndex((page) => page.id === editing);
+  const selected = pages[selectedIndex];
   const strip = useRef<HTMLElement>(null);
   useEffect(() => {
     const row = strip.current;
-    const newest = row?.lastElementChild;
-    if (!row || !newest) return;
+    if (!row) return;
+    const target = selectedIndex < 0 ? row.lastElementChild : row.children[selectedIndex];
+    if (!target) return;
     // The new image may still be decoding when React commits the row.
     // Its width and the available space can also change on rotation.
     const observer = new ResizeObserver(() => {
-      row.scrollLeft = row.scrollWidth;
+      if (selectedIndex < 0) {
+        row.scrollLeft = row.scrollWidth;
+      } else {
+        target.scrollIntoView({block: 'nearest', inline: 'nearest'});
+      }
     });
-    observer.observe(newest);
+    observer.observe(target);
     observer.observe(row);
     return () => observer.disconnect();
-  }, [pages.length]);
+  }, [pages.length, selectedIndex]);
   const [phone, setPhone] = useState(false);
   const [discard, setDiscard] = useState(false);
   const close = () => {
@@ -60,15 +81,19 @@ export default function Scanner({onClose}: {onClose: () => void}) {
           gap: 'var(--spacing-2)',
         }}>
         <HStack vAlign="center" gap={1} hAlign="between">
-          <SegmentedControl
-            label="Scan source"
-            size="sm"
-            value={phone ? 'phone' : 'camera'}
-            onChange={(source) => setPhone(source === 'phone')}>
-            <SegmentedControlItem value="camera" label="This camera" />
-            <SegmentedControlItem value="phone" label="Use phone" />
-          </SegmentedControl>
-          <InfoTip content="Press Space in the preview to capture. Pages stay in this tab until closed. Saving is not available yet." />
+          {selected ? (
+            <Button label="Back" onClick={() => setEditing(null)} />
+          ) : (
+            <SegmentedControl
+              label="Scan source"
+              size="sm"
+              value={phone ? 'phone' : 'camera'}
+              onChange={(source) => setPhone(source === 'phone')}>
+              <SegmentedControlItem value="camera" label="This camera" />
+              <SegmentedControlItem value="phone" label="Use phone" />
+            </SegmentedControl>
+          )}
+          <InfoTip content="Press Space in the preview to capture. Select a thumbnail to edit. Pages stay in this tab until closed. Saving is not available yet." />
           <Button
             label="Close scan"
             size="sm"
@@ -78,7 +103,17 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             onClick={close}
           />
         </HStack>
-        {phone ? (
+        {selected ? (
+          <PageEditor
+            key={selected.id}
+            page={selected}
+            onChange={(edits) =>
+              setPages((current) =>
+                current.map((page) => (page.id === selected.id ? {...page, edits} : page)),
+              )
+            }
+          />
+        ) : phone ? (
           <VStack vAlign="center" hAlign="center">
             <Text>
               Phone pairing is unavailable. Open Castle over HTTPS on your phone and choose Scan →
@@ -86,7 +121,12 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             </Text>
           </VStack>
         ) : (
-          <Viewfinder confirming={discard} pages={pages} onChange={setPages} />
+          <Viewfinder
+            captureSettings={captureSettings}
+            confirming={discard}
+            pages={pages}
+            onChange={setPages}
+          />
         )}
         {pages.length > 0 && (
           <section
@@ -94,12 +134,19 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             aria-label="Scanned pages"
             style={{display: 'flex', overflowX: 'auto', gap: 'var(--spacing-2)'}}>
             {pages.map((page, i) => (
-              <img
+              <Button
                 key={page.id}
-                src={page.thumbnail}
-                alt={`Page ${i + 1}`}
-                style={{height: 'min(10dvh, 5rem)', flex: 'none'}}
-              />
+                label={`Edit page ${i + 1}`}
+                aria-current={page === selected ? 'page' : undefined}
+                variant={page === selected ? 'primary' : 'ghost'}
+                onClick={() => setEditing(page.id)}
+                style={{height: 'auto', padding: 'var(--spacing-1)', flex: 'none'}}>
+                <img
+                  src={page.thumbnail}
+                  alt={`Page ${i + 1}`}
+                  style={{height: 'min(10dvh, 5rem)'}}
+                />
+              </Button>
             ))}
           </section>
         )}
@@ -117,17 +164,18 @@ export default function Scanner({onClose}: {onClose: () => void}) {
 }
 
 function Viewfinder({
+  captureSettings,
   confirming,
   pages,
   onChange,
 }: {
+  captureSettings: ReturnType<typeof useCaptureSettings>;
   confirming: boolean;
   pages: Page[];
   onChange: (pages: Page[]) => void;
 }) {
-  const [mobile] = useState(() => matchMedia('(pointer: coarse)').matches);
-  const [device, setDevice] = useState(() => (mobile ? '' : (readStored(CAMERA_KEY) ?? '')));
-  const [resolution, setResolution] = useState(resolutions[0]);
+  const {mobile, device, setDevice, resolution, setResolution, mirror, setMirror, timer, setTimer} =
+    captureSettings;
   const [attempt, setAttempt] = useState(0);
   const [video, setVideo] = useState<HTMLVideoElement | null>(null);
   const {stream, error, permanent, paused, devices, torch} = useCamera(
@@ -142,8 +190,6 @@ function Viewfinder({
   useEffect(() => {
     if (error && devices.length) setSettings(true);
   }, [error, devices.length]);
-  const [mirror, setMirror] = useState(false);
-  const [timer, setTimer] = useState(false);
   const [lit, setLit] = useState(false);
   const [message, setMessage] = useState('');
   const [size, setSize] = useState('');
