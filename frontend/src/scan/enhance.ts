@@ -27,6 +27,51 @@ function paperWhite({width, height, data}: Raster) {
   return [0, 1, 2].map((k) => paperLevel(hist, k, samples));
 }
 
+function adjacent(cell: number, cols: number, rows: number) {
+  const neighbours: number[] = [];
+  if (cell >= cols) neighbours.push(cell - cols);
+  if (cell < cols * (rows - 1)) neighbours.push(cell + cols);
+  if (cell % cols) neighbours.push(cell - 1);
+  if (cell % cols < cols - 1) neighbours.push(cell + 1);
+  return neighbours;
+}
+
+// A muted stamp or filled box can cover whole tiles. Keep broad areas of
+// paper connected through gradual lighting changes, and fill isolated
+// patches from their surroundings just like saturated ink.
+function paperRegions(grid: Float32Array, cols: number, rows: number, samples: number[]) {
+  const seen = new Uint8Array(cols * rows);
+  const paper: number[] = [];
+  const patches: number[] = [];
+  for (const start of samples) {
+    if (seen[start]) continue;
+    seen[start] = 1;
+    const region = [start];
+    for (let i = 0; i < region.length; i++) {
+      const cell = region[i];
+      for (const next of adjacent(cell, cols, rows)) {
+        if (seen[next] || !grid[3 * next]) continue;
+        let change = 0;
+        for (let k = 0; k < 3; k++) {
+          change = Math.max(change, Math.abs(grid[3 * next + k] - grid[3 * cell + k]));
+        }
+        if (change > 32) continue;
+        seen[next] = 1;
+        region.push(next);
+      }
+    }
+    // Keep narrow shadows spanning the width or height of the page.
+    const spans =
+      (region.some((c) => c < cols) && region.some((c) => c >= cols * (rows - 1))) ||
+      (region.some((c) => c % cols === 0) && region.some((c) => c % cols === cols - 1));
+    if (spans || region.length >= samples.length * 0.15) paper.push(...region);
+    else patches.push(...region);
+  }
+  if (!paper.length) return samples;
+  for (const cell of patches) grid.fill(0, 3 * cell, 3 * cell + 3);
+  return paper;
+}
+
 // Estimate paper from the light part of each tile, ignoring dark ink and
 // isolated highlights. Smoothly interpolate between tile centres to avoid seams.
 function paperGrid(image: Raster) {
@@ -37,7 +82,7 @@ function paperGrid(image: Raster) {
     rows = Math.ceil(height / tile);
   const grid = new Float32Array(cols * rows * 3);
   const hist = new Uint32Array(3 * 256);
-  const known: number[] = [];
+  const candidates: number[] = [];
   for (let y = 0; y < rows; y++) {
     for (let x = 0; x < cols; x++) {
       const left = Math.floor((x * width) / cols),
@@ -61,7 +106,7 @@ function paperGrid(image: Raster) {
       }
       if (samples < (right - left) * (bottom - top) * 0.05) continue;
       const cell = y * cols + x;
-      known.push(cell);
+      candidates.push(cell);
       for (let k = 0; k < 3; k++) {
         grid[cell * 3 + k] = paperLevel(hist, k, samples);
       }
@@ -69,14 +114,11 @@ function paperGrid(image: Raster) {
   }
   // Extend the nearest paper estimates into empty tiles so interpolation
   // doesn't cast shadows or coloured halos back onto the page.
+  const known = paperRegions(grid, cols, rows, candidates);
   if (!known.length) grid.fill(245);
   for (let i = 0; i < known.length; i++) {
     const cell = known[i];
-    const x = cell % cols;
-    const neighbours = [cell - cols, cell + cols];
-    if (x) neighbours.push(cell - 1);
-    if (x + 1 < cols) neighbours.push(cell + 1);
-    for (const next of neighbours) {
+    for (const next of adjacent(cell, cols, rows)) {
       if (grid[3 * next] !== 0) continue;
       for (let k = 0; k < 3; k++) grid[3 * next + k] = grid[3 * cell + k];
       known.push(next);

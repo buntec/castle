@@ -293,3 +293,33 @@ test('warm indoor light and mixed lighting balance to paper while saturated stam
     }
   }
 });
+
+test('broad muted ink and grey blocks cannot become their own paper white', () => {
+  for (const ink of [
+    [205, 130, 130],
+    [120, 155, 200],
+    [170, 180, 220],
+    [130, 130, 130],
+  ]) {
+    const source = paper(480, 360);
+    for (let y = 120; y < 240; y++) {
+      for (let x = 120; x < 240; x++) source.data.set(ink, 4 * (y * 480 + x));
+    }
+    const {image} = processImage(source, {...defaults, autoRotate: false, deskew: false});
+    const centre = pixel(image, 180, 180);
+    expect(Math.min(...centre) < 190).toBe(true);
+    expect(Math.max(...centre) - Math.min(...centre) >= Math.max(...ink) - Math.min(...ink)).toBe(
+      true,
+    );
+    expect(pixel(image, 112, 180)).toEqual([255, 255, 255]);
+  }
+});
+
+test('a narrow shadow spanning the page still contributes to paper white', () => {
+  const source = paper(480, 360);
+  for (let y = 0; y < 360; y++) {
+    for (let x = 0; x < 48; x++) source.data.set([130, 130, 130], 4 * (y * 480 + x));
+  }
+  enhance(source, defaults);
+  expect(pixel(source, 12, 180)).toEqual([255, 255, 255]);
+});
