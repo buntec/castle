@@ -569,19 +569,22 @@ Extracts searchable text from scanned PDFs and photos of documents, as
 
 Open a scanned PDF’s details, choose **Export searchable PDF**, check the
 languages and select **Download copy**. Keep the dialog open while Castle
-reads the pages. Closing it cancels the export. **Download** still gives
-you the exact original.
+reads the pages. Long scans can take several minutes. Closing the dialog
+cancels the export. **Download** still gives you the exact original.
 
 - Available for image PDFs with or without saved OCR. Castle keeps plain text
   without word positions, so it runs OCR for each export. The downloaded
   `-searchable.pdf` adds invisible, selectable text over the scan. Check
   copied text against the image, especially columns or sideways print.
 - The Castle server processes pages locally in memory, one export at a time.
-  The browser receives the complete copy. The stored PDF, saved OCR and search
-  index stay unchanged. Deleting a scan won’t delete downloaded copies.
+  It sends the original bytes followed by the text layer. The browser holds
+  the complete download and keeps its URL for 40 seconds to allow slow starts.
+  The stored PDF, saved OCR and search index stay unchanged. Deleting a scan
+  won’t delete downloaded copies.
 - Requires [Poppler and Tesseract](install.md) with language data and PDF
   support (`pdf.ttf`). Supports unencrypted scans up to 100 pages and 132 MiB.
-  Large documents need enough memory on the server and the downloading device.
+  Allow memory on the server for the PDF, its parsed structure, the text
+  layers and one page of OCR work at a time.
 - Pages with no recognized words stay in the copy and are listed in a warning.
   If no page yields text or a tool fails, no copy downloads. Check the
   languages and page orientation or retry after fixing the reported error.
@@ -866,8 +869,10 @@ may serve something else by now. For port 8071:
 - Deleting is allowed to every signed-in browser, local or tailnet, unless
   `serve.allow_remove = false`. A lost device that is signed in can delete
   files: sign it out with `--tailscale-reset`, or turn deleting off.
-- OCR runs `pdftoppm`, `tesseract`, and `ffmpeg` directly without a shell, using
-  installed language names and local files only (no network).
+- OCR and searchable export run `pdfinfo`, `pdftotext`, `pdftoppm`,
+  `tesseract` and, for some photos, `ffmpeg` directly without a shell.
+  They use installed language names and local files only. Searchable export
+  also parses stored PDFs inside the Castle process with `lopdf`.
 - Only images (excluding SVG), video, audio, and PDFs render inline; everything
   else downloads.
 - The UI serves with `Content-Security-Policy: default-src 'self'`.

@@ -91,12 +91,14 @@ export function SearchablePdf({
       if (abort.signal.aborted) return;
       const link = document.createElement('a');
       link.download = blob.name.replace(/\.pdf$/i, '') + '-searchable.pdf';
-      link.href = URL.createObjectURL(pdf);
+      const url = URL.createObjectURL(pdf);
+      link.href = url;
       try {
         link.click();
       } finally {
-        // Give the browser time to start reading the download.
-        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+        // Large downloads may start slowly on phones. The timer keeps
+        // its own URL reference even when success closes the dialog.
+        setTimeout(() => URL.revokeObjectURL(url), 40_000);
       }
       setEmpty(emptyPages);
       if (!emptyPages) onClose();
@@ -122,7 +124,7 @@ export function SearchablePdf({
           endContent={
             <InfoTip
               label="About searchable PDFs"
-              content="Castle runs local OCR to position selectable text in a copy. The scan and saved OCR stay unchanged. Closing this dialog cancels the export."
+              content="Castle runs local OCR to position selectable text in a copy. The scan and saved OCR stay unchanged. Long scans can take several minutes. Closing this dialog cancels the export."
             />
           }
         />

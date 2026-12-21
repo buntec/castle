@@ -64,6 +64,7 @@ Guidance for AI coding agents working on castle. Human docs are in
 | `src/phash.rs`      | perceptual hashes of photos, grouping similar ones      |
 | `src/video.rs`      | video metadata via `ffprobe`                            |
 | `src/ocr.rs`        | OCR via `pdftoppm` + `tesseract`                        |
+| `src/ocr/searchable.rs` | searchable PDF export with invisible Tesseract text layers |
 | `src/ocr_jobs.rs`   | `castle ocr`, `serve`'s OCR jobs: keep results          |
 | `src/tools.rs`      | external tool invocation                                |
 | `src/places.rs`     | offline gazetteer for `--near`                          |
