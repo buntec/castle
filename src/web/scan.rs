@@ -35,7 +35,7 @@ struct Scan {
     mode: Mode,
     pending: Option<Bytes>,
     receipt: Receipt,
-    // The most recent comparison the desktop removed from review.
+    // Suppress the last comparison while its page is absent from review.
     forget: u32,
 }
 
@@ -226,10 +226,10 @@ pub(super) async fn desktop(
             {
                 scan.finish(r.accepted);
             }
-            if let Some(seq) = forget
-                && seq <= scan.receipt.seq
-            {
-                scan.forget = scan.forget.max(seq);
+            if epoch >= scan.epoch {
+                scan.forget = forget
+                    .filter(|seq| *seq <= scan.receipt.seq)
+                    .unwrap_or_default();
             }
             if epoch > scan.epoch {
                 if scan.pending.is_some() {

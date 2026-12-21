@@ -3008,6 +3008,11 @@ mod tests {
         )
         .await;
         assert_eq!(ok(&tailnet, status()).await["forget"], 1);
+        // Undo restores the same capture. The receipt remains final.
+        ok(&local, ack()).await;
+        let restored = ok(&tailnet, status()).await;
+        assert_eq!(restored["forget"], 0);
+        assert_eq!(restored["receipt"], json!({"seq":1,"accepted":true}));
         ok(&tailnet, upload(1, 2)).await;
         assert_eq!(ok(&local, ack()).await["pending"], 2);
         ok(

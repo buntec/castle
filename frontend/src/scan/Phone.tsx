@@ -55,7 +55,9 @@ function connect(
   let stop: (() => void) | undefined;
   let count = 0;
   let notice = '';
-  let last: {id: string; seq: number} | undefined;
+  // Undo can reinstate the last page. Retain only its tiny detection
+  // grids, never the image, until another shot or disconnect.
+  let last: {id: string; seq: number; removed?: Guide['last']} | undefined;
   let pause = 0;
 
   function forget(id: string) {
@@ -72,6 +74,7 @@ function connect(
     closed = true;
     stop?.();
     clear();
+    last = undefined;
     if (token) closeLink(PHONE, {token});
   }
 
@@ -131,12 +134,14 @@ function connect(
               : 'Capture cancelled on desktop';
           clear();
         }
-        if (last && state.forget === last.seq) {
-          if (!shot) {
-            forget(last.id);
-            notice = 'Capture removed on desktop';
-          }
-          last = undefined;
+        if (last && state.forget === last.seq && last.removed === undefined) {
+          last.removed = guide.last?.captureId === last.id ? guide.last : null;
+          forget(last.id);
+          notice = 'Capture removed on desktop';
+        } else if (last && state.forget !== last.seq && last.removed !== undefined) {
+          guide.last = last.removed;
+          last.removed = undefined;
+          notice = 'Capture restored on desktop';
         }
         if (!state.connected || !state.approved || state.mode === 'pause') {
           update(null);
@@ -157,6 +162,7 @@ function connect(
               id: page.id,
               attempts: 0,
             };
+            last = undefined;
             shot = current;
             update({state, busy: true, pause, count, notice: 'Sending…', capture});
             void seal(page, key, current.epoch, current.seq)
