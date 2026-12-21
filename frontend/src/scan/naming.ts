@@ -36,6 +36,17 @@ const numeric = /\b(\d{4}|\d{1,2})([./-])(\d{1,2})\2(\d{4}|\d{1,2})\b/g;
 const written =
   /(?:\b(\d{1,2})\.?\s+(?:de\s+)?(\p{L}+)\.?\s+(?:de\s+)?|(?<!\p{L})(\p{L}+)\.?\s+(\d{1,2}),?\s+)(\d{4})\b/giu;
 
+// In a range like 1–15 December 2026, only the second endpoint has a
+// year. Don't mistake that endpoint for a single document date.
+function inRange(line: string, match: RegExpMatchArray) {
+  const start = match.index!;
+  if (/^\d{4}/.test(match[0])) {
+    const after = line.slice(start + match[0].length);
+    return /^\s*(?:[-–—]|to|bis|au)\s*\d{1,2}[./]\d{1,2}\b/i.test(after);
+  }
+  return /\b\d{1,2}\.?\s*(?:[-–—]|to|bis|au)\s*$/i.test(line.slice(0, start));
+}
+
 // Field values in an invoice header can look like headings after removing
 // punctuation and dates. Reject the labels before ranking document types.
 const field =
@@ -46,32 +57,36 @@ export function suggestedName(lines: string[], languages = ['eng']) {
   const dates = new Set<string>();
   const titles: string[] = [];
   for (const [index, raw] of lines.entries()) {
-    let line = raw.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, ' ');
+    const line = raw.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, ' ');
     // Ignore unrelated triples like sort codes. For an ambiguous date,
     // record both interpretations so neither can win.
-    const numbers = [...line.matchAll(numeric)];
-    for (const [, first, separator, middle, last] of numbers) {
+    for (const match of line.matchAll(numeric)) {
+      const [, first, separator, middle, last] = match;
       const yearFirst = first.length === 4;
       if (yearFirst === (last.length === 4)) continue;
       const year = Number(yearFirst ? first : last);
       const day = Number(yearFirst ? last : first);
       const month = Number(middle);
       const date = calendarDate(year, month, day);
+      const alternate = !yearFirst && separator !== '.' ? calendarDate(year, day, month) : null;
+      if (!date && !alternate) continue;
+      if (inRange(line, match)) return null;
       if (date) dates.add(date);
-      if (!yearFirst && separator !== '.') {
-        const alternate = calendarDate(year, day, month);
-        if (alternate) dates.add(alternate);
-      }
+      if (alternate) dates.add(alternate);
     }
-    for (const [text, day, name, leadingName, trailingDay, year] of line.matchAll(written)) {
+    let heading = line;
+    for (const match of line.matchAll(written)) {
+      const [text, day, name, leadingName, trailingDay, year] = match;
       const month = months.get((name ?? leadingName).toLowerCase());
       if (!month) continue;
       const date = calendarDate(Number(year), month, Number(day ?? trailingDay));
-      if (date) dates.add(date);
-      line = line.replace(text, ' ');
+      if (!date) continue;
+      if (inRange(line, match)) return null;
+      dates.add(date);
+      heading = heading.replace(text, ' ');
     }
     if (index >= 5 || /[@=#]|https?:|www\.|\b\d{1,2}:\d{2}\b/i.test(line)) continue;
-    const title = line
+    const title = heading
       .replace(numeric, ' ')
       .replace(/[^\p{L}\p{M}\p{N} '&-]+/gu, ' ')
       .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, '')

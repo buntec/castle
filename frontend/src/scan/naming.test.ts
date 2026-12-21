@@ -42,7 +42,13 @@ test('date labels never outrank a real heading', () => {
 
 test('unrelated numeric triples do not veto a clear date', () => {
   const header = ['Statement', '2026-12-15'];
-  for (const triple of ['Sort code 12-34-56', 'Section 1.2.3', '15.12.26', '31/02/2026'])
+  for (const triple of [
+    'Sort code 12-34-56',
+    'Section 1.2.3',
+    '15.12.26',
+    '31/02/2026',
+    '1 - 31/02/2026',
+  ])
     expect(suggestedName([...header, triple])).toBe('2026-12-15 Statement.pdf');
   expect(suggestedName([...header, '03/04/2026'])).toBeNull();
   expect(suggestedName([...header, 'December 16, 2026'])).toBeNull();
@@ -74,5 +80,18 @@ test('field labels, identifiers and timestamps are not document headings', () =>
   ]) {
     expect(suggestedName([field, '2026-12-15'])).toBeNull();
     expect(suggestedName([field, 'Gas bill', '2026-12-15'])).toBe('2026-12-15 Gas bill.pdf');
+  }
+});
+
+test('a date range with a shared year has no single document date', () => {
+  expect(suggestedName(['Form 12 - 2026-12-15'])).toBe('2026-12-15 Form 12.pdf');
+  for (const period of [
+    '1–15 December 2026',
+    '1. bis 15. Dezember 2026',
+    '1.12.–15.12.2026',
+    '12/01–12/15/2026',
+    '2026-01-01 - 12/31',
+  ]) {
+    expect(suggestedName(['Gas bill', period], ['eng', 'deu'])).toBeNull();
   }
 });

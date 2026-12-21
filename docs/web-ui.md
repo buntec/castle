@@ -241,11 +241,12 @@ shows its final size. **Back** or Escape returns to your pages without saving.
   **OCR new scans**, which runs after saving.
 - Check the heading and date before choosing **Use suggested name**.
   You can edit the name or save immediately, even while OCR runs.
-  Castle looks for a four-digit year and a numeric date or a month name
-  in English, German, French, Italian or Spanish among the chosen languages.
-  If OCR fails or the header lacks a clear date and title, the timestamp
-  or your own name stays in place. Go Back to edit
-  the pages and request a fresh suggestion. An accepted name stays editable.
+  Castle looks for a heading and a single date with a four-digit year.
+  It reads numeric dates and recognizes month names in English, German,
+  French, Italian and Spanish when you select those languages.
+  Date ranges, uncertain results and OCR failures leave the timestamp or
+  your own name in place. Go Back to edit the pages and request a fresh
+  suggestion. An accepted name stays editable.
 - **Auto** preserves each page’s proportions with an A4 long edge.
   **A4**, **Letter** and **Legal** fit the whole page, turning the paper
   for landscape images. **Quality** sets JPEG compression. Try **High**
