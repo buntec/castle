@@ -58,9 +58,21 @@ test('portrait and landscape captures use intrinsic dimensions and independent e
     readyState: 4,
     ownerDocument: doc,
   } as unknown as HTMLVideoElement;
-  const a = await capture(video);
+  const a = await capture(video, (canvas) => {
+    expect([canvas.width, canvas.height]).toEqual([720, 1280]);
+    expect(draws[0]).toBe(video);
+    return [
+      {x: 10, y: 100},
+      {x: 700, y: 70},
+      {x: 680, y: 1190},
+      {x: 20, y: 1200},
+    ];
+  });
+  if (!a) throw new Error('Manual capture rejected');
+  expect(a.edits.corners?.[0]).toEqual({x: 10, y: 100});
   const b = await capture({...video, videoWidth: 1280, videoHeight: 720} as HTMLVideoElement);
-  expect(draws[0]).toBe(video);
+  if (!b) throw new Error('Manual capture rejected');
+  expect(b.edits.corners).toBeNull();
   expect(a.original).toBe(original);
   expect(a.thumbnail).toBe('data:image/jpeg;base64,YQ==');
   expect([a.width, a.height, b.width, b.height]).toEqual([720, 1280, 1280, 720]);
@@ -97,4 +109,24 @@ test('a missing saved camera falls back, and a late stream is stopped on exit', 
     {video: {deviceId: {exact: 'usb'}}, audio: false},
     {video: {}, audio: false},
   ]);
+});
+
+test('rejecting an automatic exposure skips both encodings and releases the canvas', async () => {
+  let encodings = 0;
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext: () => ({drawImage() {}}),
+    toDataURL: () => encodings++,
+    toBlob: () => encodings++,
+  };
+  const video = {
+    videoWidth: 3840,
+    videoHeight: 2160,
+    readyState: 4,
+    ownerDocument: {createElement: () => canvas},
+  } as unknown as HTMLVideoElement;
+  expect(await capture(video, () => false)).toBeNull();
+  expect(encodings).toBe(0);
+  expect([canvas.width, canvas.height]).toEqual([0, 0]);
 });

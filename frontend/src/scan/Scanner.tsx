@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useEffectEvent, useRef, useState} from 'react';
 import {AlertDialog} from '@astryxdesign/core/AlertDialog';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Button} from '@astryxdesign/core/Button';
@@ -9,9 +9,13 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Switch} from '@astryxdesign/core/Switch';
 import {Text} from '@astryxdesign/core/Text';
+import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {Camera, Settings, X} from 'lucide-react';
 import {readStored, writeStored} from '../storage';
 import {CAMERA_KEY, resolutions, useCamera} from './camera';
+import {inspectCapture, type Detection} from './detection';
+import {announceStatus, Guide} from './guidance';
+import {useGuidance} from './useGuidance';
 import {appendPage, capture, type Page} from './pages';
 import {PageEditor} from './PageEditor';
 
@@ -29,6 +33,7 @@ function useCaptureSettings() {
 export default function Scanner({onClose}: {onClose: () => void}) {
   const captureSettings = useCaptureSettings();
   const [pages, setPages] = useState<Page[]>([]);
+  const [guide] = useState(() => new Guide());
   const [editing, setEditing] = useState<string | null>(null);
   const selectedIndex = pages.findIndex((page) => page.id === editing);
   const selected = pages[selectedIndex];
@@ -122,6 +127,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
           </VStack>
         ) : (
           <Viewfinder
+            guide={guide}
             captureSettings={captureSettings}
             confirming={discard}
             pages={pages}
@@ -164,11 +170,13 @@ export default function Scanner({onClose}: {onClose: () => void}) {
 }
 
 function Viewfinder({
+  guide,
   captureSettings,
   confirming,
   pages,
   onChange,
 }: {
+  guide: Guide;
   captureSettings: ReturnType<typeof useCaptureSettings>;
   confirming: boolean;
   pages: Page[];
@@ -191,57 +199,104 @@ function Viewfinder({
     if (error && devices.length) setSettings(true);
   }, [error, devices.length]);
   const [lit, setLit] = useState(false);
-  const [message, setMessage] = useState('');
-  const [size, setSize] = useState('');
-  const [remaining, setRemaining] = useState<number | null>(null);
-  const busy = remaining != null;
+  const [feedback, setFeedback] = useState('');
+  const [warning, setWarning] = useState('');
+  const [size, setSize] = useState({width: 0, height: 0});
+  const [auto, setAuto] = useState(false);
+  const [request, setRequest] = useState<number | Detection | null>(null);
+  const remaining = typeof request === 'number' ? request : 0;
+  const busy = request != null;
+  const guidance = useGuidance(video, stream, guide, auto, busy || confirming, setRequest);
+  const {page, state, hint} = guidance;
+  const notice =
+    error ??
+    (paused
+      ? 'Camera paused while the tab was hidden.'
+      : !stream
+        ? 'Starting camera…'
+        : remaining
+          ? String(remaining)
+          : feedback);
+  const status =
+    notice ||
+    (busy
+      ? 'Capturing…'
+      : [state, hint, page?.warn && 'OCR may miss text'].filter(Boolean).join(' · '));
+  const [announcement, setAnnouncement] = useState('');
+  useEffect(() => announceStatus(status, !!notice, setAnnouncement), [status, notice]);
+  const color =
+    state === 'Searching'
+      ? 'var(--color-text-secondary)'
+      : state === 'Adjust'
+        ? 'var(--color-text-warning)'
+        : 'var(--color-text-success)';
 
   useEffect(() => {
     setLit(false);
-    setMessage('');
-    setRemaining(null);
+    setFeedback('');
+    setWarning('');
+    setRequest(null);
     if (stream) video?.focus();
   }, [stream, video]);
 
+  const reportCapture = useEffectEvent((count: number, detection: Detection | null) => {
+    // With no outline on a manual shot we cannot recognize this sheet
+    // when the detector picks it up again.
+    guide.last = detection;
+    const pause = auto && !detection;
+    if (pause) setAuto(false);
+    setFeedback(`Captured page ${count}${pause ? ' · No outline. Auto capture paused.' : ''}`);
+  });
+
   useEffect(() => {
     if (confirming) {
-      setRemaining(null);
+      setRequest(null);
       return;
     }
-    if (remaining == null || !stream || !video || video.srcObject !== stream) return;
+    if (request == null || !stream || !video || video.srcObject !== stream) return;
+    setWarning('');
+    setFeedback('');
     if (remaining > 0) {
-      const timeout = window.setTimeout(() => setRemaining(remaining - 1), 1000);
+      const timeout = window.setTimeout(() => setRequest(remaining - 1), 1000);
       return () => clearTimeout(timeout);
     }
     let cancelled = false;
-    capture(video)
+    const automatic = typeof request !== 'number';
+    let detected: Detection | null = null;
+    capture(video, (canvas) => {
+      detected = inspectCapture(canvas);
+      if (automatic && !guide.accepts(request, detected, performance.now())) return false;
+      return detected?.corners ?? null;
+    })
       .then((page) => {
         if (cancelled || video.srcObject !== stream) return;
+        setRequest(null);
+        if (!page) return;
         const next = appendPage(pages, page);
-        setRemaining(null);
         onChange(next);
-        setMessage(`Captured page ${pages.length + 1}`);
+        reportCapture(next.length, detected);
         video.animate([{opacity: 0.35}, {opacity: 1}], 250);
-        video.focus();
+        if (!automatic) video.focus();
       })
       .catch((e: Error) => {
         if (cancelled) return;
-        setRemaining(null);
-        setMessage(e.message);
+        setRequest(null);
+        setAuto(false);
+        setWarning(e.message);
       });
     return () => {
       cancelled = true;
     };
-  }, [confirming, remaining, video, stream, pages, onChange]);
+  }, [confirming, remaining, request, video, stream, pages, onChange, guide]);
 
   useEffect(() => {
-    if (!message.startsWith('Captured page')) return;
-    const timeout = window.setTimeout(() => setMessage(''), 1800);
+    if (!feedback) return;
+    const timeout = window.setTimeout(() => setFeedback(''), 1800);
     return () => clearTimeout(timeout);
-  }, [message]);
+  }, [feedback]);
 
   const shoot = () => {
-    if (!busy && stream) setRemaining(timer ? 3 : 0);
+    if (!busy && stream) setRequest(timer ? 3 : 0);
   };
   async function toggleTorch(value: boolean) {
     if (!track) return;
@@ -250,9 +305,9 @@ function Viewfinder({
       if (track.readyState !== 'live') return;
       const actual = (track.getSettings() as {torch?: boolean}).torch ?? value;
       setLit(actual);
-      setMessage(actual === value ? '' : 'Torch setting was unavailable.');
+      setWarning(actual === value ? '' : 'Torch setting was unavailable.');
     } catch {
-      setMessage('Torch unavailable. Retry with another camera.');
+      setWarning('Torch unavailable. Retry with another camera.');
     }
   }
 
@@ -267,36 +322,98 @@ function Viewfinder({
         overflow: 'auto',
         gap: 'var(--spacing-2)',
       }}>
-      <video
-        muted
-        playsInline
-        ref={setVideo}
-        tabIndex={0}
-        aria-label="Camera preview"
-        onResize={(e) => setSize(`${e.currentTarget.videoWidth} × ${e.currentTarget.videoHeight}`)}
-        onKeyDown={(e) => {
-          if (e.key === ' ') {
-            e.preventDefault();
-            if (!e.repeat) shoot();
+      <section style={{position: 'relative', transform: mirror ? 'scaleX(-1)' : undefined}}>
+        <video
+          muted
+          playsInline
+          ref={setVideo}
+          tabIndex={0}
+          aria-label="Camera preview"
+          onResize={(e) =>
+            setSize({width: e.currentTarget.videoWidth, height: e.currentTarget.videoHeight})
           }
-        }}
-        style={{
-          width: '100%',
-          height: '100%',
-          objectFit: 'contain',
-          transform: mirror ? 'scaleX(-1)' : undefined,
-        }}
-      />
-      <output style={{textAlign: 'center'}}>
-        {error ??
-          (paused
-            ? 'Camera paused while the tab was hidden.'
-            : !stream
-              ? 'Starting camera…'
-              : busy
-                ? remaining || 'Capturing…'
-                : message || size)}
-      </output>
+          onKeyDown={(e) => {
+            if (e.key === ' ') {
+              e.preventDefault();
+              if (!e.repeat) shoot();
+            }
+          }}
+          style={{
+            width: '100%',
+            height: '100%',
+            objectFit: 'contain',
+            position: 'absolute',
+            inset: 0,
+          }}
+        />
+        {stream && !busy && size.width > 0 && size.height > 0 && (
+          <svg
+            aria-hidden="true"
+            viewBox={`0 0 ${size.width} ${size.height}`}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              pointerEvents: 'none',
+            }}>
+            {page ? (
+              <polygon
+                points={page.corners.map((p) => `${p.x},${p.y}`).join(' ')}
+                fill="none"
+                stroke={color}
+                strokeWidth={3}
+                vectorEffect="non-scaling-stroke"
+              />
+            ) : (
+              <rect
+                x="4%"
+                y="4%"
+                width="92%"
+                height="92%"
+                fill="none"
+                stroke={color}
+                strokeWidth={2}
+                strokeDasharray="8 8"
+                vectorEffect="non-scaling-stroke"
+              />
+            )}
+          </svg>
+        )}
+      </section>
+      <VStack gap={1} hAlign="center">
+        <output
+          aria-hidden="true"
+          style={{textAlign: 'center', color: !notice && !busy ? color : undefined}}>
+          {status}
+        </output>
+        <VisuallyHidden as="section">
+          <output aria-live="polite" aria-atomic="true">
+            {announcement}
+          </output>
+        </VisuallyHidden>
+        {warning && (
+          <output role="alert" style={{textAlign: 'center'}}>
+            {warning}
+          </output>
+        )}
+        {stream && (
+          <HStack gap={3} hAlign="center" vAlign="center" wrap="wrap">
+            <Switch
+              label="Auto capture"
+              value={auto}
+              onChange={(value) => {
+                setAuto(value);
+                if (!value && typeof request === 'object') setRequest(null);
+              }}
+              labelTooltip="Turn on for continuous capture once steady. Turn off to pause. Remove each page before showing the next. The timer applies only to manual shots. For sharper text, move closer or raise the resolution."
+            />
+            <Text>
+              {page ? `Page ≈ ${page.across} × ${page.down}` : `${size.width} × ${size.height}`}
+            </Text>
+          </HStack>
+        )}
+      </VStack>
       {!permanent && settings && (
         <HStack gap={3} wrap="wrap" hAlign="center" vAlign="center">
           {devices.length > 0 && (
@@ -351,8 +468,8 @@ function Viewfinder({
               variant="primary"
               size="lg"
               icon={<Icon icon={Camera} />}
-              isDisabled={!stream || remaining === 0}
-              onClick={() => (remaining ? setRemaining(null) : shoot())}
+              isDisabled={!stream || (busy && remaining === 0)}
+              onClick={() => (remaining ? setRequest(null) : shoot())}
             />
           )}
           <Text>

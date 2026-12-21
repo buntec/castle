@@ -119,16 +119,34 @@ store existing images.
   On desktop, Castle requests the last camera you chose if available.
 - **Camera settings** lets you change camera, request a resolution (the
   browser picks the closest available size), mirror the preview, set a
-  three-second timer or use the torch on supported devices.
+  three-second manual timer or use the torch on supported devices.
+- Show a light sheet against a darker background. Leave space around
+  all four edges. The grey dashed guide means **Searching**. The outline
+  turns amber for **Adjust** and green for **Ready**. Follow the hint
+  to improve framing, focus or lighting. **Page ≈** estimates the pixels
+  across and down the sheet. If OCR may miss text, move closer or try a
+  higher resolution. These estimates never disable manual capture.
+- Turn on **Auto capture** to take a page after holding it steady for
+  about a second. Switch it off to pause and back on to resume. Castle
+  can recognize a different layout or substantially different text
+  across a sheet, even when the lines stay in place. Short letters,
+  repeated forms and changes to a few words may look identical.
+  Show a darker background for a second between such sheets or use
+  **Capture**. Keep fingers at the edges and check the page count.
+  If the page moves or the light changes at the shutter, follow the
+  hint and hold steady for a few seconds while Castle retries.
 - Choose **Capture** or press Space with the preview focused. The strip
-  shows pages in capture order. Rotate the phone before capturing and
+  shows pages in capture order. If there’s no outline on a manual shot,
+  auto capture switches off to avoid a duplicate. Turn it back on for
+  the next page. Rotate the phone before capturing and
   wait for the preview to settle. Mirroring leaves the capture unchanged.
 - If the camera stops, check the browser and system camera permissions,
   connect a camera, close other camera apps and choose **Retry**.
   If the default camera is busy, choose another in **Camera settings**.
   Hiding the tab pauses the camera. Returning to the tab restarts it.
 - Frames are browser captures encoded as JPEG. Originals and thumbnails
-  stay in the tab. A scan can hold 100 pages or 128 MiB of originals,
+  stay in the tab. Detection compares small previews in memory and
+  sends nothing to a server. A scan can hold 100 pages or 128 MiB of originals,
   whichever comes first. In a Chromium test with a synthetic 4K document
   and varying camera noise, 28–36 noisy pages fit. Lower the resolution
   to fit more pages. Each frame can be up to 16 megapixels.
@@ -139,8 +157,8 @@ store existing images.
 
 Select a thumbnail to stop the camera and edit that page. **Back**
 returns to the selected source. Castle remembers the device, resolution
-request, mirror and timer settings for this scan. Turn the torch on
-again if needed. The strip shows the original captures.
+request, mirror and timer settings for this scan. Turn **Auto capture**
+and the torch back on if needed. The strip shows the original captures.
 
 Processing uses the full camera image and stays in memory in this tab. Each edit
 starts from the same original, so changing presets keeps earlier edits.
@@ -155,10 +173,11 @@ edit for that page.
 | Grayscale | Document enhancement in shades of grey |
 | Black & white | Local thresholds for dark text against uneven paper |
 
-- Choose **Crop** and drag the four handles to the page corners on
-  the original. Arrow keys move a handle one pixel on screen. Hold
-  Shift to move ten. **Apply crop** straightens the page and
-  corrects perspective. **Full frame** restores the outer corners.
+- **Crop** starts with the detected outline, or the full frame if no
+  outline was found. Drag the handles to the page corners on the
+  original. Arrow keys move a handle one pixel on screen. Hold Shift
+  to move ten. **Apply crop** straightens the page and corrects
+  perspective. **Full frame** restores the outer corners.
 - **Auto rotate** estimates which way is up from lines of print.
   Turn it off to keep the current orientation through further edits.
   **Deskew** corrects small tilts up to about 10°. Check the result,
