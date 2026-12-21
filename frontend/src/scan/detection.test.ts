@@ -296,3 +296,10 @@ test('tilting a captured sheet does not turn the print into a new page', () => {
     expect(guide.accepts(page, page, 0)).toBe(false);
   }
 });
+
+test('a dark obstruction over part of the sheet does not count as removal', () => {
+  const last = statement(1);
+  const result = analyze({frame: statementFrame(1, 0, 148), last});
+  expect(result.page).toBeNull();
+  expect(result.clear).toBe(false);
+});

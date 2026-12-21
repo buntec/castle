@@ -173,6 +173,10 @@ export function analyze({frame, last}: {frame: Frame; last: Detection | null}) {
     x: (x * sample.width) / last.width,
     y: (y * sample.height) / last.height,
   })) as Corners;
-  const {light} = inspect(grayscale(sample), sample.width, points);
-  return {page, clear: light < last.light * 0.8};
+  // A dark hand can lower average brightness while most of the paper
+  // is still visible. Require dimming across most of the previous area.
+  const {light, means} = inspect(grayscale(sample), sample.width, points);
+  const threshold = last.light * 0.8;
+  const dim = means.filter((v) => v < threshold).length;
+  return {page, clear: light < threshold && dim > means.length * 0.6};
 }
