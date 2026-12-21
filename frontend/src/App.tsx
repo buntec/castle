@@ -16,6 +16,7 @@ import {StatsPage} from './pages/StatsPage';
 import {AboutButton} from './components/About';
 import {AddFilesButton, AddFilesDialog} from './components/AddFiles';
 import {ConnectDevice} from './components/ConnectDevice';
+import {ScanButton} from './components/ScanButton';
 import {SignedOut} from './components/SignedOut';
 import {TailnetSignIn} from './components/TailnetSignIn';
 import {ThemeToggle} from './components/ThemeToggle';
@@ -188,6 +189,7 @@ export function App({
       endContent={
         <HStack gap={2} vAlign="center">
           {session === 'ready' && <AddFilesButton />}
+          {session === 'ready' && <ScanButton />}
           {session === 'ready' && <ConnectDevice onSignedOut={onSignedOut} />}
           {session === 'ready' && <AboutButton onSignedOut={onSignedOut} />}
           <ThemeToggle value={theme} onChange={onThemeChange} />

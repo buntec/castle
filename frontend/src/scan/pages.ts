@@ -1,0 +1,63 @@
+// Coordinates refer to the unmirrored original, in pixels from its top left.
+export type Point = {x: number; y: number};
+export type Edits = {
+  corners: [Point, Point, Point, Point] | null; // clockwise from top left
+  rotation: 0 | 90 | 180 | 270;
+  preset: 'original' | 'colour' | 'document' | 'grayscale' | 'bw';
+  brightness: number;
+  contrast: number;
+};
+
+export type Page = {
+  id: string;
+  original: Blob;
+  width: number;
+  height: number;
+  thumbnail: string;
+  edits: Edits;
+};
+
+export function appendPage(pages: Page[], page: Page): Page[] {
+  const bytes = pages.reduce((sum, p) => sum + p.original.size, page.original.size);
+  if (pages.length >= 100 || bytes > 128 * 1024 * 1024) {
+    throw new Error('Scan limit reached. Start a new scan for more pages.');
+  }
+  return [...pages, page];
+}
+
+export async function capture(video: HTMLVideoElement): Promise<Page> {
+  const {videoWidth: width, videoHeight: height} = video;
+  if (!width || !height || video.readyState < 2) throw new Error('Waiting for camera. Try again.');
+  if (width * height > 16_000_000) throw new Error('Choose a lower resolution.');
+  const canvas = video.ownerDocument.createElement('canvas');
+  try {
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error();
+    // CSS mirroring only affects the preview. Snapshot once for both encodings.
+    context.drawImage(video, 0, 0);
+    const thumb = video.ownerDocument.createElement('canvas');
+    const scale = 160 / Math.max(width, height);
+    thumb.width = Math.max(1, Math.round(width * scale));
+    thumb.height = Math.max(1, Math.round(height * scale));
+    thumb.getContext('2d')!.drawImage(canvas, 0, 0, thumb.width, thumb.height);
+    const thumbnail = thumb.toDataURL('image/jpeg', 0.8);
+    const original = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, 'image/jpeg', 0.98),
+    );
+    if (!original?.size || thumbnail === 'data:,') throw new Error();
+    return {
+      id: crypto.randomUUID(),
+      original,
+      width,
+      height,
+      thumbnail,
+      edits: {corners: null, rotation: 0, preset: 'document', brightness: 0, contrast: 0},
+    };
+  } catch {
+    throw new Error('Capture failed. Try a lower resolution.');
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
+}

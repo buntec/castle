@@ -1,0 +1,270 @@
+import {useEffect, useRef, useState} from 'react';
+import {Button} from '@astryxdesign/core/Button';
+import {Dialog} from '@astryxdesign/core/Dialog';
+import {Icon} from '@astryxdesign/core/Icon';
+import {InfoTip} from '@astryxdesign/core/InfoTip';
+import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {Selector} from '@astryxdesign/core/Selector';
+import {Switch} from '@astryxdesign/core/Switch';
+import {Text} from '@astryxdesign/core/Text';
+import {Camera, Settings, X} from 'lucide-react';
+import {readStored} from '../storage';
+import {CAMERA_KEY, resolutions, useCamera} from './camera';
+import {appendPage, capture, type Page} from './pages';
+
+export default function Scanner({onClose}: {onClose: () => void}) {
+  const [pages, setPages] = useState<Page[]>([]);
+  const strip = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (strip.current) strip.current.scrollLeft = strip.current.scrollWidth;
+  }, [pages.length]);
+  const [phone, setPhone] = useState(false);
+  const close = () => {
+    if (!pages.length || window.confirm('Discard all scanned pages?')) onClose();
+  };
+  useEffect(() => {
+    if (!pages.length) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [pages.length]);
+
+  return (
+    <Dialog isOpen variant="fullscreen" padding={0} onOpenChange={(open) => !open && close()}>
+      <section
+        aria-label="Scan"
+        style={{
+          height: '100dvh',
+          display: 'grid',
+          gridTemplateRows: 'auto minmax(0, 1fr) auto',
+          gridTemplateColumns: 'minmax(0, 1fr)',
+          padding: 'var(--spacing-3)',
+          gap: 'var(--spacing-2)',
+        }}>
+        <HStack vAlign="center" gap={1} hAlign="between">
+          <HStack gap={1}>
+            <Button
+              label="This camera"
+              size="sm"
+              variant={phone ? 'ghost' : 'secondary'}
+              aria-pressed={!phone}
+              onClick={() => setPhone(false)}
+            />
+            <Button
+              label="Use phone"
+              size="sm"
+              variant={phone ? 'secondary' : 'ghost'}
+              aria-pressed={phone}
+              onClick={() => setPhone(true)}
+            />
+          </HStack>
+          <InfoTip content="Press Space in the preview to capture. Pages stay in this tab until closed. Saving is not available yet." />
+          <Button
+            label="Close scan"
+            size="sm"
+            isIconOnly
+            icon={<Icon icon={X} />}
+            variant="ghost"
+            onClick={close}
+          />
+        </HStack>
+        {phone ? (
+          <VStack vAlign="center" hAlign="center">
+            <Text>
+              Phone pairing is unavailable. Open Castle over HTTPS on your phone and choose Scan →
+              This camera.
+            </Text>
+          </VStack>
+        ) : (
+          <Viewfinder pages={pages} onChange={setPages} />
+        )}
+        {pages.length > 0 && (
+          <section
+            ref={strip}
+            aria-label="Scanned pages"
+            style={{display: 'flex', overflowX: 'auto', gap: 'var(--spacing-2)'}}>
+            {pages.map((page, i) => (
+              <img
+                key={page.id}
+                src={page.thumbnail}
+                alt={`Page ${i + 1}`}
+                style={{height: 'min(10dvh, 5rem)', flex: 'none'}}
+              />
+            ))}
+          </section>
+        )}
+      </section>
+    </Dialog>
+  );
+}
+
+function Viewfinder({pages, onChange}: {pages: Page[]; onChange: (pages: Page[]) => void}) {
+  const [mobile] = useState(() => matchMedia('(pointer: coarse)').matches);
+  const [device, setDevice] = useState(() => (mobile ? '' : (readStored(CAMERA_KEY) ?? '')));
+  const [resolution, setResolution] = useState(resolutions[0]);
+  const [attempt, setAttempt] = useState(0);
+  const [video, setVideo] = useState<HTMLVideoElement | null>(null);
+  const {stream, error, devices, torch} = useCamera(video, device, resolution, mobile, attempt);
+  const track = stream?.getVideoTracks()[0];
+  const [settings, setSettings] = useState(false);
+  const [mirror, setMirror] = useState(false);
+  const [timer, setTimer] = useState(false);
+  const [lit, setLit] = useState(false);
+  const [message, setMessage] = useState('');
+  const [size, setSize] = useState('');
+  const [remaining, setRemaining] = useState<number | null>(null);
+  const busy = remaining != null;
+
+  useEffect(() => {
+    setLit(false);
+    setMessage('');
+    setRemaining(null);
+    if (stream) video?.focus();
+  }, [stream, video]);
+
+  useEffect(() => {
+    if (remaining == null || !stream || !video || video.srcObject !== stream) return;
+    if (remaining > 0) {
+      const timeout = window.setTimeout(() => setRemaining(remaining - 1), 1000);
+      return () => clearTimeout(timeout);
+    }
+    let cancelled = false;
+    capture(video)
+      .then((page) => {
+        if (cancelled || video.srcObject !== stream) return;
+        onChange(appendPage(pages, page));
+        setMessage(`Captured page ${pages.length + 1}`);
+        video.animate([{opacity: 0.35}, {opacity: 1}], 250);
+        video.focus();
+      })
+      .catch((e: Error) => {
+        if (!cancelled) setMessage(e.message);
+      })
+      .finally(() => {
+        if (!cancelled) setRemaining(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [remaining, video, stream, pages, onChange]);
+
+  useEffect(() => {
+    if (!message.startsWith('Captured page')) return;
+    const timeout = window.setTimeout(() => setMessage(''), 1800);
+    return () => clearTimeout(timeout);
+  }, [message]);
+
+  const shoot = () => {
+    if (!busy && stream) setRemaining(timer ? 3 : 0);
+  };
+  async function toggleTorch(value: boolean) {
+    if (!track) return;
+    try {
+      await track.applyConstraints({advanced: [{torch: value} as MediaTrackConstraintSet]});
+      if (track.readyState !== 'live') return;
+      const actual = (track.getSettings() as {torch?: boolean}).torch ?? value;
+      setLit(actual);
+      setMessage(actual === value ? '' : 'Torch setting was unavailable.');
+    } catch {
+      setMessage('Torch unavailable. Retry with another camera.');
+    }
+  }
+
+  return (
+    <section
+      aria-label="This camera"
+      style={{
+        display: 'grid',
+        gridTemplateRows: 'minmax(5rem, 1fr) auto auto auto',
+        gridTemplateColumns: 'minmax(0, 1fr)',
+        minHeight: 0,
+        overflow: 'auto',
+        gap: 'var(--spacing-2)',
+      }}>
+      <video
+        muted
+        playsInline
+        ref={setVideo}
+        tabIndex={0}
+        aria-label="Camera preview"
+        onResize={(e) => setSize(`${e.currentTarget.videoWidth} × ${e.currentTarget.videoHeight}`)}
+        onKeyDown={(e) => {
+          if (e.key === ' ') {
+            e.preventDefault();
+            if (!e.repeat) shoot();
+          }
+        }}
+        style={{
+          width: '100%',
+          height: '100%',
+          objectFit: 'contain',
+          transform: mirror ? 'scaleX(-1)' : undefined,
+        }}
+      />
+      <output style={{textAlign: 'center'}}>
+        {error ??
+          (!stream ? 'Starting camera…' : busy ? remaining || 'Capturing…' : message || size)}
+      </output>
+      {settings && (
+        <HStack gap={3} wrap="wrap" hAlign="center" vAlign="center">
+          {devices.length > 0 && (
+            <Selector
+              label="Camera"
+              value={track?.getSettings().deviceId ?? device}
+              options={devices.map((d, i) => ({
+                value: d.deviceId,
+                label: d.label || `Camera ${i + 1}`,
+              }))}
+              onChange={(id) => {
+                setDevice(id);
+                setAttempt((n) => n + 1);
+              }}
+            />
+          )}
+          <Selector
+            label="Resolution"
+            value={resolution}
+            options={resolutions}
+            onChange={setResolution}
+            labelTooltip="The camera chooses the closest available size."
+          />
+          <Switch
+            label="Mirror preview"
+            value={mirror}
+            onChange={setMirror}
+            labelTooltip="Captured text stays readable."
+          />
+          <Switch label="3 second timer" value={timer} onChange={setTimer} />
+          {torch && <Switch label="Torch" value={lit} onChange={toggleTorch} />}
+        </HStack>
+      )}
+      <HStack hAlign="center" vAlign="center" gap={3}>
+        <Button
+          label="Camera settings"
+          isIconOnly
+          icon={<Icon icon={Settings} />}
+          aria-expanded={settings}
+          onClick={() => {
+            if (settings) video?.focus();
+            setSettings(!settings);
+          }}
+        />
+        {error ? (
+          <Button label="Retry" variant="primary" onClick={() => setAttempt((n) => n + 1)} />
+        ) : (
+          <Button
+            label={remaining ? 'Cancel timer' : 'Capture'}
+            variant="primary"
+            size="lg"
+            icon={<Icon icon={Camera} />}
+            isDisabled={!stream || remaining === 0}
+            onClick={() => (remaining ? setRemaining(null) : shoot())}
+          />
+        )}
+        <Text>
+          {pages.length} {pages.length === 1 ? 'page' : 'pages'}
+        </Text>
+      </HStack>
+    </section>
+  );
+}
