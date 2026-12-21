@@ -75,7 +75,7 @@ function steady(a: Detection, b: Detection) {
 // Keep the last successful capture across pauses, camera restarts and
 // manual shots. Only consecutive fresh samples count toward either dwell.
 export class Guide {
-  last: Detection | null = null;
+  last: (Detection & {captureId?: string}) | null = null;
   private anchor: Detection | null = null;
   private since = 0;
   private eligible = false;

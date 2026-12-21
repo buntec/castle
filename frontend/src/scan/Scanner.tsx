@@ -105,7 +105,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
 
   function accept(page: Page) {
     const target = selected && placement ? {id: selected.id, placement} : null;
-    const next = addCapture(review, {...page, edits: {...page.edits, preset}}, target);
+    const next = addCapture(review, {...page, edits: {...page.edits, preset}}, target, guide.last);
     setReview(next);
     if (target) returnTo(page.id);
   }
@@ -122,7 +122,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
     const previous = undo(review, editing);
     setReview(previous.review);
     returnTo(previous.editing);
-    if (!previous.review.pages.length) guide.last = null;
+    if (previous.previousSheet !== undefined) guide.last = previous.previousSheet;
   }
 
   // Native dialogs can leave focus on body when a control unmounts.
@@ -227,10 +227,10 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             onMove={(to) => move(selected.id, to)}
             onCapture={setPlacement}
             onDelete={() => {
-              const next = deletePage(review, selected.id);
+              const next = deletePage(review, selected.id, guide.last);
               setReview(next);
               returnTo((next.pages[selectedIndex] ?? next.pages.at(-1))?.id ?? null);
-              if (!next.pages.length) guide.last = null;
+              if (guide.last?.captureId === selected.id) guide.last = null;
             }}
             onPreset={(value) => {
               setPreset(value);
@@ -370,7 +370,7 @@ function Viewfinder({
     onCapture(page);
     // With no outline on a manual shot we cannot recognize this sheet
     // when the detector picks it up again.
-    guide.last = detection;
+    guide.last = detection && {...detection, captureId: page.id};
     const pause = auto && !detection;
     if (pause) setAuto(false);
     setFeedback(`Captured page ${count + 1}${pause ? ' · No outline. Auto capture paused.' : ''}`);

@@ -1,3 +1,4 @@
+import type {Guide} from './guidance';
 import {insertPage, MAX_ORIGINAL_BYTES, type Edits, type Page} from './pages';
 
 export const PRESET_KEY = 'castle-scan-preset';
@@ -15,14 +16,21 @@ export function preferredPreset(value: string | null) {
 
 export type Placement = 'before' | 'after' | 'retake';
 export type Target = {id: string; placement: Placement};
-type Snapshot = {pages: Page[]; focus: string | null; group?: symbol};
+type Change = {
+  group?: symbol;
+  // Only undoing a capture or deleting the tracked sheet changes the guide.
+  // Undefined leaves it alone. Null restores a camera with no previous sheet.
+  previousSheet?: Guide['last'];
+};
+type Snapshot = Change & {pages: Page[]; focus: string | null};
 export type Review = {pages: Page[]; history: Snapshot[]};
 
 // Snapshots share immutable pages, thumbnails and blobs. Drop the oldest
 // history first when keeping a deleted or replaced frame would cost space.
-function record(review: Review, pages: Page[], focus: string | null, group?: symbol): Review {
-  if (group && review.history[0]?.group === group) return {pages, history: review.history};
-  const history = [{pages: review.pages, focus, group}, ...review.history.slice(0, 39)];
+function record(review: Review, pages: Page[], focus: string | null, change: Change = {}): Review {
+  if (change.group && review.history[0]?.group === change.group)
+    return {pages, history: review.history};
+  const history = [{pages: review.pages, focus, ...change}, ...review.history.slice(0, 39)];
   const originals = new Set<Blob>();
   let bytes = 0;
   function count(frames: Page[]) {
@@ -44,19 +52,24 @@ export function undo({history}: Review, selected: string | null = null) {
   const [last, ...rest] = history;
   // An ordinary append has no focus of its own. Keep reviewing a surviving page.
   const editing = last.focus ?? (last.pages.some((p) => p.id === selected) ? selected : null);
-  return {review: {pages: last.pages, history: rest}, editing};
+  return {review: {pages: last.pages, history: rest}, editing, previousSheet: last.previousSheet};
 }
 
-export function addCapture(review: Review, page: Page, target: Target | null) {
+export function addCapture(
+  review: Review,
+  page: Page,
+  target: Target | null,
+  previousSheet?: Guide['last'],
+) {
   const {pages} = review;
-  if (!target) return record(review, insertPage(pages, page), null);
+  if (!target) return record(review, insertPage(pages, page), null, {previousSheet});
   const index = pages.findIndex((item) => item.id === target.id);
   if (index < 0) throw new Error('Page no longer available.');
   // A retake at the page limit can still reuse the same slot.
   const rest =
     target.placement === 'retake' ? pages.filter((item) => item.id !== target.id) : pages;
   const position = target.placement === 'after' ? index + 1 : index;
-  return record(review, insertPage(rest, page, position), target.id);
+  return record(review, insertPage(rest, page, position), target.id, {previousSheet});
 }
 
 export function movePage(review: Review, id: string, to: number) {
@@ -68,11 +81,12 @@ export function movePage(review: Review, id: string, to: number) {
   return record(review, pages, id);
 }
 
-export function deletePage(review: Review, id: string) {
+export function deletePage(review: Review, id: string, last?: Guide['last']) {
   return record(
     review,
     review.pages.filter((page) => page.id !== id),
     id,
+    {previousSheet: last?.captureId === id ? last : undefined},
   );
 }
 
@@ -84,7 +98,7 @@ export function editPage(review: Review, page: Page, edits: Edits, group?: symbo
     return review;
   if (sameEdits(current.edits, edits)) return review;
   const pages = review.pages.map((item) => (item === current ? {...current, edits} : item));
-  return record(review, pages, page.id, group);
+  return record(review, pages, page.id, {group});
 }
 
 export function resetEdits(page: Page): Edits {

@@ -1,5 +1,6 @@
 import {expect, test} from 'bun:test';
 import {frame} from './geometry';
+import type {Detection} from './detection';
 import {insertionLimit, MAX_ORIGINAL_BYTES, MAX_PAGES, type Page} from './pages';
 import {
   addCapture,
@@ -163,4 +164,15 @@ test('warn before insertion when there is no room even for a one-byte capture', 
   expect(insertionLimit(pages.slice(1))).toBeNull();
   expect(insertionLimit([page('full', MAX_ORIGINAL_BYTES)])?.includes('128 MiB')).toBe(true);
   expect(insertionLimit([page('almost', MAX_ORIGINAL_BYTES - 1)])).toBeNull();
+});
+
+test('undo restores the previous duplicate check only for capture and tracked deletion', () => {
+  const sheet = {captureId: b.id} as Detection & {captureId: string};
+  const removed = deletePage(initial, b.id, sheet);
+  expect(undo(removed).previousSheet).toBe(sheet);
+  expect(undo(deletePage(initial, c.id, sheet)).previousSheet).toBe(undefined);
+  expect(undo(movePage(initial, b.id, 0)).previousSheet).toBe(undefined);
+  const retake = addCapture(initial, page('d'), {id: b.id, placement: 'retake'}, sheet);
+  expect(undo(retake).previousSheet).toBe(sheet);
+  expect(undo(addCapture(initial, page('d'), null, null)).previousSheet).toBeNull();
 });
