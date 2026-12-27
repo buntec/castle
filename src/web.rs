@@ -26,8 +26,8 @@
 //! they are media a browser shows without running anything, as downloads.
 //!
 //! Every request that reads the index takes the shared store lock just long
-//! enough to do so, without waiting for it: while an ingest or removal holds
-//! the store, the API answers 503 and the UI says so. A tag, a correction or
+//! enough to do so. If an ingest or removal still holds the store after a
+//! brief wait, the API answers 503 and the UI says so. A tag, a correction or
 //! a removal takes the exclusive lock the same way, waiting a moment for readers to
 //! finish. Previews read only the blob, which needs no lock, as does OCR
 //! until it keeps its result, and a folder's zip once its contents are known.
@@ -928,8 +928,20 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(Body { error: message })).into_response()
 }
 
-/// Run `f` on the index in a blocking thread, under the shared lock, failing
-/// with `Busy` instead of waiting for it. `f`'s errors are its own.
+/// Give a short write time to finish, but keep a page load responsive
+/// during a long ingest. Called only on the blocking thread.
+fn retry_read_lock<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    for _ in 0..10 {
+        match attempt() {
+            Err(e) if e.is::<Busy>() => std::thread::sleep(std::time::Duration::from_millis(10)),
+            result => return result,
+        }
+    }
+    attempt()
+}
+
+/// Run `f` on the index in a blocking thread, under the shared lock.
+/// Only lock contention is retried. `f`'s errors are its own.
 async fn with_index<T: Send + 'static>(
     app: &Shared,
     f: impl FnOnce(&Store, &Connection) -> Result<T, ApiError> + Send + 'static,
@@ -937,12 +949,12 @@ async fn with_index<T: Send + 'static>(
     let root = app.root.clone();
     tokio::task::spawn_blocking(move || {
         let store = Store::open(&root)?;
-        let mut lock = store.try_lock_shared()?;
+        let mut lock = retry_read_lock(|| store.try_lock_shared())?;
         // Another process may have left the index needing a rebuild.
         if maintenance::rebuild_before_reading(&store)? {
             drop(lock);
-            crate::rebuild_for_reading(&root, false)?;
-            lock = store.try_lock_shared()?;
+            retry_read_lock(|| crate::rebuild_for_reading(&root, false))?;
+            lock = retry_read_lock(|| store.try_lock_shared())?;
         }
         let conn = crate::read_index(&store)?;
         let result = f(&store, &conn);
@@ -4218,6 +4230,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_waits_for_a_short_write() {
+        use tokio::time::{Duration, timeout};
+
+        let (_dir, store, conn) = crate::ingest::tests::setup("web-read-lock");
+        drop(conn);
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "web".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
+        let writer = store.lock_exclusive().unwrap();
+        let read = call(&app, get("/api/tags", Some("castle_session_1=secret")));
+        tokio::pin!(read);
+        // Keep the same request in flight across the writer's release.
+        assert!(timeout(Duration::from_millis(20), &mut read).await.is_err());
+        drop(writer);
+        let (status, _, body) = read.await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
     async fn signed_in_browsers_search_and_view() {
         let (dir, store, mut conn) = crate::ingest::tests::setup("web");
         image::RgbImage::from_pixel(800, 600, image::Rgb([200, 30, 30]))
@@ -4416,10 +4450,15 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(&hash));
 
-        // While another process changes the store, the API says so at once.
+        // If the writer keeps the lock, the read still returns the busy response.
         let _exclusive = store.lock_exclusive().unwrap();
-        let (status, _, _) = call(&app, get("/api/stats", c)).await;
+        let (status, _, body) = call(&app, get("/api/stats", c)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"],
+            "another castle command (an ingest or removal) is changing the store; \
+             try again when it has finished"
+        );
         // Previews need no index, so they keep coming.
         let (status, _, _) = call(&app, get(&format!("/api/blobs/{photo}/thumbnail"), c)).await;
         assert_eq!(status, StatusCode::OK);

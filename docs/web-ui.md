@@ -80,8 +80,8 @@ running at login, see [In the background](#in-the-background).
   log, as `ingest --device X --tag` puts them.
 - Explanations of fields and options (date formats, what a checkbox does) are
   in info tips: hover, focus, or tap the ⓘ next to a label.
-- If another Castle command holds the write lock, the UI reports that the store
-  is busy instead of waiting; previews continue serving.
+- If another Castle command holds the write lock, reads wait briefly (about
+  100 ms) before the UI reports that the store is busy. Previews keep working.
 
 ## Duplicates
 
