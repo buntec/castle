@@ -3,6 +3,7 @@ import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {InfoTip} from '@astryxdesign/core/InfoTip';
+import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, Layout, LayoutContent, LayoutFooter, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
@@ -20,6 +21,7 @@ import {useOcr} from '../ocr';
 import {goneHashes, removeAllowed} from '../remove';
 import {distinctTags, tagNames} from '../tags';
 import {tagItem, tagSource} from '../tagSource';
+import {COMPACT_QUERY} from './DetailFrame';
 import {DATE_INFO} from './headerTips';
 import {InfoCheckbox} from './InfoCheckbox';
 import {OcrForm} from './Ocr';
@@ -180,6 +182,19 @@ function outcomeOf({action, tags, isReset, reply}: Done): Outcome {
   return {title, description: description || null, errors, undo};
 }
 
+// A report can replace another in the same banner. On compact screens
+// scroll the wrapped toolbar away to leave room for the report itself.
+function useReportBanner(report: Outcome | string | null) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const banner = ref.current;
+    if (!banner || report == null) return;
+    if (window.matchMedia(COMPACT_QUERY).matches) banner.scrollIntoView({block: 'start'});
+    else banner.closest<HTMLElement>('[role="main"]')?.scrollTo(0, 0);
+  }, [report]);
+  return ref;
+}
+
 /**
  * What can be done to the selected files at once: add or remove tags, or
  * correct the capture time or location. Each is one request, so one write.
@@ -226,6 +241,26 @@ export function BulkActions({
   const [isUndoing, setIsUndoing] = useState(false);
   const hasOcr = useOcr() != null;
   const canRemove = removeAllowed();
+
+  const compact = useMediaQuery(COMPACT_QUERY);
+  const ribbon = useRef<HTMLElement>(null);
+  const errorBanner = useReportBanner(resolveError);
+  const resultBanner = useReportBanner(outcome);
+
+  useEffect(() => {
+    const bar = ribbon.current;
+    const content = bar?.closest<HTMLElement>('[role="main"]');
+    if (compact || !bar || !content) return;
+    // Tabbing backwards can focus a control underneath the sticky bar.
+    // Measure on focus since the buttons can wrap as the panel resizes.
+    const reveal = ({target}: FocusEvent) => {
+      if (!(target instanceof HTMLElement) || target === content || bar.contains(target)) return;
+      const offset = target.getBoundingClientRect().top - bar.getBoundingClientRect().bottom;
+      if (offset < 0) content.scrollBy(0, offset);
+    };
+    content.addEventListener('focusin', reveal);
+    return () => content.removeEventListener('focusin', reveal);
+  }, [compact, hasResults]);
 
   // One request per tag. What was undone stays undone if a later step
   // fails; the steps left can be tried again.
@@ -326,56 +361,69 @@ export function BulkActions({
   };
 
   return (
-    <VStack gap={2}>
+    <>
       {/* Shown while there are results, so that picking the first file
           moves nothing. */}
       {hasResults && (
-        <Toolbar
-          label="Change the selected files"
-          size="sm"
-          variant="muted"
-          startContent={
-            <HStack gap={1} wrap="wrap">
-              {ACTIONS.filter(
-                a => (hasOcr || a !== 'ocr') && (canRemove || a !== 'delete'),
-              ).map(a => (
+        <VStack
+          ref={ribbon}
+          // Toolbar bleeds into LayoutContent's padding. Include its bottom
+          // edge in the measured bounds used to reveal keyboard focus.
+          paddingBlockEnd={4}
+          style={compact ? undefined : {
+            position: 'sticky',
+            top: 0,
+            zIndex: 4, // Above the table header (3).
+            backgroundColor: 'var(--color-background-surface)',
+          }}>
+          <Toolbar
+            label="Change the selected files"
+            size="sm"
+            variant="muted"
+            startContent={
+              <HStack gap={1} wrap="wrap">
+                {ACTIONS.filter(
+                  a => (hasOcr || a !== 'ocr') && (canRemove || a !== 'delete'),
+                ).map(a => (
+                  <Button
+                    key={a}
+                    label={TITLES[a]}
+                    size="sm"
+                    variant={a === 'delete' ? 'destructive' : undefined}
+                    // Not while an undo runs: its outcome would replace this one's.
+                    isDisabled={
+                      !canAct || isUndoing || (isRefreshing && a === 'delete') ||
+                      (resolving != null && resolving !== a)
+                    }
+                    isLoading={resolving === a}
+                    onClick={() => start(a)}
+                  />
+                ))}
+              </HStack>
+            }
+            endContent={
+              <HStack gap={1} vAlign="center">
+                {(resolved?.error != null || isTooMany) && (
+                  <Icon icon={CircleAlert} size="sm" color="error" />
+                )}
+                <Text type="supporting" color="secondary">
+                  {selectionText}
+                </Text>
                 <Button
-                  key={a}
-                  label={TITLES[a]}
+                  label="Unselect all"
                   size="sm"
-                  variant={a === 'delete' ? 'destructive' : undefined}
-                  // Not while an undo runs: its outcome would replace this one's.
-                  isDisabled={
-                    !canAct || isUndoing || (isRefreshing && a === 'delete') ||
-                    (resolving != null && resolving !== a)
-                  }
-                  isLoading={resolving === a}
-                  onClick={() => start(a)}
+                  variant="ghost"
+                  isDisabled={resolved != null ? !resolved.hasTicks : n === 0}
+                  onClick={onClearSelection}
                 />
-              ))}
-            </HStack>
-          }
-          endContent={
-            <HStack gap={1} vAlign="center">
-              {(resolved?.error != null || isTooMany) && (
-                <Icon icon={CircleAlert} size="sm" color="error" />
-              )}
-              <Text type="supporting" color="secondary">
-                {selectionText}
-              </Text>
-              <Button
-                label="Unselect all"
-                size="sm"
-                variant="ghost"
-                isDisabled={resolved != null ? !resolved.hasTicks : n === 0}
-                onClick={onClearSelection}
-              />
-            </HStack>
-          }
-        />
+              </HStack>
+            }
+          />
+        </VStack>
       )}
       {resolveError != null && (
         <Banner
+          ref={errorBanner}
           status="error"
           title="Could not get the selected files"
           description={resolveError}
@@ -385,6 +433,7 @@ export function BulkActions({
       )}
       {outcome != null && (
         <Banner
+          ref={resultBanner}
           status={status}
           title={undoError != null ? 'Undo not finished' : outcome.title}
           description={undoError ?? outcome.description ?? undefined}
@@ -475,7 +524,7 @@ export function BulkActions({
           />
         )}
       </Dialog>
-    </VStack>
+    </>
   );
 }
 

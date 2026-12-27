@@ -13,7 +13,7 @@ import {SearchablePdf} from './Ocr';
 import {RemoveForm} from './Remove';
 
 // A phone has no width to spare for a side panel; it gets a sheet instead.
-const COMPACT_QUERY =
+export const COMPACT_QUERY =
   '(max-width: 768px), (max-width: 1024px) and (pointer: coarse) and (hover: none)';
 
 type Props = {

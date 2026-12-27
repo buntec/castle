@@ -719,7 +719,9 @@ cancels the export. **Download** still gives you the exact original.
 ## Changing many files at once
 
 Bulk actions work in List, Grid, Map clusters, [Folders](#selecting-folders)
-and [Similar photos](#duplicates).
+and [Similar photos](#duplicates). The selection bar stays at the top of the
+results as you scroll, except on small screens. After an action, the results
+scroll back to show the report and **Undo** when available.
 
 | Selection | List | Grid | Folders |
 |-----------|------|------|---------|
