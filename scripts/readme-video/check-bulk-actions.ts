@@ -1,7 +1,7 @@
 // Run with bun scripts/readme-video/check-bulk-actions.ts alongside just dev.
 // Use the demo photos and stub the write so the sample store stays unchanged.
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { chromium, type Locator } from 'playwright';
 
 const browser = await chromium.launch();
 try {
@@ -21,6 +21,18 @@ try {
       const { left, top, width } = el.getBoundingClientRect();
       return el.contains(document.elementFromPoint(left + width / 2, top + 1));
     }));
+  }
+
+  // Put a checkbox under the bar but inside the scroll viewport, where
+  // the browser alone would see no need to scroll it into view.
+  async function tabBackUnderRibbon(box: Locator) {
+    await page.keyboard.press('Tab');
+    await box.evaluate(el => {
+      const content = el.closest('[role="main"]')!;
+      content.scrollTop += el.getBoundingClientRect().top - content.getBoundingClientRect().top;
+    });
+    await page.keyboard.press('Shift+Tab');
+    assert(await box.evaluate(el => el === document.activeElement));
   }
 
   const scrollTop = () => results.evaluate(el => el.scrollTop);
@@ -62,6 +74,28 @@ try {
   await page.getByText('IMG_1879.jpg', { exact: true }).first().click();
   const close = page.getByRole('button', { name: 'Close details' });
   await close.waitFor();
+  // With details open, clearing the last selection replaces a short count
+  // with a longer hint. The second toolbar row must not cover the checkbox.
+  await toolbar.getByText('Unselect all').click();
+  const box = results.getByRole('checkbox').nth(15);
+  await box.press('Space');
+  // Leave a small gap between the actions and count, regardless of font.
+  const count = await toolbar.getByText(/1 file selected/).boundingBox();
+  const lastAction = await toolbar.getByText('Delete', { exact: true }).boundingBox();
+  assert(count && lastAction);
+  const gap = count.x - (lastAction.x + lastAction.width);
+  await page.setViewportSize({ width: Math.round(page.viewportSize()!.width - gap + 24), height: 850 });
+  const singleRow = await toolbar.boundingBox();
+  assert(singleRow);
+  await tabBackUnderRibbon(box);
+  await page.keyboard.press('Space');
+  await page.waitForFunction(({ bar, height }) => bar.getBoundingClientRect().height > height,
+    { bar: await toolbar.elementHandle(), height: singleRow.height });
+  await page.waitForFunction(el => {
+    const { x, y, width, height } = el.getBoundingClientRect();
+    return el === document.activeElement && el.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+  }, await box.elementHandle());
+
   await page.setViewportSize({ width: 800, height: 600 });
   await checkScrollingRibbon();
   await close.click();
@@ -113,17 +147,9 @@ try {
   await toolbar.waitFor();
   await checkRibbon();
 
-  // Put a checkbox behind the toolbar, still inside the scroll viewport
-  // where the browser alone would see no need to scroll it into view.
   const first = results.getByRole('checkbox').first();
   await first.focus();
-  await page.keyboard.press('Tab');
-  await first.evaluate(el => {
-    const content = el.closest('[role="main"]')!;
-    content.scrollTop += el.getBoundingClientRect().top - content.getBoundingClientRect().top;
-  });
-  await page.keyboard.press('Shift+Tab');
-  assert(await first.evaluate(el => el === document.activeElement));
+  await tabBackUnderRibbon(first);
   const focused = await first.boundingBox();
   const ribbon = await toolbar.boundingBox();
   assert(focused && ribbon && focused.y >= ribbon.y + ribbon.height);

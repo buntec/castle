@@ -194,33 +194,37 @@ function useRibbon(hasResults: boolean) {
     const bar = ribbon.current;
     const content = bar?.closest<HTMLElement>('[role="main"]');
     if (!bar || !content || compact) return;
+    let covered = 0;
+    // Only reveal keyboard focus in the results. Moving the map during a
+    // pointer press changes a drag's coordinates. Dialogs float above us.
+    const reveal = (target: EventTarget | null, from = -Infinity) => {
+      if (!covered || !(target instanceof Element) || !content.contains(target)) return;
+      if (target === content || bar.contains(target) || target.closest('dialog, [popover]')) return;
+      if (!target.matches(':focus-visible')) return;
+      const top = target.getBoundingClientRect().top - content.getBoundingClientRect().top;
+      if (top >= from && top < covered) content.scrollBy(0, Math.floor(top - covered));
+    };
+    const focus = ({target}: FocusEvent) => reveal(target);
     const measure = () => {
       // Toolbar extends into the top padding of LayoutContent.
       const height = bar.offsetHeight + parseFloat(getComputedStyle(content).paddingTop);
-      setFits(height <= content.clientHeight / 4);
+      const previous = covered;
+      covered = height <= content.clientHeight / 4 ? height : 0;
+      setFits(covered > 0);
+      // Changing the selection can wrap the toolbar over the same focused
+      // checkbox. Only reveal newly covered items, not ones scrolled away.
+      if (covered > previous) reveal(document.activeElement, previous);
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(bar);
     observer.observe(content);
-    return () => observer.disconnect();
-  }, [compact, hasResults]);
-
-  useEffect(() => {
-    const bar = ribbon.current;
-    const content = bar?.closest<HTMLElement>('[role="main"]');
-    if (!sticky || !bar || !content) return;
-    // Only reveal keyboard focus in the results. Moving the map during a
-    // pointer press changes a drag's coordinates. Dialogs float above us.
-    const reveal = ({target}: FocusEvent) => {
-      if (!(target instanceof Element) || target === content || bar.contains(target)) return;
-      if (!target.matches(':focus-visible') || target.closest('dialog, [popover]')) return;
-      const offset = target.getBoundingClientRect().top - bar.getBoundingClientRect().bottom;
-      if (offset < 0) content.scrollBy(0, Math.floor(offset));
+    content.addEventListener('focusin', focus);
+    return () => {
+      observer.disconnect();
+      content.removeEventListener('focusin', focus);
     };
-    content.addEventListener('focusin', reveal);
-    return () => content.removeEventListener('focusin', reveal);
-  }, [sticky]);
+  }, [compact, hasResults]);
 
   return {ribbon, sticky};
 }
