@@ -138,7 +138,7 @@ export function DupsPage({hash, selected, onSelect, onSignedOut}: Props & {hash:
               valueDisplay="text"
               value={draft ?? threshold}
               onChange={setDraft}
-              width="100%"
+              width="min(100%, 30rem)"
             />
           )}
         </VStack>
