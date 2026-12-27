@@ -1,4 +1,4 @@
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
@@ -182,15 +182,61 @@ function outcomeOf({action, tags, isReset, reply}: Done): Outcome {
   return {title, description: description || null, errors, undo};
 }
 
-// A report can replace another in the same banner. On compact screens
-// scroll the wrapped toolbar away to leave room for the report itself.
-function useReportBanner(report: Outcome | string | null) {
-  const ref = useRef<HTMLDivElement>(null);
+// The details panel can make the actions wrap even on a desktop. Leave
+// at least three quarters of the results viewport available for files.
+function useRibbon(hasResults: boolean) {
+  const compact = useMediaQuery(COMPACT_QUERY);
+  const ribbon = useRef<HTMLElement>(null);
+  const [fits, setFits] = useState(false);
+  const sticky = hasResults && !compact && fits;
+
+  useLayoutEffect(() => {
+    const bar = ribbon.current;
+    const content = bar?.closest<HTMLElement>('[role="main"]');
+    if (!bar || !content || compact) return;
+    const measure = () => {
+      // Toolbar extends into the top padding of LayoutContent.
+      const height = bar.offsetHeight + parseFloat(getComputedStyle(content).paddingTop);
+      setFits(height <= content.clientHeight / 4);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(bar);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [compact, hasResults]);
+
   useEffect(() => {
+    const bar = ribbon.current;
+    const content = bar?.closest<HTMLElement>('[role="main"]');
+    if (!sticky || !bar || !content) return;
+    // Only reveal keyboard focus in the results. Moving the map during a
+    // pointer press changes a drag's coordinates. Dialogs float above us.
+    const reveal = ({target}: FocusEvent) => {
+      if (!(target instanceof Element) || target === content || bar.contains(target)) return;
+      if (!target.matches(':focus-visible') || target.closest('dialog, [popover]')) return;
+      const offset = target.getBoundingClientRect().top - bar.getBoundingClientRect().bottom;
+      if (offset < 0) content.scrollBy(0, Math.floor(offset));
+    };
+    content.addEventListener('focusin', reveal);
+    return () => content.removeEventListener('focusin', reveal);
+  }, [sticky]);
+
+  return {ribbon, sticky};
+}
+
+// A report can replace another in the same banner. Reveal it on arrival,
+// without scrolling back to it when the panel is resized later.
+function useReportBanner(report: Outcome | string | null, sticky: boolean) {
+  const ref = useRef<HTMLDivElement>(null);
+  const reveal = useEffectEvent(() => {
     const banner = ref.current;
-    if (!banner || report == null) return;
-    if (window.matchMedia(COMPACT_QUERY).matches) banner.scrollIntoView({block: 'start'});
-    else banner.closest<HTMLElement>('[role="main"]')?.scrollTo(0, 0);
+    if (!banner) return;
+    if (sticky) banner.closest<HTMLElement>('[role="main"]')?.scrollTo(0, 0);
+    else banner.scrollIntoView({block: 'start'});
+  });
+  useEffect(() => {
+    if (report != null) reveal();
   }, [report]);
   return ref;
 }
@@ -242,25 +288,9 @@ export function BulkActions({
   const hasOcr = useOcr() != null;
   const canRemove = removeAllowed();
 
-  const compact = useMediaQuery(COMPACT_QUERY);
-  const ribbon = useRef<HTMLElement>(null);
-  const errorBanner = useReportBanner(resolveError);
-  const resultBanner = useReportBanner(outcome);
-
-  useEffect(() => {
-    const bar = ribbon.current;
-    const content = bar?.closest<HTMLElement>('[role="main"]');
-    if (compact || !bar || !content) return;
-    // Tabbing backwards can focus a control underneath the sticky bar.
-    // Measure on focus since the buttons can wrap as the panel resizes.
-    const reveal = ({target}: FocusEvent) => {
-      if (!(target instanceof HTMLElement) || target === content || bar.contains(target)) return;
-      const offset = target.getBoundingClientRect().top - bar.getBoundingClientRect().bottom;
-      if (offset < 0) content.scrollBy(0, offset);
-    };
-    content.addEventListener('focusin', reveal);
-    return () => content.removeEventListener('focusin', reveal);
-  }, [compact, hasResults]);
+  const {ribbon, sticky} = useRibbon(hasResults);
+  const errorBanner = useReportBanner(resolveError, sticky);
+  const resultBanner = useReportBanner(outcome, sticky);
 
   // One request per tag. What was undone stays undone if a later step
   // fails; the steps left can be tried again.
@@ -370,12 +400,12 @@ export function BulkActions({
           // Toolbar bleeds into LayoutContent's padding. Include its bottom
           // edge in the measured bounds used to reveal keyboard focus.
           paddingBlockEnd={4}
-          style={compact ? undefined : {
+          style={sticky ? {
             position: 'sticky',
             top: 0,
             zIndex: 4, // Above the table header (3).
             backgroundColor: 'var(--color-background-surface)',
-          }}>
+          } : undefined}>
           <Toolbar
             label="Change the selected files"
             size="sm"

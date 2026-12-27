@@ -23,7 +23,88 @@ try {
     }));
   }
 
+  const scrollTop = () => results.evaluate(el => el.scrollTop);
+  const radio = (name: string) => page.getByRole('radio', { name, exact: true }).click();
+  const resetScroll = () => results.evaluate(el => { el.scrollTop = 0; });
+  async function checkScrollingRibbon() {
+    // Wait for the media query and the ribbon's resize observer to settle.
+    await page.waitForFunction(bar => {
+      const content = bar.closest('[role="main"]')!;
+      content.scrollTop = content.scrollHeight;
+      return bar.getBoundingClientRect().bottom < content.getBoundingClientRect().top;
+    }, await toolbar.elementHandle());
+  }
+
   await checkRibbon();
+  await resetScroll();
+  await radio('Grid');
+  await results.getByRole('checkbox').last().press('Space');
+  const position = await results.evaluate(el => {
+    el.scrollTop = (el.scrollHeight - el.clientHeight) * 0.7;
+    return el.scrollTop;
+  });
+  assert(position > 0);
+  const dialog = page.getByRole('dialog');
+  for (const action of ['Correct', 'Add tags', 'Delete']) {
+    await toolbar.getByText(action, { exact: true }).click();
+    await dialog.waitFor();
+    assert.equal(await scrollTop(), position, action);
+    for (let i = 0; i < 4; i++) {
+      await page.keyboard.press('Tab');
+      assert.equal(await scrollTop(), position, action);
+    }
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await scrollTop(), position, action);
+  }
+
+  await resetScroll();
+  await page.getByText('IMG_1879.jpg', { exact: true }).first().click();
+  const close = page.getByRole('button', { name: 'Close details' });
+  await close.waitFor();
+  await page.setViewportSize({ width: 800, height: 600 });
+  await checkScrollingRibbon();
+  await close.click();
+  await page.setViewportSize({ width: 1300, height: 720 });
+  await resetScroll();
+  await radio('Folders');
+  await page.getByText('Tick folders or files to change many at once').waitFor();
+  const timeline = results.getByRole('slider', { name: /^Date, by/ });
+  await timeline.focus();
+  await page.keyboard.press('Tab');
+  await checkRibbon();
+  await page.keyboard.press('Shift+Tab');
+  assert(await timeline.evaluate(el => el === document.activeElement));
+  const plot = await timeline.boundingBox();
+  const viewport = await results.boundingBox();
+  const tools = await toolbar.boundingBox();
+  assert(plot && viewport && tools && plot.y >= tools.y + tools.height);
+  assert(plot.y + plot.height <= viewport.y + viewport.height);
+
+  await page.setViewportSize({ width: 1600, height: 720 });
+  await resetScroll();
+  await radio('Map');
+  const map = results.getByRole('application');
+  for (const tool of ['Move', 'Search a box', 'Search a circle']) {
+    // Reload to clear any area filter from the previous drag.
+    await page.reload();
+    await results.getByText(/files with a location/).first().waitFor();
+    await resetScroll();
+    await radio(tool);
+    const start = await results.evaluate(el => {
+      el.scrollTop = (el.scrollHeight - el.clientHeight) * 0.6;
+      return el.scrollTop;
+    });
+    assert(start > 0 && (await map.boundingBox())!.y < (await toolbar.boundingBox())!.y);
+    await page.mouse.move(700, 480);
+    await page.mouse.down();
+    assert(await map.evaluate(el => el === document.activeElement));
+    assert.equal(await scrollTop(), start, tool);
+    await page.mouse.move(800, 560, { steps: 5 });
+    assert.equal(await scrollTop(), start, tool);
+    await page.mouse.up();
+  }
+
   await page.goto('http://localhost:5173/#/dups/similar?threshold=16');
   const looser = page.getByText('Looser', { exact: true });
   await looser.waitFor();
@@ -35,11 +116,14 @@ try {
   // Put a checkbox behind the toolbar, still inside the scroll viewport
   // where the browser alone would see no need to scroll it into view.
   const first = results.getByRole('checkbox').first();
+  await first.focus();
+  await page.keyboard.press('Tab');
   await first.evaluate(el => {
     const content = el.closest('[role="main"]')!;
     content.scrollTop += el.getBoundingClientRect().top - content.getBoundingClientRect().top;
   });
-  await first.focus();
+  await page.keyboard.press('Shift+Tab');
+  assert(await first.evaluate(el => el === document.activeElement));
   const focused = await first.boundingBox();
   const ribbon = await toolbar.boundingBox();
   assert(focused && ribbon && focused.y >= ribbon.y + ribbon.height);
@@ -58,7 +142,7 @@ try {
   await page.getByRole('dialog').getByRole('button', { name: /to 1 file/ }).click();
   const undo = page.getByRole('button', { name: 'Undo', exact: true });
   await undo.waitFor();
-  await page.waitForFunction(() => document.querySelector('[role="main"]')?.scrollTop === 0);
+  await page.waitForFunction(el => el.scrollTop === 0, await results.elementHandle());
   const report = await undo.boundingBox();
   const bar = await toolbar.boundingBox();
   assert(report && bar && report.y >= bar.y + bar.height);
@@ -66,10 +150,9 @@ try {
   assert((await undo.boundingBox())!.y < (await toolbar.boundingBox())!.y);
 
   await page.setViewportSize({ width: 390, height: 780 });
+  await checkScrollingRibbon();
   const narrow = await looser.boundingBox();
   assert(narrow && narrow.x < wide.x && narrow.x + narrow.width <= 390);
-  await results.evaluate(el => { el.scrollTop = el.scrollHeight; });
-  assert((await toolbar.boundingBox())!.y < (await results.boundingBox())!.y);
 } finally {
   await browser.close();
 }
