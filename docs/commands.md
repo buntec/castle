@@ -655,11 +655,11 @@ castle mount ~/archive --layout tags=taxes,travel --tag family
 - `castle locked -- <cmd>` holds a shared lock while `<cmd>` runs, blocking
   writes during [backups](backups.md). `castle backup` holds it while restic
   runs. Both require a writable store.
-- `castle serve` waits for the lock at startup; once running, requests return a
-  busy error if another command holds the write lock. Folder zip downloads hold
-  the lock only while listing files, not while streaming. Saving tags,
-  corrections, or OCR results takes the exclusive lock (OCR jobs wait up to 10
-  minutes).
+- `castle serve` waits for the lock at startup. Once running, index reads wait
+  briefly and return a busy error if another command still holds the write
+  lock. Folder zip downloads hold the lock only while listing files, not
+  while streaming. Saving tags, corrections, or OCR results takes the
+  exclusive lock (OCR jobs wait up to 10 minutes).
 - **Exception:** if the index is stale (older schema or behind the log),
   writable stores rebuild it first. On a read-only copy, or if the rebuild
   fails, an index that only lacks newer metadata or log records is still used

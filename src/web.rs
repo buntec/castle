@@ -26,8 +26,8 @@
 //! they are media a browser shows without running anything, as downloads.
 //!
 //! Every request that reads the index takes the shared store lock just long
-//! enough to do so, without waiting for it: while an ingest or removal holds
-//! the store, the API answers 503 and the UI says so. A tag, a correction or
+//! enough to do so. If an ingest or removal still holds the store after a
+//! brief wait, the API answers 503 and the UI says so. A tag, a correction or
 //! a removal takes the exclusive lock the same way, waiting a moment for readers to
 //! finish. Previews read only the blob, which needs no lock, as does OCR
 //! until it keeps its result, and a folder's zip once its contents are known.
@@ -41,6 +41,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use axum::Router;
@@ -928,8 +929,27 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(Body { error: message })).into_response()
 }
 
-/// Run `f` on the index in a blocking thread, under the shared lock, failing
-/// with `Busy` instead of waiting for it. `f`'s errors are its own.
+/// Give a short write time to finish, but keep a page load responsive
+/// during a long ingest. Called only on the blocking thread.
+fn retry_read_lock<T>(
+    remaining: &mut Duration,
+    mut attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    loop {
+        let start = Instant::now();
+        match attempt() {
+            Err(e) if e.is::<Busy>() && !remaining.is_zero() => {
+                let delay = remaining.saturating_sub(start.elapsed());
+                std::thread::sleep(delay.min(Duration::from_millis(10)));
+                *remaining = remaining.saturating_sub(start.elapsed());
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Run `f` on the index in a blocking thread, under the shared lock.
+/// Only lock contention is retried. `f`'s errors are its own.
 async fn with_index<T: Send + 'static>(
     app: &Shared,
     f: impl FnOnce(&Store, &Connection) -> Result<T, ApiError> + Send + 'static,
@@ -937,12 +957,16 @@ async fn with_index<T: Send + 'static>(
     let root = app.root.clone();
     tokio::task::spawn_blocking(move || {
         let store = Store::open(&root)?;
-        let mut lock = store.try_lock_shared()?;
+        // Share the wait across locks. A successful rebuild can itself take
+        // much longer than 500 ms, so only charge time spent on contention.
+        let mut remaining = Duration::from_millis(500);
+        let lock_shared = |wait: &mut Duration| retry_read_lock(wait, || store.try_lock_shared());
+        let mut lock = lock_shared(&mut remaining)?;
         // Another process may have left the index needing a rebuild.
         if maintenance::rebuild_before_reading(&store)? {
             drop(lock);
-            crate::rebuild_for_reading(&root, false)?;
-            lock = store.try_lock_shared()?;
+            retry_read_lock(&mut remaining, || crate::rebuild_for_reading(&root, false))?;
+            lock = lock_shared(&mut remaining)?;
         }
         let conn = crate::read_index(&store)?;
         let result = f(&store, &conn);
@@ -4217,6 +4241,89 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rebuild_work_does_not_use_up_the_wait_for_the_next_lock() {
+        let mut remaining = Duration::from_millis(20);
+        retry_read_lock(&mut remaining, || {
+            std::thread::sleep(Duration::from_millis(30));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(remaining, Duration::from_millis(20));
+        let mut attempts = [Err(Busy.into()), Ok(())].into_iter();
+        retry_read_lock(&mut remaining, || attempts.next().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn read_lock_retries_only_while_busy_with_time_left() {
+        let mut remaining = Duration::from_secs(5);
+        let mut attempts = [Err(Busy.into()), Err(Busy.into()), Ok(42)].into_iter();
+        assert_eq!(
+            retry_read_lock(&mut remaining, || attempts.next().unwrap()).unwrap(),
+            42
+        );
+
+        let mut calls = 0;
+        let error = retry_read_lock::<()>(&mut remaining, || {
+            calls += 1;
+            bail!("cannot open lock")
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(error.to_string(), "cannot open lock");
+
+        remaining = Duration::from_millis(1);
+        let error = retry_read_lock::<()>(&mut remaining, || Err(Busy.into())).unwrap_err();
+        assert!(error.is::<Busy>());
+        assert!(remaining.is_zero());
+    }
+
+    #[tokio::test]
+    async fn read_waits_for_a_short_write() {
+        let (_dir, store, conn) = crate::ingest::tests::setup("web-read-lock");
+        drop(conn);
+        read_tags_after_release(&store, store.lock_exclusive().unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn read_waits_for_a_reader_before_rebuilding() {
+        let (dir, store, mut conn) = crate::ingest::tests::setup("web-rebuild-lock");
+        // A missing index needs rebuilding only when the log has records.
+        crate::ingest::ingest(
+            &store,
+            &mut conn,
+            &[dir.join("src")],
+            &crate::ingest::tests::opts(),
+        )
+        .unwrap();
+        drop(conn);
+        std::fs::remove_file(store.index_path()).unwrap();
+        // Only the rebuild's exclusive lock conflicts with this reader.
+        let reader = store.lock_shared().unwrap().unwrap();
+        read_tags_after_release(&store, reader).await;
+        assert!(store.index_path().exists());
+    }
+
+    async fn read_tags_after_release(store: &Store, held: crate::store::StoreLock) {
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "web".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
+        let read = call(&app, get("/api/tags", Some("castle_session_1=secret")));
+        tokio::pin!(read);
+        // Keep the same request in flight across the lock release.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut read)
+                .await
+                .is_err()
+        );
+        drop(held);
+        let (status, _, body) = read.await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
     #[tokio::test]
     async fn signed_in_browsers_search_and_view() {
         let (dir, store, mut conn) = crate::ingest::tests::setup("web");
@@ -4416,10 +4523,15 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(&hash));
 
-        // While another process changes the store, the API says so at once.
+        // If the writer keeps the lock, the read still returns the busy response.
         let _exclusive = store.lock_exclusive().unwrap();
-        let (status, _, _) = call(&app, get("/api/stats", c)).await;
+        let (status, _, body) = call(&app, get("/api/stats", c)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"],
+            "another castle command (an ingest or removal) is changing the store; \
+             try again when it has finished"
+        );
         // Previews need no index, so they keep coming.
         let (status, _, _) = call(&app, get(&format!("/api/blobs/{photo}/thumbnail"), c)).await;
         assert_eq!(status, StatusCode::OK);
