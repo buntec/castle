@@ -41,6 +41,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use axum::Router;
@@ -930,14 +931,15 @@ fn error(status: StatusCode, message: &str) -> Response {
 
 /// Give a short write time to finish, but keep a page load responsive
 /// during a long ingest. Called only on the blocking thread.
-fn retry_read_lock<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
-    for _ in 0..10 {
+fn retry_read_lock<T>(deadline: Instant, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    loop {
         match attempt() {
-            Err(e) if e.is::<Busy>() => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(e) if e.is::<Busy>() && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             result => return result,
         }
     }
-    attempt()
 }
 
 /// Run `f` on the index in a blocking thread, under the shared lock.
@@ -949,12 +951,15 @@ async fn with_index<T: Send + 'static>(
     let root = app.root.clone();
     tokio::task::spawn_blocking(move || {
         let store = Store::open(&root)?;
-        let mut lock = retry_read_lock(|| store.try_lock_shared())?;
+        // Share one wait limit across all lock attempts, including a rebuild.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let lock_shared = || retry_read_lock(deadline, || store.try_lock_shared());
+        let mut lock = lock_shared()?;
         // Another process may have left the index needing a rebuild.
         if maintenance::rebuild_before_reading(&store)? {
             drop(lock);
-            retry_read_lock(|| crate::rebuild_for_reading(&root, false))?;
-            lock = retry_read_lock(|| store.try_lock_shared())?;
+            retry_read_lock(deadline, || crate::rebuild_for_reading(&root, false))?;
+            lock = lock_shared()?;
         }
         let conn = crate::read_index(&store)?;
         let result = f(&store, &conn);
@@ -4229,24 +4234,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn read_lock_retries_only_busy_until_the_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut attempts = [Err(Busy.into()), Err(Busy.into()), Ok(42)].into_iter();
+        assert_eq!(
+            retry_read_lock(deadline, || attempts.next().unwrap()).unwrap(),
+            42
+        );
+
+        let mut calls = 0;
+        let error = retry_read_lock::<()>(deadline, || {
+            calls += 1;
+            bail!("cannot open lock")
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(error.to_string(), "cannot open lock");
+
+        let error = retry_read_lock::<()>(Instant::now(), || Err(Busy.into())).unwrap_err();
+        assert!(error.is::<Busy>());
+    }
+
     #[tokio::test]
     async fn read_waits_for_a_short_write() {
-        use tokio::time::{Duration, timeout};
-
         let (_dir, store, conn) = crate::ingest::tests::setup("web-read-lock");
         drop(conn);
+        read_tags_after_release(&store, store.lock_exclusive().unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn read_waits_for_a_reader_before_rebuilding() {
+        let (dir, store, mut conn) = crate::ingest::tests::setup("web-rebuild-lock");
+        // A missing index needs rebuilding only when the log has records.
+        crate::ingest::ingest(
+            &store,
+            &mut conn,
+            &[dir.join("src")],
+            &crate::ingest::tests::opts(),
+        )
+        .unwrap();
+        drop(conn);
+        std::fs::remove_file(store.index_path()).unwrap();
+        // Only the rebuild's exclusive lock conflicts with this reader.
+        let reader = store.lock_shared().unwrap().unwrap();
+        read_tags_after_release(&store, reader).await;
+        assert!(store.index_path().exists());
+    }
+
+    async fn read_tags_after_release(store: &Store, held: crate::store::StoreLock) {
         let app = router(Arc::new(App::new(
             store.root().to_path_buf(),
             "web".into(),
             "secret".into(),
             "castle_session_1".into(),
         )));
-        let writer = store.lock_exclusive().unwrap();
         let read = call(&app, get("/api/tags", Some("castle_session_1=secret")));
         tokio::pin!(read);
-        // Keep the same request in flight across the writer's release.
-        assert!(timeout(Duration::from_millis(20), &mut read).await.is_err());
-        drop(writer);
+        // Keep the same request in flight across the lock release.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut read)
+                .await
+                .is_err()
+        );
+        drop(held);
         let (status, _, body) = read.await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }

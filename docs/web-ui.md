@@ -81,7 +81,7 @@ running at login, see [In the background](#in-the-background).
 - Explanations of fields and options (date formats, what a checkbox does) are
   in info tips: hover, focus, or tap the ⓘ next to a label.
 - If another Castle command holds the write lock, reads wait briefly (about
-  100 ms) before the UI reports that the store is busy. Previews keep working.
+  500 ms) before the UI reports that the store is busy. Previews keep working.
 
 ## Duplicates
 
