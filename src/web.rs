@@ -931,11 +931,17 @@ fn error(status: StatusCode, message: &str) -> Response {
 
 /// Give a short write time to finish, but keep a page load responsive
 /// during a long ingest. Called only on the blocking thread.
-fn retry_read_lock<T>(deadline: Instant, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+fn retry_read_lock<T>(
+    remaining: &mut Duration,
+    mut attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
     loop {
+        let start = Instant::now();
         match attempt() {
-            Err(e) if e.is::<Busy>() && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
+            Err(e) if e.is::<Busy>() && !remaining.is_zero() => {
+                let delay = remaining.saturating_sub(start.elapsed());
+                std::thread::sleep(delay.min(Duration::from_millis(10)));
+                *remaining = remaining.saturating_sub(start.elapsed());
             }
             result => return result,
         }
@@ -951,15 +957,16 @@ async fn with_index<T: Send + 'static>(
     let root = app.root.clone();
     tokio::task::spawn_blocking(move || {
         let store = Store::open(&root)?;
-        // Share one wait limit across all lock attempts, including a rebuild.
-        let deadline = Instant::now() + Duration::from_millis(500);
-        let lock_shared = || retry_read_lock(deadline, || store.try_lock_shared());
-        let mut lock = lock_shared()?;
+        // Share the wait across locks. A successful rebuild can itself take
+        // much longer than 500 ms, so only charge time spent on contention.
+        let mut remaining = Duration::from_millis(500);
+        let lock_shared = |wait: &mut Duration| retry_read_lock(wait, || store.try_lock_shared());
+        let mut lock = lock_shared(&mut remaining)?;
         // Another process may have left the index needing a rebuild.
         if maintenance::rebuild_before_reading(&store)? {
             drop(lock);
-            retry_read_lock(deadline, || crate::rebuild_for_reading(&root, false))?;
-            lock = lock_shared()?;
+            retry_read_lock(&mut remaining, || crate::rebuild_for_reading(&root, false))?;
+            lock = lock_shared(&mut remaining)?;
         }
         let conn = crate::read_index(&store)?;
         let result = f(&store, &conn);
@@ -4235,16 +4242,29 @@ mod tests {
     }
 
     #[test]
-    fn read_lock_retries_only_busy_until_the_deadline() {
-        let deadline = Instant::now() + Duration::from_secs(5);
+    fn rebuild_work_does_not_use_up_the_wait_for_the_next_lock() {
+        let mut remaining = Duration::from_millis(20);
+        retry_read_lock(&mut remaining, || {
+            std::thread::sleep(Duration::from_millis(30));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(remaining, Duration::from_millis(20));
+        let mut attempts = [Err(Busy.into()), Ok(())].into_iter();
+        retry_read_lock(&mut remaining, || attempts.next().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn read_lock_retries_only_while_busy_with_time_left() {
+        let mut remaining = Duration::from_secs(5);
         let mut attempts = [Err(Busy.into()), Err(Busy.into()), Ok(42)].into_iter();
         assert_eq!(
-            retry_read_lock(deadline, || attempts.next().unwrap()).unwrap(),
+            retry_read_lock(&mut remaining, || attempts.next().unwrap()).unwrap(),
             42
         );
 
         let mut calls = 0;
-        let error = retry_read_lock::<()>(deadline, || {
+        let error = retry_read_lock::<()>(&mut remaining, || {
             calls += 1;
             bail!("cannot open lock")
         })
@@ -4252,8 +4272,10 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(error.to_string(), "cannot open lock");
 
-        let error = retry_read_lock::<()>(Instant::now(), || Err(Busy.into())).unwrap_err();
+        remaining = Duration::from_millis(1);
+        let error = retry_read_lock::<()>(&mut remaining, || Err(Busy.into())).unwrap_err();
         assert!(error.is::<Busy>());
+        assert!(remaining.is_zero());
     }
 
     #[tokio::test]
