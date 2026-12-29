@@ -2409,23 +2409,38 @@ async fn scan_preview(
     let permit = searchable_permit(&app)?;
     let limit = ocr::searchable::MAX_INPUT;
     let too_large = || ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "Scan exceeds 132 MiB");
-    if req
+    let length = req
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|h| h.to_str().ok()?.parse::<u64>().ok())
-        .is_some_and(|n| n > limit)
-    {
+        .unwrap_or(0);
+    if length > limit {
         return Err(too_large());
     }
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(120),
-        axum::body::to_bytes(req.into_body(), limit as usize),
-    )
-    .await
-    .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "Timed out receiving the scan"))?
-    .map_err(|_| too_large())?;
+    // A large scan on a mobile link can take minutes. Release the shared
+    // export slot if the upload stops making progress.
+    const IDLE: Duration = Duration::from_secs(30);
+    let mut bytes = Vec::with_capacity(length as usize);
+    let mut stream = req.into_body().into_data_stream();
+    let mut deadline = tokio::time::Instant::now() + IDLE;
+    loop {
+        let next =
+            std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut stream), cx));
+        let chunk = tokio::time::timeout_at(deadline, next).await.map_err(|_| {
+            ApiError::new(StatusCode::REQUEST_TIMEOUT, "Timed out receiving the scan")
+        })?;
+        let Some(chunk) = chunk else { break };
+        let chunk = chunk.map_err(|_| bad_request("Incomplete scan"))?;
+        if chunk.len() > limit as usize - bytes.len() {
+            return Err(too_large());
+        }
+        if !chunk.is_empty() {
+            bytes.extend_from_slice(&chunk);
+            deadline = tokio::time::Instant::now() + IDLE;
+        }
+    }
     searchable_response(permit, move |cancel| {
-        let (export, text) = options.searchable_scan(bytes.into(), Some(cancel))?;
+        let (export, text) = options.searchable_scan(bytes, Some(cancel))?;
         Ok((export, Some(text)))
     })
     .await
@@ -4795,6 +4810,42 @@ mod tests {
                 .next()
                 .is_none()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn searchable_scan_times_out_only_when_stalled_and_releases_the_slot() {
+        let app = Arc::new(App::new(
+            "/nonexistent".into(),
+            "web".into(),
+            "secret".into(),
+            "session".into(),
+        ));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let req = scan_request("eng", Body::from_stream(ChunkStream(rx)));
+        let task = tokio::spawn(scan_preview(
+            app.clone(),
+            req,
+            ocr::Options::for_tests("eng"),
+        ));
+
+        // Keep sending for longer than the old two-minute request deadline.
+        // Reserving the only channel slot waits until each chunk is read.
+        for _ in 0..7 {
+            tx.send(Ok(vec![1; 1024])).await.unwrap();
+            drop(tx.reserve().await.unwrap());
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            assert!(app.searchable.try_lock().is_err());
+        }
+        // Empty frames do not count as progress. Ten seconds remain.
+        tx.send(Ok(Vec::new())).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(11), task)
+            .await
+            .expect("stalled scan still running")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::REQUEST_TIMEOUT);
+        assert!(tx.is_closed());
+        assert!(app.searchable.try_lock().is_ok());
     }
 
     #[tokio::test]
