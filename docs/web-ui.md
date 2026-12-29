@@ -129,19 +129,17 @@ to create the store. Open the web UI and choose **Scan** beside
 2. Open a thumbnail to [review the pages](#reviewing-a-scan). Check
    the order, all four edges and the smallest print at high zoom.
    Retake blurred pages while you still have the paper in front of you.
-3. Choose **Save** to preview the file size. Enter a name or try
-   **Suggest name**. Check the destination and **OCR new scans** if you
-   want to search the text in Castle. [Save the PDF](#saving-a-scan)
-   or choose **Save and scan next** for another document.
-4. Once the [OCR job](#ocr) finishes, open **Search** and try a distinctive
-   word from the page. Open the result and choose
-   [**Export searchable PDF**](#searchable-pdf-export) → **Download copy**
-   to search and select text in a PDF reader. Ordinary **Download** gives
-   you the saved image PDF.
+3. Choose **Save**, enter a name or try **Suggest name**, and check the
+   destination. Tick **Save as searchable PDF**. This sends the whole PDF
+   to the computer running Castle for [temporary processing](#scan-privacy).
+4. Check **Recognized text** against the paper. If words are wrong, change
+   the languages or go **Back** to rotate or retake the page.
+5. [Save the PDF](#saving-a-scan) or choose **Save and scan next**.
+   Try a distinctive word in **Search** right away. Use **Download** to
+   select and copy text in your PDF reader.
 
-Naming, indexing and exporting each run OCR separately on the computer
-running Castle. You can skip any of them. Check **About** for the
-[optional tools](install.md#optional-tools) before scanning a large batch.
+Check **About** for [Poppler and Tesseract](install.md#optional-tools)
+before scanning a large batch.
 
 ### Capturing pages
 
@@ -176,8 +174,8 @@ running Castle. You can skip any of them. Check **About** for the
   If the default camera is busy, choose another in **Camera settings**.
   Hiding the tab pauses the camera. Returning to the tab restarts it.
 - The browser captures full video frames, usually as JPEG. With **This camera**,
-  pages stay in this tab until you request OCR for a name or save. Naming
-  sends only the top 40% of the first reviewed page to Castle. Detection
+  pages stay in this tab until you request a name, prepare a searchable
+  PDF or save. See [Scan privacy](#scan-privacy). Detection
   always compares small previews locally in memory. A scan can hold 100
   pages or 128 MiB of originals, whichever comes first. In a Chromium
   test with a synthetic 4K document and varying camera noise, 28–36 noisy
@@ -308,10 +306,10 @@ New shots use the last preset you chose in **Preset**.
 Wait for the last thumbnail, then choose **Save** beside the strip. The
 camera stops. With a paired phone, Save waits while the desktop receives
 a page. Opening the save screen pauses the phone and cancels any shots
-that have yet to reach the desktop. Castle builds the PDF in this tab in
-thumbnail order and shows its final size. **Back** or Escape returns to
-your pages without saving and keeps the pairing. A successful save ends
-pairing. Use a fresh QR code for the next document.
+that have yet to reach the desktop. The tab assembles an image PDF in
+thumbnail order and shows the final size. **Back** or Escape returns
+to your pages without saving and keeps the pairing. A successful save
+ends pairing. Use a fresh QR code for the next document.
 
 - Edit the timestamped name. Castle adds `.pdf` if needed. The suggested
   folder is `/Scans`. Device, folder, tags and OCR work as in
@@ -321,9 +319,9 @@ pairing. Use a fresh QR code for the next document.
   sends only the top 40% of the first reviewed PDF page to the computer
   running Castle. Tesseract reads it in memory. Castle keeps no draft.
   The naming languages carry over within this batch, independently of
-  **OCR new scans**, which runs after saving.
+  the languages for searchable PDFs.
 - Check the heading and date before choosing **Use suggested name**.
-  You can edit the name or save immediately, even while OCR runs.
+  You can edit the name or save immediately, even while naming runs.
   Castle looks for a heading and a single date with a four-digit year.
   It reads numeric dates and recognizes month names in English, German,
   French, Italian and Spanish when you select those languages.
@@ -336,6 +334,17 @@ pairing. Use a fresh QR code for the next document.
   for fine print or **Compact** for smaller files. The images in a PDF
   can total up to 128 MiB. Changing paper reuses the prepared images.
   Changing quality encodes them again.
+- **Save as searchable PDF** starts off. Tick it to embed selectable text
+  before saving. Choose up to eight installed languages, initially those
+  from [`ocr.languages`](config.md). Check the read-only **Recognized text**
+  page by page. Castle lists pages with no text and keeps their images.
+- Changing pages, paper, quality or languages discards the preview and
+  starts recognition again. **Cancel** stops recognition. Choose **Retry OCR**
+  to try again or untick the box to save the image PDF.
+- Both save buttons wait for the searchable PDF while the box is ticked.
+  Check the final size, including the text layer. The PDF can be up to
+  132 MiB. Castle uploads the exact PDF used for the preview and indexes
+  its embedded text immediately. **OCR new scans** has no effect on it.
 - **Save** uploads just the PDF by default. **Keep original captures**
   also saves the full-resolution images in page order. For `Report.pdf`,
   look in `Report/001.jpg`, `Report/002.jpg` and so on. Extensions follow
@@ -343,13 +352,14 @@ pairing. Use a fresh QR code for the next document.
   outside your crop. The browser may compress them. Sensor RAW is not
   guaranteed. Tags apply to all the files. Removing the PDF leaves the
   originals in the store and vice versa.
-- **OCR new scans** queues [OCR](#ocr) for a new PDF after ingest.
-  Search finds the recognized text in Castle. A regular export gives
-  you the image PDF as saved. For selectable text, [export a searchable copy](#searchable-pdf-export).
+- For an image-only PDF, **OCR new scans** queues [OCR](#ocr) after ingest.
+  This makes new scans searchable in Castle. For selectable text in a
+  separate download, [export a searchable copy](#searchable-pdf-export).
 - **Save and scan next** starts another document with a fresh name,
   empty strip and no undo history. It returns to **This camera**.
   The camera settings, preferred preset, filing details, paper, quality,
-  OCR and choice to keep originals carry over within this batch.
+  searchable PDF choice and languages, background OCR setting and choice
+  to keep originals carry over within this batch.
   The option to restore removed content resets
   after each document and when you go **Back** to review.
 
@@ -360,9 +370,9 @@ reply was lost. If the upload reports that you’re signed out, sign in
 again in another tab. **Retry** sends the files again.
 
 Once the PDF is confirmed, Retry keeps its exact bytes, name, device and
-folder. The paper and quality controls also lock. Turn off **Keep original
-captures** to finish without the remaining originals. To change the PDF
-or destination, go **Back** and start a separate save.
+folder. Paper, quality and searchable PDF settings lock. Retry skips
+recognition. Turn off **Keep original captures** to finish without the
+remaining originals. To change the PDF or destination, go **Back** and start a separate save.
 
 Castle accepts identical content at the same path and refuses to replace
 different content. Choose another name or folder for a collision.
@@ -379,6 +389,12 @@ folder can still occupy the name.
   sends the header before saving, even if you later cancel. With the
   **Original** preset this includes the top of the uncropped frame.
   The host processes that request in memory and discards the result.
+- **Save as searchable PDF** sends the **whole assembled PDF** to the
+  computer running Castle before you save, even if you later cancel.
+  While ticked, this happens again when you change the document or
+  recognition settings and when you open **Save** for the next scan.
+  Castle processes it in memory, returns the PDF and text to this tab,
+  and keeps neither on the server.
 - Only the final save actions file the PDF and any requested originals.
   Completed indexing OCR stays in the store. A searchable download
   stays wherever your browser saves it. Discarding a scan clears the
@@ -397,7 +413,10 @@ folder can still occupy the name.
 | Upload stopped | Keep the review open and [retry the same save](#saving-a-scan). Check for a saved PDF before starting over. |
 | No suggestion or wrong heading | Check the first page, orientation and languages. Small print can make a body line look like the title. Enter a name manually. |
 | The saved filename is missing from results | Clear search filters and check the destination in [Folders](#folders). Identical PDFs saved under different names share one search result. |
-| Search misses words in a saved PDF | Check the OCR queue. **OCR new scans** only queues new content. Open the PDF’s details and choose **OCR** if available. Neither naming nor searchable export adds text to the index. |
+| Searchable PDF unavailable | Check **About**, Tesseract language data and PDF support (`pdf.ttf`). If a preview or export is running, wait for it to finish and choose **Retry OCR**. |
+| No text or incorrect words | Check languages, orientation, focus and contrast. Retake unclear pages. If all pages are blank, untick **Save as searchable PDF** to save the images. |
+| Searchable PDF too large | Lower the quality or save fewer pages. Split the scan if the preview exceeds the 1 MiB indexing limit. |
+| Search misses words in a saved PDF | Check the embedded text with **Download**. For image PDFs, check the OCR queue or choose **OCR** in details if available. Naming and searchable export leave the index unchanged. |
 | Newly installed OCR tools or languages are missing | Finish saving any open scan and let running jobs finish. Restart `castle serve` or run `castle service restart`, then reopen the web UI. Check **About** for the tools and **OCR** for the languages. |
 
 ## Adding files
@@ -694,7 +713,10 @@ Extracts searchable text from scanned PDFs and photos of documents, as
 
 ### Searchable PDF export
 
-Open a scanned PDF’s details, choose **Export searchable PDF**, check the
+For a [scan saved as a searchable PDF](#saving-a-scan), use **Download**
+directly. Its text is already embedded.
+
+For an image PDF, open its details, choose **Export searchable PDF**, check the
 languages and select **Download copy**. Keep the dialog open while Castle
 reads the pages. Long scans can take several minutes. Closing the dialog
 cancels the export. **Download** still gives you the exact original.
@@ -703,7 +725,8 @@ cancels the export. **Download** still gives you the exact original.
   without word positions, so it runs OCR for each export. The downloaded
   `-searchable.pdf` adds invisible, selectable text over the scan. Check
   copied text against the image, especially columns or sideways print.
-- The Castle server processes pages locally in memory, one export at a time.
+- Castle prepares one searchable PDF at a time in memory. Exports and
+  scan previews share this limit.
   It sends the original bytes followed by the text layer. The browser holds
   the complete download and keeps its URL for 40 seconds to allow slow starts.
   The stored PDF, saved OCR and search index stay unchanged. Deleting a scan
@@ -1014,8 +1037,9 @@ may serve something else by now. For port 8071:
   `tesseract` and, for some photos, `ffmpeg` directly without a shell.
   They use installed languages and run locally. For scan naming,
   `POST /api/ocr/scan-header` runs `tesseract` on the header pixels in
-  memory. Searchable export also parses stored PDFs inside the Castle
-  process with `lopdf`.
+  memory. Searchable export and `POST /api/ocr/scan-pdf` parse PDFs
+  inside the Castle process with `lopdf`. The latter accepts an unsaved
+  scan and returns the searchable PDF with its text preview.
 - Only images (excluding SVG), video, audio, and PDFs render inline; everything
   else downloads.
 - The UI serves with `Content-Security-Policy: default-src 'self'`.

@@ -356,8 +356,13 @@ first one ingested wins.
 
 ## OCR
 
-Scanned PDFs have no text layer. `ingest` and `reindex` report how many they
-found; `castle find --mime application/pdf --no-text` lists them.
+Image-only scans lack a text layer. `ingest` and `reindex` report how many
+they found. Use `castle find --mime application/pdf --no-text` to list them.
+
+When you [save a scan as a searchable PDF](web-ui.md#saving-a-scan), Castle
+embeds the text before ingest. The preview, `ingest` and `reindex` all read
+the PDF with `pdftotext`. This needs no background OCR job or separate
+`ocr/` entry.
 
 OCR uses poppler (`pdfinfo`, `pdftoppm`) and `tesseract`, covering up to the
 first 100 pages of a PDF:

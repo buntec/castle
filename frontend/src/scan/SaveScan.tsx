@@ -22,6 +22,7 @@ import {
   type Paper,
   type Quality,
 } from './pdf';
+import {useSearchableScan} from './SearchableScan';
 import {SuggestName} from './SuggestName';
 import type {Page} from './pages';
 import {
@@ -39,7 +40,10 @@ export function useBatch(onBack: () => void) {
   const [paper, setPaper] = useState<Paper>('Auto');
   const [quality, setQuality] = useState<Quality>('High');
   const [keep, setKeep] = useState(false);
-  const namingLanguages = useLangs(useOcr()?.languages ?? null);
+  const [searchable, setSearchable] = useState(false);
+  const languages = useOcr()?.languages ?? null;
+  const namingLanguages = useLangs(languages);
+  const scanLanguages = useLangs(languages);
   const filing = useFiling('/Scans', open);
   return {
     open,
@@ -53,6 +57,9 @@ export function useBatch(onBack: () => void) {
     setKeep,
     filing,
     namingLanguages,
+    searchable,
+    setSearchable,
+    scanLanguages,
     show: () => {
       if (name == null) setName(scanName());
       setOpen(true);
@@ -117,6 +124,15 @@ export function SaveScan({
   const [progress, setProgress] = useState<SaveProgress | null>(null);
   const [failure, setFailure] = useState<(Outcome & {total: number}) | null>(null);
   const locked = !!failure?.saved;
+  const scan = useSearchableScan(
+    pdf.blob,
+    pages.length,
+    batch.searchable,
+    batch.setSearchable,
+    batch.scanLanguages,
+    locked,
+  );
+  const blob = failure?.saved?.entries[0].file ?? scan.blob;
   const controller = useRef<AbortController | null>(null);
   const form = useRef<HTMLElement>(null);
   const focusName = () => form.current?.querySelector('input')?.focus();
@@ -126,16 +142,16 @@ export function SaveScan({
   }, []);
   const originals = keep ? pages : [];
   const {paths, error} = destinations(batch.name ?? '', filing.prefix ?? '', originals);
-  const total = originals.reduce((size, p) => size + p.original.size, pdf.blob?.size ?? 0);
-  const ready = !!paths && !!pdf.blob && !!options && !filing.loading;
+  const total = originals.reduce((size, p) => size + p.original.size, blob?.size ?? 0);
+  const ready = !!paths && !!blob && !!options && !filing.loading;
 
   async function save(next: boolean) {
-    if (!ready || !paths || !options || !pdf.blob || controller.current) return;
+    if (!ready || !paths || !options || !blob || controller.current) return;
     let entries;
     try {
       entries = failure?.saved
         ? failure.saved.entries.slice(0, paths.length)
-        : scanEntries(paths, pdf.blob, pages);
+        : scanEntries(paths, blob, pages);
     } catch {
       // The browser can refuse to create File objects, e.g. under memory pressure.
       setFailure({
@@ -149,9 +165,10 @@ export function SaveScan({
     }
     const upload = new AbortController();
     controller.current = upload;
-    setFailure(null);
+    if (!locked) setFailure(null);
     filing.rememberDevice();
-    const result = await saveScan(entries, options, upload.signal, setProgress, failure);
+    const destination = batch.searchable ? {...options, ocr: false} : options;
+    const result = await saveScan(entries, destination, upload.signal, setProgress, failure);
     if (!form.current) return;
     controller.current = null;
     setProgress(null);
@@ -173,6 +190,8 @@ export function SaveScan({
     onSaved(next, `Saved ${options.prefix}${paths[0]}${extra}. ${result.ocr}`);
   }
 
+  const status = blob ? 'PDF ready' : pdf.blob ? scan.status : 'Preparing PDF';
+
   return (
     <Dialog
       isOpen
@@ -181,7 +200,8 @@ export function SaveScan({
       padding={0}
       onOpenChange={(open) => {
         if (!open && !controller.current) batch.back();
-      }}>
+      }}
+    >
       <section
         style={{
           margin: 'auto',
@@ -192,7 +212,8 @@ export function SaveScan({
           gridTemplateColumns: 'minmax(0, 1fr)',
           gridTemplateRows: 'auto minmax(0, 1fr) auto',
           gap: 'var(--spacing-3)',
-        }}>
+        }}
+      >
         <HStack hAlign="between" vAlign="center">
           <Button label="Back" isDisabled={!!progress} onClick={batch.back} />
           <Text weight="medium">Save scan</Text>
@@ -203,9 +224,10 @@ export function SaveScan({
         <section
           ref={form}
           inert={!!progress}
-          style={{overflow: 'auto', padding: 'var(--spacing-1)'}}>
+          style={{overflow: 'auto', padding: 'var(--spacing-1)'}}
+        >
           <VStack gap={3}>
-            {failure && (
+            {failure && !progress && (
               <Banner
                 status="error"
                 role="alert"
@@ -252,7 +274,8 @@ export function SaveScan({
                 display: 'grid',
                 gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
                 gap: 'var(--spacing-3)',
-              }}>
+              }}
+            >
               <Selector
                 label="Paper size"
                 isReadOnly={locked}
@@ -270,13 +293,14 @@ export function SaveScan({
                 onChange={(value) => batch.setQuality(value as Quality)}
               />
             </section>
+            {scan.fields}
             {!filing.loading && !info && (
               <Banner
                 status="warning"
                 title="Could not load the OCR default or free space. Check the OCR setting before saving."
               />
             )}
-            {filing.fields(locked)}
+            {filing.fields(locked, batch.searchable)}
             <InfoCheckbox
               label="Keep original captures"
               value={keep}
@@ -298,8 +322,7 @@ export function SaveScan({
         <VStack gap={2}>
           <VisuallyHidden as="section">
             <output aria-live="polite" aria-atomic="true">
-              {progress?.phase ??
-                (failure || pdf.error ? '' : pdf.blob ? 'PDF ready' : 'Preparing PDF')}
+              {progress?.phase ?? (failure || pdf.error ? '' : status)}
             </output>
           </VisuallyHidden>
           {pdf.error ? (
@@ -312,9 +335,11 @@ export function SaveScan({
           ) : (
             <Text>
               {progress?.detail ||
-                (pdf.blob
-                  ? `PDF · ${bytes(pdf.blob.size)}${keep ? ' · ' + bytes(total) + ' total' : ''}`
-                  : `Preparing page ${pdf.page} of ${pages.length}…`)}
+                (blob
+                  ? `PDF · ${bytes(blob.size)}${keep ? ' · ' + bytes(total) + ' total' : ''}`
+                  : pdf.blob
+                    ? status
+                    : `Preparing page ${pdf.page} of ${pages.length}…`)}
             </Text>
           )}
           <HStack hAlign="end" wrap="wrap" gap={2}>
