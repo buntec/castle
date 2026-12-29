@@ -123,8 +123,14 @@ function RecognizedText({preview}: {preview: Preview}) {
       <section
         aria-label="Recognized text"
         tabIndex={0}
-        style={{maxHeight: '30dvh', overflow: 'auto', overflowWrap: 'anywhere'}}
-      >
+        style={{
+          maxHeight: '30dvh',
+          overflow: 'auto',
+          overflowWrap: 'anywhere',
+          border: 'thin solid var(--color-border-emphasized)',
+          borderRadius: 'var(--radius-element)',
+          padding: 'var(--spacing-2)',
+        }}>
         <VStack gap={3}>
           {preview.pages.map((page, i) => (
             <VStack key={i} gap={1}>

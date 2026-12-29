@@ -200,8 +200,7 @@ export function SaveScan({
       padding={0}
       onOpenChange={(open) => {
         if (!open && !controller.current) batch.back();
-      }}
-    >
+      }}>
       <section
         style={{
           margin: 'auto',
@@ -212,8 +211,7 @@ export function SaveScan({
           gridTemplateColumns: 'minmax(0, 1fr)',
           gridTemplateRows: 'auto minmax(0, 1fr) auto',
           gap: 'var(--spacing-3)',
-        }}
-      >
+        }}>
         <HStack hAlign="between" vAlign="center">
           <Button label="Back" isDisabled={!!progress} onClick={batch.back} />
           <Text weight="medium">Save scan</Text>
@@ -224,8 +222,7 @@ export function SaveScan({
         <section
           ref={form}
           inert={!!progress}
-          style={{overflow: 'auto', padding: 'var(--spacing-1)'}}
-        >
+          style={{overflow: 'auto', padding: 'var(--spacing-1)'}}>
           <VStack gap={3}>
             {failure && !progress && (
               <Banner
@@ -274,8 +271,7 @@ export function SaveScan({
                 display: 'grid',
                 gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
                 gap: 'var(--spacing-3)',
-              }}
-            >
+              }}>
               <Selector
                 label="Paper size"
                 isReadOnly={locked}
