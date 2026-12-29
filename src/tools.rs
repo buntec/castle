@@ -93,17 +93,22 @@ pub const ALL: [&Tool; 6] = [&PDFTOTEXT, &PDFINFO, &DJVUTXT, &FFPROBE, &FFMPEG, 
 /// as text. Returns None when the tool is missing, fails without output, times
 /// out without output, or produces only whitespace.
 pub fn extract_text(tool: &Tool, file: &Path, limit: u64) -> Option<String> {
-    let Some(exe) = tool.path() else {
+    let Some(cmd) = text_command(tool, file) else {
         tool.skipped.fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    let mut cmd = Command::new(exe);
+    let text = capture(cmd, tool.name, file, limit, TIMEOUT)?.stdout;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Use the same extraction settings for ingest and in-memory scan previews.
+pub fn text_command(tool: &Tool, file: &Path) -> Option<Command> {
+    let mut cmd = Command::new(tool.path()?);
     cmd.args(tool.args).arg(file);
     if tool.name == "pdftotext" {
         cmd.arg("-"); // write to stdout
     }
-    let text = capture(cmd, tool.name, file, limit, TIMEOUT)?.stdout;
-    (!text.trim().is_empty()).then_some(text)
+    Some(cmd)
 }
 
 /// The content of entry `name` of the archive `file`, unpacked by `tool`
@@ -169,7 +174,7 @@ pub fn capture_bytes(
     limit: u64,
     timeout: Duration,
 ) -> Option<Output<Vec<u8>>> {
-    capture_with(cmd, name, file, limit, timeout, None, None)
+    capture_with(cmd, name, file, limit, timeout, &[], None)
 }
 
 /// `capture_bytes`, with `input` written to the command's standard input,
@@ -180,10 +185,10 @@ pub fn capture_with(
     file: &Path,
     limit: u64,
     timeout: Duration,
-    input: Option<Vec<u8>>,
+    input: &[&[u8]],
     cancel: Option<&AtomicBool>,
 ) -> Option<Output<Vec<u8>>> {
-    let stdin = if input.is_some() {
+    let stdin = if !input.is_empty() {
         Stdio::piped()
     } else {
         Stdio::null()
@@ -203,54 +208,57 @@ pub fn capture_with(
     // Written in a thread: the tool may write output before it has read
     // all of its input. A tool that exits early closes the pipe, which
     // ends the write with an error that does not matter.
-    let writer = match (input, child.stdin.take()) {
-        (Some(bytes), Some(mut pipe)) => Some(std::thread::spawn(move || {
-            use std::io::Write;
-            let _ = pipe.write_all(&bytes);
-        })),
-        _ => None,
-    };
-
-    // Read in a thread so the timeout below applies. Dropping the pipe after
-    // `limit` bytes makes the tool exit instead of blocking on a full pipe.
-    let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.take(limit).read_to_end(&mut buf);
-        buf
-    });
-
-    let mut timed_out = false;
-    let success = match wait(&mut child, timeout, cancel) {
-        Waited::Exited(status) => status.success(),
-        Waited::TimedOut => {
-            timed_out = true;
-            say!(
-                "warn: {}: {name} timed out after {}s; keeping partial output",
-                file.display(),
-                timeout.as_secs()
-            );
-            let _ = child.kill();
-            let _ = child.wait();
-            false
+    // Borrow chunks so even a large PDF can be piped repeatedly without copies.
+    std::thread::scope(|scope| {
+        if let Some(mut pipe) = child.stdin.take() {
+            scope.spawn(move || {
+                use std::io::Write;
+                for part in input {
+                    if pipe.write_all(part).is_err() {
+                        break;
+                    }
+                }
+            });
         }
-        Waited::Cancelled => {
-            let _ = child.kill();
-            let _ = child.wait();
-            false
-        }
-        Waited::Failed => false,
-    };
-    if let Some(w) = writer {
-        let _ = w.join();
-    }
-    let buf = reader.join().ok()?;
-    let truncated = limit > 0 && buf.len() as u64 >= limit;
-    Some(Output {
-        stdout: buf,
-        success,
-        truncated,
-        timed_out,
+
+        // Read in a thread so the timeout below applies. Dropping the pipe after
+        // `limit` bytes makes the tool exit instead of blocking on a full pipe.
+        let stdout = child.stdout.take()?;
+        let reader = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.take(limit).read_to_end(&mut buf);
+            buf
+        });
+
+        let mut timed_out = false;
+        let success = match wait(&mut child, timeout, cancel) {
+            Waited::Exited(status) => status.success(),
+            Waited::TimedOut => {
+                timed_out = true;
+                say!(
+                    "warn: {}: {name} timed out after {}s; keeping partial output",
+                    file.display(),
+                    timeout.as_secs()
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                false
+            }
+            Waited::Cancelled => {
+                let _ = child.kill();
+                let _ = child.wait();
+                false
+            }
+            Waited::Failed => false,
+        };
+        let buf = reader.join().ok()?;
+        let truncated = limit > 0 && buf.len() as u64 >= limit;
+        Some(Output {
+            stdout: buf,
+            success,
+            truncated,
+            timed_out,
+        })
     })
 }
 
@@ -445,7 +453,7 @@ pub mod tests {
             Path::new("-"),
             1024,
             TIMEOUT,
-            Some(b"piped".to_vec()),
+            &[b"pi", b"ped"],
             None,
         )
         .unwrap();
@@ -462,7 +470,7 @@ pub mod tests {
             Path::new("-"),
             10,
             TIMEOUT,
-            None,
+            &[],
             Some(&cancel),
         );
         let out = out.unwrap();

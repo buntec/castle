@@ -88,6 +88,29 @@ struct Tools {
     tesseract: PathBuf,
 }
 
+/// Poppler reads a stored file by path or an unsaved scan from stdin.
+#[derive(Clone, Copy)]
+struct Pdf<'a> {
+    path: &'a Path,
+    stdin: Option<&'a [u8]>,
+}
+
+impl<'a> Pdf<'a> {
+    fn new(path: Option<&'a Path>, bytes: &'a [u8]) -> Self {
+        match path {
+            Some(path) => Self::file(path),
+            None => Self {
+                path: Path::new("-"),
+                stdin: Some(bytes),
+            },
+        }
+    }
+
+    fn file(path: &'a Path) -> Self {
+        Self { path, stdin: None }
+    }
+}
+
 /// Width and height in points, by page number.
 type PageSizes = HashMap<u32, (f64, f64)>;
 
@@ -248,7 +271,7 @@ impl Options {
             file,
             limit,
             PAGE_TIMEOUT,
-            Some(image),
+            &[&image],
             cancel,
         )?;
         if !(out.success || out.truncated) {
@@ -264,7 +287,7 @@ impl Options {
         if is_cancelled(cancel) {
             return Recognized::failed("cancelled".into());
         }
-        let Some((pages, sizes)) = self.page_info(pdf, cancel) else {
+        let Some((pages, sizes)) = self.page_info(Pdf::file(pdf), cancel) else {
             say!("warn: {}: pdfinfo cannot read it; not OCRed", pdf.display());
             return Recognized::failed("pdfinfo cannot read it".into());
         };
@@ -319,7 +342,7 @@ impl Options {
         cancel: Cancel,
     ) -> Result<String, String> {
         let cancelled = || is_cancelled(cancel);
-        let Some(png) = self.render_page(pdf, page, size, false, cancel) else {
+        let Some(png) = self.render_page(Pdf::file(pdf), page, size, false, cancel) else {
             if cancelled() {
                 return Err("cancelled".into());
             }
@@ -338,7 +361,7 @@ impl Options {
 
     fn render_page(
         &self,
-        pdf: &Path,
+        pdf: Pdf<'_>,
         page: u32,
         size: Option<(f64, f64)>,
         crop: bool,
@@ -356,14 +379,14 @@ impl Options {
             None => render.args(["-scale-to", &MAX_SIDE.to_string()]),
         };
         // No output root: the page goes to stdout.
-        render.args(["-f", &page_s, "-l", &page_s]).arg(pdf);
+        render.args(["-f", &page_s, "-l", &page_s]).arg(pdf.path);
         tools::capture_with(
             render,
             "pdftoppm",
-            pdf,
+            pdf.path,
             MAX_PAGE_BYTES,
             PAGE_TIMEOUT,
-            None,
+            pdf.stdin.as_slice(),
             cancel,
         )
         .filter(|o| o.success && !o.truncated && !o.stdout.is_empty())
@@ -372,16 +395,17 @@ impl Options {
 
     /// The number of pages, and the size in points of each of the first
     /// `MAX_PAGES`.
-    fn page_info(&self, pdf: &Path, cancel: Cancel) -> Option<(u32, PageSizes)> {
+    fn page_info(&self, pdf: Pdf<'_>, cancel: Cancel) -> Option<(u32, PageSizes)> {
         let mut cmd = Command::new(&self.tools.pdfinfo);
-        cmd.args(["-f", "1", "-l", &MAX_PAGES.to_string()]).arg(pdf);
+        cmd.args(["-f", "1", "-l", &MAX_PAGES.to_string()])
+            .arg(pdf.path);
         let out = tools::capture_with(
             cmd,
             "pdfinfo",
-            pdf,
+            pdf.path,
             256 * 1024,
             tools::TIMEOUT,
-            None,
+            pdf.stdin.as_slice(),
             cancel,
         )?;
         let info = String::from_utf8_lossy(&out.stdout);
@@ -510,7 +534,7 @@ pub fn scan_header(jpeg: &[u8], langs: &str, cancel: &AtomicBool) -> Option<Vec<
         Path::new("scan"),
         1 << 20,
         Duration::from_secs(15),
-        Some(pgm),
+        &[&pgm],
         Some(cancel),
     )?;
     out.success

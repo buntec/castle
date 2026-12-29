@@ -11,11 +11,11 @@ use lopdf::{
     Dictionary, Document, IncrementalDocument, LoadOptions, Object, ObjectId, Stream, dictionary,
 };
 
-use super::{Cancel, MAX_PAGES, Options, PAGE_TIMEOUT, is_cancelled};
+use super::{Cancel, MAX_PAGES, Options, PAGE_TIMEOUT, Pdf, is_cancelled};
 use crate::tools::{self, PDFTOTEXT};
 
 // Leave room above the scanner's 128 MiB of JPEGs for PDF structure.
-const MAX_INPUT: u64 = 132 << 20;
+pub const MAX_INPUT: u64 = 132 << 20;
 const MAX_LAYER: u64 = 2 << 20;
 
 pub struct Export {
@@ -38,6 +38,7 @@ impl AsRef<[u8]> for Original {
 // for xref offsets. Only collect the suffix, even across split writes.
 struct Update {
     skip: usize,
+    limit: usize,
     bytes: Vec<u8>,
 }
 
@@ -45,6 +46,11 @@ impl Write for Update {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let n = self.skip.min(data.len());
         self.skip -= n;
+        if self.bytes.len() + data.len() - n > self.limit {
+            return Err(io::Error::other(
+                "Searchable PDF exceeds 132 MiB. Lower the quality or save fewer pages.",
+            ));
+        }
         self.bytes.extend_from_slice(&data[n..]);
         Ok(data.len())
     }
@@ -60,6 +66,53 @@ impl Options {
             pdf.metadata()?.len() <= MAX_INPUT,
             "Searchable export supports PDFs up to 132 MiB"
         );
+        let count = self.check_pdf(Pdf::file(pdf), cancel)?;
+        self.add_layers(Some(pdf), std::fs::read(pdf)?, count, cancel)
+    }
+
+    /// Read back the finished PDF exactly as ingest will. Poppler ends each
+    /// page (including empty ones) with a form feed. Keep those separators.
+    pub fn searchable_scan(&self, bytes: Vec<u8>, cancel: Cancel) -> Result<(Export, String)> {
+        ensure!(bytes.len() as u64 <= MAX_INPUT, "Scan exceeds 132 MiB");
+        let count = self.check_pdf(Pdf::new(None, &bytes), cancel)?;
+        let mut export = self.add_layers(None, bytes, count, cancel)?;
+        let stdin = Path::new("-");
+        let cmd = tools::text_command(&PDFTOTEXT, stdin).context("Install pdftotext (Poppler)")?;
+        let out = tools::capture_with(
+            cmd,
+            "pdftotext",
+            stdin,
+            crate::extract::MAX_TEXT + 1,
+            tools::TIMEOUT,
+            &[export.original.as_ref(), &export.update],
+            cancel,
+        )
+        .context("Could not read the searchable PDF")?;
+        ensure!(
+            !out.truncated,
+            "Recognized text exceeds the 1 MiB indexing limit. Save fewer pages."
+        );
+        ensure!(out.success, "Could not read the searchable PDF");
+        let text = String::from_utf8(out.stdout)?;
+        let pages = text.strip_suffix('\x0c').context("Incomplete PDF text")?;
+        ensure!(
+            pages.split('\x0c').count() == count as usize,
+            "Incomplete PDF text"
+        );
+        ensure!(
+            !text.trim().is_empty(),
+            "No text recognized. Check the languages and page orientation."
+        );
+        export.empty_pages = pages
+            .split('\x0c')
+            .enumerate()
+            .filter(|(_, page)| page.trim().is_empty())
+            .map(|(i, _)| i as u32 + 1)
+            .collect();
+        Ok((export, text))
+    }
+
+    fn check_pdf(&self, pdf: Pdf<'_>, cancel: Cancel) -> Result<u32> {
         let (count, _) = self
             .page_info(pdf, cancel)
             .context("pdfinfo could not read this PDF")?;
@@ -69,9 +122,17 @@ impl Options {
         );
         // The file might have been indexed without Poppler. Don't double text.
         let mut check = Command::new(PDFTOTEXT.path().context("Install pdftotext (Poppler)")?);
-        check.args(["-q", "-nopgbrk"]).arg(pdf).arg("-");
-        let text = tools::capture_with(check, "pdftotext", pdf, 4096, tools::TIMEOUT, None, cancel)
-            .context("Could not run pdftotext")?;
+        check.args(["-q", "-nopgbrk"]).arg(pdf.path).arg("-");
+        let text = tools::capture_with(
+            check,
+            "pdftotext",
+            pdf.path,
+            4096,
+            tools::TIMEOUT,
+            pdf.stdin.as_slice(),
+            cancel,
+        )
+        .context("Could not run pdftotext")?;
         ensure!(
             !text.truncated && text.stdout.iter().all(u8::is_ascii_whitespace),
             "This PDF already has text. Use Download instead."
@@ -79,7 +140,16 @@ impl Options {
         ensure!(text.success, "pdftotext could not check this PDF");
 
         ensure!(!is_cancelled(cancel), "Cancelled");
-        let bytes = std::fs::read(pdf)?;
+        Ok(count)
+    }
+
+    fn add_layers(
+        &self,
+        path: Option<&Path>,
+        bytes: Vec<u8>,
+        count: u32,
+        cancel: Cancel,
+    ) -> Result<Export> {
         let doc = Document::load_mem_with_options(
             &bytes,
             LoadOptions {
@@ -116,7 +186,7 @@ impl Options {
             ensure!(!is_cancelled(cancel), "Cancelled");
             let number = i as u32 + 1;
             if !self
-                .add_layer(&mut copy, id, pdf, number, cancel)
+                .add_layer(&mut copy, id, path, number, cancel)
                 .with_context(|| format!("Page {number}"))?
             {
                 empty_pages.push(number);
@@ -126,9 +196,16 @@ impl Options {
             empty_pages.len() < count as usize,
             "No text recognized. Check the languages and page orientation."
         );
-        ensure!(pdf.is_file(), "The PDF was removed during export");
+        if let Some(pdf) = path {
+            ensure!(pdf.is_file(), "The PDF was removed during export");
+        }
         let mut update = Update {
             skip: copy.get_prev_documents_bytes().len(),
+            limit: if path.is_none() {
+                MAX_INPUT as usize - copy.get_prev_documents_bytes().len()
+            } else {
+                usize::MAX
+            },
             bytes: Vec::new(),
         };
         copy.save_to(&mut update)?;
@@ -148,10 +225,11 @@ impl Options {
         &self,
         copy: &mut IncrementalDocument,
         id: ObjectId,
-        pdf: &Path,
+        path: Option<&Path>,
         number: u32,
         cancel: Cancel,
     ) -> Result<bool> {
+        let pdf = Pdf::new(path, copy.get_prev_documents_bytes());
         let doc = copy.get_prev_documents();
         let area = Area::read(doc, id)?;
         let png = self
@@ -177,10 +255,10 @@ impl Options {
         let out = tools::capture_with(
             cmd,
             "tesseract",
-            pdf,
+            pdf.path,
             MAX_LAYER,
             PAGE_TIMEOUT,
-            Some(png),
+            &[&png],
             cancel,
         )
         .filter(|o| o.success && !o.truncated)
@@ -374,7 +452,7 @@ impl Area {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ocr::tests::real;
     use crate::store::tests::temp_dir;
@@ -403,6 +481,18 @@ mod tests {
     }
 
     #[test]
+    fn scan_size_limit_includes_the_update() {
+        let mut update = Update {
+            skip: 4,
+            limit: 2,
+            bytes: Vec::new(),
+        };
+        update.write_all(b"scan12").unwrap();
+        assert!(update.write_all(b"3").is_err());
+        assert_eq!(update.bytes, b"12");
+    }
+
+    #[test]
     fn inline_images_need_no_existing_resources() {
         let mut doc = Document::new();
         for page in [
@@ -426,7 +516,7 @@ mod tests {
 
     // One ordinary page, the same image on a smaller, rotated and cropped
     // page with inherited resources, then a blank page.
-    fn mixed_scan(dir: &Path) -> std::path::PathBuf {
+    pub(crate) fn mixed_scan(dir: &Path) -> std::path::PathBuf {
         let scan = scanned_pdf(dir, "Market Square").unwrap();
         let mut doc = Document::load_mem(&scan).unwrap();
         let width = doc.add_object(612);

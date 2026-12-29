@@ -13,6 +13,7 @@ Common tasks live in the [`justfile`](../justfile); run `just` to list them.
 | `just dev` | Seed the store if missing, then start the backend and Vite with hot reload. If seeding fails, start empty. Use `just try <dirs>` to add files or `just reset` to retry on the next run. |
 | `just check-frontend` | Type-check, test, and run `astryx doctor` on `frontend/` |
 | `bun scripts/readme-video/check-bulk-actions.ts` | Check bulk actions and the similarity slider in Chromium while `just dev` runs with the demo samples. |
+| `bun scripts/readme-video/check-searchable-scan.ts` | Check PDF rendering, stale OCR previews, when Save is enabled, image-only saving and byte-identical retries in Chromium. Requires `just dev`, Poppler and Tesseract with English data. Uses a simulated camera and real OCR with stubbed store uploads. |
 | `just docs` | Serve the docs website locally with live reload |
 | `just docs-build` | Check, test, build the docs site, and verify links and anchors |
 | `just places` | Regenerate `data/places.tsv` and `data/countries.tsv` |

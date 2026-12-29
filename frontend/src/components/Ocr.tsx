@@ -35,11 +35,13 @@ export function useLangs(languages: OcrLanguages | null): [string[], (l: string[
 }
 
 export function LanguagePicker({
+  label = 'Languages',
   languages,
   value,
   onChange,
   isDisabled,
 }: {
+  label?: string;
   languages: OcrLanguages;
   value: string[];
   onChange: (l: string[]) => void;
@@ -47,7 +49,7 @@ export function LanguagePicker({
 }) {
   return (
     <MultiSelector
-      label="Languages"
+      label={label}
       size="sm"
       labelTooltip="Of the text, as tesseract has them installed"
       options={languages.languages}

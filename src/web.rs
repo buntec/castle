@@ -41,6 +41,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -532,6 +533,7 @@ fn router_for(app: Shared, side: Side) -> Router {
         .route("/ocr", get(ocr_list).post(ocr_start))
         .route("/ocr/languages", get(ocr_languages))
         .route("/ocr/scan-header", post(scan_header))
+        .route("/ocr/scan-pdf", post(scan_pdf))
         .route("/ocr/cancel-waiting", post(ocr_cancel_waiting))
         .route("/ocr/{id}/cancel", post(ocr_cancel))
         .route(
@@ -2254,14 +2256,7 @@ async fn scan_header(
     .map_err(|_| unavailable())?
     .map_err(|_| bad_request("Cannot read scan"))?;
 
-    #[derive(Default)]
-    struct Cancel(Arc<std::sync::atomic::AtomicBool>);
-    impl Drop for Cancel {
-        fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    let guard = Cancel::default();
+    let guard = CancelOnDrop::default();
     let cancel = guard.0.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -2378,19 +2373,85 @@ async fn searchable(
     searchable_download(app, hash, options).await
 }
 
+#[derive(Default)]
+struct CancelOnDrop(Arc<AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+type SearchablePermit = tokio::sync::OwnedMutexGuard<()>;
+
+fn searchable_permit(app: &Shared) -> Result<SearchablePermit, ApiError> {
+    app.searchable.clone().try_lock_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Another searchable PDF is being prepared. Try again shortly.",
+        )
+    })
+}
+
+async fn scan_pdf(
+    State(app): State<Shared>,
+    Query(q): Query<ScanLanguage>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let options = ocr_options(&app, Some(q.lang.replace(' ', "+"))).await?;
+    scan_preview(app, req, options).await
+}
+
+async fn scan_preview(
+    app: Shared,
+    req: Request,
+    options: ocr::Options,
+) -> Result<Response, ApiError> {
+    let permit = searchable_permit(&app)?;
+    let limit = ocr::searchable::MAX_INPUT;
+    let too_large = || ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "Scan exceeds 132 MiB");
+    let length = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|h| h.to_str().ok()?.parse::<u64>().ok())
+        .unwrap_or(0);
+    if length > limit {
+        return Err(too_large());
+    }
+    // A large scan on a mobile link can take minutes. Release the shared
+    // export slot if the upload stops making progress.
+    const IDLE: Duration = Duration::from_secs(30);
+    let mut bytes = Vec::with_capacity(length as usize);
+    let mut stream = req.into_body().into_data_stream();
+    let mut deadline = tokio::time::Instant::now() + IDLE;
+    loop {
+        let next =
+            std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut stream), cx));
+        let chunk = tokio::time::timeout_at(deadline, next).await.map_err(|_| {
+            ApiError::new(StatusCode::REQUEST_TIMEOUT, "Timed out receiving the scan")
+        })?;
+        let Some(chunk) = chunk else { break };
+        let chunk = chunk.map_err(|_| bad_request("Incomplete scan"))?;
+        if chunk.len() > limit as usize - bytes.len() {
+            return Err(too_large());
+        }
+        if !chunk.is_empty() {
+            bytes.extend_from_slice(&chunk);
+            deadline = tokio::time::Instant::now() + IDLE;
+        }
+    }
+    searchable_response(permit, move |cancel| {
+        let (export, text) = options.searchable_scan(bytes, Some(cancel))?;
+        Ok((export, Some(text)))
+    })
+    .await
+}
+
 async fn searchable_download(
     app: Shared,
     hash: String,
     options: ocr::Options,
 ) -> Result<Response, ApiError> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let permit = app.searchable.clone().try_lock_owned().map_err(|_| {
-        ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Another searchable export is running. Try again shortly.",
-        )
-    })?;
+    let permit = searchable_permit(&app)?;
     let path = with_index(&app, move |store, conn| {
         let hash = db::resolve(conn, &hash).map_err(not_found)?;
         let mime: Option<String> = conn
@@ -2405,34 +2466,35 @@ async fn searchable_download(
     })
     .await?;
 
-    // Disconnects drop the handler. Signal the current tool, keeping the
-    // permit on the worker until even a cancelled export releases its pages.
-    struct CancelOnDrop(Arc<AtomicBool>);
-    impl Drop for CancelOnDrop {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-    let guard = CancelOnDrop(Arc::default());
-    let cancel = guard.0.clone();
-    let (export, permit) = tokio::task::spawn_blocking(move || {
-        options
-            .searchable(&path, Some(&cancel))
-            .map(|export| (export, permit))
+    searchable_response(permit, move |cancel| {
+        Ok((options.searchable(&path, Some(cancel))?, None))
     })
     .await
-    .map_err(|_| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Searchable export failed",
-        )
-    })?
-    .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
-    // A paused download can retain either chunk even after the body is
-    // dropped. Keep the permit until both allocations have been released.
+}
+
+// Disconnects drop the handler. Signal the current tool, keeping the
+// permit on the worker until even a cancelled export releases its pages.
+async fn searchable_response(
+    permit: SearchablePermit,
+    work: impl FnOnce(&AtomicBool) -> Result<(ocr::searchable::Export, Option<String>)> + Send + 'static,
+) -> Result<Response, ApiError> {
+    let guard = CancelOnDrop::default();
+    let cancel = guard.0.clone();
+    let ((export, preview), permit) =
+        tokio::task::spawn_blocking(move || work(&cancel).map(|result| (result, permit)))
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Searchable export failed",
+                )
+            })?
+            .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
+    // A paused download can retain any chunk even after the body is
+    // dropped. Keep the permit until all allocations have been released.
     struct Download<T> {
         bytes: T,
-        _permit: Arc<tokio::sync::OwnedMutexGuard<()>>,
+        _permit: Arc<SearchablePermit>,
     }
     impl<T: AsRef<[u8]>> AsRef<[u8]> for Download<T> {
         fn as_ref(&self) -> &[u8] {
@@ -2440,49 +2502,57 @@ async fn searchable_download(
         }
     }
     let permit = Arc::new(permit);
-    let original = Bytes::from_owner(Download {
+    // A scan response prefixes the PDF with the UTF-8 preview. The browser
+    // can slice the response Blob without decoding the PDF or using base64.
+    let mut parts = Vec::new();
+    let mut headers = HeaderMap::new();
+    if let Some(text) = preview {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        headers.insert("x-castle-preview-bytes", HeaderValue::from(text.len()));
+        parts.push(Bytes::from_owner(Download {
+            bytes: text.into_bytes(),
+            _permit: permit.clone(),
+        }));
+    } else {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/pdf"),
+        );
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; filename=\"searchable.pdf\""),
+        );
+    }
+    parts.push(Bytes::from_owner(Download {
         bytes: export.original,
         _permit: permit.clone(),
-    });
-    let update = Bytes::from_owner(Download {
+    }));
+    parts.push(Bytes::from_owner(Download {
         bytes: export.update,
         _permit: permit,
-    });
-    let len = original.len() + update.len();
-    let body = Body::from_stream(PdfParts([original, update].into_iter()));
+    }));
+    let len = parts.iter().map(Bytes::len).sum::<usize>();
+    let body = Body::from_stream(PdfParts(parts.into_iter()));
     let missing = export
         .empty_pages
         .iter()
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    Ok((
-        [
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/pdf"),
-            ),
-            (
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("attachment; filename=\"searchable.pdf\""),
-            ),
-            (header::CONTENT_LENGTH, HeaderValue::from(len)),
-            (header::CACHE_CONTROL, NO_STORE),
-            (
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            ),
-            (
-                header::HeaderName::from_static("x-castle-empty-pages"),
-                header_value(&missing),
-            ),
-        ],
-        body,
-    )
-        .into_response())
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    headers.insert(header::CACHE_CONTROL, NO_STORE);
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("x-castle-empty-pages", header_value(&missing));
+    Ok((headers, body).into_response())
 }
 
-struct PdfParts(std::array::IntoIter<Bytes, 2>);
+struct PdfParts(std::vec::IntoIter<Bytes>);
 
 impl futures_core::Stream for PdfParts {
     type Item = Result<Bytes, std::convert::Infallible>;
@@ -4659,13 +4729,224 @@ mod tests {
         assert_eq!(call(&app, req).await.0, StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    fn scan_request(lang: &str, body: Body) -> Request<Body> {
+        Request::post(format!("/api/ocr/scan-pdf?lang={lang}"))
+            .header(header::HOST, "localhost:1")
+            .header(header::COOKIE, "castle_session_1=secret")
+            .header(header::ORIGIN, "http://localhost:1")
+            .header(header::CONTENT_TYPE, "application/pdf")
+            .body(body)
+            .unwrap()
+    }
+
+    fn blank_scan(count: u32) -> Body {
+        use lopdf::{Document, Object, dictionary};
+        let mut doc = Document::with_version("1.4");
+        let tree = doc.new_object_id();
+        let pages: Vec<Object> = (0..count)
+            .map(|_| {
+                doc.add_object(dictionary! {
+                    "Type" => "Page", "Parent" => tree,
+                    "MediaBox" => vec![0.into(),0.into(),300.into(),400.into()],
+                })
+                .into()
+            })
+            .collect();
+        doc.objects.insert(
+            tree,
+            dictionary! {"Type" => "Pages", "Count" => count, "Kids" => pages}.into(),
+        );
+        let root = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => tree});
+        doc.trailer.set("Root", root);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        Body::from(bytes)
+    }
+
+    #[tokio::test]
+    async fn searchable_scan_requires_auth_languages_and_bounded_input() {
+        let (dir, store, _) = crate::ingest::tests::setup("web-scan-pdf-checks");
+        let app = router(Arc::new(App::new(
+            store.root().to_path_buf(),
+            "web".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        )));
+        let mut signed_out = scan_request("eng", Body::empty());
+        signed_out.headers_mut().remove(header::COOKIE);
+        assert_eq!(call(&app, signed_out).await.0, StatusCode::UNAUTHORIZED);
+        let mut foreign = scan_request("eng", Body::empty());
+        foreign.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://elsewhere.example"),
+        );
+        assert_eq!(call(&app, foreign).await.0, StatusCode::FORBIDDEN);
+        for lang in ["", "unknown", "eng%2Bunknown"] {
+            assert_eq!(
+                call(&app, scan_request(lang, Body::empty())).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        if ocr::tests::real().is_none() {
+            return;
+        }
+        let mut large = scan_request("eng", Body::empty());
+        large.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from(ocr::searchable::MAX_INPUT + 1),
+        );
+        assert_eq!(call(&app, large).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        for (pdf, why) in [
+            (blank_scan(101), "100 pages"),
+            (blank_scan(1), "No text recognized"),
+        ] {
+            let (status, _, message) = call(&app, scan_request("eng", pdf)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(message.contains(why), "{message}");
+        }
+        assert!(
+            std::fs::read_dir(dir.join("store/tmp"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn searchable_scan_times_out_only_when_stalled_and_releases_the_slot() {
+        let app = Arc::new(App::new(
+            "/nonexistent".into(),
+            "web".into(),
+            "secret".into(),
+            "session".into(),
+        ));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let req = scan_request("eng", Body::from_stream(ChunkStream(rx)));
+        let task = tokio::spawn(scan_preview(
+            app.clone(),
+            req,
+            ocr::Options::for_tests("eng"),
+        ));
+
+        // Keep sending for longer than the old two-minute request deadline.
+        // Reserving the only channel slot waits until each chunk is read.
+        for _ in 0..7 {
+            tx.send(Ok(vec![1; 1024])).await.unwrap();
+            drop(tx.reserve().await.unwrap());
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            assert!(app.searchable.try_lock().is_err());
+        }
+        // Empty frames do not count as progress. Ten seconds remain.
+        tx.send(Ok(Vec::new())).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(11), task)
+            .await
+            .expect("stalled scan still running")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::REQUEST_TIMEOUT);
+        assert!(tx.is_closed());
+        assert!(app.searchable.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn searchable_scan_preview_is_transient_and_matches_ingest_and_reindex() {
+        if ocr::tests::real().is_none() {
+            return;
+        }
+        let (dir, store, conn) = crate::ingest::tests::setup("web-scan-pdf");
+        let scan = std::fs::read(ocr::searchable::tests::mixed_scan(&dir.join("work"))).unwrap();
+        let state = Arc::new(App::new(
+            store.root().to_path_buf(),
+            "web".into(),
+            "secret".into(),
+            "castle_session_1".into(),
+        ));
+        let app = router(state.clone());
+        let files = || {
+            walkdir::WalkDir::new(&*dir)
+                .into_iter()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (e.path().to_owned(), e.metadata().unwrap().len())
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = files();
+        let response = app
+            .clone()
+            .oneshot(scan_request("eng", Body::from(scan.clone())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(headers[header::CACHE_CONTROL], NO_STORE);
+        assert_eq!(headers["x-castle-empty-pages"], "3");
+        let n: usize = headers["x-castle-preview-bytes"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            call(&app, scan_request("eng", Body::empty())).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert!(state.searchable.try_lock().is_err());
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&body[..n]).unwrap();
+        let pages = text
+            .split_terminator('\x0c')
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(pages, ["Market Square", "Market Square", ""]);
+        let pdf = &body[n..];
+        assert!(pdf.starts_with(&scan) && pdf.len() > scan.len());
+        assert_eq!(files(), before);
+        assert_eq!(
+            crate::ingest::tests::count(&conn, "SELECT count(*) FROM blobs"),
+            0
+        );
+        let hash = blake3::hash(pdf).to_hex().to_string();
+        let manifest = serde_json::json!({"device":"web","scan":"pdf","ocr":true,
+            "files":[{"path":"/Scans/Market.pdf", "size":pdf.len()}]});
+        let mut upload = format!("{manifest}\n").into_bytes();
+        upload.extend_from_slice(pdf);
+        let req = Request::post("/api/ingest")
+            .header(header::HOST, "localhost:1")
+            .header(header::COOKIE, "castle_session_1=secret")
+            .header(header::ORIGIN, "http://localhost:1")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(upload))
+            .unwrap();
+        let (status, _, reply) = call(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["files"][0]["status"], "stored");
+        assert_eq!(reply["ocr_queued"], 0);
+        assert!(state.ocr.list().is_empty());
+        assert!(store.has(&hash));
+        let check = |conn: &Connection| {
+            assert!(!store.ocr_path(&hash).exists());
+            let indexed: String = conn
+                .query_row(
+                    "SELECT body FROM text_fts WHERE text_fts MATCH 'Market'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(indexed, text);
+        };
+        check(&conn);
+        drop(conn);
+        maintenance::reindex(&store, None).unwrap();
+        check(&db::open(&store.index_path()).unwrap());
+    }
+
     // Exercise the actual HTTP disconnect. Hyper drops the handler future,
     // but spawn_blocking would keep the tool and export slot alive on its own.
     #[tokio::test]
     async fn disconnect_stops_searchable_ocr_and_releases_the_slot() {
-        use tokio::io::AsyncWriteExt;
-        use tokio::time::{Duration, sleep, timeout};
-
         if crate::ocr::tests::real().is_none() {
             return;
         }
@@ -4692,28 +4973,50 @@ mod tests {
             &dir,
             &format!("touch '{}'\nexec sleep 15", started.display()),
         );
-        let route = Router::new().route("/", post(move || searchable_download(app, hash, options)));
-        let listener = bind_exactly(0).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
-        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
-        socket
-            .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+        let preview = Router::new().route(
+            "/",
+            post({
+                let app = app.clone();
+                let options = options.clone();
+                move |req| scan_preview(app, req, options)
+            }),
+        );
+        let download =
+            Router::new().route("/", post(move || searchable_download(app, hash, options)));
+        let pdf = std::fs::read(dir.join("src/map.pdf")).unwrap();
+        for (route, body) in [(preview, pdf), (download, Vec::new())] {
+            use tokio::io::AsyncWriteExt;
+            use tokio::time::{Duration, sleep, timeout};
+            let listener = bind_exactly(0).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            socket
+                .write_all(
+                    format!(
+                        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(&body).await.unwrap();
+            timeout(Duration::from_secs(10), async {
+                while !started.is_file() {
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
             .await
-            .unwrap();
-        timeout(Duration::from_secs(10), async {
-            while !started.is_file() {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("OCR did not start");
-        assert!(slot.try_lock().is_err());
-        drop(socket);
-        let _guard = timeout(Duration::from_secs(3), slot.lock())
-            .await
-            .expect("export worker still running after disconnect");
-        server.abort();
+            .expect("OCR did not start");
+            assert!(slot.try_lock().is_err());
+            drop(socket);
+            let _guard = timeout(Duration::from_secs(3), slot.lock())
+                .await
+                .expect("export worker still running after disconnect");
+            server.abort();
+            std::fs::remove_file(&started).unwrap();
+        }
     }
 
     #[tokio::test]

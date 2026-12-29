@@ -58,7 +58,7 @@ export function useFiling(initialFolder: string, active: boolean, onSignedOut?: 
     deviceError == null && prefix != null && tagError == null && !isTagPending
       ? {device, prefix, allowRemoved, ocr: isOcr, tags: tagNames}
       : null;
-  const fields = (lockDestination = false) => (
+  const fields = (lockDestination = false, searchable = false) => (
     <>
       <TextInput
         isReadOnly={lockDestination}
@@ -110,9 +110,12 @@ export function useFiling(initialFolder: string, active: boolean, onSignedOut?: 
         width="100%"
       />
       <InfoCheckbox
-        label="OCR new scans"
-        info="Queues OCR of new PDFs without text, as castle ingest --ocr."
-        value={isOcr}
+        label={searchable ? 'OCR new scans (off for this PDF)' : 'OCR new scans'}
+        info={searchable
+          ? 'The PDF already includes its text. Your setting for image-only PDFs stays the same.'
+          : 'Queues OCR of new PDFs without text, as castle ingest --ocr.'}
+        isDisabled={searchable}
+        value={!searchable && isOcr}
         onChange={setOcr}
       />
       <InfoCheckbox
