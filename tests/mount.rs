@@ -22,6 +22,7 @@ mod supported {
     use std::thread;
     use std::time::{Duration, Instant, UNIX_EPOCH};
     use wait_timeout::ChildExt;
+    use walkdir::os::unix::PermissionsExt as _;
 
     const LIMIT: Duration = Duration::from_secs(15);
 

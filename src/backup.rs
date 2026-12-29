@@ -972,7 +972,7 @@ esac"#,
 
     #[test]
     fn restore_makes_a_private_verified_store() {
-        use std::os::unix::fs::PermissionsExt;
+        use walkdir::os::unix::PermissionsExt;
         let (dir, store, mut conn) = setup("restore");
         crate::ingest::ingest(&store, &mut conn, &[dir.join("src")], &opts()).unwrap();
         let exe = fake_restorer(&dir, "0.18.1", store.root(), "chmod -R a+rwX .");

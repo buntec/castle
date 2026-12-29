@@ -857,6 +857,8 @@ pub fn make_tree_private(root: &Path) -> Result<()> {
     for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
+        use walkdir::os::unix::PermissionsExt as _;
         let entry = entry?;
         let kind = entry.file_type();
         if !kind.is_dir() && !kind.is_file() {
