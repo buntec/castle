@@ -421,7 +421,7 @@ fn ffmpeg_frame(
             "-",
         ]);
         let limit = ffmpeg_frame_limit(edge);
-        let out = tools::capture_with(cmd, "ffmpeg", path, limit, timeout, None, cancel)
+        let out = tools::capture_with(cmd, "ffmpeg", path, limit, timeout, &[], cancel)
             .context("could not run ffmpeg")?;
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             bail!("cancelled");
@@ -496,7 +496,7 @@ fn tile_grid(
         path,
         FFPROBE_OUTPUT_LIMIT,
         timeout,
-        None,
+        &[],
         cancel,
     )
     .context("could not run ffprobe")?;
