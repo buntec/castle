@@ -25,6 +25,9 @@ updates:
       astryx:
         patterns: ["@astryxdesign/*"]
       frontend:
+        # Needed: Dependabot prefers this group to `astryx` otherwise.
+        patterns: ["*"]
+        exclude-patterns: ["@astryxdesign/*"]
         update-types: [minor, patch]
 
   - package-ecosystem: bun
