@@ -153,7 +153,7 @@ try {
   await next.click();
   await button('Retry').waitFor();
   assert(await searchable.isDisabled());
-  assert(await button('Languages').isDisabled());
+  assert(await button('PDF languages').isDisabled());
   await keep.click();
   await next.click();
   await button('Capture').waitFor();
@@ -193,7 +193,17 @@ try {
   await page.getByRole('option', { name: 'Compact' }).click();
   await stale(1);
   await waiting(2);
+  // The header and PDF language choices are independent. Closing the
+  // naming controls must leave full-document recognition running.
+  await button('Suggest name').click();
   await button('Languages').click();
+  await page.getByRole('option', { name: 'eng', exact: true }).click();
+  await page.keyboard.press('Escape');
+  assert(await button('Read header on Castle').isDisabled());
+  await button('Cancel').click();
+  assert(await button('Cancel OCR').isVisible());
+  assert(await page.evaluate(() => !window.pending[2].signal.aborted));
+  await button('PDF languages').click();
   const english = page.getByRole('option', { name: 'eng', exact: true });
   await english.click();
   await stale(2);
@@ -206,7 +216,7 @@ try {
   await capture('New page', 2);
   await save.click();
   await waiting(4);
-  await button('Cancel').click();
+  await button('Cancel OCR').click();
   await stale(4);
   assert(await save.isDisabled());
   await button('Retry OCR').click();

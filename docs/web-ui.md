@@ -335,11 +335,11 @@ ends pairing. Use a fresh QR code for the next document.
   can total up to 128 MiB. Changing paper reuses the prepared images.
   Changing quality encodes them again.
 - **Save as searchable PDF** starts off. Tick it to embed selectable text
-  before saving. Choose up to eight installed languages, initially those
-  from [`ocr.languages`](config.md). Check the read-only **Recognized text**
+  before saving. **PDF languages** accepts up to eight installed languages
+  and defaults to [`ocr.languages`](config.md). Check the read-only **Recognized text**
   page by page. Castle lists pages with no text and keeps their images.
 - Changing pages, paper, quality or languages discards the preview and
-  starts recognition again. **Cancel** stops recognition. Choose **Retry OCR**
+  starts recognition again. **Cancel OCR** stops recognition. Choose **Retry OCR**
   to try again or untick the box to save the image PDF.
 - Both save buttons wait for the searchable PDF while the box is ticked.
   Check the final size, including the text layer. The PDF can be up to

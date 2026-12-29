@@ -76,6 +76,7 @@ export function useSearchableScan(
         enabled && (
           <VStack gap={2}>
             <LanguagePicker
+              label="PDF languages"
               languages={languages}
               value={langs}
               onChange={setLangs}
@@ -85,7 +86,7 @@ export function useSearchableScan(
             {cancel && (
               <HStack gap={2} vAlign="center">
                 <Text>Recognizing text…</Text>
-                <Button label="Cancel" onClick={cancel} />
+                <Button label="Cancel OCR" onClick={cancel} />
               </HStack>
             )}
             {error && (
