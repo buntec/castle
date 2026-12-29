@@ -1,0 +1,44 @@
+# Monthly version updates, minor and patch releases grouped into one pull
+# request per entry; major releases come separately. Security fixes are a
+# repository setting and don't wait for this schedule. See
+# docs/development.md#dependency-updates.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      cargo:
+        update-types: [minor, patch]
+    ignore:
+      # Pinned while its macOS NFS backend is experimental: upgrade by hand
+      # (docs/development.md#testing-mounts).
+      - dependency-name: fuser
+
+  - package-ecosystem: bun
+    directory: /frontend
+    schedule:
+      interval: monthly
+    groups:
+      # Separate, as upgrading Astryx means recompiling the theme.
+      astryx:
+        patterns: ["@astryxdesign/*"]
+      frontend:
+        update-types: [minor, patch]
+
+  - package-ecosystem: bun
+    directory: /site
+    schedule:
+      interval: monthly
+    groups:
+      site:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

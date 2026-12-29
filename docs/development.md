@@ -52,6 +52,20 @@ GitHub macOS runners are scarce and frequently queue to timeout, so
   [Making a release](install.md#making-a-release)).
 - Locally on macOS, `just ci` covers tests and `nix build` covers the Nix build.
 
+## Dependency updates
+
+- Dependabot ([`dependabot.yml`](../.github/dependabot.yml)) opens monthly
+  pull requests for Cargo, `frontend/`, `site/` and GitHub Actions. Minor and
+  patch releases are grouped.
+- Security fix pull requests are a repository setting and open as advisories
+  appear. Dependabot doesn't support them for Bun, so they don't cover
+  `frontend/` and `site/`.
+- `frontend/` updates fail the Nix build until you update `outputHash`
+  ([Nix](install.md#nix)). Astryx updates also need the
+  [theme recompiled](#frontend).
+- Update by hand: `fuser` ([pinned](#testing-mounts)), `flake.lock` and
+  `scripts/readme-video/`.
+
 ## Testing mounts
 
 - `cargo test --locked --test mount` runs against temporary stores using
