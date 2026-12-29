@@ -216,11 +216,13 @@ try {
   await capture('New page', 2);
   await save.click();
   await waiting(4);
-  await button('Cancel OCR').click();
+  await button('Cancel OCR').press('Enter');
   await stale(4);
   assert(await save.isDisabled());
-  await button('Retry OCR').click();
+  assert(await button('Retry OCR').evaluate(el => el === document.activeElement));
+  await page.keyboard.press('Enter');
   await waiting(5);
+  assert(await button('Cancel OCR').evaluate(el => el === document.activeElement));
   await searchable.click();
   await stale(5);
   assert(await box('OCR new scans').isChecked());

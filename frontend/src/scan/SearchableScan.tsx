@@ -1,7 +1,7 @@
 import {useLayoutEffect, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {InfoCheckbox} from '../components/InfoCheckbox';
 import {LanguagePicker, type useLangs} from '../components/Ocr';
@@ -83,19 +83,18 @@ export function useSearchableScan(
               isDisabled={locked}
             />
             {langs.length > 8 && <Text>Pick up to eight languages</Text>}
-            {cancel && (
-              <HStack gap={2} vAlign="center">
-                <Text>Recognizing text…</Text>
-                <Button label="Cancel OCR" onClick={cancel} />
-              </HStack>
-            )}
-            {error && (
+            {(cancel || error) && (
               <Banner
-                status="error"
-                role="alert"
-                title={error}
+                status={error ? 'error' : 'info'}
+                role={error ? 'alert' : undefined}
+                title={error ?? 'Recognizing text…'}
                 collapsible={false}
-                endContent={<Button label="Retry OCR" onClick={() => setAttempt((n) => n + 1)} />}
+                endContent={
+                  <Button
+                    label={cancel ? 'Cancel OCR' : 'Retry OCR'}
+                    onClick={cancel ?? (() => setAttempt((n) => n + 1))}
+                  />
+                }
               />
             )}
             {preview && <RecognizedText preview={preview} />}
