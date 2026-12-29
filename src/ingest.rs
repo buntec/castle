@@ -867,6 +867,7 @@ fn walk(
             );
         }
         for entry in WalkDir::new(&root)
+            .max_open(MAX_OPEN_DIRS)
             .into_iter()
             .filter_entry(|e| !excluded(e))
         {
@@ -880,7 +881,8 @@ fn walk(
                             say!("error: {}: {m}", p.display());
                             summary.not_downloaded += 1;
                         }
-                        None => say!("error: {e}"),
+                        // walkdir's own message leaves out the cause.
+                        None => say!("error: {e:#}"),
                     }
                     summary.errors += 1;
                     continue;
@@ -904,6 +906,11 @@ fn walk(
     check(store, conn, opts, &mut chunk, &mut walked, summary)?;
     Ok(walked)
 }
+
+/// Folders `walk` keeps open at once, one per level. Without a limit a very
+/// deep tree runs out of file descriptors (macOS allows 256 by default). Up to
+/// this depth, folders replaced during the walk cannot redirect it.
+const MAX_OPEN_DIRS: usize = 64;
 
 /// Files whose metadata and blobs `walk` checks at once.
 const SCAN_CHUNK: usize = 4096;
