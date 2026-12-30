@@ -10,6 +10,8 @@ import {
   closeLink,
   request,
   watch,
+  type CameraReport,
+  type CaptureRequest,
   type Mode,
   Receiver,
   nextRead,
@@ -17,7 +19,13 @@ import {
 } from './link';
 import {newSecret, scanKey, receivedPage, unseal} from './transfer';
 
-type State = Status & {challenge: string | null; pending: number | null};
+type State = Status & {
+  challenge: string | null;
+  pending: number | null;
+  camera: CameraReport | null;
+  capture: number | null;
+  clock: number;
+};
 type Pairing = {
   qr?: ReturnType<typeof qrPath>;
   state?: State;
@@ -50,7 +58,23 @@ function status({message, qr, state}: Pairing, stopped: boolean, mode: Mode) {
   if (!state.connected) return 'Phone disconnected · Reconnecting…';
   if (!state.approved) return 'Approve only if this matches the phone';
   if (state.pending) return 'Receiving page…';
-  return mode === 'single' ? 'Take one photo on the phone' : 'Phone connected';
+  if (state.capture) return 'Requesting capture…';
+  switch (state.camera?.state) {
+    case 'ready':
+      return mode === 'single' ? 'Ready for one shot' : 'Phone connected';
+    case 'paused':
+      return 'Camera paused · Bring the phone tab to the foreground';
+    case 'error':
+      return 'Camera unavailable · Check the phone';
+    case 'capturing':
+      return 'Capturing on phone…';
+    case 'sending':
+      return 'Phone sending page…';
+    case 'failed':
+      return 'Capture failed · Check the phone and try again';
+    default:
+      return 'Starting phone camera…';
+  }
 }
 
 async function invite() {
@@ -72,6 +96,9 @@ export function usePhone(
   const [attempt, restart] = useState(0);
   const approve = useRef<string | null>(null);
   const current = useRef({epoch: 0, mode});
+  const sequence = useRef(0);
+  const requested = useRef<CaptureRequest | undefined>(undefined);
+  const clockOffset = useRef(0);
   const receiver = useRef<Receiver | null>(null);
   const link = useRef<ReturnType<typeof watch> | null>(null);
   const {last, receipt} = pair;
@@ -84,6 +111,11 @@ export function usePhone(
   // short pause or a JPEG finishes decoding after Cancel.
   useLayoutEffect(() => {
     receiver.current?.cancel();
+    requested.current = undefined;
+    setPair((prev) => ({
+      ...prev,
+      state: prev.state && {...prev.state, camera: null, capture: null},
+    }));
     current.current = {mode, epoch: current.current.epoch + 1};
   }, [mode]);
 
@@ -96,6 +128,7 @@ export function usePhone(
   useLayoutEffect(() => {
     setPair({});
     approve.current = null;
+    requested.current = undefined;
     if (!enabled || attempt < 0) return;
     const inbox = new Receiver();
     receiver.current = inbox;
@@ -165,6 +198,7 @@ export function usePhone(
               seen,
               ...intent,
               approve: approve.current,
+              capture: requested.current,
               receipt: inbox.receipt,
               forget: forgotten(),
             },
@@ -173,11 +207,24 @@ export function usePhone(
           const state: State = await res.json();
           signal.throwIfAborted();
           lastStatus = performance.now();
+          clockOffset.current = state.clock - lastStatus;
+          const command = requested.current;
+          let missed: string | undefined;
+          if (command && !state.capture) {
+            requested.current = undefined;
+            if (!state.pending) {
+              if (state.camera?.version === command.version)
+                missed = 'Capture request expired. Try again.';
+              else if (state.camera?.state === 'starting' || state.camera?.state === 'ready')
+                missed = 'Capture interrupted. Try again.';
+            }
+          }
           const until = lastStatus + state.seconds * 1000;
           if (state.challenge && !state.connected) lost();
           setPair((prev) => ({
             ...prev,
             message: undefined,
+            result: missed ?? prev.result,
             qr: state.challenge ? undefined : prev.qr,
             state,
             // The relay rounds down to seconds. Keep the clock ticking on
@@ -211,6 +258,29 @@ export function usePhone(
 
   const {state, qr, result, message} = pair;
   const connected = !!state?.connected && state.approved;
+  const ready =
+    connected &&
+    !state.pending &&
+    !state.capture &&
+    (state.camera?.state === 'ready' || state.camera?.state === 'failed');
+  function capture() {
+    if (!ready || !state?.camera || requested.current || mode === 'pause') return;
+    // Estimate relay time from the last reply. Transit time only shortens
+    // the four-second delivery window, including on a delayed first poll.
+    const command = {
+      id: ++sequence.current,
+      version: state.camera.version,
+      expires: Math.floor(performance.now() + clockOffset.current) + 4000,
+    };
+    requested.current = command;
+    setPair((prev) => ({
+      ...prev,
+      state: prev.state && {...prev.state, capture: command.id},
+      result: undefined,
+    }));
+    void link.current?.refresh();
+  }
+
   const panel = (
     <section style={{overflow: 'auto', alignContent: 'center'}}>
       <VStack hAlign="center" gap={3}>
@@ -252,6 +322,15 @@ export function usePhone(
               }}
             />
           )}
+          {state?.approved && (
+            <Button
+              label="Capture"
+              variant="primary"
+              aria-keyshortcuts="Space"
+              isDisabled={!ready}
+              onClick={capture}
+            />
+          )}
           {state || qr ? (
             <Button
               label={state?.approved ? 'Disconnect' : 'Cancel pairing'}
@@ -275,5 +354,13 @@ export function usePhone(
     : connected
       ? 'Phone paused'
       : 'Phone reconnecting…';
-  return {panel, active, connected, editorStatus, receiving: connected && !!state.pending};
+  return {
+    panel,
+    active,
+    connected,
+    approved: state?.approved,
+    capture,
+    editorStatus,
+    receiving: connected && !!state.pending,
+  };
 }

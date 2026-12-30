@@ -34,6 +34,7 @@ import {
 import {SaveScan, useBatch} from './SaveScan';
 import {PageStrip} from './PageStrip';
 import {usePhone} from './PairPhone';
+import type {CameraState} from './link';
 import {PageEditor} from './PageEditor';
 
 // Keep capture choices for this scan across editor visits. The stream,
@@ -75,8 +76,10 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   );
   const unsaved = pages.length > 0 || history.length > 0;
   const close = () => {
-    if (unsaved) setDiscard(true);
-    else onClose();
+    if (!unsaved) return onClose();
+    // The discard dialog restores its opener after the closing animation.
+    if (phoneView) workspace.current?.focus();
+    setDiscard(true);
   };
   useEffect(() => {
     if (!unsaved) return;
@@ -98,6 +101,10 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const position = useRef<HTMLOutputElement>(null);
   const workspace = useRef<HTMLElement>(null);
   const refocus = useRef(false);
+  const phoneView = phone && pairing.approved && !paused;
+  useLayoutEffect(() => {
+    if (phoneView) workspace.current?.focus();
+  }, [phoneView, placement]);
   useLayoutEffect(() => {
     if (!refocus.current || !workspace.current) return;
     refocus.current = false;
@@ -148,6 +155,20 @@ export default function Scanner({onClose}: {onClose: () => void}) {
 
   // Native dialogs can leave focus on body when a control unmounts.
   const shortcut = useEffectEvent((event: KeyboardEvent) => {
+    if (
+      phoneView &&
+      event.key === ' ' &&
+      !event.defaultPrevented &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (event.target === workspace.current || event.target === document.body)
+    ) {
+      event.preventDefault();
+      if (!event.repeat) pairing.capture();
+      return;
+    }
     if (
       !event.defaultPrevented &&
       !batch.open &&
@@ -253,7 +274,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             </SegmentedControl>
           )}
           {!crop && !placement && (selected || history.length > 0) && undoButton}
-          <InfoTip content="Press Space in the camera preview to capture. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Use phone pairs a camera over Tailscale for this scan. The preview stays on the phone. Castle relays encrypted captures to this tab for review. Choose Save to prepare a PDF in this tab. Requesting a name sends the top 40% of the first reviewed page to Castle for temporary OCR. Save as searchable PDF sends the whole PDF for temporary OCR. Files enter the store only when you confirm saving." />
+          <InfoTip content="Press Space in the camera preview or the paired phone panel to capture. You can also choose Capture on either device. Both use the phone’s timer when paired. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Use phone pairs a camera over Tailscale for this scan. The preview stays on the phone. Castle relays encrypted captures to this tab for review. Choose Save to prepare a PDF in this tab. Requesting a name sends the top 40% of the first reviewed page to Castle for temporary OCR. Save as searchable PDF sends the whole PDF for temporary OCR. Files enter the store only when you confirm saving." />
           <Button
             label="Close scan"
             size="sm"
@@ -361,6 +382,8 @@ export function Viewfinder({
   count,
   single,
   onBusy,
+  onCamera,
+  sendFailed,
   onCapture,
 }: {
   guide: Guide;
@@ -371,6 +394,8 @@ export function Viewfinder({
   count: number;
   single: boolean;
   onBusy?: (busy: boolean) => void;
+  onCamera?: (state: CameraState, shoot: () => void) => void;
+  sendFailed?: boolean;
   onCapture: (page: Page) => void;
 }) {
   const {mobile, device, setDevice, resolution, setResolution, mirror, setMirror, timer, setTimer} =
@@ -392,6 +417,7 @@ export function Viewfinder({
   const [lit, setLit] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [warning, setWarning] = useState('');
+  const [failed, setFailed] = useState(false);
   const [size, setSize] = useState({width: 0, height: 0});
   const [auto, setAuto] = useState(false);
   const [request, setRequest] = useState<number | Detection | null>(null);
@@ -403,7 +429,9 @@ export function Viewfinder({
     onBusy(true);
     return () => onBusy(false);
   }, [busy, onBusy]);
-  const guidance = useGuidance(video, stream, guide, auto, busy || confirming, setRequest);
+  const guidance = useGuidance(video, stream, guide, auto, busy || confirming, (detection) =>
+    setRequest((current) => current ?? detection),
+  );
   const {page, state, hint} = guidance;
   const notice =
     error ??
@@ -432,6 +460,7 @@ export function Viewfinder({
     setLit(false);
     setFeedback('');
     setWarning('');
+    setFailed(false);
     setRequest(null);
     if (stream) video?.focus();
   }, [stream, video]);
@@ -468,6 +497,7 @@ export function Viewfinder({
     }
     if (request == null || !stream || !video || video.srcObject !== stream) return;
     setWarning('');
+    setFailed(false);
     setFeedback('');
     if (remaining > 0) {
       const timeout = window.setTimeout(() => setRequest(remaining - 1), 1000);
@@ -494,6 +524,7 @@ export function Viewfinder({
         setRequest(null);
         setAuto(false);
         setWarning(e.message);
+        setFailed(true);
       });
     return () => {
       cancelled = true;
@@ -507,8 +538,18 @@ export function Viewfinder({
   }, [feedback]);
 
   const shoot = () => {
-    if (!confirming && !busy && stream) setRequest(timer ? 3 : 0);
+    if (!confirming && !busy && stream && video?.srcObject === stream && !document.hidden)
+      setRequest((current) => current ?? (timer ? 3 : 0));
   };
+  useLayoutEffect(() => {
+    if (!onCamera) return;
+    if (confirming) onCamera('sending', shoot);
+    else if (error) onCamera('error', shoot);
+    else if (paused) onCamera('paused', shoot);
+    else if (!stream) onCamera('starting', shoot);
+    else if (busy) onCamera('capturing', shoot);
+    else onCamera(failed || sendFailed ? 'failed' : 'ready', shoot);
+  });
   async function toggleTorch(value: boolean) {
     if (!track) return;
     try {

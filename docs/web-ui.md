@@ -203,13 +203,19 @@ before scanning a large batch.
    for your own matching phone. Otherwise cancel pairing.
    Allow the camera on the phone. This code gives no store access.
    **Connect a device** is separate and grants full access.
-4. Capture on the phone. The desktop sends a receipt immediately after
-   accepting a page. Once the phone shows the receipt, you can shoot again.
-   The phone counts successful transfers, including replacements. The desktop
-   shows the current page count. Review and arrange the pages on the desktop.
-   Opening a page pauses the phone.
-   **Insert** or **Retake** requests a single manual shot on a connected
-   phone. **Back** resumes capture.
+4. When the desktop shows **Phone connected**, press Space in the phone
+   panel or choose **Capture** on either device. Both use the phone's
+   3-second timer if enabled. You can also leave **Auto capture** on.
+   Space still activates a focused button.
+5. Wait for the phone's receipt before the next shot. Extra presses during
+   capture or transfer are ignored. A shutter request expires after four
+   seconds if the phone misses it. If the desktop reports a paused camera
+   or an error, check the phone before trying again.
+6. Review and arrange pages on the desktop. The phone counts successful
+   transfers, including replacements. The desktop shows the current page
+   count. Opening a page pauses the phone. **Insert** and **Retake** allow
+   one manual shot. When the camera is ready, press Space or choose
+   **Capture**. **Back** resumes continuous scanning.
 
 Keep the phone tab in the foreground and the desktop tab visible and
 unminimised. Browsers can suspend background tabs and end pairing.

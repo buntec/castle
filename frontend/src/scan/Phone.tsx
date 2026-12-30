@@ -6,6 +6,9 @@ import {Guide} from './guidance';
 import {Viewfinder, useCaptureSettings} from './Scanner';
 import {
   PHONE,
+  PhoneShutter,
+  type CameraState,
+  type CaptureRequest,
   closeLink,
   Ended,
   request,
@@ -19,6 +22,8 @@ import type {Page} from './pages';
 import {scanKey, seal} from './transfer';
 
 type State = Status & {
+  clock: number;
+  capture: CaptureRequest | null;
   mode: Mode;
   epoch: number;
   receipt: Receipt;
@@ -36,6 +41,8 @@ type Shot = {
 type Camera = {
   state: State;
   busy: boolean;
+  failed: boolean;
+  report: (state: CameraState, shoot: () => void) => void;
   pause: number;
   count: number;
   notice: string;
@@ -53,6 +60,8 @@ function connect(
   let closed = false;
   let shot: Shot | undefined;
   let status: ReturnType<typeof watch> | undefined;
+  const shutter = new PhoneShutter();
+  let failed = false;
   let count = 0;
   let notice = '';
   // Undo can reinstate the last page. Retain only its tiny detection
@@ -124,7 +133,8 @@ function connect(
         // A held poll can report an empty slot just before an upload lands,
         // then arrive after the upload succeeds. Only a later poll can retry it.
         const retrySeq = shot?.body && !shot.upload ? shot.seq : undefined;
-        const res = await request(PHONE, {action: 'poll', token, seen}, signal);
+        const started = performance.now();
+        const res = await request(PHONE, {action: 'poll', token, seen, camera: shutter.camera}, signal);
         const state: State = await res.json();
         signal.throwIfAborted();
         const action = shot && shotAction(shot, state, retrySeq);
@@ -151,6 +161,7 @@ function connect(
           notice = 'Capture restored on desktop';
         }
         if (!state.connected || !state.approved || state.mode === 'pause') {
+          shutter.reset();
           update(null);
           notify(
             !state.connected
@@ -161,6 +172,10 @@ function connect(
           );
         } else {
           if (action === 'retry' && shot) void upload(shot);
+          if (!shot) shutter.receive(state, performance.now() - started);
+          function report(camera: CameraState, shoot: () => void) {
+            if (shutter.report(state.epoch, camera, shoot)) void status?.refresh();
+          }
           function capture(page: Page) {
             if (closed || shot) throw new Error('Waiting for the desktop.');
             const current: Shot = {
@@ -171,7 +186,8 @@ function connect(
             };
             last = undefined;
             shot = current;
-            update({state, busy: true, pause, count, notice: 'Sending…', capture});
+            failed = false;
+            update({state, busy: true, failed, report, pause, count, notice: 'Sending…', capture});
             void seal(page, key, current.epoch, current.seq)
               .then((body) => {
                 if (shot !== current) return;
@@ -182,6 +198,7 @@ function connect(
                 if (shot !== current) return;
                 forget(current.id);
                 clear();
+                failed = true;
                 notice = 'Cannot send. Try a lower resolution and a browser with JPEG support.';
                 void status?.refresh({fresh: true});
               });
@@ -189,6 +206,8 @@ function connect(
           update({
             state,
             busy: !!shot,
+            failed,
+            report,
             count,
             pause,
             notice: !shot
@@ -202,6 +221,7 @@ function connect(
         return state;
       },
       () => {
+        shutter.reset();
         update(null);
         notify('Connection interrupted · Reconnecting…');
       },
@@ -279,6 +299,8 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
             guide={guide}
             captureSettings={settings}
             confirming={camera.busy}
+            sendFailed={camera.failed}
+            onCamera={camera.report}
             paired
             pause={camera.pause}
             count={camera.count}
