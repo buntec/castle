@@ -15,11 +15,11 @@ const accepted = [880, 1319];
 const failed = [294, 196];
 
 /** What the stand-ins keep on each page's window. */
-type Recorded = { tones: number[]; spoken: string[]; secret: string; sheet: number; streams: number; locks: { released: boolean }[] };
+type Recorded = { tones: number[]; spoken: string[]; secret: string; sheet: number; locks: { released: boolean }[] };
 
 /** Record sounds, announcements and the secret in the QR code. */
 function recorder() {
-  const recorded: Recorded = { tones: [], spoken: [], secret: '', sheet: 0, streams: 0, locks: [] };
+  const recorded: Recorded = { tones: [], spoken: [], secret: '', sheet: 0, locks: [] };
   Object.assign(window, { recorded });
   const { start } = OscillatorNode.prototype;
   OscillatorNode.prototype.start = function (when) {
@@ -54,7 +54,6 @@ function phoneCamera() {
     },
   });
   navigator.mediaDevices.getUserMedia = async () => {
-    recorded.streams++;
     const canvas = document.createElement('canvas');
     canvas.width = 1280;
     canvas.height = 960;
@@ -94,13 +93,13 @@ class Table {
   /** Why the phone's next requests fail, if they do. */
   phoneDrops: 'none' | 'all' | 'uploads' = 'none';
   heard = 0; // Notes checked so far.
-  invited!: { owner: string; invite: string; url: string }; // The invitation in the QR code.
+  invited!: Promise<{ owner: string; invite: string; url: string }>; // The invitation in the QR code.
 
   constructor(private stack: Stack, private browsers: { desktop: Browser; phone: Browser }) {}
 
-  async open(options: Parameters<Browser['newContext']>[0] = {}) {
-    const desktop = await this.browsers.desktop.newContext({ viewport: { width: 1000, height: 720 }, ...options });
-    const phone = await this.browsers.phone.newContext({ viewport: { width: 390, height: 780 }, hasTouch: true, colorScheme: options.colorScheme });
+  async open() {
+    const desktop = await this.browsers.desktop.newContext({ viewport: { width: 1000, height: 720 } });
+    const phone = await this.browsers.phone.newContext({ viewport: { width: 390, height: 780 }, hasTouch: true });
     this.contexts.push(desktop, phone);
     for (const context of this.contexts) {
       context.setDefaultTimeout(10000);
@@ -124,9 +123,9 @@ class Table {
     });
     this.desktop = await desktop.newPage();
     this.phone = await phone.newPage();
-    this.desktop.on('response', async response => {
+    this.desktop.on('response', response => {
       if (!response.url().endsWith('/api/scan') || response.request().postDataJSON()?.action !== 'open') return;
-      if (response.ok()) this.invited = await response.json();
+      if (response.ok()) this.invited = response.json();
     });
     await this.desktop.goto(this.signIn);
     await this.button('Scan').click();
@@ -150,9 +149,10 @@ class Table {
   async pair() {
     const qr = this.desktop.getByRole('img', { name: /^Scan to request phone camera/ });
     await qr.waitFor();
+    const { url, invite } = await this.invited;
     const { secret } = await this.state(this.desktop);
     await this.phone.goto('about:blank');
-    await this.phone.goto(`${this.invited.url}/scanner#${this.invited.invite}.${secret}`);
+    await this.phone.goto(`${url}/scanner#${invite}.${secret}`);
     await this.phone.getByRole('button', { name: 'Request pairing' }).tap();
     const code = await this.phone.getByText(/^Confirm [0-9A-F]{6} on the desktop$/).first().textContent();
     await this.desktop.getByText(code!.split(' ')[1], { exact: true }).waitFor();
@@ -519,7 +519,7 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'close', owner }),
-    }), t.invited.owner);
+    }), (await t.invited).owner);
     await t.text(/^Pairing ended/).waitFor();
     await t.text(/^Pairing ended/, t.phone).waitFor();
     await t.button('New QR code').click();
@@ -533,6 +533,9 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
 
 const args = process.argv.slice(2);
 const names = args.filter(arg => !arg.startsWith('--'));
+const known = ['--firefox', '--webkit', 'startup', ...Object.keys(scenarios)];
+const unknown = args.filter(arg => !known.includes(arg));
+if (unknown.length) throw new Error(`unknown: ${unknown.join(', ')}. Choose from ${known.join(', ')}`);
 const engine = args.includes('--firefox') ? firefox : args.includes('--webkit') ? webkit : chromium;
 process.env.CASTLE_BIN = castleBin(); // Build once.
 // Exit in order, so that no castle is left behind.
