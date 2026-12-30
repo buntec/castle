@@ -150,9 +150,13 @@ impl Scan {
                     && camera.version == capture.version
             })
             && capture.expires > self.clock(now)
-            && capture.expires <= self.clock(now) + 4000
         {
-            self.capture = Some(capture);
+            // A browser with a coarse timer can overestimate elapsed time
+            // since the last reply. Cap the deadline on first acceptance.
+            self.capture = Some(Capture {
+                expires: capture.expires.min(self.clock(now) + 4000),
+                ..capture
+            });
         }
     }
 
@@ -833,6 +837,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state["capture"], Value::Null);
+
+        // The desktop rounded up by 100 ms. Deliver the shot, but let
+        // neither the estimate nor a retry extend the four-second limit.
+        assert_eq!(poll(5, 3, 5100, &Value::Null).await.unwrap()["capture"], 3);
+        let state = mobile(&app, json!({"action":"poll","token":"phone"}))
+            .await
+            .unwrap();
+        assert_eq!(state["capture"]["expires"], 5000);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(
+            poll(6, 3, 5100, &Value::Null).await.unwrap()["capture"],
+            Value::Null
+        );
     }
 
     #[tokio::test(start_paused = true)]
