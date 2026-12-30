@@ -62,13 +62,14 @@ export class Receiver {
 export function shotAction(
   shot: {epoch: number; seq: number},
   state: {epoch: number; receipt: Receipt; pending: boolean},
+  retrySeq?: number,
 ) {
   const acknowledged = state.receipt.seq === shot.seq;
   // A successful one-shot returns directly to review in the same poll.
   if (acknowledged && state.receipt.accepted) return 'accepted';
   if (state.epoch !== shot.epoch) return 'cancelled';
   if (acknowledged) return 'declined';
-  return state.pending ? 'wait' : 'retry';
+  return !state.pending && retrySeq === shot.seq ? 'retry' : 'wait';
 }
 
 export class Ended extends Error {}

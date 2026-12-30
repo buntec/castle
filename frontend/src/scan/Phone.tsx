@@ -121,10 +121,13 @@ function connect(
     if (closed) return close();
     status = watch<State>(
       async (signal, seen) => {
+        // A held poll can report an empty slot just before an upload lands,
+        // then arrive after the upload succeeds. Only a later poll can retry it.
+        const retrySeq = shot?.body && !shot.upload ? shot.seq : undefined;
         const res = await request(PHONE, {action: 'poll', token, seen}, signal);
         const state: State = await res.json();
         signal.throwIfAborted();
-        const action = shot && shotAction(shot, state);
+        const action = shot && shotAction(shot, state, retrySeq);
         if (shot && action === 'accepted') {
           count++;
           last = {id: shot.id, seq: shot.seq};
@@ -157,7 +160,7 @@ function connect(
                 : ['Paused for desktop review', notice].filter(Boolean).join(' · '),
           );
         } else {
-          if (action === 'retry' && shot?.body && !shot.upload) void upload(shot);
+          if (action === 'retry' && shot) void upload(shot);
           function capture(page: Page) {
             if (closed || shot) throw new Error('Waiting for the desktop.');
             const current: Shot = {

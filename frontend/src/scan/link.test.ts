@@ -67,12 +67,15 @@ test('changing intent during decode prevents both acceptance and a stale receipt
   expect(nextRead({...pending, connected: false}, intent, intent)).toBeNull();
 });
 
-test('a phone retries only an outstanding capture with no pending frame', () => {
+test('only a poll started after an upload can retry it on an empty slot', () => {
   const shot = {seq: 2, epoch: 3};
   const state = {receipt: {seq: 1, accepted: true}, epoch: 3, pending: false};
-  expect(shotAction(shot, state)).toBe('retry');
-  expect(shotAction(shot, {...state, pending: true})).toBe('wait');
+  expect(shotAction(shot, state)).toBe('wait');
+  expect(shotAction(shot, state, 1)).toBe('wait');
+  expect(shotAction(shot, state, shot.seq)).toBe('retry');
+  expect(shotAction(shot, {...state, pending: true}, shot.seq)).toBe('wait');
   expect(shotAction(shot, {...state, epoch: 4})).toBe('cancelled');
+  expect(shotAction(shot, {...state, receipt: {seq: 2, accepted: true}})).toBe('accepted');
 });
 
 test('an accepted one-shot survives an epoch change, a cancelled one differs from a decline', () => {
