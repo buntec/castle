@@ -201,6 +201,79 @@ try {
   );
   await button('Close scan').click();
   await closed;
+  await checkPhoneCamera();
 } finally {
   await browser.close();
+}
+
+// Exercise the other end of the link. The same sheet stays under the
+// camera while Save cancels a second, undelivered shot of it.
+async function checkPhoneCamera() {
+  const phone = await browser.newPage();
+  phone.setDefaultTimeout(10000);
+  await phone.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1280;
+      canvas.height = 960;
+      const stream = canvas.captureStream(15);
+      const context = canvas.getContext('2d')!;
+      function draw() {
+        if (!stream.active) return;
+        context.fillStyle = '#303030';
+        context.fillRect(0, 0, 1280, 960);
+        context.fillStyle = '#e8e8e8';
+        context.fillRect(280, 64, 720, 832);
+        context.fillStyle = 'black';
+        context.font = '40px sans-serif';
+        for (let y = 150; y < 820; y += 58) context.fillText('Paperwork for River Street', 335, y);
+        requestAnimationFrame(draw);
+      }
+      draw();
+      return stream;
+    };
+  });
+  // Serve the local scanner as the HTTPS phone page, with a simulated desktop.
+  await phone.routeWebSocket('**/*', () => {}); // No Vite hot reload on the simulated phone.
+  let epoch = 1;
+  const uploads: number[] = [];
+  await phone.route('https://scan.test/**', async route => {
+    const request = route.request();
+    const { pathname, search } = new URL(request.url());
+    if (pathname === '/api/scan/page') {
+      uploads.push(Number(request.headers()['x-scan-seq']));
+      if (uploads.length === 2) epoch = 2;
+      return route.fulfill({ json: {} });
+    }
+    if (pathname === '/api/scan/phone') {
+      const { action } = request.postDataJSON();
+      if (action === 'claim') return route.fulfill({ json: { token: 'test', challenge: 'AB1234' } });
+      const seq = uploads.at(-1) ?? 0;
+      return route.fulfill({
+        json: {
+          connected: true, approved: true, epoch, mode: epoch === 2 ? 'pause' : 'append',
+          receipt: { seq, accepted: seq > 0 && seq !== 2 },
+          pending: false, forget: 0, capture: null, clock: 100, seconds: 1800,
+        },
+      });
+    }
+    const local = new URL(pathname + search, page.url());
+    const response = await route.fetch({ url: local.href, headers: { host: local.host } });
+    if (pathname !== '/scanner') return route.fulfill({ response });
+    const body = (await response.text()).replace('content="local"', 'content="tailnet"');
+    await route.fulfill({ response, body });
+  });
+  await phone.goto(`https://scan.test/scanner#${newSecret()}.${newSecret()}`);
+  await phone.getByRole('button', { name: 'Request pairing' }).click();
+  const capture = phone.getByRole('button', { name: 'Capture', exact: true });
+  const duplicate = phone.getByText(/Remove or replace the page/).first();
+  await phone.getByText(/^Ready( · OCR may miss text)?$/).first().waitFor();
+  await capture.click();
+  await duplicate.waitFor();
+  await capture.click();
+  await phone.getByText(/Paused for desktop review · Capture cancelled/).waitFor();
+  epoch = 3;
+  await phone.getByRole('switch', { name: 'Auto capture' }).click();
+  await duplicate.waitFor();
+  assert.deepEqual(uploads, [1, 2]);
 }

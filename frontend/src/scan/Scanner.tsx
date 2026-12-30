@@ -331,7 +331,10 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             count={pages.length}
             single={!!placement}
             onBusy={setCapturing}
-            onCapture={accept}
+            onCapture={(page, sheet) => {
+              accept(page);
+              guide.last = sheet;
+            }}
           />
         )}
         {!crop &&
@@ -397,7 +400,7 @@ export function Viewfinder({
   single: boolean;
   onBusy?: (busy: boolean) => void;
   onCamera?: (state: CameraState, shoot: () => void) => void;
-  onCapture: (page: Page) => void;
+  onCapture: (page: Page, sheet: Guide['last']) => void;
 }) {
   const {mobile, device, setDevice, resolution, setResolution, mirror, setMirror, timer, setTimer} =
     captureSettings;
@@ -482,10 +485,9 @@ export function Viewfinder({
   }, [count, auto, pause]);
 
   const reportCapture = useEffectEvent((page: Page, detection: Detection | null) => {
-    onCapture(page);
     // With no outline on a manual shot we cannot recognize this sheet
     // when the detector picks it up again.
-    guide.last = detection && {...detection, captureId: page.id};
+    onCapture(page, detection && {...detection, captureId: page.id});
     const pause = auto && !detection;
     if (pause) setAuto(false);
     const feedback = paired ? 'Captured' : `Captured page ${count + 1}`;

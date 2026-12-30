@@ -376,8 +376,9 @@ Choose **Save** on this screen to finish and disconnect the phone.
 - **Save and scan next** starts another document with a fresh name,
   empty strip and no undo history. It returns to the same camera and
   keeps a paired phone connected. The phone counts transfers across
-  documents. When you turn **Auto capture** back on, it still recognises
-  the last detected sheet. Remove or replace it for the next shot.
+  documents. When you turn **Auto capture** back on, the phone still
+  checks for the last sheet the desktop accepted, even if Save cancelled
+  a later shot. Remove or replace the sheet for the next capture.
   The camera settings, preferred preset, filing details, paper, quality,
   searchable PDF choice and languages, background OCR setting and choice
   to keep originals carry over within this batch.
