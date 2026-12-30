@@ -5,12 +5,16 @@
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { DEVICE, type Sample } from './samples';
 
-export type Stack = { url: string; token: string; root: string; stop: () => void };
+/** `tailnet` is where the stand-in for Tailscale would forward TAILNET to. */
+export type Stack = { url: string; token: string; root: string; tailnet?: string; stop: () => void };
+
+/** The made-up machine name that `fakeTailscale` reports. */
+export const TAILNET = 'desk.example.ts.net';
 
 const repo = path.resolve(import.meta.dir, '..', '..');
 
@@ -50,7 +54,34 @@ function env(root: string, extra: Record<string, string> = {}): Record<string, s
   };
 }
 
-export async function startStack(root: string): Promise<Stack> {
+/**
+ * A `tailscale` that knows one machine and only writes down its route. Put it
+ * first on PATH, so that castle never talks to the real one.
+ */
+function fakeTailscale(root: string) {
+  const dir = path.join(root, 'bin');
+  const route = path.join(root, 'route');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(route, '');
+  writeFileSync(
+    path.join(dir, 'tailscale'),
+    `#!/bin/sh
+case "$*" in
+  "status --json")
+    echo '{"BackendState":"Running","Self":{"DNSName":"${TAILNET}."},"CertDomains":["${TAILNET}"]}' ;;
+  "serve status --json") cat '${route}' ;;
+  "serve --bg --yes --https="*)
+    echo "{\\"Web\\":{\\"${TAILNET}:\${4#--https=}\\":{\\"Handlers\\":{\\"/\\":{\\"Proxy\\":\\"$5\\"}}}}}" > '${route}' ;;
+  "serve --https="*" --set-path=/ off") : > '${route}' ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  return { dir, target: () => /"Proxy":"([^"]+)"/.exec(readFileSync(route, 'utf8'))?.[1] };
+}
+
+export async function startStack(root: string, { tailnet = false } = {}): Promise<Stack> {
   const bin = castleBin();
   const empty = path.join(root, 'empty');
   mkdirSync(empty, { recursive: true });
@@ -60,8 +91,9 @@ export async function startStack(root: string): Promise<Stack> {
 
   const port = await freePort();
   const token = randomBytes(16).toString('hex');
-  const child: ChildProcess = spawn(bin, ['serve', '--no-open', '--port', String(port)], {
-    env: env(root, { CASTLE_WEB_TOKEN: token }),
+  const fake = tailnet ? fakeTailscale(root) : undefined;
+  const child: ChildProcess = spawn(bin, ['serve', '--no-open', '--port', String(port), ...(fake ? ['--tailscale'] : [])], {
+    env: env(root, { CASTLE_WEB_TOKEN: token, ...(fake && { PATH: `${fake.dir}:${process.env.PATH ?? '/usr/bin:/bin'}` }) }),
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   let stderr = '';
@@ -77,7 +109,12 @@ export async function startStack(root: string): Promise<Stack> {
       await Bun.sleep(100);
     }
   }
-  return { url, token, root, stop: () => child.kill('SIGTERM') };
+  // castle prints the tailnet's address once the route is up.
+  for (let i = 0; fake && !stderr.includes(`https://${TAILNET}`); i++) {
+    if (i > 100) throw new Error(`no tailnet route: ${stderr}`);
+    await Bun.sleep(100);
+  }
+  return { url, token, root, tailnet: fake?.target(), stop: () => child.kill('SIGTERM') };
 }
 
 /** Upload the samples, as *Add files* does: a manifest line, then the bytes. */
