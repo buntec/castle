@@ -108,8 +108,9 @@ export class Guide {
     this.absent = null;
   }
 
-  // A restarted camera can deliver dark frames while it adjusts. They look
-  // as if the last sheet was removed, and Auto would capture it again.
+  // A restarted camera delivers dark, bright or blurred frames while it
+  // adjusts. The last sheet can look removed or replaced in them, and Auto
+  // would capture it again.
   restart(now: number) {
     this.reset();
     this.settled = now + 1500;
@@ -142,6 +143,10 @@ export class Guide {
       return {state: 'Adjust', hint, page, capture: false};
     }
     const capture = !this.last || changed(this.last, page);
+    if (this.last && capture && now < this.settled) {
+      this.anchor = null;
+      return {state: 'Adjust', hint: hints.still, page, capture: false};
+    }
     if (!this.anchor || this.eligible !== capture || !steady(this.anchor, page)) {
       this.eligible = capture;
       this.anchor = page;
