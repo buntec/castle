@@ -1,12 +1,13 @@
 import type {Page} from './pages';
 
-// Serial status requests. Both tabs can retry a lost response. The phone
-// keeps one sealed frame until it sees the desktop receipt for that number.
+// Both tabs can retry a lost response. The phone keeps one sealed frame
+// until it sees the desktop receipt for that number.
 export type Mode = 'pause' | 'single' | 'append';
 export type Receipt = {seq: number; accepted: boolean};
 export type Status = {approved: boolean; connected: boolean; seconds: number};
 export const PHONE = '/api/scan/phone';
 export const DESKTOP = '/api/scan';
+const RETRY_MS = 700;
 
 export type Intent = {epoch: number; mode: Mode};
 type Pending = {pending: number | null; connected: boolean};
@@ -61,13 +62,14 @@ export class Receiver {
 export function shotAction(
   shot: {epoch: number; seq: number},
   state: {epoch: number; receipt: Receipt; pending: boolean},
+  retrySeq?: number,
 ) {
   const acknowledged = state.receipt.seq === shot.seq;
   // A successful one-shot returns directly to review in the same poll.
   if (acknowledged && state.receipt.accepted) return 'accepted';
   if (state.epoch !== shot.epoch) return 'cancelled';
   if (acknowledged) return 'declined';
-  return state.pending ? 'wait' : 'retry';
+  return !state.pending && retrySeq === shot.seq ? 'retry' : 'wait';
 }
 
 export class Ended extends Error {}
@@ -106,23 +108,27 @@ export function closeLink(path: string, credentials: object) {
 
 // A local deadline also stops a camera on a network partition. The server
 // separately enforces both idle and absolute expiry for every operation.
-export function watch(
-  poll: (signal: AbortSignal) => Promise<number>,
+export function watch<T extends Status>(
+  poll: (signal: AbortSignal, seen?: T) => Promise<T>,
   offline: () => void,
   end: (message: string) => void,
 ) {
-  const controller = new AbortController();
-  const {signal} = controller;
-  let timer: number;
-  let deadline: number;
+  let current: AbortController | undefined;
+  let stopped = false;
+  let seen: T | undefined;
+  let timer: ReturnType<typeof setTimeout>;
+  let retry: ReturnType<typeof setTimeout>;
+  let deadline: ReturnType<typeof setTimeout>;
   function stop() {
-    controller.abort();
+    stopped = true;
+    current?.abort();
     clearTimeout(timer);
+    clearTimeout(retry);
     clearTimeout(deadline);
   }
   function expire(seconds: number) {
     clearTimeout(deadline);
-    deadline = window.setTimeout(
+    deadline = setTimeout(
       () => {
         stop();
         end('Connection expired. Get a new QR code on the desktop.');
@@ -130,22 +136,49 @@ export function watch(
       Math.min(30, seconds + 1) * 1000,
     );
   }
-  async function tick() {
+  // An intent change supersedes even a held request. Ignore late replies
+  // and errors from the previous request, including a racing disconnect.
+  async function refresh({fresh = false} = {}) {
+    if (stopped) return;
+    clearTimeout(timer);
+    current?.abort();
+    if (fresh) seen = undefined;
+    const controller = new AbortController();
+    current = controller;
+    const started = performance.now();
     try {
-      const left = await poll(AbortSignal.any([signal, AbortSignal.timeout(6000)]));
-      if (!signal.aborted) expire(left);
+      const state = await poll(
+        AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]),
+        seen,
+      );
+      if (controller.signal.aborted) return;
+      seen = state;
+      expire(state.seconds);
+      // Renew a held poll immediately, but bound the rate of short replies.
+      timer = setTimeout(refresh, Math.max(0, 100 - (performance.now() - started)));
     } catch (error) {
-      if (signal.aborted) return;
+      if (controller.signal.aborted) return;
       if (error instanceof Ended) {
         stop();
         end(error.message);
         return;
       }
+      seen = undefined;
+      clearTimeout(retry);
       offline();
+      if (!stopped) timer = setTimeout(refresh, RETRY_MS);
     }
-    if (!signal.aborted) timer = window.setTimeout(tick, 700);
+  }
+  // A failed transfer may leave the relay unchanged. Keep listening for a
+  // receipt or cancellation during backoff, then ask for an unheld reply.
+  function retryTransfer(needed: () => boolean) {
+    if (stopped) return;
+    clearTimeout(retry);
+    retry = setTimeout(() => {
+      if (needed()) void refresh({fresh: true});
+    }, RETRY_MS);
   }
   expire(30);
-  void tick();
-  return stop;
+  void refresh();
+  return {stop, refresh, retryTransfer};
 }

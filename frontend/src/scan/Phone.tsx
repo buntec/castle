@@ -52,7 +52,7 @@ function connect(
   let token: string;
   let closed = false;
   let shot: Shot | undefined;
-  let stop: (() => void) | undefined;
+  let status: ReturnType<typeof watch> | undefined;
   let count = 0;
   let notice = '';
   // Undo can reinstate the last page. Retain only its tiny detection
@@ -72,7 +72,7 @@ function connect(
   }
   function close() {
     closed = true;
-    stop?.();
+    status?.stop();
     clear();
     last = undefined;
     if (token) closeLink(PHONE, {token});
@@ -99,13 +99,17 @@ function connect(
         body: current.body,
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]),
       });
-      if (response.status === 410 && shot === current)
-        finish('Pairing ended. Check the desktop for the last page.');
+      if (response.ok) return;
+      if (response.status === 410) {
+        if (shot === current) finish('Pairing ended. Check the desktop for the last page.');
+        return;
+      }
     } catch {
       // The next status decides whether to retry these exact bytes.
     } finally {
       current.upload = undefined;
     }
+    if (shot === current) status?.retryTransfer(() => shot === current && !current.upload);
   }
   async function start() {
     const [invite, secret] = fragment.slice(1).split('.');
@@ -115,12 +119,15 @@ function connect(
     const claimed = await response.json();
     token = claimed.token;
     if (closed) return close();
-    stop = watch(
-      async (signal) => {
-        const res = await request(PHONE, {action: 'poll', token}, signal);
+    status = watch<State>(
+      async (signal, seen) => {
+        // A held poll can report an empty slot just before an upload lands,
+        // then arrive after the upload succeeds. Only a later poll can retry it.
+        const retrySeq = shot?.body && !shot.upload ? shot.seq : undefined;
+        const res = await request(PHONE, {action: 'poll', token, seen}, signal);
         const state: State = await res.json();
         signal.throwIfAborted();
-        const action = shot && shotAction(shot, state);
+        const action = shot && shotAction(shot, state, retrySeq);
         if (shot && action === 'accepted') {
           count++;
           last = {id: shot.id, seq: shot.seq};
@@ -153,7 +160,7 @@ function connect(
                 : ['Paused for desktop review', notice].filter(Boolean).join(' · '),
           );
         } else {
-          if (action === 'retry' && shot?.body && !shot.upload) void upload(shot);
+          if (action === 'retry' && shot) void upload(shot);
           function capture(page: Page) {
             if (closed || shot) throw new Error('Waiting for the desktop.');
             const current: Shot = {
@@ -176,6 +183,7 @@ function connect(
                 forget(current.id);
                 clear();
                 notice = 'Cannot send. Try a lower resolution and a browser with JPEG support.';
+                void status?.refresh({fresh: true});
               });
           }
           update({
@@ -191,7 +199,7 @@ function connect(
             capture,
           });
         }
-        return state.seconds;
+        return state;
       },
       () => {
         update(null);

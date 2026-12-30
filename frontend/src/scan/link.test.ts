@@ -1,5 +1,5 @@
-import {expect, test} from 'bun:test';
-import {Receiver, nextRead, shotAction, type Intent} from './link';
+import {expect, jest, test} from 'bun:test';
+import {Ended, Receiver, nextRead, shotAction, watch, type Intent, type Status} from './link';
 import type {Page} from './pages';
 
 const intent: Intent = {mode: 'single', epoch: 4};
@@ -67,12 +67,15 @@ test('changing intent during decode prevents both acceptance and a stale receipt
   expect(nextRead({...pending, connected: false}, intent, intent)).toBeNull();
 });
 
-test('a phone retries only an outstanding capture with no pending frame', () => {
+test('only a poll started after an upload can retry it on an empty slot', () => {
   const shot = {seq: 2, epoch: 3};
   const state = {receipt: {seq: 1, accepted: true}, epoch: 3, pending: false};
-  expect(shotAction(shot, state)).toBe('retry');
-  expect(shotAction(shot, {...state, pending: true})).toBe('wait');
+  expect(shotAction(shot, state)).toBe('wait');
+  expect(shotAction(shot, state, 1)).toBe('wait');
+  expect(shotAction(shot, state, shot.seq)).toBe('retry');
+  expect(shotAction(shot, {...state, pending: true}, shot.seq)).toBe('wait');
   expect(shotAction(shot, {...state, epoch: 4})).toBe('cancelled');
+  expect(shotAction(shot, {...state, receipt: {seq: 2, accepted: true}})).toBe('accepted');
 });
 
 test('an accepted one-shot survives an epoch change, a cancelled one differs from a decline', () => {
@@ -83,4 +86,119 @@ test('an accepted one-shot survives an epoch change, a cancelled one differs fro
   expect(shotAction(shot, {...state, epoch: 4, receipt: {seq: 2, accepted: true}})).toBe(
     'accepted',
   );
+});
+
+const ready: Status = {approved: true, connected: true, seconds: 90};
+
+test('a desktop change interrupts a held poll, ignoring its late error and retaining seen', async () => {
+  jest.useFakeTimers();
+  const calls: {signal: AbortSignal; seen?: Status}[] = [];
+  const messages: string[] = [];
+  let reject!: (error: Error) => void;
+  const link = watch<Status>(
+    async (signal, seen) => {
+      calls.push({signal, seen});
+      if (calls.length === 2) return new Promise<Status>((_, fail) => (reject = fail));
+      return ready;
+    },
+    () => messages.push('offline'),
+    (message) => messages.push(message),
+  );
+  try {
+    await Promise.resolve();
+    expect(calls[0].seen).toBe(undefined);
+    jest.advanceTimersByTime(50);
+    expect(calls.length).toBe(1);
+    jest.advanceTimersByTime(50);
+    expect(calls[1].seen).toEqual(ready);
+    await link.refresh();
+    expect(calls[1].signal.aborted).toBe(true);
+    expect(calls[2].seen).toEqual(ready);
+    reject(new Ended('stale'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(messages).toEqual([]);
+    link.stop();
+    await link.refresh();
+    jest.advanceTimersByTime(31000);
+    expect(calls.length).toBe(3);
+    expect(messages).toEqual([]);
+  } finally {
+    link.stop();
+    jest.useRealTimers();
+  }
+});
+
+test('a failed transfer interrupts a held poll after 700 ms and requests fresh status', async () => {
+  jest.useFakeTimers();
+  const calls: {seen?: Status; signal: AbortSignal}[] = [];
+  const link = watch<Status>(
+    async (signal, seen) => {
+      calls.push({seen, signal});
+      if (seen) return new Promise<Status>(() => {});
+      return ready;
+    },
+    () => {},
+    () => {},
+  );
+  try {
+    await Promise.resolve();
+    jest.advanceTimersByTime(400);
+    expect(calls[1].seen).toEqual(ready);
+    link.retryTransfer(() => true);
+    jest.advanceTimersByTime(699);
+    expect(calls.length).toBe(2);
+    expect(calls[1].signal.aborted).toBe(false);
+    jest.advanceTimersByTime(1);
+    expect(calls[1].signal.aborted).toBe(true);
+    expect(calls[2].seen).toBe(undefined);
+
+    await Promise.resolve();
+    jest.advanceTimersByTime(100);
+    expect(calls[3].seen).toEqual(ready);
+    let outstanding = true;
+    link.retryTransfer(() => outstanding);
+    outstanding = false;
+    jest.advanceTimersByTime(700);
+    expect(calls.length).toBe(4);
+    link.retryTransfer(() => true);
+    link.stop();
+    jest.advanceTimersByTime(700);
+    expect(calls.length).toBe(4);
+  } finally {
+    link.stop();
+    jest.useRealTimers();
+  }
+});
+
+test('status retries back off, request fresh state after errors and stop on expiry', async () => {
+  jest.useFakeTimers();
+  const calls: (Status | undefined)[] = [];
+  const messages: string[] = [];
+  const link = watch<Status>(
+    async (_, seen) => {
+      calls.push(seen);
+      if (calls.length === 1) return ready;
+      if (calls.length === 2) throw new Error();
+      throw new Ended('expired');
+    },
+    () => messages.push('offline'),
+    (message) => messages.push(message),
+  );
+  try {
+    await Promise.resolve();
+    await link.refresh();
+    expect(messages).toEqual(['offline']);
+    jest.advanceTimersByTime(699);
+    expect(calls.length).toBe(2);
+    jest.advanceTimersByTime(1);
+    await Promise.resolve();
+    expect(calls).toEqual([undefined, ready, undefined]);
+    jest.advanceTimersByTime(31000);
+    expect(calls.length).toBe(3);
+    expect(messages).toEqual(['offline', 'expired']);
+  } finally {
+    link.stop();
+    jest.useRealTimers();
+  }
 });
