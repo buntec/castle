@@ -197,9 +197,10 @@ export default function Scanner({onClose}: {onClose: () => void}) {
         pages={pages}
         batch={batch}
         onSaved={(next, message) => {
+          if (next) pairing.saved(pages);
+          else setPhone(false);
           setReview({pages: [], history: []});
           setGuide(new Guide());
-          setPhone(false);
           setReceipt(message);
           setDone(!next);
           if (next) returnTo(null);

@@ -48,7 +48,7 @@ struct Scan {
     receipt: Receipt,
     // Superseded polls can arrive after a newer Undo in the same epoch.
     desktop_poll: Option<u32>,
-    // Suppress the last comparison while its page is absent from review.
+    // Suppress comparison with a removed capture until Undo restores it.
     forget: u32,
 }
 
@@ -190,8 +190,11 @@ impl Scan {
             && self.phone_seen.is_none_or(|seen| now - seen < IDLE)
     }
 
-    fn finish(&mut self, accepted: bool) {
+    fn finish(&mut self, accepted: bool, now: Instant) {
         self.pending = None;
+        if accepted {
+            self.expires = now + SESSION;
+        }
         self.receipt = Receipt {
             seq: self.receipt.seq + 1,
             accepted,
@@ -422,7 +425,7 @@ pub(super) async fn desktop(
                     && let Some(r) = receipt
                     && r.seq == scan.receipt.seq + 1
                 {
-                    scan.finish(r.accepted);
+                    scan.finish(r.accepted, now);
                 }
                 // Accept unnumbered clients until the first numbered poll.
                 if epoch >= scan.epoch && (scan.desktop_poll.is_none() || poll > scan.desktop_poll)
@@ -440,7 +443,7 @@ pub(super) async fn desktop(
                 }
                 if epoch > scan.epoch {
                     if scan.pending.is_some() {
-                        scan.finish(false);
+                        scan.finish(false, now);
                     }
                     scan.slot.send_replace(());
                     scan.camera = None;
@@ -709,6 +712,70 @@ mod tests {
         assert_eq!(confirmed["receipt"], json!({"seq":1,"accepted":true}));
         assert_eq!(desk(&app, desktop(&pending)).await.unwrap(), received);
         assert_eq!(Instant::now(), start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_new_accepted_page_renews_the_session() {
+        let app = app();
+        let open = desk(&app, json!({"action":"open"})).await.unwrap();
+        let claim = mobile(&app, json!({"action":"claim","invite":open["invite"]}))
+            .await
+            .unwrap();
+        let phone = || mobile(&app, json!({"action":"poll","token":claim["token"]}));
+        let desktop = |epoch: u32, seq: u32, accepted| {
+            let mode = if epoch == 2 { "pause" } else { "append" };
+            desk(
+                &app,
+                json!({
+                    "action":"poll", "owner":open["owner"], "approve":claim["challenge"],
+                    "epoch":epoch, "mode":mode,
+                    "receipt":{"seq":seq,"accepted":accepted}
+                }),
+            )
+        };
+        assert_eq!(desktop(1, 0, false).await.unwrap()["seconds"], 1800);
+        let start = Instant::now();
+        let tick = Duration::from_secs(5);
+        let keep_polling = async |epoch, seq, accepted, duration| {
+            let until = Instant::now() + duration;
+            while Instant::now() < until {
+                tokio::time::advance(tick).await;
+                phone().await.unwrap();
+                desktop(epoch, seq, accepted).await.unwrap();
+            }
+        };
+        // Both tabs keep polling, repeating the last receipt. Accept a page
+        // just before expiry, then another past the original deadline.
+        for seq in 1..=2 {
+            keep_polling(1, seq - 1, true, SESSION - tick).await;
+            assert_eq!(phone().await.unwrap()["seconds"], 5);
+            app.scans.active()[0].pending = Some(Bytes::from_static(b"page"));
+            let renewed = desktop(1, seq, true).await.unwrap();
+            assert_eq!(renewed["seconds"], 1800);
+            assert_eq!(renewed["clock"], start.elapsed().as_millis() as u64);
+            assert_eq!(phone().await.unwrap()["seconds"], 1800);
+        }
+
+        tokio::time::advance(tick).await;
+        app.scans.active()[0].pending = Some(Bytes::from_static(b"declined"));
+        assert_eq!(desktop(1, 3, false).await.unwrap()["seconds"], 1795);
+        // Opening Save cancels a late frame. A delayed receipt cannot
+        // resurrect it, even after capture resumes for the next document.
+        app.scans.active()[0].pending = Some(Bytes::from_static(b"late"));
+        assert_eq!(desktop(2, 3, false).await.unwrap()["seconds"], 1795);
+        assert_eq!(desktop(3, 3, false).await.unwrap()["seconds"], 1795);
+        assert_eq!(desktop(1, 4, true).await.unwrap()["seconds"], 1795);
+        assert_eq!(
+            phone().await.unwrap()["receipt"],
+            json!({"seq":4,"accepted":false})
+        );
+        keep_polling(3, 3, false, SESSION - 2 * tick).await;
+        tokio::time::advance(tick).await;
+        assert_eq!(phone().await.unwrap_err().status, StatusCode::GONE);
+        assert_eq!(
+            desktop(3, 3, false).await.unwrap_err().status,
+            StatusCode::GONE
+        );
     }
 
     #[tokio::test(start_paused = true)]

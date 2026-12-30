@@ -32,10 +32,15 @@ try {
   let busy: number | undefined;
   let stage = 'requested';
   let connected = true;
+  let links = 0;
+  let closes = 0;
   await page.route('**/api/scan', async route => {
     const { action, approve, mode, epoch, capture } = route.request().postDataJSON();
-    if (action === 'open')
+    if (action === 'open') {
+      links++;
       return route.fulfill({ json: { owner: 'desktop', invite: 'test', url: 'https://scan.test' } });
+    }
+    if (action === 'close') closes++;
     if (action !== 'poll') return route.fulfill({ json: {} });
     if (capture) {
       requests.set(capture.id, mode);
@@ -55,6 +60,26 @@ try {
         clock: 100,
       },
     });
+  });
+  await page.route('**/api/ocr/languages', route =>
+    route.fulfill({ json: { available: true, languages: ['eng'], default: 'eng' } }),
+  );
+  // Hold recognition and the upload until another paused heartbeat arrives.
+  const heartbeat = () => page.waitForRequest(request =>
+    request.url().endsWith('/api/scan') && request.postDataJSON().mode === 'pause',
+  );
+  await page.route('**/api/ocr/scan-pdf?*', async route => {
+    await heartbeat();
+    const text = Buffer.from('First page\f');
+    await route.fulfill({
+      headers: { 'x-castle-preview-bytes': String(text.length) },
+      body: Buffer.concat([text, route.request().postDataBuffer()!]),
+    });
+  });
+  await page.route('**/api/ingest', async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    await heartbeat();
+    await route.fulfill({ json: { files: [{ status: 'stored' }], ocr_queued: 0 } });
   });
 
   await page.goto(process.env.CASTLE_TEST_URL ?? 'http://localhost:5173/#token=dev');
@@ -130,6 +155,26 @@ try {
     [...requests.values()],
     ['append', 'append', 'single', 'single', 'append', 'append'],
   );
+
+  stage = 'ready';
+  await ready();
+  await button('Save').click();
+  await page.getByRole('checkbox', { name: 'Save as searchable PDF' }).click();
+  await page.getByRole('region', { name: 'Recognized text' }).waitFor();
+  await button('Save and scan next').click();
+  await ready();
+  await page.getByText('0 pages in review').waitFor();
+  assert.equal(links, 1);
+  assert.equal(closes, 0);
+  stage = 'capturing';
+  await space();
+  await page.getByText('Capturing on phone…').waitFor();
+  assert.equal(requests.size, 7);
+  const closed = page.waitForRequest(request =>
+    request.url().endsWith('/api/scan') && request.postDataJSON().action === 'close',
+  );
+  await button('Close scan').click();
+  await closed;
 } finally {
   await browser.close();
 }

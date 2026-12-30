@@ -223,9 +223,16 @@ Short interruptions retry the pending page automatically. While reconnecting,
 Insert and Retake wait for the phone. If transfers keep failing on a slow
 connection, disconnect, pair again and lower the phone camera resolution.
 If Castle reports that Tailscale is starting, wait and retry **New QR code**.
-If either tab loses contact for 30 seconds, or after 30 minutes paired,
-get a new QR code. Check the desktop thumbnails before repeating a shot.
-Disconnecting, switching to **This camera** or leaving ends pairing.
+
+Pairing lasts 30 minutes from approval. Each page the desktop accepts
+starts a fresh 30 minutes. Declined pages and keeping the tabs open
+do not extend it. Pairing also ends if either tab loses contact with
+Castle for 30 seconds. To reconnect, get a new QR code and check the
+desktop thumbnails before repeating a shot.
+
+Pairing ends when you finish with **Save**, choose **Disconnect** on
+either device, switch to **This camera**, close the scanner or leave
+the page.
 Received pages stay in desktop review until saved or discarded. Removing the last
 received capture or declining a page pauses Auto capture. Turn it back on
 when ready to capture that sheet again.
@@ -317,9 +324,10 @@ retrying, choose **Disconnect** to abandon it and save the pages already
 in the strip. If the phone loses contact, you can still save. Opening
 the save screen pauses the phone and cancels any undelivered shot.
 The tab assembles an image PDF in thumbnail order and shows the final
-size. **Back** or Escape returns to your pages without saving and keeps
-the pairing. A successful save ends pairing. Use a fresh QR code for
-the next document.
+size. **Back** or Escape returns to your pages without saving. The phone
+stays paired during text recognition and upload. The usual
+[pairing time limits](#use-a-phone-as-the-desktop-camera) still apply.
+Choose **Save** on this screen to finish and disconnect the phone.
 
 - Edit the timestamped name. Castle adds `.pdf` if needed. The suggested
   folder is `/Scans`. Device, folder, tags and OCR work as in
@@ -366,7 +374,10 @@ the next document.
   This makes new scans searchable in Castle. For selectable text in a
   separate download, [export a searchable copy](#searchable-pdf-export).
 - **Save and scan next** starts another document with a fresh name,
-  empty strip and no undo history. It returns to **This camera**.
+  empty strip and no undo history. It returns to the same camera and
+  keeps a paired phone connected. The phone counts transfers across
+  documents. When you turn **Auto capture** back on, it still recognises
+  the last detected sheet. Remove or replace it for the next shot.
   The camera settings, preferred preset, filing details, paper, quality,
   searchable PDF choice and languages, background OCR setting and choice
   to keep originals carry over within this batch.
@@ -416,7 +427,7 @@ folder can still occupy the name.
 | --- | --- |
 | Camera access denied or no permission prompt | Open Castle on localhost on the host or over HTTPS on the phone. Allow the site in the browser and the browser in system camera settings, then choose **Retry**. |
 | Auto capture stalls or skips a similar page | Use a dark, plain background and even light. Move glare off the print, uncover the corners and check the last thumbnail before using **Capture**. |
-| Phone says it sent more pages than the desktop shows | Retakes count as transfers. Check the desktop strip for replacements or deletions. If pairing expired, keep the desktop scan open and choose **New QR code**. |
+| Phone says it sent more pages than the desktop shows | The phone counts transfers across saves, including retakes. Check the desktop strip for replacements or deletions. If pairing expired, keep the desktop scan open and choose **New QR code**. |
 | Page processing fails | Go **Back** and check the full frame for private details. For JPEG captures, choose **Original** on the affected pages and **High** quality when saving. Castle can then use those JPEGs directly. This skips all edits, including cropping. |
 | PDF images exceed the size limit | Try **Compact** to compress the images again. This requires working image processing. |
 | The tab runs low on memory | Save while the tab is still open. Use smaller batches and lower camera resolution for future shots. A browser can close the tab before Castle reaches its limits. Unsaved pages cannot be recovered. |
@@ -1018,8 +1029,9 @@ may serve something else by now. For port 8071:
   scan only. Its pairing secret grants no store access. The browsers
   share an AES-GCM key via the QR fragment and never send it to Castle.
   Castle holds one encrypted page per scan in memory (up to 16 MiB).
-  Pairing ends after 30 minutes or if either device loses contact with
-  Castle for 30 seconds.
+  Pairing expires 30 minutes after approval or the last accepted page,
+  whichever is later, or if either device loses contact with Castle for
+  30 seconds.
 - One-time codes are 10 random characters (50 bits), work once and briefly, with
   at most 16 pending at once. The cookie (`__Host-castle_tailnet_<port>`) is
   `HttpOnly`, `Secure`, and `SameSite=Strict`; its `__Host-` prefix keeps other

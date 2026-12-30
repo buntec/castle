@@ -93,6 +93,12 @@ export class Receiver {
   receipt?: Receipt;
   last?: {id: string; seq: number};
 
+  // Stop tracking a saved page for Undo before it leaves review. Keep
+  // the receipt and any removal of a different page across documents.
+  saved(pages: Page[]) {
+    if (pages.some((page) => page.id === this.last?.id)) this.last = undefined;
+  }
+
   cancel() {
     this.reading?.abort();
     this.reading = undefined;
@@ -175,8 +181,8 @@ export function closeLink(path: string, credentials: object) {
   void request(path, {action: 'close', ...credentials}).catch(() => {});
 }
 
-// A local deadline also stops a camera on a network partition. The server
-// separately enforces both idle and absolute expiry for every operation.
+// Stop locally after 30 seconds without a reply. Only the relay knows
+// whether a receipt renewed the session while a poll was in flight.
 export function watch<T extends Status>(
   poll: (signal: AbortSignal, seen?: T) => Promise<T>,
   offline: () => void,
@@ -195,15 +201,12 @@ export function watch<T extends Status>(
     clearTimeout(retry);
     clearTimeout(deadline);
   }
-  function expire(seconds: number) {
+  function resetTimeout() {
     clearTimeout(deadline);
-    deadline = setTimeout(
-      () => {
-        stop();
-        end('Connection expired. Get a new QR code on the desktop.');
-      },
-      Math.min(30, seconds + 1) * 1000,
-    );
+    deadline = setTimeout(() => {
+      stop();
+      end('Connection expired. Get a new QR code on the desktop.');
+    }, 30000);
   }
   // An intent change supersedes even a held request. Ignore late replies
   // and errors from the previous request, including a racing disconnect.
@@ -222,7 +225,7 @@ export function watch<T extends Status>(
       );
       if (controller.signal.aborted) return;
       seen = state;
-      expire(state.seconds);
+      resetTimeout();
       // Renew a held poll immediately, but bound the rate of short replies.
       timer = setTimeout(refresh, Math.max(0, 100 - (performance.now() - started)));
     } catch (error) {
@@ -247,7 +250,7 @@ export function watch<T extends Status>(
       if (needed()) void refresh({fresh: true});
     }, RETRY_MS);
   }
-  expire(30);
+  resetTimeout();
   void refresh();
   return {stop, refresh, retryTransfer};
 }
