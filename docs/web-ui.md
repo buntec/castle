@@ -230,8 +230,8 @@ With the phone on a stand, the computer tells you when to change the page.
 
 - A failed transfer that Castle retries makes the low sound once. The rising
   notes follow if the page arrives after all.
-- **Sounds** in the phone panel turns them off or on. This browser remembers
-  the choice. If the browser blocks sound, click anywhere in the scanner.
+- **Sounds** in the phone panel turns them off or on. Turning it on plays the
+  rising notes as a test. This browser remembers the choice. If the browser blocks sound, click anywhere in the scanner.
   Castle skips sounds that were blocked instead of playing them late.
 - The phone panel shows the last received capture as the camera saw it, with
   its detected outline. Check the focus and all four edges. **No outline**

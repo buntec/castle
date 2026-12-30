@@ -21,11 +21,14 @@ export class Cues {
   private settled = false;
 
   // The desktop requested a shot, or cancelled one by changing mode.
+  // A new shot reuses the page number of one that never arrived.
   requested() {
     this.underway = true;
+    this.retried = 0;
   }
   cancel() {
     this.underway = false;
+    this.retried = 0;
   }
 
   // Without a receipt for this page, the read failed and will be retried.
@@ -48,6 +51,7 @@ export class Cues {
     // until it sees the receipt.
     if (pending || !sending) this.settled = false;
     const current = sending && !this.settled;
+    if (connected && !pending && state === 'capturing') this.retried = 0;
     this.underway = connected && (!!pending || !!capture || state === 'capturing' || current);
     if (missed) return 'failed';
     if (!connected) return underway ? this.retry(seq) : undefined;

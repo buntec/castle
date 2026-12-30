@@ -46,6 +46,20 @@ test('the next page can sound a retry of its own', () => {
   expect(cues.status(phone(6, 'retrying'), 2)).toBe('failed');
 });
 
+test('a new shot can fail again under the number of a cancelled or lost one', () => {
+  const cues = new Cues();
+  expect(cues.status(phone(3, 'retrying'), 1)).toBe('failed');
+  cues.cancel();
+  expect(cues.status(phone(6, 'retrying'), 1)).toBe('failed');
+  // The phone starts the next shot by itself.
+  expect(cues.status(phone(7, 'capturing'), 1)).toBe(undefined);
+  expect(cues.status({...phone(7, 'capturing'), connected: false}, 1)).toBe('failed');
+  expect(cues.status({...phone(7, 'capturing'), connected: false}, 1)).toBe(undefined);
+  // The desktop requests one that never reaches the camera.
+  cues.requested();
+  expect(cues.status({...phone(8, 'ready'), connected: false}, 1)).toBe('failed');
+});
+
 test('failed, missed and lost shots sound, but cancelled ones and idle changes do not', () => {
   const cues = new Cues();
   expect(cues.status(phone(1, 'failed'), 1)).toBe('failed');
