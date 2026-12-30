@@ -108,6 +108,14 @@ export function usePhone(
   const accept = useEffectEvent(onPage);
   const lost = useEffectEvent(onLost);
 
+  function saved(pages: Page[]) {
+    const inbox = receiver.current;
+    if (!inbox) return;
+    inbox.saved(pages);
+    const {last} = inbox;
+    setPair((prev) => ({...prev, last, result: undefined}));
+  }
+
   // Each change of intent cancels captures, even if the phone misses a
   // short pause or a JPEG finishes decoding after Cancel.
   useLayoutEffect(() => {
@@ -142,6 +150,7 @@ export function usePhone(
       status?.stop();
       if (link.current === status) link.current = null;
       inbox.cancel();
+      if (receiver.current === inbox) receiver.current = null;
       if (owner) {
         closeLink(DESKTOP, {owner});
         owner = '';
@@ -364,6 +373,7 @@ export function usePhone(
     connected,
     approved: state?.approved,
     capture,
+    saved,
     editorStatus,
     busy:
       connected &&

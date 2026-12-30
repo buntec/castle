@@ -33,7 +33,7 @@ type State = Status & {
 type Shot = {
   epoch: number;
   seq: number;
-  id: string;
+  sheet: Guide['last'];
   attempts: number;
   body?: Uint8Array<ArrayBuffer>;
   upload?: AbortController;
@@ -45,7 +45,7 @@ type Camera = {
   pause: number;
   count: number;
   notice: string;
-  capture: (page: Page) => void;
+  capture: (page: Page, sheet: Guide['last']) => void;
 };
 
 function connect(
@@ -63,15 +63,9 @@ function connect(
   let count = 0;
   let notice = '';
   // Undo can reinstate the last page. Retain only its tiny detection
-  // grids, never the image, until another shot or disconnect.
-  let last: {id: string; seq: number; removed?: Guide['last']} | undefined;
+  // grids, never the image, until another receipt or disconnect.
+  let last: {seq: number; removed?: Guide['last']} | undefined;
   let pause = 0;
-
-  function forget(id: string) {
-    if (guide.last?.captureId === id) guide.last = null;
-    // Avoid automatically resending the same page after Undo or a limit error.
-    pause++;
-  }
 
   function clear() {
     shot?.upload?.abort();
@@ -138,11 +132,14 @@ function connect(
         const action = shot && shotAction(shot, state, retrySeq);
         if (shot && action === 'accepted') {
           count++;
-          last = {id: shot.id, seq: shot.seq};
+          // A late shot cancelled by Save must not displace the sheet
+          // still under the camera. Only a receipt commits the new one.
+          guide.last = shot.sheet;
+          last = {seq: shot.seq};
           notice = `Desktop received capture ${shot.seq}`;
           clear();
         } else if (shot && (action === 'declined' || action === 'cancelled')) {
-          forget(shot.id);
+          pause++;
           notice =
             action === 'declined'
               ? 'Page declined. Check the desktop.'
@@ -150,8 +147,9 @@ function connect(
           clear();
         }
         if (last && state.forget === last.seq && last.removed === undefined) {
-          last.removed = guide.last?.captureId === last.id ? guide.last : null;
-          forget(last.id);
+          last.removed = guide.last;
+          guide.last = null;
+          pause++;
           notice = 'Capture removed on desktop';
         } else if (last && state.forget !== last.seq && last.removed !== undefined) {
           guide.last = last.removed;
@@ -174,15 +172,14 @@ function connect(
           function report(camera: CameraState, shoot: () => void) {
             if (shutter.report(state.epoch, camera, shoot)) void status?.refresh();
           }
-          function capture(page: Page) {
+          function capture(page: Page, sheet: Guide['last']) {
             if (closed || shot) throw new Error('Waiting for the desktop.');
             const current: Shot = {
               epoch: state.epoch,
               seq: state.receipt.seq + 1,
-              id: page.id,
+              sheet,
               attempts: 0,
             };
-            last = undefined;
             shot = current;
             update({state, busy: true, report, pause, count, notice: 'Sending…', capture});
             void seal(page, key, current.epoch, current.seq)
@@ -193,7 +190,7 @@ function connect(
               })
               .catch(() => {
                 if (shot !== current) return;
-                forget(current.id);
+                pause++;
                 clear();
                 shutter.sendFailed(current.epoch);
                 notice = '';

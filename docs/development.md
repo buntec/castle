@@ -13,7 +13,7 @@ Common tasks live in the [`justfile`](../justfile); run `just` to list them.
 | `just dev` | Seed the store if missing, then start the backend and Vite with hot reload. If seeding fails, start empty. Use `just try <dirs>` to add files or `just reset` to retry on the next run. |
 | `just check-frontend` | Type-check, test, and run `astryx doctor` on `frontend/` |
 | `bun scripts/readme-video/check-bulk-actions.ts` | Check bulk actions and the similarity slider in Chromium while `just dev` runs with the demo samples. |
-| `bun scripts/readme-video/check-phone-scan.ts` | Check Space and focus in the desktop scanner in Chromium or pass `--firefox` to run in Firefox. Requires `just dev`. Uses a simulated camera and phone relay. |
+| `bun scripts/readme-video/check-phone-scan.ts` | Check Space, focus, Undo, pairing across saves and duplicate detection after a cancelled shot in Chromium or pass `--firefox` to run in Firefox. Requires `just dev`. Uses a simulated relay, a synthetic camera and encrypted test pages. |
 | `bun scripts/readme-video/check-searchable-scan.ts` | Check PDF rendering, stale OCR previews, when Save is enabled, image-only saving and byte-identical retries in Chromium. Requires `just dev`, Poppler and Tesseract with English data. Uses a simulated camera and real OCR with stubbed store uploads. |
 | `just docs` | Serve the docs website locally with live reload |
 | `just docs-build` | Check, test, build the docs site, and verify links and anchors |
@@ -143,10 +143,14 @@ technology and any simulated conditions with the results.
   for a single receipt. Check that review pauses capture and a cancelled
   retake leaves the old page. Let a tab sleep and check recovery.
 - Try naming, then save with OCR and originals. Interrupt the upload
-  after the PDF arrives. Retry and advance the batch. Check the fresh
-  name, empty history and ended pairing. Search for “Jasmine” and check
-  both words in page order in a searchable download. Repeat without OCR
-  tools and verify ordinary save, download and **Add files** still work.
+  after the PDF arrives. Retry with **Save and scan next**. Check that
+  the phone stays paired and the undo history is empty. Turn **Auto
+  capture** back on with the last sheet still in view. Check that it
+  isn't captured again. Replace the sheet, check the fresh PDF name
+  and confirm that a final **Save** ends pairing.
+- Search for “Jasmine” and check both words in page order in a searchable
+  download. Repeat without OCR tools and verify ordinary save, download
+  and **Add files** still work.
 - On a low-memory phone, increase batch size gradually. Record where
   capture, rendering or downloading fails. Discard the scan and check
   that the camera stops. Reopen and check that the camera starts with

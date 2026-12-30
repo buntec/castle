@@ -60,6 +60,42 @@ test('a lost read is retried but a declined capture stays declined', async () =>
   expect(nextRead(pending, intent, intent, inbox.receipt)).toBeNull();
 });
 
+test('saving retires only the saved capture from removal tracking and keeps its receipt', async () => {
+  const inbox = new Receiver();
+  const other = {id: 'other'} as Page;
+  await inbox.receive(1, async () => page, () => {});
+  // Saving other pages must not undo a Delete on the phone.
+  inbox.saved([other]);
+  expect(inbox.last).toEqual({id: page.id, seq: 1});
+  // Saving the tracked page must not look like a Delete.
+  inbox.saved([page]);
+  expect(inbox.last).toBe(undefined);
+  expect(inbox.receipt).toEqual({seq: 1, accepted: true});
+  expect(nextRead(pending, intent, intent, inbox.receipt)).toBeNull();
+  await inbox.receive(2, async () => other, () => {});
+  expect(inbox.last).toEqual({id: other.id, seq: 2});
+});
+
+test('a read from before Save cannot append to the next document or replace its receipt', async () => {
+  const inbox = new Receiver();
+  const pages: Page[] = [];
+  const append = (p: Page) => pages.push(p);
+  let deliver!: (page: Page) => void;
+  const late = inbox.receive(1, () => new Promise((resolve) => (deliver = resolve)), append);
+  inbox.cancel();
+  const paused: Intent = {mode: 'pause', epoch: 5};
+  const next: Intent = {mode: 'append', epoch: 6};
+  expect(nextRead(pending, paused, paused)).toBeNull();
+  expect(nextRead(pending, intent, next)).toBeNull();
+  const fresh = {id: 'next'} as Page;
+  await inbox.receive(2, async () => fresh, append);
+  deliver(page);
+  await late;
+  expect(pages).toEqual([fresh]);
+  expect(inbox.receipt).toEqual({seq: 2, accepted: true});
+  expect(inbox.last?.id).toBe(fresh.id);
+});
+
 test('changing intent during decode prevents both acceptance and a stale receipt', async () => {
   const inbox = new Receiver();
   const pages: Page[] = [];
@@ -188,6 +224,35 @@ test('mount, reconnect, camera changes and local shots cannot replay a shutter r
 });
 
 const ready: Status = {approved: true, connected: true, seconds: 90};
+
+test('a renewal can arrive past the old deadline but lost contact still ends the link', async () => {
+  jest.useFakeTimers();
+  let renew!: (state: Status) => void;
+  const messages: string[] = [];
+  const link = watch<Status>(
+    async (_, seen) => {
+      if (!seen) return {...ready, seconds: 0};
+      return new Promise((resolve) => (renew = resolve));
+    },
+    () => {},
+    (message) => messages.push(message),
+  );
+  try {
+    await Promise.resolve();
+    const waiting = link.refresh();
+    jest.advanceTimersByTime(1500);
+    expect(messages).toEqual([]);
+    renew({...ready, seconds: 1799});
+    await waiting;
+    jest.advanceTimersByTime(29999);
+    expect(messages).toEqual([]);
+    jest.advanceTimersByTime(1);
+    expect(messages).toEqual(['Connection expired. Get a new QR code on the desktop.']);
+  } finally {
+    link.stop();
+    jest.useRealTimers();
+  }
+});
 
 test('a desktop change interrupts a held poll, ignoring its late error and retaining seen', async () => {
   jest.useFakeTimers();
