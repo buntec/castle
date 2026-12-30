@@ -25,7 +25,8 @@ import {readStored, writeStored} from '../storage';
 import {Announcement} from './Announcement';
 import {CAMERA_KEY, resolutions, useCamera} from './camera';
 import {inspectCapture, type Detection} from './detection';
-import {cancelAutomatic, Guide} from './guidance';
+import {cancelAutomatic, guidanceCode, Guide} from './guidance';
+import {hintCode, type HintCode} from './hints';
 import {useGuidance} from './useGuidance';
 import {capture, insertionLimit, type Edits, type Page} from './pages';
 import {
@@ -49,7 +50,7 @@ import {
 import {SaveScan, useBatch} from './SaveScan';
 import {PageStrip} from './PageStrip';
 import {usePhone} from './PairPhone';
-import type {CameraState} from './link';
+import type {Auto, CameraState, Pause} from './link';
 import {PageEditor} from './PageEditor';
 
 // Keep capture choices for this scan across editor visits. The stream,
@@ -194,6 +195,8 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   function restore() {
     if (!history.length) return;
     const previous = undo(review, editing);
+    const kept = new Set(previous.review.pages.map((page) => page.id));
+    if (pages.some((page) => !kept.has(page.id))) pairing.removed(previous.review.pages);
     setReview(previous.review);
     returnTo(previous.editing);
     if (previous.previousSheet !== undefined) guide.last = previous.previousSheet;
@@ -362,7 +365,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             </SegmentedControl>
           )}
           {!crop && !placement && (selected || history.length > 0) && undoButton}
-          <InfoTip content="Press Space in the camera preview or the paired phone panel to capture. You can also choose Capture on either device. Both use the phone’s timer when paired. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Press N or choose Next document to start a new document with the next page, or again to cancel. With a page open, the buttons between thumbnails split or merge documents. Save takes them one by one. Use phone pairs a camera over Tailscale for this scan. The preview stays on the phone. Castle relays encrypted captures to this tab for review. Choose Save to prepare a PDF in this tab. Requesting a name sends the top 40% of the document’s first page to Castle for temporary OCR. Save as searchable PDF sends the whole PDF for temporary OCR. Files enter the store only when you confirm saving." />
+          <InfoTip content="Press Space in the camera preview or the paired phone panel to capture. You can also choose Capture on either device. Both use the phone’s timer when paired. Auto capture can be switched from either one. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Press N or choose Next document to start a new document with the next page, or again to cancel. With a page open, the buttons between thumbnails split or merge documents. Save takes them one by one. Use phone pairs a camera over Tailscale for this scan. The preview stays on the phone. Castle relays encrypted captures to this tab for review. Choose Save to prepare a PDF in this tab. Requesting a name sends the top 40% of the document’s first page to Castle for temporary OCR. Save as searchable PDF sends the whole PDF for temporary OCR. Files enter the store only when you confirm saving." />
           <Button
             label="Close scan"
             size="sm"
@@ -392,6 +395,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             }}
             onDelete={() => {
               const next = deletePage(review, selected.id, guide.last);
+              pairing.removed(next.pages);
               setReview(next);
               returnTo((next.pages[selectedIndex] ?? next.pages.at(-1))?.id ?? null);
               if (guide.last?.captureId === selected.id) guide.last = null;
@@ -504,8 +508,7 @@ export function Viewfinder({
   guide,
   captureSettings,
   confirming,
-  paired = false,
-  pause = 0,
+  paired,
   count,
   single,
   controls,
@@ -516,13 +519,13 @@ export function Viewfinder({
   guide: Guide;
   captureSettings: ReturnType<typeof useCaptureSettings>;
   confirming: boolean;
-  paired?: boolean;
-  pause?: number;
+  // A paired phone shares its Auto capture switch with the desktop.
+  paired?: {auto: Auto; setAuto: (on: boolean, pause?: Pause) => void};
   count: number;
   single: boolean;
   controls?: ReactNode;
   onBusy?: (busy: boolean) => void;
-  onCamera?: (state: CameraState, shoot: () => void) => void;
+  onCamera?: (state: CameraState, shoot: () => void, hint: HintCode | null) => void;
   onCapture: (page: Page, sheet: Guide['last']) => void;
 }) {
   const {mobile, device, setDevice, resolution, setResolution, mirror, setMirror, timer, setTimer} =
@@ -546,7 +549,9 @@ export function Viewfinder({
   const [warning, setWarning] = useState('');
   const [failed, setFailed] = useState(false);
   const [size, setSize] = useState({width: 0, height: 0});
-  const [auto, setAuto] = useState(false);
+  const [local, setLocal] = useState(false);
+  const auto = paired ? paired.auto.on : local;
+  const setAuto = paired?.setAuto ?? setLocal;
   const [request, setRequest] = useState<number | Detection | null>(null);
   const remaining = typeof request === 'number' ? request : 0;
   const busy = request != null;
@@ -556,8 +561,13 @@ export function Viewfinder({
     onBusy(true);
     return () => onBusy(false);
   }, [busy, onBusy]);
-  const guidance = useGuidance(video, stream, guide, auto, busy || confirming, (detection) =>
-    setRequest((current) => current ?? detection),
+  const guidance = useGuidance(
+    video,
+    stream,
+    guide,
+    auto && !single,
+    busy || confirming,
+    (detection) => setRequest((current) => current ?? detection),
   );
   const {page, state, hint} = guidance;
   const notice =
@@ -592,25 +602,35 @@ export function Viewfinder({
 
   // Undo in the camera can remove the shot still named in the status.
   const previousCount = useRef(count);
-  const previousPause = useRef(pause);
   useEffect(() => {
-    if (count < previousCount.current || pause !== previousPause.current) {
-      const message = count < previousCount.current ? 'Capture undone' : '';
-      setFeedback([message, auto && 'Auto capture paused.'].filter(Boolean).join(' · '));
-      // The phone can receive Undo and a new manual shutter in one poll.
-      setRequest(count < previousCount.current ? null : cancelAutomatic);
-      setAuto(false);
+    if (count < previousCount.current) {
+      setFeedback(['Capture undone', auto && 'Auto capture paused.'].filter(Boolean).join(' · '));
+      setRequest(null);
+      setLocal(false);
     }
     previousCount.current = count;
-    previousPause.current = pause;
-  }, [count, auto, pause]);
+  }, [count, auto]);
+
+  // Either end can switch Auto off. The phone can hear of that and of a new
+  // manual shutter in one poll, so cancel only the detector's request.
+  const previousAuto = useRef(auto);
+  const pause = paired?.auto.pause;
+  useEffect(() => {
+    if (previousAuto.current && !auto) {
+      setRequest(cancelAutomatic);
+      // The others come with a message of their own.
+      if (pause === 'removed' || pause === 'declined' || pause === 'cancelled')
+        setFeedback('Auto capture paused.');
+    }
+    previousAuto.current = auto;
+  }, [auto, pause]);
 
   const reportCapture = useEffectEvent((page: Page, detection: Detection | null) => {
     // With no outline on a manual shot we cannot recognize this sheet
     // when the detector picks it up again.
     onCapture(page, detection && {...detection, captureId: page.id});
     const pause = auto && !detection;
-    if (pause) setAuto(false);
+    if (!detection) setAuto(false, 'outline');
     const feedback = paired ? SENT : `Captured page ${count + 1}`;
     setFeedback(feedback + (pause ? ' · No outline. Auto capture paused.' : ''));
   });
@@ -647,7 +667,7 @@ export function Viewfinder({
       .catch((e: Error) => {
         if (cancelled) return;
         setRequest(null);
-        setAuto(false);
+        setAuto(false, 'failed');
         setWarning(e.message);
         setFailed(true);
       });
@@ -668,12 +688,12 @@ export function Viewfinder({
   };
   useLayoutEffect(() => {
     if (!onCamera) return;
-    if (confirming) onCamera('sending', shoot);
-    else if (error) onCamera('error', shoot);
-    else if (paused) onCamera('paused', shoot);
-    else if (!stream) onCamera('starting', shoot);
-    else if (busy) onCamera('capturing', shoot);
-    else onCamera(failed ? 'failed' : 'ready', shoot);
+    if (confirming) onCamera('sending', shoot, null);
+    else if (error) onCamera('error', shoot, hintCode(error));
+    else if (paused) onCamera('paused', shoot, null);
+    else if (!stream) onCamera('starting', shoot, null);
+    else if (busy) onCamera('capturing', shoot, null);
+    else onCamera(failed ? 'failed' : 'ready', shoot, guidanceCode(guidance));
   });
   async function toggleTorch(value: boolean) {
     if (!track) return;
@@ -779,7 +799,6 @@ export function Viewfinder({
                 value={auto}
                 onChange={(value, event) => {
                   setAuto(value);
-                  if (!value) setRequest(cancelAutomatic);
                   // After a click, leave Space and N to the camera.
                   if (!event.target.matches(':focus-visible')) video?.focus();
                 }}

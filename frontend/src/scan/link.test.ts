@@ -1,6 +1,8 @@
 import {expect, jest, test} from 'bun:test';
 import {
+  AutoSwitch,
   Ended,
+  GuidanceReport,
   PhoneShutter,
   Receiver,
   movedOn,
@@ -8,6 +10,8 @@ import {
   shotAction,
   shotUnderway,
   watch,
+  type Auto,
+  type AutoChange,
   type CameraState,
   type Intent,
   type Status,
@@ -416,4 +420,318 @@ test('an outcome is outdated once by the next shot, a stop or lost contact', () 
   expect(movedOn(view(1, 'ready', false), view(1, 'ready', false))).toBe(false);
   expect(movedOn(view(1, 'ready', false), before)).toBe(false);
   expect(movedOn(undefined, {connected: false, camera: null})).toBe(false);
+});
+
+// The relay's rule (`AutoSwitch::change` in src/web/scan.rs) for two ends
+// whose clocks have nothing in common. Times are the relay's.
+function autoLink() {
+  let state: Auto = {on: false, pause: null, at: 0};
+  let latent: {since: number; pause: Auto['pause']} | undefined;
+  const last = {desktop: 0, phone: 0};
+  const ends = {desktop: new AutoSwitch(), phone: new AutoSwitch()};
+  const offsets = {desktop: -5000, phone: 70000};
+  type End = keyof typeof ends;
+  function apply(end: End, changes: AutoChange[], clock: number) {
+    for (const {id, on, pause, at: time} of changes) {
+      if (id <= last[end]) continue;
+      last[end] = id;
+      const at = Math.min(time, Math.max(clock, state.at + 1));
+      if (at < state.at || (at === state.at && !pause)) {
+        if (on && latent && at > latent.since) {
+          state = {...state, pause: latent.pause};
+          latent = undefined;
+        }
+      } else if (pause && !state.on) {
+        latent = {since: latent?.since ?? state.at, pause};
+        state = {...state, at};
+      } else {
+        latent = undefined;
+        state = {on, pause, at};
+      }
+    }
+  }
+  return {
+    ends,
+    set: (end: End, clock: number, on: boolean, pause?: Auto['pause']) =>
+      ends[end].set(on, pause, clock + offsets[end]),
+    apply,
+    // A poll that takes `up` to reach the relay and `down` to return.
+    poll(end: End, asked: number, up = 0, down = 0) {
+      const {changes} = ends[end];
+      apply(end, changes, asked + up);
+      const reply = {auto: state, clock: asked + up};
+      ends[end].receive(reply, changes, asked + offsets[end], asked + up + down + offsets[end]);
+    },
+    shown: () => [ends.desktop.state.on, ends.phone.state.on],
+  };
+}
+
+test('both ends show the same Auto switch, and the latest change wins', () => {
+  const {set, poll, shown, ends, apply} = autoLink();
+  function sync(clock: number) {
+    for (const end of ['desktop', 'phone', 'desktop'] as const) poll(end, clock);
+    expect(ends.desktop.state).toEqual(ends.phone.state);
+    return ends.phone.state.on;
+  }
+  sync(100);
+  set('desktop', 200, true);
+  expect(shown()).toEqual([true, false]);
+  expect(sync(210)).toBe(true);
+  set('phone', 300, false);
+  expect(sync(310)).toBe(false);
+  // The desktop's change is older, but arrives after the phone's.
+  set('desktop', 400, false);
+  set('phone', 450, true);
+  poll('phone', 460);
+  expect(sync(900)).toBe(true);
+  // The other way round, with the older one from the phone.
+  set('phone', 1000, false);
+  set('desktop', 1050, true);
+  poll('desktop', 1060);
+  expect(sync(1500)).toBe(true);
+  // The relay has a change, but its reply is lost. The resent change must
+  // not undo a newer one.
+  set('desktop', 1600, false);
+  apply('desktop', ends.desktop.changes, 1610);
+  poll('phone', 1620);
+  set('phone', 1630, true);
+  poll('phone', 1640);
+  expect(sync(2300)).toBe(true);
+  // Only the last of several quick changes counts.
+  set('desktop', 2400, false);
+  set('desktop', 2410, true);
+  set('desktop', 2420, false);
+  expect(sync(2430)).toBe(false);
+});
+
+test('a reply to an earlier poll does not flip a switch changed meanwhile', () => {
+  const end = new AutoSwitch();
+  const off = {on: false, pause: null, at: 0};
+  end.set(true, null, 10);
+  const {changes} = end;
+  end.set(false, null, 20);
+  end.receive({auto: {...off, on: true}, clock: 30}, changes, 29, 30);
+  expect(end.state.on).toBe(false);
+  expect(end.changes.map(({id}) => id)).toEqual([2]);
+  end.receive({auto: off, clock: 40}, end.changes, 39, 40);
+  expect(end.changes).toEqual([]);
+});
+
+test('Auto says why it paused, whichever change reaches the relay first', () => {
+  for (const order of [
+    ['desktop', 'phone', 'desktop'],
+    ['phone', 'desktop', 'phone'],
+  ] as const) {
+    const {set, poll, ends} = autoLink();
+    poll('phone', 10);
+    poll('desktop', 10);
+    set('desktop', 20, true);
+    // The phone takes a shot without an outline before it hears of that.
+    set('phone', 30, false, 'outline');
+    for (const [i, end] of order.entries()) poll(end, 40 + i);
+    expect(ends.desktop.state).toEqual({on: false, pause: 'outline', at: 31});
+    expect(ends.phone.state).toEqual(ends.desktop.state);
+  }
+  // A pause can also end an enable that never left this end.
+  const {set, poll, ends} = autoLink();
+  poll('desktop', 10);
+  set('desktop', 20, true);
+  set('desktop', 30, false, 'removed');
+  expect(ends.desktop.state.pause).toBe('removed');
+  poll('desktop', 40);
+  poll('phone', 50);
+  expect(ends.desktop.state.pause).toBe('removed');
+  // Off already. A second problem changes nothing, a user's choice does.
+  set('phone', 80, false, 'outline');
+  poll('phone', 90);
+  expect(ends.phone.state.pause).toBe('removed');
+  set('phone', 110, true);
+  poll('phone', 120);
+  poll('desktop', 130);
+  expect(ends.desktop.state).toEqual({on: true, pause: null, at: 110});
+  // Nothing to explain if nobody had turned it on.
+  set('phone', 200, false);
+  poll('phone', 210);
+  set('phone', 220, false, 'outline');
+  poll('phone', 230);
+  expect(ends.phone.state.pause).toBe(null);
+});
+
+test('a slow reply cannot make an earlier enable outrank a pause', () => {
+  // Request and reply delays of the phone's polls, the last one slowest.
+  for (const delays of [
+    [[5, 5], [5, 700]],
+    [[5, 5], [700, 5]],
+    [[300, 5], [5, 700]],
+    [[5, 700]],
+    [[700, 5]],
+  ]) {
+    for (const order of [['desktop', 'phone'], ['phone', 'desktop']] as const) {
+      const {set, poll, ends} = autoLink();
+      poll('desktop', 100, 5, 5);
+      delays.forEach(([up, down], i) => poll('phone', 200 + i * 800, up, down));
+      set('desktop', 2000, true);
+      set('phone', 2050, false, 'outline');
+      for (const end of order) poll(end, 2100, 5, 5);
+      for (const end of ['desktop', 'phone'] as const) poll(end, 2200, 5, 5);
+      expect(ends.desktop.state).toEqual(ends.phone.state);
+      expect([ends.desktop.state.on, ends.desktop.state.pause]).toEqual([false, 'outline']);
+      // Whoever turns it on after seeing that gets their way.
+      set('desktop', 2210, true);
+      poll('desktop', 2215, 5, 5);
+      expect(ends.desktop.state.on).toBe(true);
+    }
+  }
+  // An enable only just before the pause on a slow connection both ways.
+  const {set, poll, ends} = autoLink();
+  poll('desktop', 100, 400, 400);
+  poll('phone', 100, 400, 400);
+  set('desktop', 2000, true);
+  set('phone', 2001, false, 'outline');
+  poll('phone', 2010, 400, 400);
+  poll('desktop', 2010, 500, 400);
+  expect(ends.desktop.state.on).toBe(false);
+});
+
+test('a clock that stood still corrects itself', () => {
+  const end = new AutoSwitch();
+  const auto = {on: false, pause: null, at: 0};
+  end.receive({auto, clock: 1000}, [], 990, 1010);
+  // The device slept for a minute, but its clock did not count that.
+  end.receive({auto, clock: 61100}, [], 1090, 1110);
+  end.set(false, 'outline', 1200);
+  expect(end.changes[0].at).toBe(61211);
+  end.set(true, null, 1300);
+  expect(end.changes[0].at).toBe(61290);
+});
+
+// Run timers and the clock in small steps, with replies settling between.
+async function simulate(run: (advance: (ms: number) => Promise<void>) => Promise<void>) {
+  jest.useFakeTimers();
+  const {now: real} = performance;
+  let now = 0;
+  performance.now = () => now;
+  try {
+    await run(async (ms) => {
+      for (const end = now + ms; now < end; ) {
+        now += 5;
+        jest.advanceTimersByTime(5);
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+      }
+    });
+  } finally {
+    performance.now = real;
+    jest.useRealTimers();
+  }
+}
+const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+test('guidance goes out twice a second at most, whichever poll takes it, and once', async () => {
+  await simulate(async (advance) => {
+    const sent: [time: number, hint: unknown, version?: number][] = [];
+    const guidance = new GuidanceReport(() => poll());
+    function poll(reply = true) {
+      const report = guidance.take();
+      if (report) sent.push([performance.now(), report.hint, report.version]);
+      if (reply) guidance.done(report);
+      return report;
+    }
+    guidance.report(1, 'still');
+    await advance(5);
+    expect(sent).toEqual([[5, 'still', 1]]);
+    // Other polls can't take a hint early or repeat one with a reply.
+    await advance(195);
+    guidance.report(1, 'closer');
+    poll();
+    await advance(100);
+    guidance.report(1, 'light');
+    poll();
+    expect(sent.length).toBe(1);
+    await advance(205);
+    expect(sent.slice(1)).toEqual([[505, 'light', 2]]);
+    poll();
+    await advance(50);
+    poll();
+    // One that flickers back is no news.
+    guidance.report(1, 'still');
+    await advance(100);
+    guidance.report(1, 'light');
+    await advance(1000);
+    expect(sent.length).toBe(2);
+    // Another poll takes a hint that is due, and the timer has none left.
+    guidance.report(1, 'ready');
+    expect(poll()?.hint).toBe('ready');
+    await advance(1000);
+    expect(sent.length).toBe(3);
+
+    // Without a reply, the next poll repeats it. A newer hint waits for that.
+    guidance.report(1, 'still');
+    const lost = poll(false);
+    guidance.report(1, 'glare');
+    await advance(200);
+    expect(poll(false)).toBe(lost);
+    await advance(1000);
+    expect(sent.length).toBe(5);
+    const newer = poll(false)!;
+    expect([newer.hint, newer.version]).toEqual(['glare', lost!.version + 1]);
+    guidance.done(lost); // Too late to matter.
+    expect(poll()).toBe(newer);
+    expect(poll()).toBe(undefined);
+
+    // The relay drops the hint with the camera version, so say it again.
+    guidance.report(2, null);
+    await advance(1000);
+    expect(poll()).toBe(undefined);
+    guidance.report(3, 'glare');
+    await advance(5);
+    expect(sent.at(-1)!.slice(1)).toEqual(['glare', newer.version + 1]);
+    guidance.report(3, 'still');
+    guidance.reset();
+    await advance(1000);
+    expect(poll()).toBe(undefined);
+  });
+});
+
+test('constantly changing guidance neither starves the link nor falls behind', async () => {
+  // Round trips on a fast and a slow connection. The relay holds a poll that
+  // has seen its state for two seconds, and hints don't change that state.
+  for (const trip of [0, 1200]) {
+    await simulate(async (advance) => {
+      let ended = '';
+      let replies = 0;
+      const arrived: string[] = [];
+      const times: number[] = [];
+      const guidance = new GuidanceReport(() => void link.refresh());
+      const link = watch<Status>(
+        async (signal, seen) => {
+          const report = guidance.take();
+          if (report) times.push(performance.now());
+          if (trip) await delay(trip / 2);
+          if (report) arrived.push(report.hint!);
+          if (seen && !report) await delay(2000);
+          if (trip) await delay(trip / 2);
+          if (signal.aborted) throw new Error('aborted');
+          replies++;
+          guidance.done(report);
+          return ready;
+        },
+        () => (ended = 'offline'),
+        (message) => (ended = message),
+      );
+      try {
+        for (let i = 0; i < 50; i++) {
+          guidance.report(1, i % 2 ? 'edges' : 'still');
+          await advance(760);
+        }
+        expect(ended).toBe('');
+        expect(replies > 15).toBe(true);
+        expect(arrived.length > 15).toBe(true);
+        const gaps = times.slice(1).map((time, i) => time - times[i]);
+        expect(Math.min(...gaps) >= 500).toBe(true);
+      } finally {
+        guidance.reset();
+        link.stop();
+      }
+    });
+  }
 });

@@ -4,10 +4,14 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {Announcement} from './Announcement';
 import {Guide} from './guidance';
+import type {HintCode} from './hints';
 import {Viewfinder, useCaptureSettings} from './Scanner';
 import {
   PHONE,
+  AutoSwitch,
+  GuidanceReport,
   PhoneShutter,
+  type Auto,
   type CameraState,
   type CaptureRequest,
   closeLink,
@@ -16,6 +20,7 @@ import {
   shotAction,
   watch,
   type Mode,
+  type Pause,
   type Receipt,
   type Status,
 } from './link';
@@ -31,6 +36,7 @@ type State = Status & {
   receipt: Receipt;
   pending: boolean;
   forget: number;
+  auto: Auto;
 };
 type Shot = {
   epoch: number;
@@ -44,8 +50,9 @@ type Camera = {
   state: State;
   busy: boolean;
   stuck: boolean;
-  report: (state: CameraState, shoot: () => void) => void;
-  pause: number;
+  report: (state: CameraState, shoot: () => void, hint: HintCode | null) => void;
+  auto: Auto;
+  setAuto: (on: boolean, pause?: Pause) => void;
   count: number;
   notice: string;
   capture: (page: Page, sheet: Guide['last']) => void;
@@ -63,17 +70,30 @@ function connect(
   let shot: Shot | undefined;
   let status: ReturnType<typeof watch> | undefined;
   const shutter = new PhoneShutter();
+  const guidance = new GuidanceReport(() => void status?.refresh());
+  const auto = new AutoSwitch();
+  let shown: Camera | null = null;
   let count = 0;
   let notice = '';
   let view = '';
   // Undo can reinstate the last page. Retain only its tiny detection
   // grids, never the image, until another receipt or disconnect.
   let last: {seq: number; removed?: Guide['last']} | undefined;
-  let pause = 0;
 
+  function show(camera: Camera | null) {
+    shown = camera;
+    update(camera);
+  }
+  // The switch belongs to the pairing, so it outlasts each viewfinder.
+  function setAuto(on: boolean, pause?: Pause) {
+    if (closed) return;
+    auto.set(on, pause);
+    if (shown) show({...shown, auto: auto.state});
+    void status?.refresh();
+  }
   // A notice belongs to the view it appeared in. Don't repeat it after a
   // pause or reconnect, but keep one that arrives with the change.
-  function show(next: string) {
+  function enter(next: string) {
     if (next !== view) notice = '';
     view = next;
   }
@@ -84,6 +104,7 @@ function connect(
   function close() {
     closed = true;
     status?.stop();
+    guidance.reset();
     clear();
     last = undefined;
     if (token) closeLink(PHONE, {token});
@@ -136,12 +157,29 @@ function connect(
         // then arrive after the upload succeeds. Only a later poll can retry it.
         const retrySeq = shot?.body && !shot.upload ? shot.seq : undefined;
         const started = performance.now();
-        const res = await request(PHONE, {action: 'poll', token, seen, camera: shutter.camera}, signal);
+        const {changes} = auto;
+        const carried = guidance.take();
+        const res = await request(
+          PHONE,
+          {
+            action: 'poll',
+            token,
+            // Guidance changes nothing here, so the relay would hold the
+            // reply. Under a stream of hints, none would ever arrive.
+            seen: carried ? undefined : seen,
+            camera: shutter.camera,
+            guidance: carried,
+            auto: changes,
+          },
+          signal,
+        );
         const state: State = await res.json();
         signal.throwIfAborted();
+        guidance.done(carried);
+        auto.receive(state, changes, started);
         const action = shot && shotAction(shot, state, retrySeq);
         const active = state.connected && state.approved && state.mode !== 'pause';
-        show(active ? 'camera' : state.connected ? 'paused' : 'offline');
+        enter(active ? 'camera' : state.connected ? 'paused' : 'offline');
         if (shot && action === 'accepted') {
           count++;
           // A late shot cancelled by Save must not displace the sheet
@@ -151,7 +189,9 @@ function connect(
           notice = `Desktop received capture ${shot.seq}`;
           clear();
         } else if (shot && (action === 'declined' || action === 'cancelled')) {
-          pause++;
+          // The desktop pauses Auto capture for a page it declines or removes.
+          // Only this end knows that a shot was lost. The next poll says so.
+          if (action === 'cancelled') auto.set(false, 'cancelled');
           notice =
             action === 'declined'
               ? 'Page declined. Check the desktop.'
@@ -161,7 +201,6 @@ function connect(
         if (last && state.forget === last.seq && last.removed === undefined) {
           last.removed = guide.last;
           guide.last = null;
-          pause++;
           notice = 'Capture removed on desktop';
         } else if (last && state.forget !== last.seq && last.removed !== undefined) {
           guide.last = last.removed;
@@ -170,7 +209,8 @@ function connect(
         }
         if (!active) {
           shutter.reset();
-          update(null);
+          guidance.reset();
+          show(null);
           notify(
             !state.connected
               ? 'Desktop disconnected · Reconnecting…'
@@ -181,11 +221,13 @@ function connect(
         } else {
           if (action === 'retry' && shot) void upload(shot);
           if (!shot) shutter.receive(state, performance.now() - started);
-          function report(camera: CameraState, shoot: () => void) {
+          function report(camera: CameraState, shoot: () => void, hint: HintCode | null) {
             // Tell the desktop when an upload needs another attempt.
             if (camera === 'sending' && shot && shot.attempts > 1) camera = 'retrying';
             const page = shot?.seq ?? state.receipt.seq + 1;
-            if (shutter.report(state.epoch, camera, shoot, page)) void status?.refresh();
+            const changed = shutter.report(state.epoch, camera, shoot, page);
+            guidance.report(shutter.camera!.version, hint);
+            if (changed) void status?.refresh();
           }
           function capture(page: Page, sheet: Guide['last']) {
             if (closed || shot) throw new Error('Waiting for the desktop.');
@@ -196,16 +238,7 @@ function connect(
               attempts: 0,
             };
             shot = current;
-            update({
-              state,
-              busy: true,
-              stuck: false,
-              report,
-              pause,
-              count,
-              notice: 'Sending…',
-              capture,
-            });
+            show({...live, auto: auto.state, busy: true, stuck: false, notice: 'Sending…'});
             void seal(page, key, current.epoch, current.seq)
               .then((body) => {
                 if (shot !== current) return;
@@ -214,21 +247,22 @@ function connect(
               })
               .catch(() => {
                 if (shot !== current) return;
-                pause++;
                 clear();
+                auto.set(false, 'failed');
                 shutter.sendFailed(current.epoch);
                 notice = '';
                 void status?.refresh({fresh: true});
               });
           }
           const stuck = !!shot && shot.attempts >= 3 && !state.pending;
-          update({
+          const live: Camera = {
             state,
             busy: !!shot,
             stuck,
             report,
             count,
-            pause,
+            auto: auto.state,
+            setAuto,
             notice: !shot
               ? shutter.hasSendFailure(state.epoch)
                 ? 'Cannot send. Try a lower resolution and a browser with JPEG support.'
@@ -237,14 +271,16 @@ function connect(
                 ? 'Transfer keeps failing. Disconnect and retry at a lower resolution.'
                 : 'Waiting for desktop receipt…',
             capture,
-          });
+          };
+          show(live);
         }
         return state;
       },
       () => {
-        show('offline');
+        enter('offline');
         shutter.reset();
-        update(null);
+        guidance.reset();
+        show(null);
         notify('Connection interrupted · Reconnecting…');
       },
       finish,
@@ -328,12 +364,11 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
             guide={guide}
             captureSettings={settings}
             confirming={camera.busy}
-            onCamera={(state, shoot) => {
+            onCamera={(state, shoot, hint) => {
               awake.camera(state);
-              camera.report(state, shoot);
+              camera.report(state, shoot, hint);
             }}
-            paired
-            pause={camera.pause}
+            paired={camera}
             count={camera.count}
             single={camera.state.mode === 'single'}
             onCapture={camera.capture}

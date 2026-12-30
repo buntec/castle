@@ -1,4 +1,5 @@
 import {useEffect, useState} from 'react';
+import {hints, type Hint} from './hints';
 
 export const CAMERA_KEY = 'castle-scan-camera';
 export const resolutions = ['4K', '1080p', '720p', 'Default'];
@@ -16,16 +17,16 @@ export function constraints(
   };
 }
 
-export function cameraError(error: unknown) {
+export function cameraError(error: unknown): Hint {
   switch ((error as DOMException)?.name) {
     case 'SecurityError':
     case 'NotAllowedError':
-      return 'Allow camera access in browser and system settings, then retry.';
+      return hints.denied;
     case 'NotFoundError':
     case 'OverconstrainedError':
-      return 'Camera unavailable. Connect a camera or choose another one.';
+      return hints.missing;
     default:
-      return 'Camera interrupted. Close other camera apps and retry.';
+      return hints.interrupted;
   }
 }
 
@@ -65,7 +66,7 @@ export async function openCamera(
 
 type Camera = {
   stream?: MediaStream;
-  error?: string;
+  error?: Hint;
   torch?: boolean;
   permanent?: boolean;
   paused?: boolean;
@@ -105,9 +106,7 @@ export function useCamera(
     if (!window.isSecureContext || !media?.getUserMedia) {
       setCamera({
         permanent: true,
-        error: !window.isSecureContext
-          ? 'Open Castle over HTTPS or localhost to use the camera.'
-          : 'Open Castle in a browser with camera support.',
+        error: window.isSecureContext ? hints.unsupported : hints.insecure,
       });
       return;
     }

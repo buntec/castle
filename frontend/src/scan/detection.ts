@@ -1,4 +1,5 @@
 import {boundary, distance, grayscale, type Corners, type Sample} from './boundary';
+import {hints, type Hint} from './hints';
 
 export type Frame = {sample: Sample; width: number; height: number};
 
@@ -134,19 +135,19 @@ export function detect({sample, width, height}: Frame) {
   const across = Math.round(Math.min(top, bottom));
   const down = Math.round(Math.min(left, right));
   const margin = Math.min(width, height) * 0.035;
-  let hint = '';
+  let hint: Hint | '' = '';
   if (corners.some(({x, y}) => Math.min(x, y, width - x, height - y) < margin)) {
-    hint = 'Move back to leave room around the edges';
+    hint = hints.back;
   } else if (across < 0.65 * Math.max(top, bottom) || down < 0.65 * Math.max(left, right)) {
-    hint = 'Face the page toward the camera';
+    hint = hints.face;
   } else if (across * down < width * height * 0.16) {
-    hint = 'Move closer';
+    hint = hints.closer;
   } else if (light < 115) {
-    hint = 'Add more light';
+    hint = hints.light;
   } else if (glare) {
-    hint = 'Tilt away from glare';
+    hint = hints.glare;
   } else if (!focused) {
-    hint = 'Check focus and text contrast';
+    hint = hints.focus;
   }
   const warn = !!hint || Math.min(across, down) < 1000;
   return {

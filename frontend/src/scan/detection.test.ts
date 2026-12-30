@@ -1,7 +1,15 @@
 import {expect, test} from 'bun:test';
 import {boundary, distance, grayscale, type Corners} from './boundary';
 import {analyze, detect, type Detection} from './detection';
-import {announceStatus, cancelAutomatic, Guide} from './guidance';
+import {
+  announceStatus,
+  cancelAutomatic,
+  Guide,
+  guidanceCode,
+  searching,
+  unsaid,
+  waiting,
+} from './guidance';
 
 const portrait: Corners = [
   {x: 132, y: 16},
@@ -144,6 +152,69 @@ test('hands, brief loss and pauses do not rearm, changed print or sustained remo
   expect(hold(guide, updated, 4400).capture).toBe(true);
 });
 
+test('dark frames after a camera restart do not count as removing the last sheet', () => {
+  const guide = new Guide();
+  const page = detect(frame())!;
+  guide.last = page;
+  guide.restart(1000);
+  for (let t = 1000; t < 2400; t += 200) guide.update(null, true, t);
+  expect(hold(guide, page, 2400).capture).toBe(false);
+  guide.restart(5000);
+  for (let t = 5000; t <= 7200; t += 200) guide.update(null, true, t);
+  expect(hold(guide, page, 7400).capture).toBe(true);
+});
+
+// A camera that hasn't settled its focus and exposure yet.
+function unsettled(source: ReturnType<typeof frame>) {
+  const {width: w, height: h, data} = source.sample;
+  const soft = new Uint8ClampedArray(data);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      let sum = 0;
+      for (const dy of [-1, 0, 1])
+        for (const dx of [-1, 0, 1])
+          sum += data[((y + dy) * w + x + dx) * 4] * (2 - Math.abs(dy)) * (2 - Math.abs(dx));
+      soft.fill((sum / 16) * 1.3, (y * w + x) * 4, (y * w + x) * 4 + 3);
+    }
+  }
+  return {...source, sample: {...source.sample, data: soft}};
+}
+
+test('a camera that is still settling does not make the last sheet look new', () => {
+  const guide = new Guide();
+  const page = detect(statementFrame(1))!;
+  const blurred = detect(unsettled(statementFrame(1)))!;
+  guide.last = page;
+  // Without a restart, this view passes for another sheet.
+  expect(hold(guide, blurred).capture).toBe(true);
+  guide.restart(2000);
+  for (let t = 2000; t < 3500; t += 100) {
+    const {hint, capture} = guide.update(blurred, false, t);
+    expect([hint, capture]).toEqual(['Hold still', false]);
+  }
+  expect(hold(guide, page, 3500).capture).toBe(false);
+  // A different sheet only has to wait until then.
+  const other = detect(statementFrame(5))!;
+  guide.restart(5000);
+  for (let t = 5000; t < 6500; t += 100) expect(guide.update(other, false, t).capture).toBe(false);
+  expect(hold(guide, other, 6500).capture).toBe(true);
+  // The first sheet doesn't wait.
+  guide.last = null;
+  guide.restart(8000);
+  expect(hold(guide, page, 8000).capture).toBe(true);
+});
+
+test('the desktop gets a code for each kind of guidance and none before the first look', () => {
+  const page = {...detect(frame())!, hint: '' as const, warn: false};
+  const ready = {state: 'Ready', hint: '', page, capture: true} as const;
+  expect(guidanceCode(waiting)).toBeNull();
+  expect(guidanceCode(searching)).toBe('edges');
+  expect(guidanceCode(ready)).toBe('ready');
+  expect(guidanceCode({...ready, page: {...page, warn: true}})).toBe('small');
+  expect(guidanceCode({...ready, hint: 'Remove or replace the page'})).toBe('replace');
+  expect(guidanceCode({...ready, state: 'Adjust', hint: 'Hold still'})).toBe('still');
+});
+
 test('rotating the camera with the same sheet in view does not capture again', () => {
   const guide = new Guide();
   const sample = scene(landscape);
@@ -252,6 +323,22 @@ test('only stable guidance is announced and capture feedback is immediate', asyn
     });
   });
   expect(messages).toEqual(['Captured page 1', 'Ready']);
+});
+
+test('each outcome is said once while it stays on screen', () => {
+  const said = new Set<string>();
+  const say = (shown: string[], ready = shown) => unsaid(said, shown, ready);
+  // Both arrive during a shot and wait for it to end.
+  expect(say(['Received 1', 'No outline'], [])).toBe('');
+  expect(say(['Received 1', 'No outline'])).toBe('Received 1 · No outline');
+  // The next page replaces the first outcome. The other still shows.
+  expect(say(['No outline'], [])).toBe('');
+  expect(say(['Received 2', 'No outline'])).toBe('Received 2');
+  // Clearing one doesn't bring back the other.
+  expect(say(['Received 2'])).toBe('');
+  expect(say(['Received 2', 'No outline'])).toBe('No outline');
+  expect(say([''])).toBe('');
+  expect(say(['Received 2'])).toBe('Received 2');
 });
 
 // Render a sheet with repeated high-contrast rows. Shorten its top edge

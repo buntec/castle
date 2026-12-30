@@ -1,6 +1,7 @@
 import {useEffect, useEffectEvent, useState} from 'react';
 import {sampleFrame, type analyze, type Detection} from './detection';
-import {searching, type Guide, type Guidance} from './guidance';
+import {searching, waiting, type Guide, type Guidance} from './guidance';
+import {hints} from './hints';
 
 export function useGuidance(
   video: HTMLVideoElement | null,
@@ -10,14 +11,18 @@ export function useGuidance(
   blocked: boolean,
   shoot: (page: Detection) => void,
 ) {
-  const [status, setStatus] = useState<Guidance>(searching);
+  const [status, setStatus] = useState<Guidance>(waiting);
   const capture = useEffectEvent((page: Detection) => {
     if (auto && !blocked) shoot(page);
   });
 
   useEffect(() => {
+    if (stream) guide.restart(performance.now());
+  }, [stream, guide]);
+
+  useEffect(() => {
     guide.reset();
-    setStatus(searching);
+    setStatus(waiting);
     if (!stream || !video || blocked) return;
     const canvas = document.createElement('canvas');
     let worker: Worker | undefined;
@@ -35,7 +40,7 @@ export function useGuidance(
     }
     function fail() {
       stop();
-      setStatus({...searching, hint: 'Guidance unavailable. Capture manually.'});
+      setStatus({...searching, hint: hints.manual});
     }
 
     // A live stream's playback clock can advance while the camera is

@@ -1,9 +1,10 @@
 import {distance} from './boundary';
 import {grid, type Detection} from './detection';
+import {hintCode, hints, type Hint, type HintCode} from './hints';
 
 export type Guidance = {
   state: 'Searching' | 'Adjust' | 'Ready';
-  hint: string;
+  hint: Hint | '';
   page: Detection | null;
   capture: boolean;
 };
@@ -16,10 +17,19 @@ export function cancelAutomatic(request: Detection | number | null) {
 
 export const searching: Guidance = {
   state: 'Searching',
-  hint: 'Show all four edges against a darker background',
+  hint: hints.edges,
   page: null,
   capture: false,
 };
+// Nothing to say before the first look, e.g. after each shot.
+export const waiting: Guidance = {...searching, hint: ''};
+
+// What a paired phone tells the desktop.
+export function guidanceCode({state, hint, page}: Guidance): HintCode | null {
+  if (hint) return hintCode(hint);
+  if (state !== 'Ready') return null;
+  return page?.warn ? 'small' : 'ready';
+}
 
 function changed(a: Detection, b: Detection) {
   // A camera rotation can change which corner starts the grid.
@@ -90,18 +100,27 @@ export class Guide {
   // A rejected exposure restarts the live worker. Preserve its hint and
   // cooldown across that reset, then require a fresh steady interval.
   private retryUntil = 0;
-  private retryHint = '';
+  private retryHint: Hint | '' = '';
+  private settled = 0;
 
   reset() {
     this.anchor = null;
     this.absent = null;
   }
 
+  // A restarted camera delivers dark, bright or blurred frames while it
+  // adjusts. The last sheet can look removed or replaced in them, and Auto
+  // would capture it again.
+  restart(now: number) {
+    this.reset();
+    this.settled = now + 1500;
+  }
+
   accepts(request: Detection, shot: Detection | null, now: number) {
     if (!shot) this.retryHint = searching.hint;
     else if (shot.hint) this.retryHint = shot.hint;
-    else if (!steady(request, shot)) this.retryHint = 'Hold still';
-    else if (this.last && !changed(this.last, shot)) this.retryHint = 'Remove or replace the page';
+    else if (!steady(request, shot)) this.retryHint = hints.still;
+    else if (this.last && !changed(this.last, shot)) this.retryHint = hints.replace;
     else return true;
     this.retryUntil = now + 2500;
     return false;
@@ -112,7 +131,7 @@ export class Guide {
     this.previous = now;
     if (!page) {
       this.anchor = null;
-      if (!clear) this.absent = null;
+      if (!clear || now < this.settled) this.absent = null;
       else if (this.absent === null) this.absent = now;
       else if (now - this.absent >= 600) this.last = null;
       return searching;
@@ -124,15 +143,19 @@ export class Guide {
       return {state: 'Adjust', hint, page, capture: false};
     }
     const capture = !this.last || changed(this.last, page);
+    if (this.last && capture && now < this.settled) {
+      this.anchor = null;
+      return {state: 'Adjust', hint: hints.still, page, capture: false};
+    }
     if (!this.anchor || this.eligible !== capture || !steady(this.anchor, page)) {
       this.eligible = capture;
       this.anchor = page;
       this.since = now;
     }
     if (now - this.since < 800) {
-      return {state: 'Adjust', hint: 'Hold still', page, capture: false};
+      return {state: 'Adjust', hint: hints.still, page, capture: false};
     }
-    return {state: 'Ready', hint: capture ? '' : 'Remove or replace the page', page, capture};
+    return {state: 'Ready', hint: capture ? '' : hints.replace, page, capture};
   }
 }
 
@@ -145,4 +168,13 @@ export function announceStatus(text: string, immediate: boolean, announce: (text
   }
   const timer = setTimeout(() => announce(text), 1000);
   return () => clearTimeout(timer);
+}
+
+// Take what is ready and hasn't been said since it appeared. An outcome that
+// is gone from the screen is news if it happens again.
+export function unsaid(said: Set<string>, shown: string[], ready: string[]) {
+  for (const text of said) if (!shown.includes(text)) said.delete(text);
+  const fresh = ready.filter((text) => text && !said.has(text));
+  for (const text of fresh) said.add(text);
+  return fresh.join(' · ');
 }
