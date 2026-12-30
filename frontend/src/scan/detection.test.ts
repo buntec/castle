@@ -1,7 +1,14 @@
 import {expect, test} from 'bun:test';
 import {boundary, distance, grayscale, type Corners} from './boundary';
 import {analyze, detect, type Detection} from './detection';
-import {announceStatus, cancelAutomatic, Guide} from './guidance';
+import {
+  announceStatus,
+  cancelAutomatic,
+  Guide,
+  guidanceCode,
+  searching,
+  waiting,
+} from './guidance';
 
 const portrait: Corners = [
   {x: 132, y: 16},
@@ -142,6 +149,29 @@ test('hands, brief loss and pauses do not rearm, changed print or sustained remo
   expect(clear).toBe(true);
   for (let t = 3600; t <= 4200; t += 200) guide.update(missing, clear, t);
   expect(hold(guide, updated, 4400).capture).toBe(true);
+});
+
+test('dark frames after a camera restart do not count as removing the last sheet', () => {
+  const guide = new Guide();
+  const page = detect(frame())!;
+  guide.last = page;
+  guide.restart(1000);
+  for (let t = 1000; t < 2400; t += 200) guide.update(null, true, t);
+  expect(hold(guide, page, 2400).capture).toBe(false);
+  guide.restart(5000);
+  for (let t = 5000; t <= 7200; t += 200) guide.update(null, true, t);
+  expect(hold(guide, page, 7400).capture).toBe(true);
+});
+
+test('the desktop gets a code for each kind of guidance and none before the first look', () => {
+  const page = {...detect(frame())!, hint: '' as const, warn: false};
+  const ready = {state: 'Ready', hint: '', page, capture: true} as const;
+  expect(guidanceCode(waiting)).toBeNull();
+  expect(guidanceCode(searching)).toBe('edges');
+  expect(guidanceCode(ready)).toBe('ready');
+  expect(guidanceCode({...ready, page: {...page, warn: true}})).toBe('small');
+  expect(guidanceCode({...ready, hint: 'Remove or replace the page'})).toBe('replace');
+  expect(guidanceCode({...ready, state: 'Adjust', hint: 'Hold still'})).toBe('still');
 });
 
 test('rotating the camera with the same sheet in view does not capture again', () => {

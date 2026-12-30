@@ -5,17 +5,21 @@ import {Switch} from '@astryxdesign/core/Switch';
 import {Text} from '@astryxdesign/core/Text';
 import {qrPath} from '../tailnet';
 import {Announcement} from './Announcement';
+import {hints, type HintCode} from './hints';
 import {LastCapture} from './LastCapture';
 import type {Page} from './pages';
 import {
+  AutoSwitch,
   DESKTOP,
   Ended,
   closeLink,
   request,
   watch,
+  type Auto,
   type CameraReport,
   type CaptureRequest,
   type Mode,
+  type Pause,
   Receiver,
   movedOn,
   nextRead,
@@ -32,6 +36,8 @@ type State = Status & {
   camera: CameraReport | null;
   capture: number | null;
   clock: number;
+  auto: Auto;
+  hint: HintCode | null;
 };
 type Pairing = {
   qr?: ReturnType<typeof qrPath>;
@@ -43,11 +49,20 @@ type Pairing = {
   removed?: number;
   shot?: boolean; // The phone started a shot since its last other change.
   retrying?: number; // The page whose last read failed.
+  auto?: Auto;
+  paused?: boolean; // Auto capture paused by itself since the last shot.
   receipt?: Receiver['receipt'];
   last?: Receiver['last'];
 };
 
 const RETRYING = 'Retrying page transfer…';
+const PAUSED: Record<Pause, string> = {
+  removed: 'Page removed',
+  declined: 'Page declined',
+  cancelled: 'Capture cancelled',
+  outline: 'No outline found',
+  failed: 'Capture failed',
+};
 
 function Remaining({until}: {until: number}) {
   const [seconds, setSeconds] = useState(0);
@@ -92,6 +107,11 @@ function status({message, qr, state, retrying}: Pairing, stopped: boolean, mode:
   }
 }
 
+// After a click on a switch, leave Space to the shutter.
+function releaseFocus(target: HTMLElement) {
+  if (!target.matches(':focus-visible')) target.blur();
+}
+
 async function invite() {
   const secret = newSecret();
   const key = await scanKey(secret);
@@ -116,6 +136,7 @@ export function usePhone(
   const clockOffset = useRef(0);
   const receiver = useRef<Receiver | null>(null);
   const link = useRef<ReturnType<typeof watch> | null>(null);
+  const auto = useRef(new AutoSwitch());
   const cues = useRef(new Cues());
   const sounds = useSounds(enabled && attempt >= 0);
   const cue = useEffectEvent(sounds.play);
@@ -133,6 +154,13 @@ export function usePhone(
     inbox.saved(pages);
     const {last} = inbox;
     setPair((prev) => ({...prev, last, result: undefined}));
+  }
+
+  function setAuto(on: boolean, pause?: Pause) {
+    const {state} = auto.current;
+    auto.current.set(on, pause);
+    setPair((prev) => ({...prev, auto: auto.current.state, paused: state.on && !!pause}));
+    void link.current?.refresh();
   }
 
   // Each change of intent cancels captures, even if the phone misses a
@@ -174,6 +202,8 @@ export function usePhone(
     if (!enabled || attempt < 0) return;
     const inbox = new Receiver();
     receiver.current = inbox;
+    const shared = new AutoSwitch();
+    auto.current = shared;
     cues.current = new Cues();
     let closed = false;
     let owner: string;
@@ -227,8 +257,15 @@ export function usePhone(
               } else if (receipt?.accepted && last) {
                 setReceived((prev) => [...prev, last.id]);
               }
+              const {on} = shared.state;
+              const declined = !retrying && !receipt.accepted;
+              // The page is still in view. Goes out with the receipt.
+              if (declined) shared.set(false, 'declined');
               setPair((prev) => ({
                 ...prev,
+                auto: shared.state,
+                // Old news with this page, unless it is about its outline.
+                paused: declined ? on : prev.paused && prev.auto?.pause === 'outline',
                 missed: undefined,
                 removed: undefined,
                 result: retrying ? undefined : result,
@@ -246,6 +283,7 @@ export function usePhone(
       status = watch<State>(
         async (signal, seen) => {
           const intent = current.current;
+          const {change} = shared;
           const res = await request(
             DESKTOP,
             {
@@ -258,11 +296,13 @@ export function usePhone(
               capture: requested.current,
               receipt: inbox.receipt,
               forget: forgotten(),
+              auto: change,
             },
             signal,
           );
           const state: State = await res.json();
           signal.throwIfAborted();
+          const paused = shared.receive(state, change);
           lastStatus = performance.now();
           clockOffset.current = state.clock - lastStatus;
           const command = requested.current;
@@ -285,8 +325,11 @@ export function usePhone(
               result: undefined,
               removed: undefined,
               missed: undefined,
+              paused: undefined,
               shot: state.connected && state.camera?.state === 'capturing',
             }),
+            auto: shared.state,
+            ...(paused && {paused}),
             message: undefined,
             ...(missed && {missed}),
             qr: state.challenge ? undefined : prev.qr,
@@ -310,6 +353,7 @@ export function usePhone(
               result: undefined,
               removed: undefined,
               missed: undefined,
+              paused: undefined,
               shot: undefined,
             }),
             state: prev.state && {...prev.state, connected: false},
@@ -330,6 +374,7 @@ export function usePhone(
   }, [enabled, attempt]);
 
   const {state, qr, message} = pair;
+  const autoOn = !!pair.auto?.on;
   const connected = !!state?.connected && state.approved;
   const busy =
     connected &&
@@ -372,7 +417,14 @@ export function usePhone(
   // cancelled on the phone. A problem with the phone takes precedence over
   // the last result, but not over a missed attempt to try again.
   const idle = connected && state.camera?.state === 'ready';
-  const settled = connected && !busy ? (pair.missed ?? (idle ? result : undefined)) : undefined;
+  const reason = !autoOn && pair.auto?.pause;
+  const paused = reason ? `Auto capture paused · ${PAUSED[reason]}` : undefined;
+  const news = [result, pair.paused && paused].filter(Boolean).join(' · ') || undefined;
+  const settled = connected && !busy ? (pair.missed ?? (idle ? news : undefined)) : undefined;
+  // Live guidance, or what is wrong with the camera. During a shot, the
+  // phone has none.
+  const usable = idle || state?.camera?.state === 'failed' || state?.camera?.state === 'error';
+  const hint = connected && !busy && usable && state.hint ? hints[state.hint] : undefined;
   const quiet = (busy && text !== RETRYING) || (idle && !!pair.shot && !settled);
   // The QR code and the matching code need the space for themselves.
   const shown = state?.approved || (!state && !qr) ? lastReceived(received, pages) : undefined;
@@ -406,8 +458,16 @@ export function usePhone(
         <HStack gap={3} wrap="wrap" hAlign="center">
           <output aria-hidden="true">{text}</output>
           {result && <output aria-hidden="true">{result}</output>}
+          {hint && <output aria-hidden="true">{hint}</output>}
+          {connected && mode === 'append' && paused && (
+            <output aria-hidden="true">{paused}</output>
+          )}
         </HStack>
-        <Announcement text={quiet ? '' : (settled ?? text)} immediate={quiet || !!settled} />
+        <Announcement
+          text={quiet ? '' : (settled ?? text)}
+          immediate={quiet || !!settled}
+          hint={hint}
+        />
         {state?.challenge && !state.approved && (
           <Text type="code" size="2xl">
             {state.challenge}
@@ -466,6 +526,18 @@ export function usePhone(
               <Button label="New QR code" onClick={() => restart((n) => Math.max(1, n + 1))} />
             )
           )}
+          {state?.approved && mode === 'append' && (
+            <Switch
+              label="Auto capture"
+              labelTooltip="The same switch as on the phone. Takes each page once it is steady. Turn it off to pause. Undo, Delete, a declined page, a failed shot or one without an outline also pause it."
+              value={autoOn}
+              isDisabled={!connected}
+              onChange={(on, event) => {
+                setAuto(on);
+                releaseFocus(event.target);
+              }}
+            />
+          )}
           {state?.approved && (
             <Switch
               label="Sounds"
@@ -473,8 +545,7 @@ export function usePhone(
               value={sounds.enabled}
               onChange={(on, event) => {
                 sounds.enable(on);
-                // After a click, leave Space to the shutter.
-                if (!event.target.matches(':focus-visible')) event.target.blur();
+                releaseFocus(event.target);
               }}
             />
           )}
@@ -495,6 +566,9 @@ export function usePhone(
     approved: state?.approved,
     capture,
     saved,
+    pauseAuto(pause: Pause) {
+      if (state?.approved) setAuto(false, pause);
+    },
     editorStatus,
     busy,
     underway: state && shotUnderway(state, receipt),

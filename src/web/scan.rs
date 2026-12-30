@@ -50,6 +50,11 @@ struct Scan {
     desktop_poll: Option<u32>,
     // Suppress comparison with a removed capture until Undo restores it.
     forget: u32,
+    // The switch outlives capture epochs. Each end numbers its own changes.
+    auto: Auto,
+    desktop_auto: u32,
+    phone_auto: u32,
+    guidance: Option<Guidance>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -100,6 +105,89 @@ pub(super) struct Capture {
     expires: u64,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+enum Pause {
+    Removed,
+    Declined,
+    Cancelled,
+    Outline,
+    Failed,
+}
+
+/// The Auto capture switch, shown on both ends.
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Debug)]
+pub(super) struct Auto {
+    on: bool,
+    // Why Auto capture switched itself off. None if a user did.
+    pause: Option<Pause>,
+    // When, in milliseconds on the relay's clock.
+    at: u64,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+pub(super) struct AutoChange {
+    id: u32,
+    #[serde(flatten)]
+    to: Auto,
+}
+
+impl Auto {
+    // The latest change wins, whichever request arrives first. A retry of a
+    // change already applied must not undo a newer one from the other end.
+    fn change(&mut self, last: &mut u32, AutoChange { id, to }: AutoChange, clock: u64) {
+        if id <= *last {
+            return;
+        }
+        *last = id;
+        // Clients estimate this clock and can round up.
+        let at = to.at.min(clock);
+        if at < self.at {
+            return;
+        }
+        *self = match to.pause {
+            // Already off. Keep the reason, but outrank older changes.
+            Some(_) if !self.on => Auto { at, ..*self },
+            pause => Auto {
+                on: to.on && pause.is_none(),
+                pause,
+                at,
+            },
+        };
+    }
+}
+
+// The only guidance a phone can send. `hints.ts` has the text.
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+enum Hint {
+    Edges,
+    Back,
+    Face,
+    Closer,
+    Light,
+    Glare,
+    Focus,
+    Still,
+    Replace,
+    Ready,
+    Small,
+    Manual,
+    Denied,
+    Missing,
+    Interrupted,
+    Insecure,
+    Unsupported,
+}
+
+// Numbered separately from the camera, whose version guards the shutter.
+#[derive(Clone, Copy, Deserialize)]
+pub(super) struct Guidance {
+    epoch: u32,
+    version: u32,
+    hint: Option<Hint>,
+}
+
 // Clients echo the last status as `seen`. Only compare fields visible to
 // that side, excluding the remaining lifetime returned alongside them.
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -110,6 +198,8 @@ pub(super) struct DesktopStatus {
     pending: Option<u32>,
     camera: Option<Camera>,
     capture: Option<u32>,
+    auto: Auto,
+    hint: Option<Hint>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -122,6 +212,7 @@ pub(super) struct PhoneStatus {
     forget: u32,
     pending: bool,
     capture: Option<Capture>,
+    auto: Auto,
 }
 
 #[derive(Serialize)]
@@ -174,6 +265,8 @@ impl Scan {
             approved: self.approved,
             connected: self.phone_seen.is_some_and(|seen| now - seen < OFFLINE),
             pending: self.pending.as_ref().map(|_| self.receipt.seq + 1),
+            auto: self.auto,
+            hint: self.guidance.and_then(|g| g.hint),
         }
     }
 
@@ -187,6 +280,7 @@ impl Scan {
             forget: self.forget,
             pending: self.pending.is_some(),
             capture: self.active_capture(now),
+            auto: self.auto,
         }
     }
 
@@ -298,6 +392,7 @@ pub(super) enum Desktop {
         receipt: Option<Receipt>,
         forget: Option<u32>,
         capture: Option<Capture>,
+        auto: Option<AutoChange>,
         seen: Option<DesktopStatus>,
     },
     Read {
@@ -372,6 +467,10 @@ pub(super) async fn desktop(
                 receipt: Receipt::default(),
                 desktop_poll: None,
                 forget: 0,
+                auto: Auto::default(),
+                desktop_auto: 0,
+                phone_auto: 0,
+                guidance: None,
             });
             Ok(no_store(
                 json!({ "owner": owner, "invite": invite, "url": url }),
@@ -406,6 +505,7 @@ pub(super) async fn desktop(
             receipt,
             forget,
             capture,
+            auto,
             owner,
             seen,
         } => {
@@ -433,6 +533,13 @@ pub(super) async fn desktop(
                 {
                     scan.finish(r.accepted, now);
                 }
+                // Numbered and timed by itself, so any poll can carry it.
+                if let Some(change) = auto
+                    && scan.approved
+                {
+                    let clock = scan.clock(now);
+                    scan.auto.change(&mut scan.desktop_auto, change, clock);
+                }
                 // Accept unnumbered clients until the first numbered poll.
                 if epoch >= scan.epoch && (scan.desktop_poll.is_none() || poll > scan.desktop_poll)
                 {
@@ -453,6 +560,7 @@ pub(super) async fn desktop(
                     }
                     scan.slot.send_replace(());
                     scan.camera = None;
+                    scan.guidance = None;
                     scan.capture = None;
                     scan.epoch = epoch;
                     scan.mode = mode;
@@ -475,6 +583,8 @@ pub(super) enum Phone {
     Poll {
         token: String,
         camera: Option<Camera>,
+        guidance: Option<Guidance>,
+        auto: Option<AutoChange>,
         seen: Option<PhoneStatus>,
     },
     Close {
@@ -505,6 +615,8 @@ pub(super) async fn phone(
         Phone::Poll {
             token,
             camera,
+            guidance,
+            auto,
             seen,
         } => {
             let find = |scans: &[Scan]| phone_index(scans, &token);
@@ -522,6 +634,21 @@ pub(super) async fn phone(
                 {
                     scan.camera = Some(camera);
                     scan.capture = None;
+                }
+                if let Some(guidance) = guidance
+                    && scan.approved
+                    && guidance.epoch == scan.epoch
+                    && scan
+                        .guidance
+                        .is_none_or(|old| guidance.version > old.version)
+                {
+                    scan.guidance = Some(guidance);
+                }
+                if let Some(change) = auto
+                    && scan.approved
+                {
+                    let clock = scan.clock(now);
+                    scan.auto.change(&mut scan.phone_auto, change, clock);
                 }
                 if scan.desktop_status(now) != before {
                     scan.changed.send_replace(());
@@ -931,6 +1058,186 @@ mod tests {
         );
     }
 
+    /// Two approved ends of a scan in append mode.
+    async fn paired(app: &Shared) -> (Value, Value) {
+        let open = desk(app, json!({"action":"open"})).await.unwrap();
+        let claim = mobile(app, json!({"action":"claim","invite":open["invite"]}))
+            .await
+            .unwrap();
+        desk(
+            app,
+            json!({
+                "action":"poll", "owner":open["owner"], "approve":claim["challenge"],
+                "epoch":1, "mode":"append", "poll":1
+            }),
+        )
+        .await
+        .unwrap();
+        (open["owner"].clone(), claim["token"].clone())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_capture_follows_the_latest_change_from_either_end() {
+        let app = app();
+        let (owner, token) = paired(&app).await;
+        let desktop = |change: Value, epoch: u32, seen: &Value| {
+            let mode = if epoch == 2 { "pause" } else { "append" };
+            desk(
+                &app,
+                json!({
+                    "action":"poll", "owner":owner, "epoch":epoch, "mode":mode,
+                    "auto":change, "seen":seen
+                }),
+            )
+        };
+        let phone = |change: Value, seen: &Value| {
+            mobile(
+                &app,
+                json!({"action":"poll", "token":token, "auto":change, "seen":seen}),
+            )
+        };
+        let set = |id: u32, on: bool, at: u64| json!({"id":id, "on":on, "at":at});
+        let auto = |on: bool, at: u64| json!({"on":on, "pause":null, "at":at});
+        let none = &Value::Null;
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        // Each end hears of the other's change without waiting for a poll.
+        let state = phone(Value::Null, none).await.unwrap();
+        assert_eq!(state["auto"], auto(false, 0));
+        let waiting = held(phone(Value::Null, &state)).await;
+        let on = desktop(set(1, true, 900), 1, none).await.unwrap();
+        assert_eq!(on["auto"], auto(true, 900));
+        assert_eq!(waiting.await.unwrap()["auto"], on["auto"]);
+        let waiting = held(desktop(Value::Null, 1, &on)).await;
+        phone(set(1, false, 950), none).await.unwrap();
+        assert_eq!(waiting.await.unwrap()["auto"], auto(false, 950));
+
+        // A lost reply repeats the desktop's change. The phone's stands.
+        let state = desktop(set(1, true, 900), 1, none).await.unwrap();
+        assert_eq!(state["auto"], auto(false, 950));
+        // An older change that arrives late loses, even if it is new here.
+        phone(set(2, true, 980), none).await.unwrap();
+        let state = desktop(set(2, false, 970), 1, none).await.unwrap();
+        assert_eq!(state["auto"], auto(true, 980));
+        // An estimate ahead of this clock can't outrank what follows.
+        let state = desktop(set(3, false, 1100), 1, none).await.unwrap();
+        assert_eq!(state["auto"], auto(false, 1000));
+        let state = phone(set(3, true, 1000), none).await.unwrap();
+        assert_eq!(state["auto"], auto(true, 1000));
+        // A repeat of it doesn't count again once the clock has caught up.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let state = desktop(set(3, false, 1100), 1, none).await.unwrap();
+        assert_eq!(state["auto"], auto(true, 1000));
+
+        // Review and Save change the epoch, not the switch.
+        for epoch in [2, 3] {
+            let state = desktop(Value::Null, epoch, none).await.unwrap();
+            assert_eq!(state["auto"], auto(true, 1000));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_capture_keeps_the_reason_it_paused() {
+        let app = app();
+        let open = desk(&app, json!({"action":"open"})).await.unwrap();
+        let claim = mobile(&app, json!({"action":"claim","invite":open["invite"]}))
+            .await
+            .unwrap();
+        let phone = |change: Value| {
+            mobile(
+                &app,
+                json!({"action":"poll", "token":claim["token"], "auto":change}),
+            )
+        };
+        let on = json!({"id":1, "on":true, "at":0});
+        // Nothing changes before approval.
+        assert_eq!(phone(on).await.unwrap()["auto"]["on"], false);
+        app.scans.active()[0].approved = true;
+        let on = json!({"id":2, "on":true, "at":0});
+        assert_eq!(phone(on).await.unwrap()["auto"]["on"], true);
+        let paused = json!({"on":false, "pause":"outline", "at":0});
+        for (id, pause) in [(3, "outline"), (4, "removed")] {
+            let change = json!({"id":id, "on":false, "pause":pause, "at":0});
+            assert_eq!(phone(change).await.unwrap()["auto"], paused);
+        }
+        let off = json!({"id":5, "on":false, "at":0});
+        assert_eq!(phone(off).await.unwrap()["auto"]["pause"], Value::Null);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guidance_is_a_known_code_for_this_epoch_and_leaves_the_shutter_alone() {
+        let app = app();
+        let (owner, token) = paired(&app).await;
+        let desktop = |epoch: u32, capture: Value, seen: &Value| {
+            desk(
+                &app,
+                json!({
+                    "action":"poll", "owner":owner, "epoch":epoch, "mode":"append",
+                    "poll":epoch + 1, "capture":capture, "seen":seen
+                }),
+            )
+        };
+        let phone = |epoch: u32, version: u32, hint: Value| {
+            mobile(
+                &app,
+                json!({
+                    "action":"poll", "token":token,
+                    "camera":{"epoch":epoch, "version":1, "state":"ready", "shot":0, "page":1},
+                    "guidance":{"epoch":epoch, "version":version, "hint":hint}
+                }),
+            )
+        };
+        let none = &Value::Null;
+        phone(1, 1, json!("still")).await.unwrap();
+        let shutter = json!({"id":1, "version":1, "expires":4000});
+        let state = desktop(1, shutter, none).await.unwrap();
+        assert_eq!(state["hint"], "still");
+        assert_eq!(state["capture"], 1);
+        let waiting = held(desktop(1, Value::Null, &state)).await;
+        phone(1, 2, json!("ready")).await.unwrap();
+        let state = waiting.await.unwrap();
+        assert_eq!(state["hint"], "ready");
+        assert_eq!(state["capture"], 1);
+        // A superseded poll arrives late.
+        phone(1, 1, json!("still")).await.unwrap();
+        let state = desktop(1, Value::Null, none).await.unwrap();
+        assert_eq!(state["hint"], "ready");
+        phone(1, 3, Value::Null).await.unwrap();
+        let state = desktop(1, Value::Null, none).await.unwrap();
+        assert_eq!(state["hint"], Value::Null);
+        // Guidance from before review says nothing about the next view.
+        phone(1, 4, json!("replace")).await.unwrap();
+        desktop(2, Value::Null, none).await.unwrap();
+        phone(1, 5, json!("ready")).await.unwrap();
+        let state = desktop(2, Value::Null, none).await.unwrap();
+        assert_eq!(state["hint"], Value::Null);
+        phone(2, 6, json!("replace")).await.unwrap();
+        let state = desktop(2, Value::Null, none).await.unwrap();
+        assert_eq!(state["hint"], "replace");
+
+        for hint in ["Hold still", "<b>still</b>", ""] {
+            let poll = json!({
+                "action":"poll", "token":token,
+                "guidance":{"epoch":2, "version":7, "hint":hint}
+            });
+            assert!(serde_json::from_value::<Phone>(poll).is_err());
+        }
+    }
+
+    #[test]
+    fn every_hint_has_a_code_and_a_text() {
+        let codes: Vec<_> = include_str!("../../frontend/src/scan/hints.ts")
+            .lines()
+            .filter_map(|line| line.strip_prefix("  ")?.split_once(": '"))
+            .map(|(code, _)| code)
+            .collect();
+        assert_eq!(codes.len(), 17);
+        for code in codes {
+            let hint: Hint = serde_json::from_value(json!(code)).unwrap();
+            assert_eq!(serde_json::to_value(hint).unwrap(), code);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn late_desktop_poll_refreshes_contact_without_reversing_undo() {
         let app = app();
@@ -1143,6 +1450,8 @@ mod tests {
                     axum::Json(Phone::Poll {
                         token,
                         camera: None,
+                        guidance: None,
+                        auto: None,
                         seen: None
                     })
                 )

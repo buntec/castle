@@ -1,3 +1,4 @@
+import type {HintCode} from './hints';
 import type {Page} from './pages';
 
 // Both tabs can retry a lost response. The phone keeps one sealed frame
@@ -84,6 +85,85 @@ export class PhoneShutter {
     ) {
       this.shoot?.();
     }
+  }
+}
+
+export type Pause = 'removed' | 'declined' | 'cancelled' | 'outline' | 'failed';
+export type Auto = {on: boolean; pause: Pause | null; at: number};
+export type AutoChange = Auto & {id: number};
+
+// The desktop and the phone each have an Auto capture switch for the same
+// state. Both show their own change at once and resend it until the relay has
+// it. The relay keeps the latest by its own clock and both adopt that.
+export class AutoSwitch {
+  private id = 0;
+  private offset = -Infinity;
+  state: Auto = {on: false, pause: null, at: 0};
+  change?: AutoChange;
+
+  // Give the reason when Auto pauses by itself. Send that even if it is off
+  // here, as the other end may have just turned it on.
+  set(on: boolean, pause: Pause | null = null, now = performance.now()) {
+    // Never older than the state it replaces, however coarse the clock.
+    const at = Math.max(this.state.at, Math.floor(now + this.offset));
+    this.change = {id: ++this.id, on, pause, at};
+    this.state = pause && !this.state.on ? {...this.state, at} : {on, pause, at};
+  }
+
+  // `sent` is the change the poll carried. A newer one is still on its way.
+  // Returns whether Auto paused by itself since the last reply.
+  receive(
+    {auto, clock}: {auto: Auto; clock: number},
+    sent?: AutoChange,
+    now = performance.now(),
+  ) {
+    this.offset = clock - now;
+    if (sent !== this.change) return false;
+    const {on} = this.state;
+    this.change = undefined;
+    this.state = auto;
+    return on && !auto.on && !!auto.pause;
+  }
+}
+
+const GUIDANCE_MS = 500;
+type Guidance = {epoch: number; version: number; hint: HintCode | null};
+
+// Live guidance can change several times a second. Send a change at most
+// every 500 ms, and none if it has gone back by then. Every poll repeats the
+// current hint in case one was lost.
+export class GuidanceReport {
+  private version = 0;
+  private sent?: Guidance;
+  private at = -Infinity;
+  private timer?: ReturnType<typeof setTimeout>;
+  private current?: Guidance;
+
+  constructor(private send: () => void) {}
+
+  report(epoch: number, hint: HintCode | null) {
+    if (this.current?.epoch === epoch && this.current.hint === hint) return;
+    const back = this.sent?.epoch === epoch && this.sent.hint === hint;
+    this.current = back ? this.sent : {epoch, hint, version: ++this.version};
+    this.timer ??= setTimeout(
+      () => {
+        this.timer = undefined;
+        if (this.current && this.current !== this.sent) this.send();
+      },
+      Math.max(0, this.at + GUIDANCE_MS - performance.now()),
+    );
+  }
+
+  // The hint for a poll that is about to start.
+  take() {
+    if (this.current !== this.sent) this.at = performance.now();
+    this.sent = this.current;
+    return this.current;
+  }
+
+  reset() {
+    clearTimeout(this.timer);
+    this.timer = this.current = this.sent = undefined;
   }
 }
 

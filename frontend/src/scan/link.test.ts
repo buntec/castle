@@ -1,6 +1,8 @@
 import {expect, jest, test} from 'bun:test';
 import {
+  AutoSwitch,
   Ended,
+  GuidanceReport,
   PhoneShutter,
   Receiver,
   movedOn,
@@ -8,6 +10,8 @@ import {
   shotAction,
   shotUnderway,
   watch,
+  type Auto,
+  type AutoChange,
   type CameraState,
   type Intent,
   type Status,
@@ -416,4 +420,156 @@ test('an outcome is outdated once by the next shot, a stop or lost contact', () 
   expect(movedOn(view(1, 'ready', false), view(1, 'ready', false))).toBe(false);
   expect(movedOn(view(1, 'ready', false), before)).toBe(false);
   expect(movedOn(undefined, {connected: false, camera: null})).toBe(false);
+});
+
+// The relay's rule (`Auto::change` in src/web/scan.rs) for two ends whose
+// clocks have nothing in common.
+function autoLink() {
+  let state: Auto = {on: false, pause: null, at: 0};
+  const last = {desktop: 0, phone: 0};
+  const ends = {desktop: new AutoSwitch(), phone: new AutoSwitch()};
+  const offsets = {desktop: -5000, phone: 70000};
+  type End = keyof typeof ends;
+  function apply(end: End, change: AutoChange | undefined, clock: number) {
+    if (!change || change.id <= last[end]) return;
+    const {id, on, pause} = change;
+    last[end] = id;
+    const at = Math.min(change.at, clock);
+    if (at < state.at) return;
+    state = pause && !state.on ? {...state, at} : {on, pause, at};
+  }
+  return {
+    ends,
+    set: (end: End, clock: number, on: boolean, pause?: Auto['pause']) =>
+      ends[end].set(on, pause, clock + offsets[end]),
+    apply,
+    // One whole poll.
+    poll(end: End, clock: number) {
+      const {change} = ends[end];
+      apply(end, change, clock);
+      return ends[end].receive({auto: state, clock}, change, clock + offsets[end]);
+    },
+    shown: () => [ends.desktop.state.on, ends.phone.state.on],
+  };
+}
+
+test('both ends show the same Auto switch, and the latest change wins', () => {
+  const {set, poll, shown, ends, apply} = autoLink();
+  function sync(clock: number) {
+    for (const end of ['desktop', 'phone', 'desktop'] as const) poll(end, clock);
+    expect(ends.desktop.state).toEqual(ends.phone.state);
+    return ends.phone.state.on;
+  }
+  sync(100);
+  set('desktop', 200, true);
+  expect(shown()).toEqual([true, false]);
+  expect(sync(210)).toBe(true);
+  set('phone', 300, false);
+  expect(sync(310)).toBe(false);
+  // The desktop's change is older, but arrives after the phone's.
+  set('desktop', 400, false);
+  set('phone', 450, true);
+  poll('phone', 460);
+  expect(sync(900)).toBe(true);
+  // The other way round, with the older one from the phone.
+  set('phone', 1000, false);
+  set('desktop', 1050, true);
+  poll('desktop', 1060);
+  expect(sync(1500)).toBe(true);
+  // The relay has a change, but its reply is lost. The resent change must
+  // not undo a newer one.
+  set('desktop', 1600, false);
+  apply('desktop', ends.desktop.change, 1610);
+  poll('phone', 1620);
+  set('phone', 1630, true);
+  poll('phone', 1640);
+  expect(sync(2300)).toBe(true);
+  // Only the last of several quick changes counts.
+  set('desktop', 2400, false);
+  set('desktop', 2410, true);
+  set('desktop', 2420, false);
+  expect(sync(2430)).toBe(false);
+});
+
+test('a reply to an earlier poll does not flip a switch changed meanwhile', () => {
+  const end = new AutoSwitch();
+  const off = {on: false, pause: null, at: 0};
+  end.set(true, null, 10);
+  const {change} = end;
+  end.set(false, null, 20);
+  expect(end.receive({auto: {...off, on: true}, clock: 30}, change, 30)).toBe(false);
+  expect(end.state.on).toBe(false);
+  expect(end.change?.id).toBe(2);
+  end.receive({auto: off, clock: 40}, end.change, 40);
+  expect(end.change).toBe(undefined);
+});
+
+test('Auto tells the other end why it paused, even if that end just switched it on', () => {
+  const {set, poll, ends} = autoLink();
+  poll('phone', 10);
+  poll('desktop', 10);
+  set('desktop', 20, true);
+  // The phone takes a shot without an outline before it hears of that.
+  set('phone', 30, false, 'outline');
+  poll('desktop', 40);
+  poll('phone', 50);
+  expect(poll('desktop', 60)).toBe(true);
+  expect(ends.desktop.state).toEqual({on: false, pause: 'outline', at: 30});
+  expect(poll('desktop', 70)).toBe(false);
+  // Off already. A second problem changes nothing, a user's choice does.
+  set('desktop', 80, false, 'removed');
+  poll('desktop', 90);
+  expect(poll('phone', 100)).toBe(false);
+  expect(ends.phone.state.pause).toBe('outline');
+  set('phone', 110, true);
+  poll('phone', 120);
+  poll('desktop', 130);
+  expect(ends.desktop.state).toEqual({on: true, pause: null, at: 110});
+});
+
+test('guidance goes out as changes, twice a second at most, and not if it flickers back', () => {
+  jest.useFakeTimers();
+  let now = 0;
+  const {now: real} = performance;
+  performance.now = () => now;
+  function advance(ms: number) {
+    now += ms;
+    jest.advanceTimersByTime(ms);
+  }
+  const sent: unknown[] = [];
+  const guidance = new GuidanceReport(() => sent.push(guidance.take()?.hint));
+  try {
+    guidance.report(1, 'still');
+    advance(0);
+    expect(sent).toEqual(['still']);
+    for (let i = 0; i < 9; i++) {
+      guidance.report(1, i % 2 ? 'still' : 'closer');
+      advance(50);
+    }
+    expect(sent).toEqual(['still']);
+    advance(50);
+    expect(sent).toEqual(['still', 'closer']);
+    guidance.report(1, 'still');
+    guidance.report(1, 'closer');
+    advance(1000);
+    expect(sent).toEqual(['still', 'closer']);
+    // A poll for another reason takes the hint along.
+    guidance.report(1, 'ready');
+    const {version} = guidance.take()!;
+    advance(1000);
+    expect(sent.length).toBe(2);
+    expect(guidance.take()).toEqual({epoch: 1, version, hint: 'ready'});
+    // The same hint in the next view is news to the desktop.
+    guidance.report(1, 'still');
+    guidance.reset();
+    advance(1000);
+    expect(sent.length).toBe(2);
+    guidance.report(2, 'ready');
+    advance(500);
+    expect(sent.length).toBe(3);
+    expect(guidance.take()!.version > version).toBe(true);
+  } finally {
+    performance.now = real;
+    jest.useRealTimers();
+  }
 });

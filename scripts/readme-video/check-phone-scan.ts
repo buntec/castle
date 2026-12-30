@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { chromium, firefox } from 'playwright';
 import type { Page } from '../../frontend/src/scan/pages';
 import { frame } from '../../frontend/src/scan/geometry';
+import type { Auto, AutoChange } from '../../frontend/src/scan/link';
+import { hints, type HintCode } from '../../frontend/src/scan/hints';
 import { newSecret, scanKey, seal } from '../../frontend/src/scan/transfer';
 
 const engine = process.argv.includes('--firefox') ? firefox : chromium;
@@ -21,6 +23,21 @@ const record = () => page.evaluate(() => {
   const { tones, spoken, urls } = window as unknown as { tones: number[]; spoken: string[]; urls: Set<string> };
   return { tones: tones.splice(0), spoken: spoken.splice(0), urls: urls.size };
 });
+// The relay's end of the Auto capture switch, without its clock.
+class Relay {
+  auto: Auto = { on: false, pause: null, at: 0 };
+  changes: AutoChange[] = [];
+  receive(change?: AutoChange) {
+    if (!change || change.id <= (this.changes.at(-1)?.id ?? 0)) return;
+    this.changes.push(change);
+    const { on, pause } = change;
+    if (!pause || this.auto.on) this.auto = { on, pause, at: ++this.auto.at };
+  }
+  // The other end changes it.
+  set(on: boolean, pause: Auto['pause'] = null) {
+    this.auto = { on, pause, at: this.auto.at + 1 };
+  }
+}
 const accepted = [880, 1319];
 const failed = [294, 196];
 try {
@@ -85,10 +102,13 @@ try {
   let closes = 0;
   let reads = 0;
   let unreadable = false;
+  let relay = new Relay();
+  let hint: HintCode | null = null;
   await page.route('**/api/scan', async route => {
-    const { action, approve, mode, epoch, capture, seq, receipt, forget } = route.request().postDataJSON();
+    const { action, approve, mode, epoch, capture, seq, receipt, forget, auto } = route.request().postDataJSON();
     if (action === 'open') {
       links++;
+      relay = new Relay();
       return route.fulfill({ json: { owner: 'desktop', invite: 'test', url: 'https://scan.test' } });
     }
     if (action === 'read') {
@@ -101,6 +121,7 @@ try {
     if (action === 'close') closes++;
     if (action !== 'poll') return route.fulfill({ json: {} });
     intents.add(`${epoch} ${mode}`);
+    relay.receive(auto);
     if (receipt?.seq === pending) pending = null;
     if (forget !== undefined) forgotten.push(forget);
     if (capture) {
@@ -124,6 +145,8 @@ try {
         camera,
         capture: stage === 'requested' ? capture?.id ?? null : null,
         pending: approve ? pending : null,
+        auto: relay.auto,
+        hint: camera && hint,
         seconds: 120,
         clock: 100,
       },
@@ -160,12 +183,13 @@ try {
   await lastCapture(1).waitFor();
   await text('Showing page 1 · No outline').waitFor();
   assert.deepEqual((await record()).tones, accepted);
+  const auto = page.getByRole('switch', { name: 'Auto capture' });
   // The preview gives way so the controls and strip stay on a small window.
   const viewport = page.viewportSize()!;
   const small = { width: 360, height: 400 };
   const checkFit = async (small: { width: number; height: number }, status: string) => {
     await page.setViewportSize(small);
-    for (const control of [text(status), button('Capture'), button('Disconnect'), button('Next document'), page.getByRole('button', { name: /^Edit page 1/ }), button('Save'), page.getByRole('switch', { name: 'Sounds' })]) {
+    for (const control of [text(status), button('Capture'), button('Disconnect'), button('Next document'), page.getByRole('button', { name: /^Edit page 1/ }), button('Save'), page.getByRole('switch', { name: 'Sounds' }), auto]) {
       const box = (await control.boundingBox())!;
       assert(box.y >= 0 && box.y + box.height <= small.height, `${control} at ${JSON.stringify(box)}`);
       if (await control.isEnabled()) await control.click({ trial: true });
@@ -176,6 +200,50 @@ try {
   await checkFit(small, 'Phone connected');
   await checkFit({ width: 640, height: 360 }, 'Phone connected');
 
+  // Either end switches Auto capture. A click leaves Space to the shutter.
+  const autoIs = (on: boolean) => page.getByRole('switch', { name: 'Auto capture', checked: on }).waitFor();
+  await autoIs(false);
+  await auto.click();
+  await autoIs(true);
+  await page.waitForTimeout(300);
+  assert.deepEqual(relay.changes.map(({ id, on, pause }) => [id, on, pause]), [[1, true, null]]);
+  assert(await page.evaluate(() => document.activeElement?.getAttribute('role') !== 'switch'));
+  relay.set(false);
+  await autoIs(false);
+  relay.set(true);
+  await autoIs(true);
+  // The phone says what it sees and why Auto capture paused.
+  hint = 'edges';
+  await text(hints.edges).waitFor();
+  await record();
+  relay.set(false, 'outline');
+  await autoIs(false);
+  await text('Auto capture paused · No outline found').waitFor();
+  await checkFit(small, hints.edges);
+  await checkFit({ width: 640, height: 360 }, 'Auto capture paused · No outline found');
+  // The outcome comes first. A hint waits, and a flickering one stays unsaid.
+  hint = 'still';
+  await text(hints.still).waitFor();
+  await page.waitForTimeout(300);
+  hint = 'replace';
+  await text(hints.replace).waitFor();
+  await page.waitForTimeout(3300);
+  assert.deepEqual((await record()).spoken, [
+    'Received capture 1 · Auto capture paused · No outline found', hints.replace,
+  ]);
+  hint = 'denied';
+  local = 'error';
+  await text('Camera unavailable · Check the phone').waitFor();
+  await text(hints.denied).waitFor();
+  local = undefined;
+  hint = null;
+  await ready();
+  // Leave it on. It must survive the visits to review and Save below.
+  relay.set(true);
+  await autoIs(true);
+  relay.changes = [];
+  await record();
+
   // A click leaves Space to the shutter. The choice survives a reload.
   const sounds = page.getByRole('switch', { name: 'Sounds' });
   await sounds.click();
@@ -184,6 +252,7 @@ try {
   assert.equal(await page.evaluate(() => localStorage.getItem('castle-scan-sound')), 'on');
   await page.waitForTimeout(100);
   assert.deepEqual((await record()).tones, accepted);
+  await text('Received capture 1').waitFor({ state: 'hidden' });
   await page.keyboard.down('Space');
   await page.getByText('Requesting capture…').waitFor();
   assert(await button('Save').isDisabled());
@@ -221,6 +290,7 @@ try {
     await button(action).click();
     await ready(true);
     assert(!(await expired.isVisible()));
+    assert.equal(await auto.count(), 0);
     await space();
     await page.getByText('Capturing on phone…').waitFor();
     await button('Cancel').click();
@@ -254,11 +324,18 @@ try {
   stage = 'ready';
   await ready();
   assert.deepEqual(forgotten, []);
+  await autoIs(true);
+  assert.deepEqual(relay.changes, []);
   const removed = page.waitForRequest(request =>
     request.url().endsWith('/api/scan') && request.postDataJSON().forget === 1,
   );
   await button('Undo').click();
+  // The phone must not hear of the removal without the pause.
   await removed;
+  await autoIs(false);
+  await text('Auto capture paused · Page removed').waitFor();
+  assert.deepEqual(relay.changes.map(({ on, pause }) => [on, pause]), [[false, 'removed']]);
+  assert.equal(relay.auto.pause, 'removed');
   await page.getByText('0 pages in review').waitFor();
   await text('Removed capture 1').waitFor();
   await lastCapture(1).waitFor({ state: 'hidden' });
@@ -320,14 +397,18 @@ try {
   await button('Undo').click();
   await lastCapture(1).waitFor();
   await text('Removed capture 3').waitFor();
+  await auto.click();
+  await autoIs(true);
   unreadable = true;
   pending = 4;
   await text('Phone image unreadable. Try a lower resolution.').waitFor();
   unreadable = false;
+  await autoIs(false);
+  await text('Auto capture paused · Page declined').waitFor();
   await page.waitForTimeout(1500);
   assert.deepEqual(await record(), {
     tones: failed,
-    spoken: ['Removed capture 3', 'Phone image unreadable. Try a lower resolution.'],
+    spoken: ['Removed capture 3', 'Phone image unreadable. Try a lower resolution. · Auto capture paused · Page declined'],
     urls: 1,
   });
   assert.equal(reads, 4);
@@ -429,6 +510,19 @@ try {
   stage = 'ready';
   await ready();
 
+  // Deleting any page pauses Auto capture, also seen after review.
+  await auto.click();
+  await autoIs(true);
+  await page.getByRole('button', { name: /^Edit page 2,/ }).click();
+  await page.getByText('Pages', { exact: true }).click();
+  await page.getByRole('region', { name: 'Edit page' }).getByRole('button', { name: 'Delete' }).click();
+  await button('Undo').click();
+  await button('Back').click();
+  await ready();
+  await text('Auto capture paused · Page removed').waitFor();
+  await auto.click();
+  await autoIs(true);
+
   await button('Save').click();
   await page.getByText('Document 1 of 4', { exact: true }).waitFor();
   await page.getByRole('checkbox', { name: 'Save as searchable PDF' }).click();
@@ -443,6 +537,7 @@ try {
   await button('Save and scan next').click();
   await ready();
   await page.getByText('0 pages in review').waitFor();
+  await autoIs(true);
   assert.equal(links, 1);
   assert.equal(closes, 0);
   stage = 'capturing';
@@ -462,6 +557,7 @@ try {
   pending = 1;
   await text('Phone image unreadable. Try a lower resolution.').waitFor();
   assert(!(await sounds.isChecked()));
+  await autoIs(false); // A new pairing starts with it off.
   await page.waitForTimeout(200);
   assert.deepEqual((await record()).tones, []);
   const closed = page.waitForRequest(request =>
@@ -530,12 +626,17 @@ async function checkPhoneCamera() {
   const shots: [shot: number, page: number][] = [];
   let received = 0;
   let dropUpload = false;
+  let relay = new Relay();
+  const guidance: { version: number; hint: HintCode | null }[] = [];
   await phone.route('https://scan.test/**', async route => {
     const request = route.request();
     const { pathname, search } = new URL(request.url());
     if (pathname === '/api/scan/page') {
       uploads.push(Number(request.headers()['x-scan-seq']));
-      if (uploads.length === 2) epoch = 2;
+      if (uploads.length === 2) {
+        epoch = 2;
+        relay.set(true);
+      }
       if (dropUpload) {
         dropUpload = false;
         return route.abort();
@@ -544,7 +645,9 @@ async function checkPhoneCamera() {
       return route.fulfill({ json: {} });
     }
     if (pathname === '/api/scan/phone') {
-      const { action, camera } = request.postDataJSON();
+      const { action, camera, guidance: report, auto } = request.postDataJSON();
+      relay.receive(auto);
+      if (report && report.version !== guidance.at(-1)?.version) guidance.push(report);
       if (camera && camera.state !== reports.at(-1)) {
         reports.push(camera.state);
         shots.push([camera.shot, camera.page]);
@@ -553,7 +656,9 @@ async function checkPhoneCamera() {
       const seq = received;
       return route.fulfill({
         json: {
-          connected: true, approved: true, epoch, mode: epoch === 2 ? 'pause' : 'append',
+          connected: true, approved: true, epoch,
+          mode: epoch === 6 ? 'single' : epoch % 2 ? 'append' : 'pause',
+          auto: relay.auto,
           receipt: { seq, accepted: seq > 0 && seq !== 2 },
           pending: false, forget: 0, capture: null, clock: 100, seconds: 1800,
         },
@@ -574,10 +679,19 @@ async function checkPhoneCamera() {
   await duplicate.waitFor();
   await capture.click();
   await phone.getByText(/Paused for desktop review · Capture cancelled/).first().waitFor();
+  // A shot lost to review pauses Auto capture, even if the desktop has only
+  // just turned it on.
+  const auto = phone.getByRole('switch', { name: 'Auto capture' });
+  const autoIs = (on: boolean) => phone.getByRole('switch', { name: 'Auto capture', checked: on }).waitFor();
+  await phone.waitForTimeout(300);
+  assert.equal(relay.changes.at(-1)!.pause, 'cancelled');
+  assert.equal(relay.auto.on, false);
   epoch = 3;
-  await phone.getByRole('switch', { name: 'Auto capture' }).click();
+  await autoIs(false);
+  await auto.click();
   await duplicate.waitFor();
   assert.deepEqual(uploads, [1, 2]);
+  assert.equal(relay.auto.on, true);
   // Each outcome is announced once, not again after a pause.
   const spoken = await phone.evaluate(() => (window as unknown as { spoken: string[] }).spoken);
   assert.deepEqual(spoken.filter(text => /desktop|connected|captured/i.test(text)), [
@@ -588,8 +702,33 @@ async function checkPhoneCamera() {
   const locks = () => phone.evaluate(() => (window as unknown as { locks: { released: boolean }[] }).locks);
   assert.deepEqual((await locks()).map(lock => lock.released), [false]);
 
+  // Auto capture resumes after review, without taking the same sheet again.
+  // A single shot waits for the shutter and leaves the switch on.
+  epoch = 4;
+  await phone.getByText(/Paused for desktop review/).first().waitFor();
+  epoch = 5;
+  await autoIs(true);
+  await duplicate.waitFor();
+  epoch = 6;
+  await phone.getByText(/One shot requested/).first().waitFor();
+  assert.equal(await auto.count(), 0);
+  epoch = 7;
+  await autoIs(true);
+  await duplicate.waitFor();
+  await phone.waitForTimeout(1000);
+  assert.deepEqual(uploads, [1, 2]);
+  assert.equal(relay.auto.on, true);
+  assert.equal(guidance.at(-1)!.hint, 'replace');
+  // The desktop switches it as well.
+  relay.set(false);
+  await autoIs(false);
+  relay.set(true);
+  await autoIs(true);
+  await duplicate.waitFor();
+
   // A failed upload reports a retry to the desktop until the receipt.
-  await phone.getByRole('switch', { name: 'Auto capture' }).click();
+  await auto.click();
+  await autoIs(false);
   dropUpload = true;
   await capture.click();
   await phone.getByText(/Desktop received capture 3/).first().waitFor();
@@ -600,6 +739,24 @@ async function checkPhoneCamera() {
   const [last] = shots.at(-1)!;
   assert(last >= 3);
   assert.deepEqual(shots.slice(-4), [[last, 3], [last, 3], [last, 3], [last, 4]]);
+  // A shot that fails on the phone pauses Auto capture and stays on the phone.
+  relay.set(true);
+  await autoIs(true);
+  await duplicate.waitFor();
+  await phone.evaluate(() => {
+    HTMLCanvasElement.prototype.toBlob = done => done(null);
+  });
+  await capture.click();
+  await autoIs(false);
+  await phone.waitForTimeout(300);
+  assert.equal(relay.auto.pause, 'failed');
+  assert.equal(reports.at(-1), 'failed');
+  assert.equal(uploads.length, 4);
+  // Steady guidance sends no more changes.
+  await phone.waitForTimeout(1500);
+  const quiet = guidance.length;
+  await phone.waitForTimeout(1000);
+  assert.equal(guidance.length, quiet);
   await phone.getByRole('button', { name: 'Disconnect' }).click();
   await phone.getByText(/Disconnected/).first().waitFor();
   assert.deepEqual((await locks()).map(lock => lock.released), [true]);

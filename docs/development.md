@@ -13,7 +13,7 @@ Common tasks live in the [`justfile`](../justfile); run `just` to list them.
 | `just dev` | Seed the store if missing, then start the backend and Vite with hot reload. If seeding fails, start empty. Use `just try <dirs>` to add files or `just reset` to retry on the next run. |
 | `just check-frontend` | Type-check, test, and run `astryx doctor` on `frontend/` |
 | `bun scripts/readme-video/check-bulk-actions.ts` | Check bulk actions and the similarity slider in Chromium while `just dev` runs with the demo samples. |
-| `bun scripts/readme-video/check-phone-scan.ts` | Check Space, focus, Undo, pairing across saves and duplicate detection after a cancelled shot in Chromium or pass `--firefox` to run in Firefox. Requires `just dev`. Uses a simulated relay, a synthetic camera and encrypted test pages. |
+| `bun scripts/readme-video/check-phone-scan.ts` | Check Space, focus, Undo, the shared Auto capture switch, phone guidance, pairing across saves and duplicate detection after a cancelled shot in Chromium or pass `--firefox` to run in Firefox. Requires `just dev`. Uses a simulated relay, a synthetic camera and encrypted test pages. |
 | `bun scripts/readme-video/check-scan-documents.ts` | Check splitting a scan into documents with N, by pointer, touch and keyboard, saving them one by one and retrying in the middle, in Chromium or pass `--firefox` to run in Firefox. Requires `just dev`. Uses a synthetic camera and stubbed uploads. |
 | `bun scripts/readme-video/check-searchable-scan.ts` | Check PDF rendering, stale OCR previews, when Save is enabled, image-only saving and byte-identical retries in Chromium. Requires `just dev`, Poppler and Tesseract with English data. Uses a simulated camera and real OCR with stubbed store uploads. |
 | `just docs` | Serve the docs website locally with live reload |
@@ -149,15 +149,20 @@ technology and any simulated conditions with the results.
   notes on each page and the low ones on an interrupted transfer, in each
   desktop browser. Blur a shot and cut off an edge, and check that both are
   obvious in the phone panel. Turn **Sounds** off and reload.
+- Scan a few sheets with **Auto capture** switched on from the computer, without
+  touching the phone. Check that the guidance in the panel is readable and
+  keeps up. Open a page and return, in dim light too, and check that the sheet
+  in view isn't captured twice. Undo, delete and shoot without an outline.
+  Each time, check that both switches go off and the panel says why.
 - Scan a stack of three documents in one go, with N before each new one. Split
   and merge between thumbnails by touch, and drag a page over a boundary.
   Save the first document, go **Back**, then save the rest. Check the page
   count of each PDF and that the phone stays paired until the last one.
 - Try naming, then save with OCR and originals. Interrupt the upload
   after the PDF arrives. Retry with **Save and scan next**. Check that
-  the phone stays paired and the undo history is empty. Turn **Auto
-  capture** back on with the last sheet still in view. Check that it
-  isn't captured again. Replace the sheet, check the fresh PDF name
+  the phone stays paired and the undo history is empty. With **Auto
+  capture** on and the last sheet still in view, check that it resumes
+  and doesn't capture the sheet again. Replace the sheet, check the fresh PDF name
   and confirm that a final **Save** ends pairing.
 - Search for “Jasmine” and check both words in page order in a searchable
   download. Repeat without OCR tools and verify ordinary save, download

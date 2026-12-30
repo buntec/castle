@@ -235,8 +235,9 @@ For example, scan 10 pages in one go, with pages 1–3 as the first document,
    **Connect a device** is separate and grants full access.
 4. When the desktop shows **Phone connected**, press Space in the phone
    panel or choose **Capture** on either device. Both use the phone's
-   3-second timer if enabled. You can also leave **Auto capture** on.
-   Space still activates a focused button.
+   3-second timer if enabled. Space still activates a focused button.
+   To scan without touching either device, turn on
+   [**Auto capture**](#auto-capture-with-a-phone) on the desktop or the phone.
 5. Listen for the [sound](#watch-the-paper-not-the-phone) or wait for the
    receipt before the next shot. Extra presses during capture or transfer
    are ignored. A shutter request expires after four seconds if the phone
@@ -246,7 +247,8 @@ For example, scan 10 pages in one go, with pages 1–3 as the first document,
    transfers, including replacements. The desktop shows the current page
    count. Opening a page pauses the phone. **Insert** and **Retake** allow
    one manual shot. When the camera is ready, press Space or choose
-   **Capture**. **Back** resumes continuous scanning.
+   **Capture**. **Back** resumes continuous scanning and **Auto capture**,
+   if it was on.
 
 #### Watch the paper, not the phone
 
@@ -269,11 +271,36 @@ With the phone on a stand, the computer tells you when to change the page.
 - The phone's screen stays awake from the first camera picture until pairing
   ends, including while you review or save on the computer. A camera error
   or hiding the tab lets it sleep. Returning to the tab keeps it awake again.
+- Next to the phone's status, the panel repeats its guidance, such as
+  **Hold still**, **Ready** or **Remove or replace the page**. If the camera
+  fails, it says what to do on the phone. The phone sends only which of these
+  messages applies, never pictures or other text.
 - If the screen still dims, tap the phone page once. Some browsers don't
   support this or refuse it to save power. Then set a longer time under
   **Auto-Lock** (iPhone and iPad) or **Screen timeout** (Android) in the
   phone's display settings while you scan. A locked phone ends pairing after
   30 seconds.
+
+#### Auto capture with a phone
+
+The desktop panel and the phone show the same **Auto capture** switch. Use
+either one. If both change at about the same time, the later change wins.
+
+| What happens | Auto capture |
+| --- | --- |
+| You open a page or **Save**, then return to scanning | Resumes. It waits for a different sheet if the last one is still in view. |
+| **Insert** or **Retake** | Waits. These always take one manual shot. |
+| A short loss of connection | Resumes after reconnecting |
+| **Undo** of a capture, or **Delete** | Pauses |
+| The desktop declines a page | Pauses |
+| A manual shot has no outline | Pauses |
+| A shot fails, or opening a page or **Cancel** interrupts its transfer | Pauses |
+| You pair again | Starts switched off |
+
+When it pauses by itself, the desktop shows why, for example **Auto capture
+paused · No outline found**. Turn the switch back on when you are ready. After
+**Undo** or **Delete** of the last received page, or after a declined page, this
+captures the sheet in view again.
 
 #### Connection and pairing time
 
@@ -293,9 +320,7 @@ desktop thumbnails before repeating a shot.
 Pairing ends when you finish the last document with **Save**, choose **Disconnect** on
 either device, switch to **This camera**, close the scanner or leave
 the page.
-Received pages stay in desktop review until saved or discarded. Removing the last
-received capture or declining a page pauses Auto capture. Turn it back on
-when ready to capture that sheet again.
+Received pages stay in desktop review until saved or discarded.
 
 The live preview and detection stay on the phone. Each shot sends only
 the original JPEG and detected outline, encrypted in the browser with a
@@ -309,8 +334,9 @@ or expiry. Pairing uses no external QR or image processing service.
 
 Select a thumbnail to stop the camera and edit that page. **Back**
 returns to the selected source. Castle remembers the device, resolution
-request, mirror and timer settings for this scan. Turn **Auto capture**
-and the torch back on if needed. The strip shows the original captures.
+request, mirror and timer settings for this scan. Turn the torch back on
+if needed. With **This camera**, also turn **Auto capture** back on. With a
+phone, it [resumes by itself](#auto-capture-with-a-phone). The strip shows the original captures.
 Escape cancels a crop or one-shot capture, then returns from the editor
 to the source. At the source, Escape asks before discarding unsaved work.
 **Close scan** goes directly to that prompt.
