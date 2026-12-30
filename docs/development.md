@@ -142,6 +142,12 @@ technology and any simulated conditions with the results.
   codes and explicit approval. Interrupt a transfer, reconnect and check
   for a single receipt. Check that review pauses capture and a cancelled
   retake leaves the old page. Let a tab sleep and check recovery.
+- With the phone on a stand and a short auto-lock time, check that its screen
+  stays on between shots, during review and after switching apps and back.
+  Check that it locks as usual after **Disconnect**. Listen for the rising
+  notes on each page and the low ones on an interrupted transfer, in each
+  desktop browser. Blur a shot and cut off an edge, and check that both are
+  obvious in the phone panel. Turn **Sounds** off and reload.
 - Try naming, then save with OCR and originals. Interrupt the upload
   after the PDF arrives. Retry with **Save and scan next**. Check that
   the phone stays paired and the undo history is empty. Turn **Auto

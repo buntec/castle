@@ -16,7 +16,8 @@ export type CameraState =
   | 'ready'
   | 'failed'
   | 'capturing'
-  | 'sending';
+  | 'sending'
+  | 'retrying';
 export type CameraReport = {epoch: number; version: number; state: CameraState};
 export type CaptureRequest = {id: number; version: number; expires: number};
 
@@ -76,6 +77,16 @@ export class PhoneShutter {
       this.shoot?.();
     }
   }
+}
+
+// An outcome on the desktop is old news once the phone starts another shot,
+// stops or loses contact. Only the change counts, not each poll repeating it,
+// so an Undo made while the phone is paused or away still shows.
+type PhoneView = {connected: boolean; camera: CameraReport | null};
+export function movedOn(before: PhoneView | undefined, now: PhoneView) {
+  if (!now.connected) return !!before?.connected;
+  if (!now.camera || now.camera.version === before?.camera?.version) return false;
+  return ['capturing', 'paused', 'error', 'failed'].includes(now.camera.state);
 }
 
 export type Intent = {epoch: number; mode: Mode};

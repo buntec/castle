@@ -3,9 +3,11 @@ import {
   Ended,
   PhoneShutter,
   Receiver,
+  movedOn,
   nextRead,
   shotAction,
   watch,
+  type CameraState,
   type Intent,
   type Status,
 } from './link';
@@ -365,4 +367,22 @@ test('status retries back off, request fresh state after errors and stop on expi
     link.stop();
     jest.useRealTimers();
   }
+});
+
+test('an outcome is outdated once by the next shot, a stop or lost contact', () => {
+  const view = (version: number, state: CameraState, connected = true) => ({
+    connected,
+    camera: {epoch: 1, version, state},
+  });
+  const before = view(1, 'ready');
+  for (const state of ['capturing', 'paused', 'error', 'failed'] as const) {
+    expect(movedOn(before, view(2, state))).toBe(true);
+    expect(movedOn(view(2, state), view(2, state))).toBe(false);
+  }
+  for (const state of ['starting', 'sending', 'retrying', 'ready'] as const)
+    expect(movedOn(before, view(2, state))).toBe(false);
+  expect(movedOn(before, view(1, 'ready', false))).toBe(true);
+  expect(movedOn(view(1, 'ready', false), view(1, 'ready', false))).toBe(false);
+  expect(movedOn(view(1, 'ready', false), before)).toBe(false);
+  expect(movedOn(undefined, {connected: false, camera: null})).toBe(false);
 });
