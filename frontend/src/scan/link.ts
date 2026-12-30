@@ -16,7 +16,8 @@ export type CameraState =
   | 'ready'
   | 'failed'
   | 'capturing'
-  | 'sending';
+  | 'sending'
+  | 'retrying';
 export type CameraReport = {epoch: number; version: number; state: CameraState};
 export type CaptureRequest = {id: number; version: number; expires: number};
 

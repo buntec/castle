@@ -72,6 +72,15 @@ export function addCapture(
   return record(review, insertPage(rest, page, position), target.id, {previousSheet});
 }
 
+// The most recent of these captures still in the scan. Undo and Delete step
+// back to the one before, and restoring a page shows it again.
+export function lastReceived(received: string[], pages: Page[]) {
+  for (let i = received.length - 1; i >= 0; i--) {
+    const page = pages.find((page) => page.id === received[i]);
+    if (page) return page;
+  }
+}
+
 export function movePage(review: Review, id: string, to: number) {
   const pages = review.pages.slice();
   const from = pages.findIndex((page) => page.id === id);

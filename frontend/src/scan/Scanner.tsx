@@ -10,12 +10,12 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Switch} from '@astryxdesign/core/Switch';
 import {Text} from '@astryxdesign/core/Text';
-import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {Camera, Settings, Undo2, X} from 'lucide-react';
 import {readStored, writeStored} from '../storage';
+import {Announcement} from './Announcement';
 import {CAMERA_KEY, resolutions, useCamera} from './camera';
 import {inspectCapture, type Detection} from './detection';
-import {announceStatus, cancelAutomatic, Guide} from './guidance';
+import {cancelAutomatic, Guide} from './guidance';
 import {useGuidance} from './useGuidance';
 import {capture, insertionLimit, type Edits, type Page} from './pages';
 import {
@@ -451,8 +451,6 @@ export function Viewfinder({
     (busy
       ? 'Capturing…'
       : [state, hint, page?.warn && 'OCR may miss text'].filter(Boolean).join(' · '));
-  const [announcement, setAnnouncement] = useState('');
-  useEffect(() => announceStatus(status, !!notice, setAnnouncement), [status, notice]);
   const color =
     state === 'Searching'
       ? 'var(--color-text-secondary)'
@@ -643,11 +641,7 @@ export function Viewfinder({
           style={{textAlign: 'center', color: !notice && !busy ? color : undefined}}>
           {status}
         </output>
-        <VisuallyHidden as="section">
-          <output aria-live="polite" aria-atomic="true">
-            {announcement}
-          </output>
-        </VisuallyHidden>
+        <Announcement text={status} immediate={!!notice} />
         {warning && (
           <output role="alert" style={{textAlign: 'center'}}>
             {warning}

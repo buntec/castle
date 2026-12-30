@@ -32,7 +32,7 @@ import {
 
 // The displayed image owns its URL independently of the next render job.
 // Keep the same img in place so it displays the last frame during a change.
-function useImage(blob?: Blob) {
+export function useImage(blob?: Blob) {
   const image = useRef<HTMLImageElement>(null);
   useLayoutEffect(() => {
     if (!blob || !image.current) return;

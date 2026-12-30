@@ -2,6 +2,7 @@ import {useLayoutEffect, useState, useRef} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
+import {Announcement} from './Announcement';
 import {Guide} from './guidance';
 import {Viewfinder, useCaptureSettings} from './Scanner';
 import {
@@ -20,6 +21,7 @@ import {
 } from './link';
 import type {Page} from './pages';
 import {scanKey, seal} from './transfer';
+import {ScreenAwake} from './wakeLock';
 
 type State = Status & {
   clock: number;
@@ -41,6 +43,7 @@ type Shot = {
 type Camera = {
   state: State;
   busy: boolean;
+  stuck: boolean;
   report: (state: CameraState, shoot: () => void) => void;
   pause: number;
   count: number;
@@ -170,6 +173,8 @@ function connect(
           if (action === 'retry' && shot) void upload(shot);
           if (!shot) shutter.receive(state, performance.now() - started);
           function report(camera: CameraState, shoot: () => void) {
+            // Tell the desktop when an upload needs another attempt.
+            if (camera === 'sending' && shot && shot.attempts > 1) camera = 'retrying';
             if (shutter.report(state.epoch, camera, shoot)) void status?.refresh();
           }
           function capture(page: Page, sheet: Guide['last']) {
@@ -181,7 +186,16 @@ function connect(
               attempts: 0,
             };
             shot = current;
-            update({state, busy: true, report, pause, count, notice: 'Sending…', capture});
+            update({
+              state,
+              busy: true,
+              stuck: false,
+              report,
+              pause,
+              count,
+              notice: 'Sending…',
+              capture,
+            });
             void seal(page, key, current.epoch, current.seq)
               .then((body) => {
                 if (shot !== current) return;
@@ -197,9 +211,11 @@ function connect(
                 void status?.refresh({fresh: true});
               });
           }
+          const stuck = !!shot && shot.attempts >= 3 && !state.pending;
           update({
             state,
             busy: !!shot,
+            stuck,
             report,
             count,
             pause,
@@ -207,7 +223,7 @@ function connect(
               ? shutter.hasSendFailure(state.epoch)
                 ? 'Cannot send. Try a lower resolution and a browser with JPEG support.'
                 : notice
-              : shot.attempts >= 3 && !state.pending
+              : stuck
                 ? 'Transfer keeps failing. Disconnect and retry at a lower resolution.'
                 : 'Waiting for desktop receipt…',
             capture,
@@ -238,6 +254,7 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
   const [message, setMessage] = useState('Scan a new QR code from the desktop.');
   const [camera, setCamera] = useState<Camera | null>(null);
   const [guide] = useState(() => new Guide());
+  const [awake] = useState(() => new ScreenAwake());
   const settings = useCaptureSettings(true);
   const close = useRef<(() => void) | null>(null);
   const [active, setActive] = useState(false);
@@ -245,19 +262,22 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
   useLayoutEffect(
     () => () => {
       close.current?.();
+      awake.release();
     },
-    [],
+    [awake],
   );
 
   function finish(message: string) {
     close.current?.();
     close.current = null;
+    awake.release();
     guide.reset();
     guide.last = null;
     setCamera(null);
     setActive(false);
     setMessage(message);
   }
+  const mode = camera?.state.mode === 'single' ? 'One shot requested' : 'Connected';
   return (
     <main
       style={{
@@ -285,16 +305,23 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
             gridTemplateRows: 'auto minmax(0,1fr)',
             gap: 'var(--spacing-2)',
           }}>
-          <output>
-            {camera.state.mode === 'single' ? 'One shot requested' : 'Connected'} ·{' '}
-            {camera.notice || 'Ready to send'}
+          <output aria-hidden="true">
+            {mode} · {camera.notice || 'Ready to send'}
           </output>
+          {/* The desktop's receipt follows. Only a stuck transfer needs action. */}
+          <Announcement
+            text={camera.busy && !camera.stuck ? '' : camera.notice || mode}
+            immediate
+          />
           <Viewfinder
             key={camera.state.epoch}
             guide={guide}
             captureSettings={settings}
             confirming={camera.busy}
-            onCamera={camera.report}
+            onCamera={(state, shoot) => {
+              awake.camera(state);
+              camera.report(state, shoot);
+            }}
             paired
             pause={camera.pause}
             count={camera.count}

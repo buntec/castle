@@ -181,9 +181,10 @@ before scanning a large batch.
   test with a synthetic 4K document and varying camera noise, 28–36 noisy
   pages fit. Lower the resolution to fit more pages. Each frame can be up
   to 16 megapixels.
-  Castle remembers your desktop camera choice and last preset in this
-  browser. It keeps no drafts. Closing the scanner asks before discarding
-  pages and undo history. Reloading or leaving the site loses the scan.
+  Castle remembers your desktop camera choice, last preset and **Sounds**
+  switch in this browser. It keeps no drafts. Closing the scanner asks
+  before discarding pages and undo history. Reloading or leaving the site
+  loses the scan.
 
 ### Use a phone as the desktop camera
 
@@ -207,15 +208,45 @@ before scanning a large batch.
    panel or choose **Capture** on either device. Both use the phone's
    3-second timer if enabled. You can also leave **Auto capture** on.
    Space still activates a focused button.
-5. Wait for the phone's receipt before the next shot. Extra presses during
-   capture or transfer are ignored. A shutter request expires after four
-   seconds if the phone misses it. If the desktop reports a paused camera
-   or an error, check the phone before trying again.
+5. Listen for the [sound](#watch-the-paper-not-the-phone) or wait for the
+   receipt before the next shot. Extra presses during capture or transfer
+   are ignored. A shutter request expires after four seconds if the phone
+   misses it. If the desktop reports a paused camera or an error, check
+   the phone before trying again.
 6. Review and arrange pages on the desktop. The phone counts successful
    transfers, including replacements. The desktop shows the current page
    count. Opening a page pauses the phone. **Insert** and **Retake** allow
    one manual shot. When the camera is ready, press Space or choose
    **Capture**. **Back** resumes continuous scanning.
+
+#### Watch the paper, not the phone
+
+With the phone on a stand, the computer tells you when to change the page.
+
+| Sound on the computer | Meaning |
+| --- | --- |
+| Two short notes going up | The page arrived. Move the next one into view. |
+| Two long, low notes going down | A page was declined, or a shot or transfer failed. Check the screen before moving the page. |
+
+- A failed transfer that Castle retries makes the low sound once. The rising
+  notes follow if the page arrives after all.
+- **Sounds** in the phone panel turns them off or on. This browser remembers
+  the choice. If the browser blocks sound, click anywhere in the scanner.
+  Castle skips sounds that were blocked instead of playing them late.
+- The phone panel shows the last received capture as the camera saw it, with
+  its detected outline. Check the focus and all four edges. **No outline**
+  means Castle keeps the full frame until you crop it. After **Undo** or
+  **Delete**, the panel shows the capture received before it.
+- The phone's screen stays awake from the first camera picture until pairing
+  ends, including while you review or save on the computer. A camera error
+  or hiding the tab lets it sleep. Returning to the tab keeps it awake again.
+- If the screen still dims, tap the phone page once. Some browsers don't
+  support this or refuse it to save power. Then set a longer time under
+  **Auto-Lock** (iPhone and iPad) or **Screen timeout** (Android) in the
+  phone's display settings while you scan. A locked phone ends pairing after
+  30 seconds.
+
+#### Connection and pairing time
 
 Keep the phone tab in the foreground and the desktop tab visible and
 unminimised. Browsers can suspend background tabs and end pairing.

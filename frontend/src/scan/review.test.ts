@@ -7,6 +7,7 @@ import {
   applyToAll,
   deletePage,
   editPage,
+  lastReceived,
   movePage,
   preferredPreset,
   resetEdits,
@@ -175,4 +176,20 @@ test('undo restores the previous duplicate check only for capture and tracked de
   const retake = addCapture(initial, page('d'), {id: b.id, placement: 'retake'}, sheet);
   expect(undo(retake).previousSheet).toBe(sheet);
   expect(undo(addCapture(initial, page('d'), null, null)).previousSheet).toBeNull();
+});
+
+test('the last received capture follows undo, delete, retakes and reordering', () => {
+  const received = ['c', 'a', 'x'];
+  expect(lastReceived(received, initial.pages)).toBe(a);
+  expect(lastReceived(received, movePage(initial, a.id, 2).pages)).toBe(a);
+  const deleted = deletePage(initial, a.id);
+  expect(lastReceived(received, deleted.pages)).toBe(c);
+  expect(lastReceived(received, undo(deleted).review.pages)).toBe(a);
+  const x = page('x');
+  const retaken = addCapture(initial, x, {id: a.id, placement: 'retake'});
+  expect(lastReceived(received, retaken.pages)).toBe(x);
+  expect(lastReceived(received, undo(retaken).review.pages)).toBe(a);
+  // Webcam pages and saved documents leave nothing to show.
+  expect(lastReceived(received, [b])).toBe(undefined);
+  expect(lastReceived(received, [])).toBe(undefined);
 });

@@ -75,6 +75,8 @@ enum CameraState {
     Error,
     Capturing,
     Sending,
+    // An upload failed and the phone is sending the page again.
+    Retrying,
     Failed,
 }
 
@@ -841,22 +843,26 @@ mod tests {
         let busy = desk(&app, poll(7, 1, command(5, 1))).await.unwrap();
         assert_eq!(busy["camera"]["state"], "capturing");
         assert_eq!(busy["capture"], Value::Null);
-        phone(3, "ready", &Value::Null).await.unwrap();
-        for (n, capture) in [(8, command(4, 3)), (9, command(6, 1))] {
+        phone(3, "retrying", &Value::Null).await.unwrap();
+        let busy = desk(&app, poll(8, 1, command(6, 3))).await.unwrap();
+        assert_eq!(busy["camera"]["state"], "retrying");
+        assert_eq!(busy["capture"], Value::Null);
+        phone(4, "ready", &Value::Null).await.unwrap();
+        for (n, capture) in [(9, command(4, 4)), (10, command(7, 1))] {
             assert_eq!(
                 desk(&app, poll(n, 1, capture)).await.unwrap()["capture"],
                 Value::Null
             );
         }
         assert_eq!(
-            desk(&app, poll(10, 1, command(7, 3))).await.unwrap()["capture"],
-            7
+            desk(&app, poll(11, 1, command(8, 4))).await.unwrap()["capture"],
+            8
         );
-        let next = desk(&app, poll(11, 2, Value::Null)).await.unwrap();
+        let next = desk(&app, poll(12, 2, Value::Null)).await.unwrap();
         assert_eq!(next["capture"], Value::Null);
         assert_eq!(next["camera"], Value::Null);
-        phone(4, "ready", &Value::Null).await.unwrap();
-        let stale = desk(&app, poll(12, 1, command(8, 4))).await.unwrap();
+        phone(5, "ready", &Value::Null).await.unwrap();
+        let stale = desk(&app, poll(13, 1, command(9, 5))).await.unwrap();
         assert_eq!(stale["camera"], Value::Null);
         assert_eq!(stale["capture"], Value::Null);
     }
