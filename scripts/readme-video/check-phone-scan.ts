@@ -26,9 +26,11 @@ try {
       return stream;
     };
   });
-  // Simulate approval and a phone that remains busy until the next epoch.
+  // Hold the simulated phone at each stage of a shot until the test advances it.
   const requests = new Map<number, string>();
   let busy: number | undefined;
+  let stage = 'requested';
+  let connected = true;
   await page.route('**/api/scan', async route => {
     const { action, approve, mode, epoch, capture } = route.request().postDataJSON();
     if (action === 'open')
@@ -38,16 +40,15 @@ try {
       requests.set(capture.id, mode);
       busy = epoch;
     }
-    const camera = mode === 'pause'
-      ? null
-      : { epoch, version: epoch, state: busy === epoch ? 'capturing' : 'ready' };
+    const state = busy === epoch && stage !== 'requested' ? stage : 'ready';
+    const camera = mode === 'pause' ? null : { epoch, version: epoch, state };
     return route.fulfill({
       json: {
         challenge: 'AB1234',
         approved: !!approve,
-        connected: true,
+        connected,
         camera,
-        capture: null,
+        capture: stage === 'requested' ? capture?.id ?? null : null,
         pending: null,
         seconds: 120,
         clock: 100,
@@ -63,11 +64,33 @@ try {
   await button('Approve').click();
   await ready();
   await page.keyboard.down('Space');
+  await page.getByText('Requesting capture…').waitFor();
+  assert(await button('Save').isDisabled());
+  stage = 'capturing';
   await page.getByText('Capturing on phone…').waitFor();
+  assert(await button('Save').isDisabled());
   await page.keyboard.down('Space');
   await page.keyboard.up('Space');
   await space();
   assert(await button('Capture').isDisabled());
+  stage = 'sending';
+  await page.getByText('Phone sending page…').waitFor();
+  assert(await button('Save').isDisabled());
+  connected = false;
+  await page.getByText(/Phone disconnected/).waitFor();
+  assert(await button('Save').isEnabled());
+  connected = true;
+  stage = 'ready';
+  await ready();
+  assert(await button('Save').isEnabled());
+
+  // Miss a request in append mode, then enter a fresh single-shot epoch.
+  await space();
+  const expired = page.getByText('Capture request expired. Try again.');
+  await expired.waitFor();
+  assert(await button('Save').isEnabled());
+  busy = undefined;
+  stage = 'capturing';
 
   for (const action of ['Retake', 'Insert after']) {
     await button('Edit page 1').focus();
@@ -76,6 +99,7 @@ try {
     await page.getByText('Pages', { exact: true }).click();
     await button(action).click();
     await ready(true);
+    assert(!(await expired.isVisible()));
     await space();
     await page.getByText('Capturing on phone…').waitFor();
     await button('Cancel').click();
@@ -101,7 +125,10 @@ try {
   await ready();
   await space();
   await page.getByText('Capturing on phone…').waitFor();
-  assert.deepEqual([...requests.values()], ['append', 'single', 'single', 'append', 'append']);
+  assert.deepEqual(
+    [...requests.values()],
+    ['append', 'append', 'single', 'single', 'append', 'append'],
+  );
 } finally {
   await browser.close();
 }

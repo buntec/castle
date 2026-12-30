@@ -41,7 +41,6 @@ type Shot = {
 type Camera = {
   state: State;
   busy: boolean;
-  failed: boolean;
   report: (state: CameraState, shoot: () => void) => void;
   pause: number;
   count: number;
@@ -61,7 +60,6 @@ function connect(
   let shot: Shot | undefined;
   let status: ReturnType<typeof watch> | undefined;
   const shutter = new PhoneShutter();
-  let failed = false;
   let count = 0;
   let notice = '';
   // Undo can reinstate the last page. Retain only its tiny detection
@@ -186,8 +184,7 @@ function connect(
             };
             last = undefined;
             shot = current;
-            failed = false;
-            update({state, busy: true, failed, report, pause, count, notice: 'Sending…', capture});
+            update({state, busy: true, report, pause, count, notice: 'Sending…', capture});
             void seal(page, key, current.epoch, current.seq)
               .then((body) => {
                 if (shot !== current) return;
@@ -198,20 +195,21 @@ function connect(
                 if (shot !== current) return;
                 forget(current.id);
                 clear();
-                failed = true;
-                notice = 'Cannot send. Try a lower resolution and a browser with JPEG support.';
+                shutter.sendFailed(current.epoch);
+                notice = '';
                 void status?.refresh({fresh: true});
               });
           }
           update({
             state,
             busy: !!shot,
-            failed,
             report,
             count,
             pause,
             notice: !shot
-              ? notice
+              ? shutter.hasSendFailure(state.epoch)
+                ? 'Cannot send. Try a lower resolution and a browser with JPEG support.'
+                : notice
               : shot.attempts >= 3 && !state.pending
                 ? 'Transfer keeps failing. Disconnect and retry at a lower resolution.'
                 : 'Waiting for desktop receipt…',
@@ -299,7 +297,6 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
             guide={guide}
             captureSettings={settings}
             confirming={camera.busy}
-            sendFailed={camera.failed}
             onCamera={camera.report}
             paired
             pause={camera.pause}

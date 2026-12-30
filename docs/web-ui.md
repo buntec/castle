@@ -311,12 +311,15 @@ New shots use the last preset you chose in **Preset**.
 ### Saving a scan
 
 Wait for the last thumbnail, then choose **Save** beside the strip. The
-camera stops. With a paired phone, Save waits while the desktop receives
-a page. Opening the save screen pauses the phone and cancels any shots
-that have yet to reach the desktop. The tab assembles an image PDF in
-thumbnail order and shows the final size. **Back** or Escape returns
-to your pages without saving and keeps the pairing. A successful save
-ends pairing. Use a fresh QR code for the next document.
+camera stops. While the phone is connected, Save waits for a requested
+shot, the timer and the page transfer to finish. If a transfer keeps
+retrying, choose **Disconnect** to abandon it and save the pages already
+in the strip. If the phone loses contact, you can still save. Opening
+the save screen pauses the phone and cancels any undelivered shot.
+The tab assembles an image PDF in thumbnail order and shows the final
+size. **Back** or Escape returns to your pages without saving and keeps
+the pairing. A successful save ends pairing. Use a fresh QR code for
+the next document.
 
 - Edit the timestamped name. Castle adds `.pdf` if needed. The suggested
   folder is `/Scans`. Device, folder, tags and OCR work as in

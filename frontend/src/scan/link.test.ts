@@ -120,6 +120,40 @@ test('the phone consumes capture numbers once, even when a reply is too late', (
   expect(shots).toBe(2);
 });
 
+test('a failed send only affects the current camera attempt', () => {
+  const shutter = new PhoneShutter();
+  const shoot = () => {};
+  function fail() {
+    shutter.report(4, 'capturing', shoot);
+    shutter.report(4, 'sending', shoot);
+    shutter.sendFailed(4);
+    shutter.report(4, 'ready', shoot);
+    expect(shutter.camera?.state).toBe('failed');
+    expect(shutter.hasSendFailure(4)).toBe(true);
+  }
+  function ready(epoch: number) {
+    shutter.report(epoch, 'ready', shoot);
+    expect(shutter.camera?.state).toBe('ready');
+    expect(shutter.hasSendFailure(epoch)).toBe(false);
+  }
+
+  fail();
+  // A new Auto exposure can return to ready without ever sending a page.
+  shutter.report(4, 'capturing', shoot);
+  ready(4);
+  fail();
+  shutter.report(4, 'starting', shoot);
+  ready(4);
+  fail();
+  shutter.reset();
+  ready(4);
+  fail();
+  expect(shutter.hasSendFailure(5)).toBe(false);
+  ready(5);
+  shutter.sendFailed(4);
+  ready(5);
+});
+
 test('mount, reconnect, camera changes and local shots cannot replay a shutter request', () => {
   const shutter = new PhoneShutter();
   let shots = 0;

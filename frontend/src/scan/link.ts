@@ -27,14 +27,29 @@ export class PhoneShutter {
   private version = 0;
   private last = 0;
   private shoot?: () => void;
+  private failedEpoch?: number;
   camera?: CameraReport;
 
   reset() {
     this.camera = undefined;
     this.shoot = undefined;
+    this.failedEpoch = undefined;
+  }
+
+  sendFailed(epoch: number) {
+    if (this.camera?.epoch === epoch) this.failedEpoch = epoch;
+  }
+
+  hasSendFailure(epoch: number) {
+    return this.failedEpoch === epoch;
   }
 
   report(epoch: number, state: CameraState, shoot: () => void) {
+    // A new exposure supersedes a seal failure even if Auto rejects the
+    // frame before it reaches the sender. A restart also ends that attempt.
+    if (this.camera?.epoch !== epoch || (state !== 'ready' && state !== 'sending'))
+      this.failedEpoch = undefined;
+    if (state === 'ready' && this.hasSendFailure(epoch)) state = 'failed';
     this.shoot = shoot;
     if (this.camera?.epoch === epoch && this.camera.state === state) return false;
     this.camera = {epoch, state, version: ++this.version};

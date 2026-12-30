@@ -345,7 +345,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
               <Button
                 label="Save"
                 variant="primary"
-                isDisabled={capturing || pairing.receiving}
+                isDisabled={capturing || pairing.busy}
                 onClick={batch.show}
               />
             </section>
@@ -383,7 +383,6 @@ export function Viewfinder({
   single,
   onBusy,
   onCamera,
-  sendFailed,
   onCapture,
 }: {
   guide: Guide;
@@ -395,7 +394,6 @@ export function Viewfinder({
   single: boolean;
   onBusy?: (busy: boolean) => void;
   onCamera?: (state: CameraState, shoot: () => void) => void;
-  sendFailed?: boolean;
   onCapture: (page: Page) => void;
 }) {
   const {mobile, device, setDevice, resolution, setResolution, mirror, setMirror, timer, setTimer} =
@@ -548,7 +546,7 @@ export function Viewfinder({
     else if (paused) onCamera('paused', shoot);
     else if (!stream) onCamera('starting', shoot);
     else if (busy) onCamera('capturing', shoot);
-    else onCamera(failed || sendFailed ? 'failed' : 'ready', shoot);
+    else onCamera(failed ? 'failed' : 'ready', shoot);
   });
   async function toggleTorch(value: boolean) {
     if (!track) return;

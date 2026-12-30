@@ -31,6 +31,7 @@ type Pairing = {
   state?: State;
   until?: number;
   message?: string;
+  missed?: string;
   result?: string;
   receipt?: Receiver['receipt'];
   last?: Receiver['last'];
@@ -114,6 +115,7 @@ export function usePhone(
     requested.current = undefined;
     setPair((prev) => ({
       ...prev,
+      missed: undefined,
       state: prev.state && {...prev.state, camera: null, capture: null},
     }));
     current.current = {mode, epoch: current.current.epoch + 1};
@@ -178,7 +180,7 @@ export function usePhone(
                   () => current.current.epoch === epoch && (inbox.receipt?.seq ?? 0) < seq,
                 );
               }
-              setPair((prev) => ({...prev, result, receipt, last}));
+              setPair((prev) => ({...prev, missed: undefined, result, receipt, last}));
             }
           });
       }
@@ -224,7 +226,7 @@ export function usePhone(
           setPair((prev) => ({
             ...prev,
             message: undefined,
-            result: missed ?? prev.result,
+            missed: missed ?? prev.missed,
             qr: state.challenge ? undefined : prev.qr,
             state,
             // The relay rounds down to seconds. Keep the clock ticking on
@@ -256,7 +258,8 @@ export function usePhone(
     return close;
   }, [enabled, attempt]);
 
-  const {state, qr, result, message} = pair;
+  const {state, qr, message} = pair;
+  const result = pair.missed ?? pair.result;
   const connected = !!state?.connected && state.approved;
   const ready =
     connected &&
@@ -276,6 +279,7 @@ export function usePhone(
     setPair((prev) => ({
       ...prev,
       state: prev.state && {...prev.state, capture: command.id},
+      missed: undefined,
       result: undefined,
     }));
     void link.current?.refresh();
@@ -361,6 +365,11 @@ export function usePhone(
     approved: state?.approved,
     capture,
     editorStatus,
-    receiving: connected && !!state.pending,
+    busy:
+      connected &&
+      (!!state.capture ||
+        !!state.pending ||
+        state.camera?.state === 'capturing' ||
+        state.camera?.state === 'sending'),
   };
 }
