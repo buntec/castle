@@ -141,6 +141,23 @@ test('blocked audio drops stale sounds and works after a gesture', async () => {
   }
 });
 
+test('a blocked sound cannot play through a context opened after switching off and on', async () => {
+  const blocked = fakeAudio('suspended');
+  const next = fakeAudio();
+  const contexts = [blocked, next];
+  const sounds = new Sounds(true, () => contexts.shift()!.create());
+  const stale = sounds.play('failed');
+  sounds.enable(false);
+  sounds.enable(true);
+  await sounds.unlock();
+  blocked.resume();
+  await stale;
+  expect(blocked.notes).toEqual([]);
+  expect(next.notes).toEqual([880, 1319]);
+  expect(next.disconnected()).toBe(0);
+  sounds.close();
+});
+
 test('switched off or unsupported audio stays silent', async () => {
   const audio = fakeAudio();
   let created = 0;

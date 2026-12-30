@@ -94,8 +94,9 @@ export class Sounds {
   async unlock() {
     if (!this.enabled || this.closed) return;
     try {
-      this.context ??= this.create();
-      if (this.context.state !== 'running') await this.context.resume();
+      const context = (this.context ??= this.create());
+      if (context.state !== 'running') await context.resume();
+      return context;
     } catch {
       // No audio here. The panel shows the same outcome.
     }
@@ -105,10 +106,10 @@ export class Sounds {
     // A blocked resume can settle at a much later click. Skip a stale sound.
     let late = false;
     const timer = setTimeout(() => (late = true), 500);
-    await this.unlock();
+    const context = await this.unlock();
     clearTimeout(timer);
-    const {context} = this;
-    if (late || !context || context.state !== 'running') return;
+    // Switching off and on meanwhile replaces the context.
+    if (late || !context || context !== this.context || context.state !== 'running') return;
     this.output?.disconnect();
     const output = context.createGain();
     this.output = output;
@@ -151,10 +152,12 @@ export class Sounds {
 
 export function useSounds(active: boolean) {
   const [enabled, setEnabled] = useState(() => readStored(SOUND_KEY) !== 'off');
+  // Storage may refuse the choice. Keep it for the next pairing regardless.
+  const choice = useRef(enabled);
   const sounds = useRef<Sounds | null>(null);
   useEffect(() => {
     if (!active) return;
-    const current = new Sounds(readStored(SOUND_KEY) !== 'off');
+    const current = new Sounds(choice.current);
     sounds.current = current;
     const unlock = () => void current.unlock();
     document.addEventListener('click', unlock, true);
@@ -170,6 +173,7 @@ export function useSounds(active: boolean) {
     enabled,
     enable(on: boolean) {
       setEnabled(on);
+      choice.current = on;
       writeStored(SOUND_KEY, on ? 'on' : 'off');
       sounds.current?.enable(on);
     },
