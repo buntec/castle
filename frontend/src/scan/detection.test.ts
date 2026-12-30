@@ -7,6 +7,7 @@ import {
   Guide,
   guidanceCode,
   searching,
+  unsaid,
   waiting,
 } from './guidance';
 
@@ -282,6 +283,22 @@ test('only stable guidance is announced and capture feedback is immediate', asyn
     });
   });
   expect(messages).toEqual(['Captured page 1', 'Ready']);
+});
+
+test('each outcome is said once while it stays on screen', () => {
+  const said = new Set<string>();
+  const say = (shown: string[], ready = shown) => unsaid(said, shown, ready);
+  // Both arrive during a shot and wait for it to end.
+  expect(say(['Received 1', 'No outline'], [])).toBe('');
+  expect(say(['Received 1', 'No outline'])).toBe('Received 1 · No outline');
+  // The next page replaces the first outcome. The other still shows.
+  expect(say(['No outline'], [])).toBe('');
+  expect(say(['Received 2', 'No outline'])).toBe('Received 2');
+  // Clearing one doesn't bring back the other.
+  expect(say(['Received 2'])).toBe('');
+  expect(say(['Received 2', 'No outline'])).toBe('No outline');
+  expect(say([''])).toBe('');
+  expect(say(['Received 2'])).toBe('Received 2');
 });
 
 // Render a sheet with repeated high-contrast rows. Shorten its top edge

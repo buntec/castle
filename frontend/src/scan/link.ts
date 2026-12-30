@@ -97,73 +97,116 @@ export type AutoChange = Auto & {id: number};
 // it. The relay keeps the latest by its own clock and both adopt that.
 export class AutoSwitch {
   private id = 0;
-  private offset = -Infinity;
+  // Relay time minus ours lies between these. A reply left the relay after we
+  // asked and before it arrived. The best bounds come from different replies.
+  private least = -Infinity;
+  private most = Infinity;
   state: Auto = {on: false, pause: null, at: 0};
-  change?: AutoChange;
+  changes: AutoChange[] = [];
 
   // Give the reason when Auto pauses by itself. Send that even if it is off
-  // here, as the other end may have just turned it on.
+  // here, as the other end may have just turned it on. A slow connection
+  // leaves the order of the two uncertain. Let the pause win then, as the
+  // sheet in view could be captured twice.
   set(on: boolean, pause: Pause | null = null, now = performance.now()) {
-    // Never older than the state it replaces, however coarse the clock.
-    const at = Math.max(this.state.at, Math.floor(now + this.offset));
-    this.change = {id: ++this.id, on, pause, at};
+    const time = pause ? Math.ceil(now + this.most) : Math.floor(now + this.least);
+    // Always newer than the state it replaces, however coarse the clock.
+    const at = Math.max(this.state.at + 1, Number.isFinite(time) ? time : 0);
+    const change = {id: ++this.id, on, pause, at};
+    // The relay needs an unsent enable to know that a pause ended it.
+    this.changes = pause ? [...this.changes, change] : [change];
     this.state = pause && !this.state.on ? {...this.state, at} : {on, pause, at};
   }
 
-  // `sent` is the change the poll carried. A newer one is still on its way.
-  // Returns whether Auto paused by itself since the last reply.
+  // `sent` are the changes this poll carried, `asked` is when it started.
   receive(
     {auto, clock}: {auto: Auto; clock: number},
-    sent?: AutoChange,
+    sent: AutoChange[],
+    asked: number,
     now = performance.now(),
   ) {
-    this.offset = clock - now;
-    if (sent !== this.change) return false;
-    const {on} = this.state;
-    this.change = undefined;
-    this.state = auto;
-    return on && !auto.on && !!auto.pause;
+    // The relay rounds down to milliseconds.
+    const least = clock - now;
+    const most = clock + 1 - asked;
+    this.least = Math.max(this.least, least);
+    this.most = Math.min(this.most, most);
+    // Our clock has drifted or stood still since. Start over.
+    if (this.least > this.most) [this.least, this.most] = [least, most];
+    const last = sent.at(-1)?.id ?? 0;
+    this.changes = this.changes.filter(({id}) => id > last);
+    // A newer change is still on its way.
+    if (!this.changes.length) this.state = auto;
   }
 }
 
 const GUIDANCE_MS = 500;
-type Guidance = {epoch: number; version: number; hint: HintCode | null};
+export type Guidance = {camera: number; version: number; hint: HintCode | null};
 
 // Live guidance can change several times a second. Send a change at most
-// every 500 ms, and none if it has gone back by then. Every poll repeats the
-// current hint in case one was lost.
+// every 500 ms, whichever poll takes it, and none if it has gone back by
+// then. Each camera version starts without a hint. The caller asks for an
+// immediate reply to a poll with guidance. No other change interrupts it, so
+// that polls also complete on a slow connection.
 export class GuidanceReport {
   private version = 0;
-  private sent?: Guidance;
   private at = -Infinity;
   private timer?: ReturnType<typeof setTimeout>;
-  private current?: Guidance;
+  private current?: {camera: number; hint: HintCode | null};
+  private sent?: Guidance;
+  private pending?: Guidance; // Sent, but without a reply.
 
   constructor(private send: () => void) {}
 
-  report(epoch: number, hint: HintCode | null) {
-    if (this.current?.epoch === epoch && this.current.hint === hint) return;
-    const back = this.sent?.epoch === epoch && this.sent.hint === hint;
-    this.current = back ? this.sent : {epoch, hint, version: ++this.version};
-    this.timer ??= setTimeout(
-      () => {
-        this.timer = undefined;
-        if (this.current && this.current !== this.sent) this.send();
-      },
-      Math.max(0, this.at + GUIDANCE_MS - performance.now()),
-    );
+  report(camera: number, hint: HintCode | null) {
+    if (this.current?.camera === camera && this.current.hint === hint) return;
+    if (this.pending?.camera !== camera) this.pending = undefined;
+    this.current = {camera, hint};
+    this.schedule();
   }
 
-  // The hint for a poll that is about to start.
+  // The guidance for a poll that is about to start, if any. Repeats the last
+  // one if its poll failed or was interrupted.
   take() {
-    if (this.current !== this.sent) this.at = performance.now();
-    this.sent = this.current;
-    return this.current;
+    if (this.current && this.changed() && this.wait() <= 0) {
+      this.at = performance.now();
+      this.sent = this.pending = {...this.current, version: ++this.version};
+    }
+    this.schedule();
+    return this.pending;
+  }
+
+  // The poll that carried this has a reply.
+  done(guidance?: Guidance) {
+    if (!guidance || guidance !== this.pending) return;
+    this.pending = undefined;
+    this.schedule();
   }
 
   reset() {
     clearTimeout(this.timer);
-    this.timer = this.current = this.sent = undefined;
+    this.current = this.sent = this.pending = undefined;
+  }
+
+  private changed() {
+    const {current, sent} = this;
+    return !!current && current.hint !== (sent?.camera === current.camera ? sent.hint : null);
+  }
+
+  private wait() {
+    return this.at + GUIDANCE_MS - performance.now();
+  }
+
+  private schedule() {
+    clearTimeout(this.timer);
+    if (this.pending || !this.changed()) return;
+    this.timer = setTimeout(
+      () => {
+        // The clock can be coarser than the timer.
+        this.at = -Infinity;
+        this.send();
+      },
+      Math.max(0, this.wait()),
+    );
   }
 }
 

@@ -284,7 +284,9 @@ With the phone on a stand, the computer tells you when to change the page.
 #### Auto capture with a phone
 
 The desktop panel and the phone show the same **Auto capture** switch. Use
-either one. If both change at about the same time, the later change wins.
+either one. If both change at about the same time, the later change wins. If a slow
+connection leaves it unclear whether Auto capture paused before or after you
+turned it on, it stays paused.
 
 | What happens | Auto capture |
 | --- | --- |
@@ -482,9 +484,11 @@ once for each, titled **Document 1 of 3** and so on:
 - **Save and scan next** starts another document with a fresh name,
   empty strip and no undo history. It returns to the same camera and
   keeps a paired phone connected. The phone counts transfers across
-  documents. When you turn **Auto capture** back on, the phone still
-  checks for the last sheet the desktop accepted, even if Save cancelled
-  a later shot. Remove or replace the sheet for the next capture.
+  documents. If **Auto capture** was on, it resumes by itself with the next
+  sheet. It doesn't take the last sheet the desktop accepted again. Remove
+  or replace it for the next capture. If the panel says **Auto capture
+  paused**, for example because a transfer was interrupted, turn it
+  back on.
   The camera settings, preferred preset, filing details, paper, quality,
   searchable PDF choice and languages, background OCR setting and choice
   to keep originals carry over within this batch.

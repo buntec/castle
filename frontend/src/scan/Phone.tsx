@@ -157,22 +157,26 @@ function connect(
         // then arrive after the upload succeeds. Only a later poll can retry it.
         const retrySeq = shot?.body && !shot.upload ? shot.seq : undefined;
         const started = performance.now();
-        const change = auto.change;
+        const {changes} = auto;
+        const report = guidance.take();
         const res = await request(
           PHONE,
           {
             action: 'poll',
             token,
-            seen,
+            // Guidance changes nothing here, so the relay would hold the
+            // reply. Under a stream of hints, none would ever arrive.
+            seen: report ? undefined : seen,
             camera: shutter.camera,
-            guidance: guidance.take(),
-            auto: change,
+            guidance: report,
+            auto: changes,
           },
           signal,
         );
         const state: State = await res.json();
         signal.throwIfAborted();
-        auto.receive(state, change);
+        guidance.done(report);
+        auto.receive(state, changes, started);
         const action = shot && shotAction(shot, state, retrySeq);
         const active = state.connected && state.approved && state.mode !== 'pause';
         enter(active ? 'camera' : state.connected ? 'paused' : 'offline');
@@ -218,11 +222,12 @@ function connect(
           if (action === 'retry' && shot) void upload(shot);
           if (!shot) shutter.receive(state, performance.now() - started);
           function report(camera: CameraState, shoot: () => void, hint: HintCode | null) {
-            guidance.report(state.epoch, hint);
             // Tell the desktop when an upload needs another attempt.
             if (camera === 'sending' && shot && shot.attempts > 1) camera = 'retrying';
             const page = shot?.seq ?? state.receipt.seq + 1;
-            if (shutter.report(state.epoch, camera, shoot, page)) void status?.refresh();
+            const changed = shutter.report(state.epoch, camera, shoot, page);
+            guidance.report(shutter.camera!.version, hint);
+            if (changed) void status?.refresh();
           }
           function capture(page: Page, sheet: Guide['last']) {
             if (closed || shot) throw new Error('Waiting for the desktop.');

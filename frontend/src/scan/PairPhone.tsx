@@ -50,7 +50,6 @@ type Pairing = {
   shot?: boolean; // The phone started a shot since its last other change.
   retrying?: number; // The page whose last read failed.
   auto?: Auto;
-  paused?: boolean; // Auto capture paused by itself since the last shot.
   receipt?: Receiver['receipt'];
   last?: Receiver['last'];
 };
@@ -137,6 +136,7 @@ export function usePhone(
   const receiver = useRef<Receiver | null>(null);
   const link = useRef<ReturnType<typeof watch> | null>(null);
   const auto = useRef(new AutoSwitch());
+  const said = useRef(new Set<string>()); // Across visits to review and Save.
   const cues = useRef(new Cues());
   const sounds = useSounds(enabled && attempt >= 0);
   const cue = useEffectEvent(sounds.play);
@@ -156,10 +156,24 @@ export function usePhone(
     setPair((prev) => ({...prev, last, result: undefined}));
   }
 
-  function setAuto(on: boolean, pause?: Pause) {
-    const {state} = auto.current;
-    auto.current.set(on, pause);
-    setPair((prev) => ({...prev, auto: auto.current.state, paused: state.on && !!pause}));
+  function setAuto(on: boolean) {
+    auto.current.set(on);
+    setPair((prev) => ({...prev, auto: auto.current.state}));
+    void link.current?.refresh();
+  }
+
+  // Call when Undo or Delete leaves only these pages. Shows the removal and
+  // the pause as one change.
+  function removed(left: Page[]) {
+    if (!pair.state?.approved) return;
+    auto.current.set(false, 'removed');
+    const gone = last && !left.some((page) => page.id === last.id) ? last.seq : undefined;
+    setPair((prev) => ({
+      ...prev,
+      auto: auto.current.state,
+      removed: gone,
+      missed: gone === undefined ? prev.missed : undefined,
+    }));
     void link.current?.refresh();
   }
 
@@ -257,15 +271,11 @@ export function usePhone(
               } else if (receipt?.accepted && last) {
                 setReceived((prev) => [...prev, last.id]);
               }
-              const {on} = shared.state;
-              const declined = !retrying && !receipt.accepted;
               // The page is still in view. Goes out with the receipt.
-              if (declined) shared.set(false, 'declined');
+              if (!retrying && !receipt.accepted) shared.set(false, 'declined');
               setPair((prev) => ({
                 ...prev,
                 auto: shared.state,
-                // Old news with this page, unless it is about its outline.
-                paused: declined ? on : prev.paused && prev.auto?.pause === 'outline',
                 missed: undefined,
                 removed: undefined,
                 result: retrying ? undefined : result,
@@ -283,7 +293,8 @@ export function usePhone(
       status = watch<State>(
         async (signal, seen) => {
           const intent = current.current;
-          const {change} = shared;
+          const {changes} = shared;
+          const asked = performance.now();
           const res = await request(
             DESKTOP,
             {
@@ -296,13 +307,13 @@ export function usePhone(
               capture: requested.current,
               receipt: inbox.receipt,
               forget: forgotten(),
-              auto: change,
+              auto: changes,
             },
             signal,
           );
           const state: State = await res.json();
           signal.throwIfAborted();
-          const paused = shared.receive(state, change);
+          shared.receive(state, changes, asked);
           lastStatus = performance.now();
           clockOffset.current = state.clock - lastStatus;
           const command = requested.current;
@@ -325,11 +336,9 @@ export function usePhone(
               result: undefined,
               removed: undefined,
               missed: undefined,
-              paused: undefined,
               shot: state.connected && state.camera?.state === 'capturing',
             }),
             auto: shared.state,
-            ...(paused && {paused}),
             message: undefined,
             ...(missed && {missed}),
             qr: state.challenge ? undefined : prev.qr,
@@ -353,7 +362,6 @@ export function usePhone(
               result: undefined,
               removed: undefined,
               missed: undefined,
-              paused: undefined,
               shot: undefined,
             }),
             state: prev.state && {...prev.state, connected: false},
@@ -419,13 +427,13 @@ export function usePhone(
   const idle = connected && state.camera?.state === 'ready';
   const reason = !autoOn && pair.auto?.pause;
   const paused = reason ? `Auto capture paused · ${PAUSED[reason]}` : undefined;
-  const news = [result, pair.paused && paused].filter(Boolean).join(' · ') || undefined;
-  const settled = connected && !busy ? (pair.missed ?? (idle ? news : undefined)) : undefined;
+  const outcomes = [result, paused].filter((text) => text !== undefined);
+  const settled = connected && !busy && (idle || !!pair.missed);
   // Live guidance, or what is wrong with the camera. During a shot, the
   // phone has none.
   const usable = idle || state?.camera?.state === 'failed' || state?.camera?.state === 'error';
   const hint = connected && !busy && usable && state.hint ? hints[state.hint] : undefined;
-  const quiet = (busy && text !== RETRYING) || (idle && !!pair.shot && !settled);
+  const quiet = (busy && text !== RETRYING) || (idle && !!pair.shot);
   // The QR code and the matching code need the space for themselves.
   const shown = state?.approved || (!state && !qr) ? lastReceived(received, pages) : undefined;
   const position = shown && `page ${pages.indexOf(shown) + 1}`;
@@ -464,8 +472,14 @@ export function usePhone(
           )}
         </HStack>
         <Announcement
-          text={quiet ? '' : (settled ?? text)}
-          immediate={quiet || !!settled}
+          text={quiet ? '' : text}
+          immediate={quiet}
+          outcomes={{
+            shown: outcomes,
+            ready: !settled ? [] : pair.missed ? [pair.missed] : outcomes,
+            settled,
+            said: said.current,
+          }}
           hint={hint}
         />
         {state?.challenge && !state.approved && (
@@ -566,9 +580,7 @@ export function usePhone(
     approved: state?.approved,
     capture,
     saved,
-    pauseAuto(pause: Pause) {
-      if (state?.approved) setAuto(false, pause);
-    },
+    removed,
     editorStatus,
     busy,
     underway: state && shotUnderway(state, receipt),

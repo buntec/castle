@@ -164,3 +164,12 @@ export function announceStatus(text: string, immediate: boolean, announce: (text
   const timer = setTimeout(() => announce(text), 1000);
   return () => clearTimeout(timer);
 }
+
+// Take what is ready and hasn't been said since it appeared. An outcome that
+// is gone from the screen is news if it happens again.
+export function unsaid(said: Set<string>, shown: string[], ready: string[]) {
+  for (const text of said) if (!shown.includes(text)) said.delete(text);
+  const fresh = ready.filter((text) => text && !said.has(text));
+  for (const text of fresh) said.add(text);
+  return fresh.join(' · ');
+}

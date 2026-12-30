@@ -196,7 +196,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
     if (!history.length) return;
     const previous = undo(review, editing);
     const kept = new Set(previous.review.pages.map((page) => page.id));
-    if (pages.some((page) => !kept.has(page.id))) pairing.pauseAuto('removed');
+    if (pages.some((page) => !kept.has(page.id))) pairing.removed(previous.review.pages);
     setReview(previous.review);
     returnTo(previous.editing);
     if (previous.previousSheet !== undefined) guide.last = previous.previousSheet;
@@ -395,7 +395,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             }}
             onDelete={() => {
               const next = deletePage(review, selected.id, guide.last);
-              pairing.pauseAuto('removed');
+              pairing.removed(next.pages);
               setReview(next);
               returnTo((next.pages[selectedIndex] ?? next.pages.at(-1))?.id ?? null);
               if (guide.last?.captureId === selected.id) guide.last = null;

@@ -1,6 +1,7 @@
 // Run alongside just dev. Exercise the desktop with encrypted test pages
 // without real camera access, a tailnet or store uploads.
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import { chromium, firefox } from 'playwright';
 import type { Page } from '../../frontend/src/scan/pages';
 import { frame } from '../../frontend/src/scan/geometry';
@@ -27,11 +28,15 @@ const record = () => page.evaluate(() => {
 class Relay {
   auto: Auto = { on: false, pause: null, at: 0 };
   changes: AutoChange[] = [];
-  receive(change?: AutoChange) {
-    if (!change || change.id <= (this.changes.at(-1)?.id ?? 0)) return;
-    this.changes.push(change);
-    const { on, pause } = change;
-    if (!pause || this.auto.on) this.auto = { on, pause, at: ++this.auto.at };
+  private last = 0;
+  receive(changes: AutoChange[]) {
+    for (const change of changes) {
+      if (change.id <= this.last) continue;
+      this.last = change.id;
+      this.changes.push(change);
+      const { on, pause } = change;
+      if (!pause || this.auto.on) this.auto = { on, pause, at: ++this.auto.at };
+    }
   }
   // The other end changes it.
   set(on: boolean, pause: Auto['pause'] = null) {
@@ -229,7 +234,7 @@ try {
   await text(hints.replace).waitFor();
   await page.waitForTimeout(3300);
   assert.deepEqual((await record()).spoken, [
-    'Received capture 1 · Auto capture paused · No outline found', hints.replace,
+    'Auto capture paused · No outline found', hints.replace,
   ]);
   hint = 'denied';
   local = 'error';
@@ -329,17 +334,26 @@ try {
   const removed = page.waitForRequest(request =>
     request.url().endsWith('/api/scan') && request.postDataJSON().forget === 1,
   );
+  await record();
   await button('Undo').click();
   // The phone must not hear of the removal without the pause.
   await removed;
   await autoIs(false);
   await text('Auto capture paused · Page removed').waitFor();
+  assert.deepEqual((await record()).spoken, ['Removed capture 1 · Auto capture paused · Page removed']);
   assert.deepEqual(relay.changes.map(({ on, pause }) => [on, pause]), [[false, 'removed']]);
   assert.equal(relay.auto.pause, 'removed');
   await page.getByText('0 pages in review').waitFor();
   await text('Removed capture 1').waitFor();
   await lastCapture(1).waitFor({ state: 'hidden' });
-  assert.equal((await record()).urls, 0);
+  // Turning Auto capture on and off again doesn't repeat the removal.
+  await auto.click();
+  await autoIs(true);
+  await page.waitForTimeout(1300);
+  await auto.click();
+  await autoIs(false);
+  await page.waitForTimeout(1300);
+  assert.deepEqual(await record(), { tones: [], spoken: [], urls: 0 });
 
   // Saving the next capture also clears the strip, but the phone must
   // continue comparing new shots with the sheet under its camera.
@@ -513,6 +527,7 @@ try {
   // Deleting any page pauses Auto capture, also seen after review.
   await auto.click();
   await autoIs(true);
+  await record();
   await page.getByRole('button', { name: /^Edit page 2,/ }).click();
   await page.getByText('Pages', { exact: true }).click();
   await page.getByRole('region', { name: 'Edit page' }).getByRole('button', { name: 'Delete' }).click();
@@ -520,6 +535,9 @@ try {
   await button('Back').click();
   await ready();
   await text('Auto capture paused · Page removed').waitFor();
+  await settle();
+  // Said once on return, without the outcome from before.
+  assert.deepEqual((await record()).spoken.filter(text => /capture/i.test(text)), ['Auto capture paused · Page removed']);
   await auto.click();
   await autoIs(true);
 
@@ -627,7 +645,8 @@ async function checkPhoneCamera() {
   let received = 0;
   let dropUpload = false;
   let relay = new Relay();
-  const guidance: { version: number; hint: HintCode | null }[] = [];
+  const guidance: { version: number; hint: HintCode | null; at: number }[] = [];
+  let held = 0;
   await phone.route('https://scan.test/**', async route => {
     const request = route.request();
     const { pathname, search } = new URL(request.url());
@@ -645,24 +664,34 @@ async function checkPhoneCamera() {
       return route.fulfill({ json: {} });
     }
     if (pathname === '/api/scan/phone') {
-      const { action, camera, guidance: report, auto } = request.postDataJSON();
-      relay.receive(auto);
-      if (report && report.version !== guidance.at(-1)?.version) guidance.push(report);
+      const { action, camera, guidance: report, auto, seen } = request.postDataJSON();
+      if (auto) relay.receive(auto);
+      if (report) {
+        guidance.push({ ...report, at: performance.now() });
+        assert.equal(report.camera, camera.version);
+        assert.equal(seen, undefined); // The relay must not hold this poll.
+      }
       if (camera && camera.state !== reports.at(-1)) {
         reports.push(camera.state);
         shots.push([camera.shot, camera.page]);
       }
       if (action === 'claim') return route.fulfill({ json: { token: 'test', challenge: 'AB1234' } });
-      const seq = received;
-      return route.fulfill({
-        json: {
-          connected: true, approved: true, epoch,
-          mode: epoch === 6 ? 'single' : epoch % 2 ? 'append' : 'pause',
-          auto: relay.auto,
-          receipt: { seq, accepted: seq > 0 && seq !== 2 },
-          pending: false, forget: 0, capture: null, clock: 100, seconds: 1800,
-        },
+      const status = () => ({
+        connected: true, approved: true, epoch,
+        mode: epoch === 6 ? 'single' : epoch % 2 ? 'append' : 'pause',
+        auto: relay.auto,
+        receipt: { seq: received, accepted: received > 0 && received !== 2 },
+        pending: false, forget: 0, capture: null,
       });
+      // Hold a poll that has seen this status, like the relay.
+      const { clock, seconds, ...before } = seen ?? {};
+      const until = performance.now() + 2000;
+      if (isDeepStrictEqual(before, status())) held++;
+      while (isDeepStrictEqual(before, status()) && performance.now() < until)
+        await new Promise(resolve => setTimeout(resolve, 20));
+      return route.fulfill({
+        json: { ...status(), clock: Math.floor(performance.now()), seconds: 1800 },
+      }).catch(() => {}); // Superseded by a newer poll.
     }
     const local = new URL(pathname + search, page.url());
     const response = await route.fetch({ url: local.href, headers: { host: local.host } });
@@ -757,6 +786,12 @@ async function checkPhoneCamera() {
   const quiet = guidance.length;
   await phone.waitForTimeout(1000);
   assert.equal(guidance.length, quiet);
+  // Nor does a held poll repeat one that has a reply. New ones keep their
+  // distance, give or take the delay until they get here.
+  assert(held > 3);
+  assert.equal(new Set(guidance.map(({ version }) => version)).size, guidance.length);
+  for (const [i, { at }] of guidance.entries())
+    assert(!i || at - guidance[i - 1].at > 400, `${at - guidance[i - 1]?.at} ms`);
   await phone.getByRole('button', { name: 'Disconnect' }).click();
   await phone.getByText(/Disconnected/).first().waitFor();
   assert.deepEqual((await locks()).map(lock => lock.released), [true]);
