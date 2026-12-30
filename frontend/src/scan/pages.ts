@@ -25,14 +25,14 @@ export type Page = {
 };
 
 export function insertionLimit(pages: Page[], bytes = 1) {
-  if (pages.length >= MAX_PAGES) return `${MAX_PAGES}-page limit reached. Start a new scan.`;
+  if (pages.length >= MAX_PAGES) return `${MAX_PAGES}-page limit reached. Save to make room.`;
   const total = pages.reduce((sum, p) => sum + p.original.size, bytes);
   if (total > MAX_ORIGINAL_BYTES)
-    return '128 MiB limit reached. Try a lower resolution or start a new scan.';
+    return '128 MiB limit reached. Save to make room or try a lower resolution.';
   return null;
 }
 
-export function insertPage(pages: Page[], page: Page, index = pages.length): Page[] {
+export function insertPage<T extends Page>(pages: T[], page: T, index = pages.length): T[] {
   const limit = insertionLimit(pages, page.original.size);
   if (limit) throw new Error(limit);
   return [...pages.slice(0, index), page, ...pages.slice(index)];

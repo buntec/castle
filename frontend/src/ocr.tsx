@@ -107,8 +107,9 @@ export function OcrProvider({children, onSignedOut}: {children: ReactNode; onSig
         .catch((e: unknown) => {
           if (abort.signal.aborted) return;
           if (e instanceof SignedOut) onSignedOut();
-          // The store may be busy, or the server restarting: ask again later.
-          else timer = setTimeout(ask, POLL_MS * 5);
+          // The store may be busy, the server restarting, or an open scan
+          // waiting for a sign-in elsewhere: ask again later.
+          timer = setTimeout(ask, POLL_MS * 5);
         });
     };
     ask();

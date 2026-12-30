@@ -45,8 +45,10 @@ export function useImage(blob?: Blob) {
 
 function usePreview(page: Page, cropping: boolean) {
   const [result, setResult] = useState<{page: Page; preview?: Rendered}>();
+  // Moving a page to another document leaves its picture alone.
+  const current = result?.page.original === page.original && result.page.edits === page.edits;
   useEffect(() => {
-    if (cropping || result?.page === page) return;
+    if (cropping || current) return;
     const controller = new AbortController();
     // Coalesce slider motion before starting another full-resolution worker.
     const timer = window.setTimeout(
@@ -65,9 +67,9 @@ function usePreview(page: Page, cropping: boolean) {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [page, cropping, result]);
+  }, [page, cropping, result, current]);
   return {
-    pending: !cropping && result?.page !== page,
+    pending: !cropping && !current,
     preview: result?.page.original === page.original ? result.preview : undefined,
     filter: result && toneFilter(result.page.edits, page.edits),
   };
@@ -83,7 +85,7 @@ type EditorProps = {
   captureDisabled: boolean;
   onPreset: (preset: Edits['preset']) => void;
   onChange: (edits: Edits, group?: symbol) => void;
-  onMove: (to: number) => void;
+  onMove: (step: -1 | 1) => void;
   onCapture: (placement: Placement) => void;
   onDelete: () => void;
   allMatch: boolean;
@@ -261,14 +263,14 @@ export function PageEditor({
                   isIconOnly
                   icon={<Icon icon={ArrowLeft} />}
                   isDisabled={index === 0}
-                  onClick={() => onMove(index - 1)}
+                  onClick={() => onMove(-1)}
                 />
                 <Button
                   label="Move right"
                   isIconOnly
                   icon={<Icon icon={ArrowRight} />}
                   isDisabled={index === count - 1}
-                  onClick={() => onMove(index + 1)}
+                  onClick={() => onMove(1)}
                 />
                 <Button
                   label="Insert before"

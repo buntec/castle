@@ -72,11 +72,14 @@ try {
   const requests = new Map<number, string>();
   let pending: number | null = 1;
   const forgotten: number[] = [];
+  const intents = new Set<string>(); // Each epoch and mode the desktop asked for.
   let busy: number | undefined;
   let stage = 'requested';
   let connected = true;
   let links = 0;
   let version = 0;
+  let shot = 0;
+  let sheet = 1; // The page number of the current or next shot.
   let local: string | undefined; // A state the phone enters by itself.
   let reported = '';
   let closes = 0;
@@ -97,6 +100,7 @@ try {
     }
     if (action === 'close') closes++;
     if (action !== 'poll') return route.fulfill({ json: {} });
+    intents.add(`${epoch} ${mode}`);
     if (receipt?.seq === pending) pending = null;
     if (forget !== undefined) forgotten.push(forget);
     if (capture) {
@@ -105,9 +109,13 @@ try {
     }
     const state = local ?? (busy === epoch && stage !== 'requested' ? stage : 'ready');
     const report = `${epoch} ${state}`;
-    if (report !== reported) version++;
+    if (report !== reported) {
+      version++;
+      if (state === 'capturing') shot++;
+      if (state !== 'sending' && state !== 'retrying') sheet = (receipt?.seq ?? 0) + 1;
+    }
     reported = report;
-    const camera = mode === 'pause' ? null : { epoch, version, state };
+    const camera = mode === 'pause' ? null : { epoch, version, state, shot, page: sheet };
     return route.fulfill({
       json: {
         challenge: 'AB1234',
@@ -130,7 +138,8 @@ try {
   );
   await page.route('**/api/ocr/scan-pdf?*', async route => {
     await heartbeat();
-    const text = Buffer.from('First page\fSecond page\f');
+    const pages = route.request().postDataBuffer()!.toString('latin1').match(/\/Type\s*\/Page\b/g)!;
+    const text = Buffer.from('Printed page\f'.repeat(pages.length));
     await route.fulfill({
       headers: { 'x-castle-preview-bytes': String(text.length) },
       body: Buffer.concat([text, route.request().postDataBuffer()!]),
@@ -156,7 +165,7 @@ try {
   const small = { width: 360, height: 400 };
   const checkFit = async (small: { width: number; height: number }, status: string) => {
     await page.setViewportSize(small);
-    for (const control of [text(status), button('Capture'), button('Disconnect'), button('Edit page 1'), button('Save'), page.getByRole('switch', { name: 'Sounds' })]) {
+    for (const control of [text(status), button('Capture'), button('Disconnect'), button('Next document'), page.getByRole('button', { name: /^Edit page 1/ }), button('Save'), page.getByRole('switch', { name: 'Sounds' })]) {
       const box = (await control.boundingBox())!;
       assert(box.y >= 0 && box.y + box.height <= small.height, `${control} at ${JSON.stringify(box)}`);
       if (await control.isEnabled()) await control.click({ trial: true });
@@ -336,9 +345,101 @@ try {
   await text('Received capture 5').waitFor();
   await ready();
   forgotten.length = 0;
+
+  // N during a shot applies after that page, and never touches the link.
+  // A click on Capture leaves N and Space to the panel.
+  intents.clear();
+  stage = 'requested';
+  await button('Capture').click();
+  await page.getByText('Requesting capture…').waitFor();
+  stage = 'capturing';
+  await page.getByText('Capturing on phone…').waitFor();
+  await page.keyboard.press('n');
+  await page.getByText('After this page: Doc 2', { exact: true }).waitFor();
+  stage = 'sending';
+  pending = 6;
+  await text('Received capture 6').waitFor();
+  assert.equal(await page.getByText('Doc 1', { exact: true }).count(), 0);
+  stage = 'ready';
+  await ready();
+  const boundary = page.getByText('Next page: Doc 2', { exact: true });
+  await boundary.waitFor();
+  await page.keyboard.press('n');
+  await boundary.waitFor({ state: 'hidden' });
+  await button('Next document').click();
+  await boundary.waitFor();
+  await checkFit(small, 'Phone connected');
+  await checkFit({ width: 640, height: 360 }, 'Phone connected');
+  pending = 7;
+  await text('Received capture 7').waitFor();
+  await button('Edit page 4, document 2 page 1 of 1').waitFor();
+  await boundary.waitFor({ state: 'hidden' });
+  assert.equal(intents.size, 1);
+
+  // The phone can report a page as sending after the desktop has it. Then N
+  // applies to the next shot, even if no poll shows the phone ready between.
+  stage = 'requested';
+  await space();
+  await page.getByText('Requesting capture…').waitFor();
+  stage = 'capturing';
+  await page.getByText('Capturing on phone…').waitFor();
+  stage = 'sending';
+  await page.getByText('Phone sending page…').waitFor();
+  pending = 8;
+  await button('Edit page 5, document 2 page 2 of 2').waitFor();
+  await page.getByText('Phone sending page…').waitFor();
+  await page.keyboard.press('n');
+  await page.getByText('Next page: Doc 3', { exact: true }).waitFor();
+  stage = 'capturing';
+  await page.getByText('Capturing on phone…').waitFor();
+  await page.getByText('Next page: Doc 3', { exact: true }).waitFor();
+  stage = 'sending';
+  await page.getByText('Phone sending page…').waitFor();
+  pending = 9;
+  await button('Edit page 6, document 3 page 1 of 1').waitFor();
+  // With N before and during a shot, its page starts a document and so does
+  // the one after. Another N takes back only the last request.
+  await page.keyboard.press('n');
+  await page.getByText('Next page: Doc 4', { exact: true }).waitFor();
+  stage = 'capturing';
+  await page.getByText('Capturing on phone…').waitFor();
+  await page.keyboard.press('n');
+  const after = page.getByText('After this page: Doc 5', { exact: true });
+  await after.waitFor();
+  await page.keyboard.press('n');
+  await page.getByText('Next page: Doc 4', { exact: true }).waitFor();
+  await page.keyboard.press('n');
+  await after.waitFor();
+  stage = 'sending';
+  await page.getByText('Phone sending page…').waitFor();
+  pending = 10;
+  await button('Edit page 7, document 4 page 1 of 1').waitFor();
+  await page.getByText('Next page: Doc 5', { exact: true }).waitFor();
+  await page.keyboard.press('n');
+  await page.getByText('Next page: Doc 5', { exact: true }).waitFor({ state: 'hidden' });
+  // A shot that replaces a cancelled one isn't the shot N waited for.
+  stage = 'capturing';
+  await page.getByText('Capturing on phone…').waitFor();
+  await page.keyboard.press('n');
+  await page.getByText('After this page: Doc 5', { exact: true }).waitFor();
+  shot += 1;
+  version += 2;
+  await page.getByText('Next page: Doc 5', { exact: true }).waitFor();
+  await page.keyboard.press('n');
+  stage = 'ready';
+  await ready();
+
   await button('Save').click();
+  await page.getByText('Document 1 of 4', { exact: true }).waitFor();
   await page.getByRole('checkbox', { name: 'Save as searchable PDF' }).click();
   await page.getByRole('region', { name: 'Recognized text' }).waitFor();
+  await button('Save and continue').click();
+  for (const n of [2, 3, 4]) {
+    await page.getByText(`Document ${n} of 4`, { exact: true }).waitFor();
+    assert.equal(closes, 0);
+    await page.getByRole('region', { name: 'Recognized text' }).waitFor();
+    if (n < 4) await button('Save and continue').click();
+  }
   await button('Save and scan next').click();
   await ready();
   await page.getByText('0 pages in review').waitFor();
@@ -347,7 +448,7 @@ try {
   stage = 'capturing';
   await space();
   await page.getByText('Capturing on phone…').waitFor();
-  assert.equal(requests.size, 9);
+  assert.equal(requests.size, 11);
   assert.deepEqual(forgotten, []);
   // The switch holds for the next pairing, even if storage refuses it.
   await page.evaluate(() => {
@@ -426,6 +527,7 @@ async function checkPhoneCamera() {
   let epoch = 1;
   const uploads: number[] = [];
   const reports: string[] = [];
+  const shots: [shot: number, page: number][] = [];
   let received = 0;
   let dropUpload = false;
   await phone.route('https://scan.test/**', async route => {
@@ -443,7 +545,10 @@ async function checkPhoneCamera() {
     }
     if (pathname === '/api/scan/phone') {
       const { action, camera } = request.postDataJSON();
-      if (camera && camera.state !== reports.at(-1)) reports.push(camera.state);
+      if (camera && camera.state !== reports.at(-1)) {
+        reports.push(camera.state);
+        shots.push([camera.shot, camera.page]);
+      }
       if (action === 'claim') return route.fulfill({ json: { token: 'test', challenge: 'AB1234' } });
       const seq = received;
       return route.fulfill({
@@ -491,6 +596,10 @@ async function checkPhoneCamera() {
   await phone.waitForTimeout(500);
   assert.deepEqual(uploads, [1, 2, 3, 3]);
   assert.deepEqual(reports.slice(-4), ['capturing', 'sending', 'retrying', 'ready']);
+  // The desktop tells this shot from the next by its number and page.
+  const [last] = shots.at(-1)!;
+  assert(last >= 3);
+  assert.deepEqual(shots.slice(-4), [[last, 3], [last, 3], [last, 3], [last, 4]]);
   await phone.getByRole('button', { name: 'Disconnect' }).click();
   await phone.getByText(/Disconnected/).first().waitFor();
   assert.deepEqual((await locks()).map(lock => lock.released), [true]);

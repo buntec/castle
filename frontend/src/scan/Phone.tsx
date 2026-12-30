@@ -184,7 +184,8 @@ function connect(
           function report(camera: CameraState, shoot: () => void) {
             // Tell the desktop when an upload needs another attempt.
             if (camera === 'sending' && shot && shot.attempts > 1) camera = 'retrying';
-            if (shutter.report(state.epoch, camera, shoot)) void status?.refresh();
+            const page = shot?.seq ?? state.receipt.seq + 1;
+            if (shutter.report(state.epoch, camera, shoot, page)) void status?.refresh();
           }
           function capture(page: Page, sheet: Guide['last']) {
             if (closed || shot) throw new Error('Waiting for the desktop.');

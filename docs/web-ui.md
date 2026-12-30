@@ -113,7 +113,8 @@ running at login, see [In the background](#in-the-background).
 Scan needs an existing store. If your first scan will be the first file
 in Castle, run [`castle ingest`](commands.md#ingest) on an empty folder
 to create the store. Open the web UI and choose **Scan** beside
-**Add files**. Each document becomes one PDF.
+**Add files**. One scan can hold [several documents](#several-documents-in-one-scan).
+Each document becomes one PDF.
 
 | Where you want to review and save | How to start |
 | --- | --- |
@@ -126,15 +127,20 @@ to create the store. Open the web UI and choose **Scan** beside
 1. Try one document first. Turn on **Auto capture**, hold each page
    steady and wait for the page count to advance before moving on.
    For similar forms, take the sheet out of view for a second between pages.
-2. Open a thumbnail to [review the pages](#reviewing-a-scan). Check
+2. Before the first page of the next document, press N or choose
+   **Next document**. You can scan the whole stack in one go and
+   [correct the split](#several-documents-in-one-scan) later.
+3. Open a thumbnail to [review the pages](#reviewing-a-scan). Check
    the order, all four edges and the smallest print at high zoom.
    Retake blurred pages while you still have the paper in front of you.
-3. Choose **Save**, enter a name or try **Suggest name**, and check the
+4. Choose **Save**, enter a name or try **Suggest name**, and check the
    destination. Tick **Save as searchable PDF**. This sends the whole PDF
    to the computer running Castle for [temporary processing](#scan-privacy).
-4. Check **Recognized text** against the paper. If words are wrong, change
+5. Check **Recognized text** against the paper. If words are wrong, change
    the languages or go **Back** to rotate or retake the page.
-5. [Save the PDF](#saving-a-scan) or choose **Save and scan next**.
+6. Choose **Save and continue** and repeat steps 4 and 5 for each document.
+   [Save the last one](#saving-a-scan) or choose **Save and scan next** for
+   another stack.
    Try a distinctive word in **Search** right away. Use **Download** to
    select and copy text in your PDF reader.
 
@@ -177,7 +183,8 @@ before scanning a large batch.
   pages stay in this tab until you request a name, prepare a searchable
   PDF or save. See [Scan privacy](#scan-privacy). Detection
   always compares small previews locally in memory. A scan can hold 100
-  pages or 128 MiB of originals, whichever comes first. In a Chromium
+  pages or 128 MiB of originals across all its documents, whichever comes
+  first. Saving a document makes room for more. In a Chromium
   test with a synthetic 4K document and varying camera noise, 28–36 noisy
   pages fit. Lower the resolution to fit more pages. Each frame can be up
   to 16 megapixels.
@@ -185,6 +192,28 @@ before scanning a large batch.
   switch in this browser. It keeps no drafts. Closing the scanner asks
   before discarding pages and undo history. Reloading or leaving the site
   loses the scan.
+
+### Several documents in one scan
+
+For example, scan 10 pages in one go, with pages 1–3 as the first document,
+4–7 as the second and 8–10 as the third.
+
+| To | Do this |
+| --- | --- |
+| Start a document while scanning | Press N or choose **Next document** before its first page. The strip shows **Next page: Doc 2**. Do it again to cancel. |
+| Split a document | Open any page, then choose the scissors between two thumbnails. |
+| Merge two documents | Open any page, then choose the arrow between them. |
+| Move a page to the next or previous document | [Drag it](#reviewing-a-scan) or press Alt and Left or Right arrow. |
+
+- N works wherever Space takes a picture: with the camera preview focused, or
+  in the phone panel. It leaves **Auto capture** and the phone connection alone.
+- N during a shot, including a running timer, applies to the page after it.
+  The strip shows **After this page** until the shot is done. For documents of
+  one page, press N once for each, even while the last page is still on its way.
+- Undoing the first page of a document keeps the split for the next shot.
+- **Insert** and **Retake** keep the page in the document you are looking at.
+- Deleting or moving the last page of a document removes that document.
+- [Saving](#saving-a-scan) goes through the documents one by one.
 
 ### Use a phone as the desktop camera
 
@@ -261,7 +290,7 @@ do not extend it. Pairing also ends if either tab loses contact with
 Castle for 30 seconds. To reconnect, get a new QR code and check the
 desktop thumbnails before repeating a shot.
 
-Pairing ends when you finish with **Save**, choose **Disconnect** on
+Pairing ends when you finish the last document with **Save**, choose **Disconnect** on
 either device, switch to **This camera**, close the scanner or leave
 the page.
 Received pages stay in desktop review until saved or discarded. Removing the last
@@ -289,6 +318,10 @@ to the source. At the source, Escape asks before discarding unsaved work.
 - Drag the selected thumbnail to move a page. Hold it near an edge to
   scroll. With a thumbnail focused, press Alt and Left or Right arrow.
   **Pages** also has move buttons.
+- A page moved into another [document](#several-documents-in-one-scan) joins it.
+  Drop it on the near or far half of a thumbnail there to place it before or
+  after that page. With the arrow keys and buttons, a page at the edge of its
+  document first joins the neighbour, then moves on past its pages.
 - In **Pages**, choose **Insert before**, **Insert after** or **Retake**.
   Take one shot with this camera to return to review. **Cancel** keeps
   the scan unchanged. **Retake** replaces the selected capture and its
@@ -300,8 +333,8 @@ to the source. At the source, Escape asks before discarding unsaved work.
   **Show original** and **Show edits** compare the capture and preview
   without changing the preset.
 - **Undo** (Ctrl+Z or Command+Z) reverses the most recent action across
-  the scan, including captures. You can undo directly from the camera,
-  which also pauses auto capture. Undoing an appended shot keeps the
+  the scan, including captures, splits and merges. You can undo directly
+  from the camera, which also pauses auto capture. Undoing an appended shot keeps the
   editor open if the selected page remains. Up to 40 actions stay in memory.
   Deleted and replaced frames in undo history count toward the 128 MiB
   limit. New shots can shorten history, including losing the option to
@@ -338,8 +371,8 @@ New shots use the last preset you chose in **Preset**.
   mixed-case Latin text. **Rotate clockwise** turns the page a quarter
   turn and switches off **Auto rotate**.
 - Use **Adjust** to change brightness and contrast. **Apply to all**
-  copies these settings and the preset to every page, preserving each
-  page’s crop, rotation and deskew settings.
+  copies these settings and the preset to every page of the scan, in all
+  documents, preserving each page’s crop, rotation and deskew settings.
 - **Reset** restores Document, the detected outline (or full frame),
   automatic corrections and neutral brightness and contrast. Reset
   affects only the current page and keeps your preference for new shots.
@@ -360,12 +393,28 @@ stays paired during text recognition and upload. The usual
 [pairing time limits](#use-a-phone-as-the-desktop-camera) still apply.
 Choose **Save** on this screen to finish and disconnect the phone.
 
+With [several documents](#several-documents-in-one-scan), this screen comes up
+once for each, titled **Document 1 of 3** and so on:
+
+- **Save and continue** saves the document on screen, takes its pages out of
+  the scan and shows the next. The last one offers **Save** and
+  **Save and scan next**.
+- Each document gets a fresh name. The other choices carry over, including
+  tags. Change them for any document. Castle prepares the PDF and recognizes
+  text only for the document on screen.
+- **Back** returns to the documents you haven't saved. You can rearrange them or
+  scan more pages. Saving a document clears the undo history.
+- If an upload fails, **Retry** affects only that document. The ones before
+  it stay saved.
+- Closing the scan asks before discarding unsaved documents and says how many
+  were already saved.
+
 - Edit the timestamped name. Castle adds `.pdf` if needed. The suggested
   folder is `/Scans`. Device, folder, tags and OCR work as in
   [Add files](#adding-files). Press Enter after each tag.
 - For a name like `2026-12-15 Electricity invoice.pdf`, choose **Suggest name**,
   check the languages and choose **Read header on Castle**. The browser
-  sends only the top 40% of the first reviewed PDF page to the computer
+  sends only the top 40% of the document's first PDF page to the computer
   running Castle. Tesseract reads it in memory. Castle keeps no draft.
   The naming languages carry over within this batch, independently of
   the languages for searchable PDFs.
@@ -420,7 +469,8 @@ If saving stops, keep this tab open. The PDF goes first. Originals only
 start uploading once Castle confirms the PDF. **Cancel upload** stops
 further uploads. Anything already saved stays in the store, even if the
 reply was lost. If the upload reports that you’re signed out, sign in
-again in another tab. **Retry** sends the files again.
+again in another tab. The scan stays open meanwhile. **Retry** sends the
+files again.
 
 Once the PDF is confirmed, Retry keeps its exact bytes, name, device and
 folder. Paper, quality and searchable PDF settings lock. Retry skips
@@ -445,7 +495,7 @@ folder can still occupy the name.
 - **Save as searchable PDF** sends the **whole assembled PDF** to the
   computer running Castle before you save, even if you later cancel.
   While ticked, this happens again when you change the document or
-  recognition settings and when you open **Save** for the next scan.
+  recognition settings and when **Save** moves on to the next document or scan.
   Castle processes it in memory, returns the PDF and text to this tab,
   and keeps neither on the server.
 - Only the final save actions file the PDF and any requested originals.
@@ -462,13 +512,13 @@ folder can still occupy the name.
 | Phone says it sent more pages than the desktop shows | The phone counts transfers across saves, including retakes. Check the desktop strip for replacements or deletions. If pairing expired, keep the desktop scan open and choose **New QR code**. |
 | Page processing fails | Go **Back** and check the full frame for private details. For JPEG captures, choose **Original** on the affected pages and **High** quality when saving. Castle can then use those JPEGs directly. This skips all edits, including cropping. |
 | PDF images exceed the size limit | Try **Compact** to compress the images again. This requires working image processing. |
-| The tab runs low on memory | Save while the tab is still open. Use smaller batches and lower camera resolution for future shots. A browser can close the tab before Castle reaches its limits. Unsaved pages cannot be recovered. |
+| The tab runs low on memory | Save while the tab is still open. Save documents as you go and use a lower camera resolution for future shots. A browser can close the tab before Castle reaches its limits. Unsaved pages cannot be recovered. |
 | Upload stopped | Keep the review open and [retry the same save](#saving-a-scan). Check for a saved PDF before starting over. |
 | No suggestion or wrong heading | Check the first page, orientation and languages. Small print can make a body line look like the title. Enter a name manually. |
 | The saved filename is missing from results | Clear search filters and check the destination in [Folders](#folders). Identical PDFs saved under different names share one search result. |
 | Searchable PDF unavailable | Check **About**, Tesseract language data and PDF support (`pdf.ttf`). If a preview or export is running, wait for it to finish and choose **Retry OCR**. |
 | No text or incorrect words | Check languages, orientation, focus and contrast. Retake unclear pages. If all pages are blank, untick **Save as searchable PDF** to save the images. |
-| Searchable PDF too large | Lower the quality or save fewer pages. Split the scan if the preview exceeds the 1 MiB indexing limit. |
+| Searchable PDF too large | Lower the quality or save fewer pages. [Split the document](#several-documents-in-one-scan) if the preview exceeds the 1 MiB indexing limit. |
 | Search misses words in a saved PDF | Check the embedded text with **Download**. For image PDFs, check the OCR queue or choose **OCR** in details if available. Naming and searchable export leave the index unchanged. |
 | Newly installed OCR tools or languages are missing | Finish saving any open scan and let running jobs finish. Restart `castle serve` or run `castle service restart`, then reopen the web UI. Check **About** for the tools and **OCR** for the languages. |
 

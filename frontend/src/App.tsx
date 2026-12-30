@@ -166,10 +166,18 @@ export function App({
   // The responsive header remounts its buttons across breakpoints. Keep the
   // scanner outside the shell so rotating a phone preserves pages and video.
   const [scanning, setScanning] = useState(false);
-  const onSignedOut = useCallback(() => {
+  const onSignedOut = useCallback(() => setSession('signed-out'), []);
+  // Any page behind the scanner can notice that the session ended. Keep the
+  // scan, so the user can sign in elsewhere and save it.
+  const shown = scanning ? 'ready' : session;
+  const [visit, setVisit] = useState(0);
+  const closeScan = () => {
     setScanning(false);
-    setSession('signed-out');
-  }, []);
+    if (session !== 'signed-out') return;
+    // The user may have signed in elsewhere. Load the page afresh to find out.
+    setSession('ready');
+    setVisit((n) => n + 1);
+  };
   const showSearch = useCallback((f: Partial<Filters>) => {
     setFilters({...NO_FILTERS, ...f});
     go('search');
@@ -194,10 +202,10 @@ export function App({
       }
       endContent={
         <HStack gap={2} vAlign="center">
-          {session === 'ready' && <AddFilesButton />}
-          {session === 'ready' && <ScanButton onOpen={() => setScanning(true)} />}
-          {session === 'ready' && <ConnectDevice onSignedOut={onSignedOut} />}
-          {session === 'ready' && <AboutButton onSignedOut={onSignedOut} />}
+          {shown === 'ready' && <AddFilesButton />}
+          {shown === 'ready' && <ScanButton onOpen={() => setScanning(true)} />}
+          {shown === 'ready' && <ConnectDevice onSignedOut={onSignedOut} />}
+          {shown === 'ready' && <AboutButton onSignedOut={onSignedOut} />}
           <ThemeToggle value={theme} onChange={onThemeChange} />
         </HStack>
       }
@@ -205,22 +213,22 @@ export function App({
   );
 
   let body;
-  if (session === 'signing-in') {
+  if (shown === 'signing-in') {
     body = (
       <Center>
         <Spinner size="lg" label="Signing in" />
       </Center>
     );
-  } else if (ACCESS === 'tailnet' && session !== 'ready') {
+  } else if (ACCESS === 'tailnet' && shown !== 'ready') {
     body = (
       <Center>
         <TailnetSignIn initialCode={pairCode} onSignedIn={onPaired} />
       </Center>
     );
-  } else if (session === 'signed-out' || typeof session === 'object') {
+  } else if (shown === 'signed-out' || typeof shown === 'object') {
     body = (
       <Center>
-        <SignedOut error={typeof session === 'object' ? session.error : null} />
+        <SignedOut error={typeof shown === 'object' ? shown.error : null} />
       </Center>
     );
   } else if (page === 'stats') {
@@ -254,16 +262,16 @@ export function App({
     );
   }
 
-  if (session !== 'ready') return <AppShell topNav={nav}>{body}</AppShell>;
+  if (shown !== 'ready') return <AppShell topNav={nav}>{body}</AppShell>;
   // Around the header too: its Add files button follows the upload.
   return (
     <OcrProvider onSignedOut={onSignedOut}>
       <IngestProvider onSignedOut={onSignedOut}>
-        <AppShell topNav={nav}>
+        <AppShell key={visit} topNav={nav}>
           {body}
           <AddFilesDialog onSignedOut={onSignedOut} />
         </AppShell>
-        {scanning && <ScanDialog onClose={() => setScanning(false)} />}
+        {scanning && <ScanDialog onClose={closeScan} />}
       </IngestProvider>
     </OcrProvider>
   );

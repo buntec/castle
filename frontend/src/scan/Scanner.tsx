@@ -1,4 +1,12 @@
-import {useEffect, useEffectEvent, useLayoutEffect, useRef, useState} from 'react';
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {flushSync} from 'react-dom';
 import {AlertDialog} from '@astryxdesign/core/AlertDialog';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
@@ -10,7 +18,9 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Switch} from '@astryxdesign/core/Switch';
 import {Text} from '@astryxdesign/core/Text';
-import {Camera, Settings, Undo2, X} from 'lucide-react';
+import {ToggleButton} from '@astryxdesign/core/ToggleButton';
+import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
+import {Camera, FilePlus, Settings, Undo2, X} from 'lucide-react';
 import {readStored, writeStored} from '../storage';
 import {Announcement} from './Announcement';
 import {CAMERA_KEY, resolutions, useCamera} from './camera';
@@ -22,11 +32,16 @@ import {
   addCapture,
   applyToAll,
   deletePage,
+  documents,
   editPage,
   movePage,
   preferredPreset,
   PRESET_KEY,
+  removeDocument,
   sameTone,
+  stepPage,
+  toggleBoundary,
+  toggleNext,
   undo,
   type Placement,
   type Review,
@@ -51,7 +66,10 @@ export function useCaptureSettings(phone = false) {
 export default function Scanner({onClose}: {onClose: () => void}) {
   const captureSettings = useCaptureSettings();
   const [review, setReview] = useState<Review>({pages: [], history: []});
-  const {pages, history} = review;
+  const {pages, history, next: armed} = review;
+  const groups = useMemo(() => documents(pages), [pages]);
+  // One message per document of this scan saved before its last one.
+  const [saved, setSaved] = useState<string[]>([]);
   const [guide, setGuide] = useState(() => new Guide());
   const [preset, setPreset] = useState(() => preferredPreset(readStored(PRESET_KEY)));
   const [editing, setEditing] = useState<string | null>(null);
@@ -59,7 +77,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const [crop, setCrop] = useState<Edits['corners']>(null);
   const selectedIndex = pages.findIndex((page) => page.id === editing);
   const selected = pages[selectedIndex];
-  const batch = useBatch(() => returnTo(editing));
+  const batch = useBatch(groups[0]?.id, () => returnTo(editing));
   const [capturing, setCapturing] = useState(false);
   const [receipt, setReceipt] = useState('');
   const [done, setDone] = useState(false);
@@ -74,6 +92,31 @@ export default function Scanner({onClose}: {onClose: () => void}) {
     accept,
     () => setPlacement(null),
   );
+  // A shot already under way when the next document is requested still belongs
+  // to the document before, or starts one if that was requested before the
+  // shot. Its page can arrive seconds later from a phone.
+  const [early, setEarly] = useState<{shot: number; starts: boolean}>();
+  const underway = phone ? pairing.underway : capturing ? 1 : undefined;
+  useEffect(() => {
+    // It ended without a page, or gave way to another shot.
+    setEarly((early) => (early?.shot === underway ? early : undefined));
+  }, [underway]);
+  const canSplit = !paused && !placement && pages.length > 0 && (!phone || !!pairing.approved);
+  const upcoming = saved.length + groups.length + (early?.starts ? 2 : 1);
+  // Announce a cancelled request only while its document number holds.
+  const [kept, setKept] = useState<Review['pages']>();
+  useEffect(() => {
+    if (!canSplit) setKept(undefined);
+  }, [canSplit]);
+  function nextDocument() {
+    if (!canSplit) return;
+    // During a shot, a second request takes back only the one made since.
+    const during = !early && underway !== undefined;
+    const next = early ? early.starts : during || !armed;
+    setReview((current) => toggleNext(current, next));
+    setEarly(during ? {shot: underway, starts: !!armed} : undefined);
+    setKept(next ? undefined : pages);
+  }
   const unsaved = pages.length > 0 || history.length > 0;
   const close = () => {
     if (!unsaved) return onClose();
@@ -134,14 +177,15 @@ export default function Scanner({onClose}: {onClose: () => void}) {
       {...page, edits: {...page.edits, preset}},
       target,
       phone ? undefined : guide.last,
+      early,
     );
+    setEarly(undefined);
     setReceipt('');
     setReview(next);
     if (target) returnTo(page.id);
   }
 
-  function move(id: string, to: number) {
-    const next = movePage(review, id, to);
+  function move(id: string, next: Review) {
     if (next === review) return;
     setReview(next);
     setEditing(id);
@@ -157,18 +201,24 @@ export default function Scanner({onClose}: {onClose: () => void}) {
 
   // Native dialogs can leave focus on body when a control unmounts.
   const shortcut = useEffectEvent((event: KeyboardEvent) => {
-    if (
-      phoneView &&
-      event.key === ' ' &&
+    // This camera handles Space itself, also only with its preview focused.
+    const focused = phone
+      ? phoneView && (event.target === workspace.current || event.target === document.body)
+      : event.target instanceof HTMLVideoElement;
+    const plain =
       !event.defaultPrevented &&
       !event.ctrlKey &&
       !event.metaKey &&
       !event.altKey &&
-      !event.shiftKey &&
-      (event.target === workspace.current || event.target === document.body)
-    ) {
+      !event.shiftKey;
+    if (focused && plain && phone && event.key === ' ') {
       event.preventDefault();
       if (!event.repeat) pairing.capture();
+      return;
+    }
+    if (focused && plain && event.key.toLowerCase() === 'n') {
+      event.preventDefault();
+      if (!event.repeat) nextDocument();
       return;
     }
     if (
@@ -194,14 +244,28 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   if (batch.open) {
     return (
       <SaveScan
-        pages={pages}
+        key={groups[0].id}
+        pages={groups[0].pages}
+        number={saved.length + 1}
+        total={saved.length + groups.length}
+        receipt={saved.at(-1)}
         batch={batch}
         onSaved={(next, message) => {
-          if (next) pairing.saved(pages);
+          const [{id, pages}, ...rest] = groups;
+          const more = rest.length > 0;
+          if (more || next) pairing.saved(pages);
           else setPhone(false);
-          setReview({pages: [], history: []});
+          setReview(removeDocument(review, id));
+          batch.saved(more);
+          if (more) {
+            setSaved([...saved, message]);
+            // Back would look for a page that is gone.
+            if (pages.some((page) => page.id === editing)) setEditing(null);
+            return;
+          }
+          setSaved([]);
           setGuide(new Guide());
-          setReceipt(message);
+          setReceipt([...saved, message].join('\n'));
           setDone(!next);
           if (next) returnTo(null);
         }}
@@ -212,7 +276,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
     return (
       <Dialog isOpen aria-label="Scan saved" onOpenChange={(open) => !open && onClose()}>
         <VStack gap={3}>
-          <output style={{overflowWrap: 'anywhere'}}>{receipt}</output>
+          <output style={{overflowWrap: 'anywhere', whiteSpace: 'pre-line'}}>{receipt}</output>
           <Button label="Done" variant="primary" onClick={onClose} />
         </VStack>
       </Dialog>
@@ -223,7 +287,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
     <Button
       label="Undo"
       aria-keyshortcuts="Control+z Meta+z"
-      tooltip={history[0]?.focus === null ? 'Undo last capture' : 'Undo'}
+      tooltip={history[0]?.next !== undefined ? 'Undo last capture' : 'Undo'}
       size="sm"
       isIconOnly
       icon={<Icon icon={Undo2} />}
@@ -231,6 +295,25 @@ export default function Scanner({onClose}: {onClose: () => void}) {
       onClick={restore}
     />
   );
+
+  const starts = armed && !placement;
+  const nextButton = !placement && (
+    <ToggleButton
+      label="Next document"
+      icon={<Icon icon={FilePlus} />}
+      aria-keyshortcuts="N"
+      isPressed={!!armed}
+      isDisabled={!canSplit}
+      onPressedChange={(_, event) => {
+        nextDocument();
+        // After a click, leave Space and N to the camera.
+        if (event.detail)
+          (workspace.current?.querySelector('video') ?? workspace.current)?.focus();
+      }}
+    />
+  );
+  const group = groups.findIndex(({id}) => id === selected?.document);
+  const part = groups[group];
 
   return (
     <Dialog
@@ -263,6 +346,8 @@ export default function Scanner({onClose}: {onClose: () => void}) {
               {crop ? <Text>Crop</Text> : <Button label="Back" onClick={stepBack} />}
               <output tabIndex={-1} ref={position}>
                 Page {selectedIndex + 1} of {pages.length}
+                {saved.length + groups.length > 1 &&
+                  ` · Document ${saved.length + group + 1}, page ${part.pages.indexOf(selected) + 1} of ${part.pages.length}`}
                 {phone && ` · ${pairing.editorStatus}`}
               </output>
             </>
@@ -277,7 +362,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             </SegmentedControl>
           )}
           {!crop && !placement && (selected || history.length > 0) && undoButton}
-          <InfoTip content="Press Space in the camera preview or the paired phone panel to capture. You can also choose Capture on either device. Both use the phone’s timer when paired. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Use phone pairs a camera over Tailscale for this scan. The preview stays on the phone. Castle relays encrypted captures to this tab for review. Choose Save to prepare a PDF in this tab. Requesting a name sends the top 40% of the first reviewed page to Castle for temporary OCR. Save as searchable PDF sends the whole PDF for temporary OCR. Files enter the store only when you confirm saving." />
+          <InfoTip content="Press Space in the camera preview or the paired phone panel to capture. You can also choose Capture on either device. Both use the phone’s timer when paired. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Press N or choose Next document to start a new document with the next page, or again to cancel. With a page open, the buttons between thumbnails split or merge documents. Save takes them one by one. Use phone pairs a camera over Tailscale for this scan. The preview stays on the phone. Castle relays encrypted captures to this tab for review. Choose Save to prepare a PDF in this tab. Requesting a name sends the top 40% of the document’s first page to Castle for temporary OCR. Save as searchable PDF sends the whole PDF for temporary OCR. Files enter the store only when you confirm saving." />
           <Button
             label="Close scan"
             size="sm"
@@ -299,7 +384,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             index={selectedIndex}
             insertionLimit={insertionLimit(pages)}
             count={pages.length}
-            onMove={(to) => move(selected.id, to)}
+            onMove={(step) => move(selected.id, stepPage(review, selected.id, step))}
             captureDisabled={pairing.active && !pairing.connected}
             onCapture={(where) => {
               if (!pairing.active) setPhone(false);
@@ -322,7 +407,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             onApply={() => setReview(applyToAll(review, selected))}
           />
         ) : phone ? (
-          pairing.panel
+          pairing.panel(nextButton)
         ) : (
           <Viewfinder
             guide={guide}
@@ -330,6 +415,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             confirming={discard}
             count={pages.length}
             single={!!placement}
+            controls={nextButton}
             onBusy={setCapturing}
             onCapture={(page, sheet) => {
               accept(page);
@@ -347,7 +433,20 @@ export default function Scanner({onClose}: {onClose: () => void}) {
                 alignItems: 'center',
                 gap: 'var(--spacing-2)',
               }}>
-              <PageStrip pages={pages} selected={selected} onSelect={setEditing} onMove={move} />
+              <PageStrip
+                pages={pages}
+                saved={saved.length}
+                next={
+                  starts && !selected
+                    ? `${early ? 'After this page' : 'Next page'}: Doc ${upcoming}`
+                    : undefined
+                }
+                selected={selected}
+                onSelect={setEditing}
+                onStep={(id, step) => move(id, stepPage(review, id, step))}
+                onDrop={(id, to, document) => move(id, movePage(review, id, to, document))}
+                onToggleBoundary={(id) => setReview(toggleBoundary(review, id))}
+              />
               <Button
                 label="Save"
                 variant="primary"
@@ -366,12 +465,32 @@ export default function Scanner({onClose}: {onClose: () => void}) {
               </HStack>
             )
           ))}
+        <VisuallyHidden as="section">
+          <output aria-live="polite" aria-atomic="true">
+            {starts && !selected
+              ? early
+                ? `Document ${upcoming} starts after this page`
+                : `Next page starts document ${upcoming}`
+              : canSplit && kept === pages && `Next page stays in document ${upcoming - 1}`}
+          </output>
+        </VisuallyHidden>
       </section>
       <AlertDialog
         isOpen={discard}
         onOpenChange={setDiscard}
-        title="Discard all scanned pages?"
-        description="Closing this scan permanently discards the pages and undo history in this tab."
+        title={
+          groups.length > 1
+            ? `Discard ${groups.length} unsaved documents?`
+            : saved.length
+              ? 'Discard the unsaved pages?'
+              : 'Discard all scanned pages?'
+        }
+        description={
+          'Closing this scan permanently discards the pages and undo history in this tab.' +
+          (saved.length
+            ? ` ${saved.length} ${saved.length === 1 ? 'document of this scan was' : 'documents of this scan were'} already saved and stay${saved.length === 1 ? 's' : ''} in the store.`
+            : '')
+        }
         actionLabel="Discard"
         onAction={onClose}
       />
@@ -389,6 +508,7 @@ export function Viewfinder({
   pause = 0,
   count,
   single,
+  controls,
   onBusy,
   onCamera,
   onCapture,
@@ -400,6 +520,7 @@ export function Viewfinder({
   pause?: number;
   count: number;
   single: boolean;
+  controls?: ReactNode;
   onBusy?: (busy: boolean) => void;
   onCamera?: (state: CameraState, shoot: () => void) => void;
   onCapture: (page: Page, sheet: Guide['last']) => void;
@@ -656,9 +777,11 @@ export function Viewfinder({
               <Switch
                 label="Auto capture"
                 value={auto}
-                onChange={(value) => {
+                onChange={(value, event) => {
                   setAuto(value);
                   if (!value) setRequest(cancelAutomatic);
+                  // After a click, leave Space and N to the camera.
+                  if (!event.target.matches(':focus-visible')) video?.focus();
                 }}
                 labelTooltip="Turn on for continuous capture once steady. Turn off to pause. Remove each page before showing the next. The timer applies only to manual shots. For sharper text, move closer or raise the resolution."
               />
@@ -704,7 +827,7 @@ export function Viewfinder({
         </HStack>
       )}
       {!permanent && (
-        <HStack hAlign="center" vAlign="center" gap={3}>
+        <HStack hAlign="center" vAlign="center" gap={3} wrap="wrap">
           <Button
             label="Camera settings"
             isIconOnly
@@ -727,6 +850,7 @@ export function Viewfinder({
               onClick={() => (remaining ? setRequest(null) : shoot())}
             />
           )}
+          {controls}
           <Text>
             {count} {paired ? 'sent' : count === 1 ? 'page' : 'pages'}
           </Text>

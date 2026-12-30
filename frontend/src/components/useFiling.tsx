@@ -26,6 +26,7 @@ export function useFiling(initialFolder: string, active: boolean, onSignedOut?: 
   const [tags, setTags] = useState<TagItem[]>([]);
   // Typed, not yet confirmed with Enter: not a tag yet, and not to be lost.
   const [tagQuery, setTagQuery] = useState('');
+  const [documents, setDocuments] = useState(0);
 
   useEffect(() => {
     if (!active) {
@@ -46,7 +47,7 @@ export function useFiling(initialFolder: string, active: boolean, onSignedOut?: 
         if (!abort.signal.aborted) setLoading(false);
       });
     return () => abort.abort();
-  }, [active, onSignedOut]);
+  }, [active, onSignedOut, documents]);
 
   const deviceError = deviceProblem(device);
   const prefix = folderPrefix(folder);
@@ -133,6 +134,10 @@ export function useFiling(initialFolder: string, active: boolean, onSignedOut?: 
     info,
     options,
     rememberDevice: () => writeStored(DEVICE_KEY, device),
-    nextDocument: () => setOcr(isOcr),
+    nextDocument: () => {
+      setOcr(isOcr);
+      setAllowRemoved(false);
+      setDocuments(n => n + 1); // Reload the free space.
+    },
   };
 }

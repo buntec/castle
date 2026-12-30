@@ -1,4 +1,4 @@
-import {useLayoutEffect, useEffectEvent, useRef, useState} from 'react';
+import {useLayoutEffect, useEffectEvent, useRef, useState, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Switch} from '@astryxdesign/core/Switch';
@@ -19,6 +19,7 @@ import {
   Receiver,
   movedOn,
   nextRead,
+  shotUnderway,
   type Status,
 } from './link';
 import {lastReceived} from './review';
@@ -377,7 +378,7 @@ export function usePhone(
   const shown = state?.approved || (!state && !qr) ? lastReceived(received, pages) : undefined;
   const position = shown && `page ${pages.indexOf(shown) + 1}`;
 
-  const panel = (
+  const panel = (controls: ReactNode) => (
     <section
       style={{
         display: 'grid',
@@ -444,9 +445,14 @@ export function usePhone(
               variant="primary"
               aria-keyshortcuts="Space"
               isDisabled={!ready}
-              onClick={capture}
+              onClick={(event) => {
+                capture();
+                // After a click, leave Space and N to the panel.
+                if (event.detail) event.currentTarget.blur();
+              }}
             />
           )}
+          {state?.approved && controls}
           {state || qr ? (
             <Button
               label={state?.approved ? 'Disconnect' : 'Cancel pairing'}
@@ -491,5 +497,6 @@ export function usePhone(
     saved,
     editorStatus,
     busy,
+    underway: state && shotUnderway(state, receipt),
   };
 }
