@@ -365,7 +365,7 @@ async function main() {
     headless: true,
     args: [`--force-device-scale-factor=${scale}`, `--window-size=${width},${height + 87}`],
   });
-  let stop = () => {};
+  let stop = async () => {};
   try {
     const samples = await cachedSamples(browser);
     console.log('starting castle');
@@ -438,7 +438,7 @@ async function main() {
     for (const s of forbidden) assert(!bytes.includes(s.toLowerCase()), 'the video file names something of this machine');
     console.log(output);
   } finally {
-    stop();
+    await stop();
     await browser.close();
     if (process.env.KEEP) console.log(`kept ${root}`);
     else rmSync(root, { recursive: true, force: true });

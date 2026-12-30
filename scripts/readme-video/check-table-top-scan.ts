@@ -5,7 +5,7 @@
 // Options: --firefox or --webkit for the desktop (the phone stays Chromium),
 // or names of scenarios to run only those.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium, firefox, webkit, type Browser, type BrowserContext, type Page } from 'playwright';
@@ -308,6 +308,55 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
     await t.expectSaved({ Invoice: range(1, 3), Letter: range(4, 7), Form: range(8, 10), Receipt: [11, 12] });
   },
 
+  /** Keys pressed right after the sound, while the phone has yet to hear of the page. */
+  async early(t) {
+    // Hold the desktop's next reply once it has sent the receipt for a page.
+    let hold: { seq: number; ms: number } | undefined;
+    await t.desktop.route('**/api/scan', async route => {
+      const { action, receipt } = route.request().postDataJSON();
+      const held = hold;
+      if (action === 'poll' && held && receipt?.seq === held.seq) {
+        hold = undefined;
+        await t.desktop.waitForTimeout(held.ms);
+      }
+      await route.continue().catch(() => {}); // Superseded meanwhile.
+    });
+    const press = async (sheet: number, ...keys: string[]) => {
+      await t.sheet(sheet);
+      await t.desktop.waitForTimeout(200);
+      for (const key of ['Space', ...keys]) await t.desktop.keyboard.press(key);
+    };
+    // Undo waits for the shot, instead of taking the page before it.
+    hold = { seq: 1, ms: 1500 };
+    await t.space(1);
+    await press(2, 'ControlOrMeta+z');
+    assert(await t.button('Undo').isDisabled());
+    hold = { seq: 2, ms: 1500 };
+    await t.hear(accepted);
+    assert.deepEqual(await t.layout(), [2]);
+    // N applies to the page after it.
+    await press(3, 'n');
+    await t.text('After this page: Doc 2').waitFor();
+    await t.hear(accepted);
+    await t.space(4);
+    assert.deepEqual(await t.layout(), [3, 1]);
+    // A press that has expired never takes the next sheet.
+    await t.ready();
+    hold = { seq: 5, ms: 4700 };
+    await t.space(5);
+    await press(6);
+    await t.hear(failed);
+    await t.text('Capture request expired. Try again.').waitFor();
+    await t.sheet(7);
+    await t.ready();
+    await t.desktop.waitForTimeout(1500);
+    assert.deepEqual(await t.layout(), [3, 2]);
+    await t.space(8);
+    await t.save(['Invoice', 'Letter'], 'Save');
+    await t.button('Done').click();
+    await t.expectSaved({ Invoice: [1, 2, 3], Letter: [4, 5, 8] });
+  },
+
   /** Lost uploads and lost contact, on either side. */
   async connection(t) {
     await t.space(1);
@@ -317,6 +366,12 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
     await t.desktop.keyboard.press('Space');
     await t.hear(failed);
     await t.text('Retrying page transfer…').waitFor();
+    // Undo keeps waiting for this page when the desktop loses contact too.
+    await t.contexts[0].setOffline(true);
+    await t.text('Reconnecting…').waitFor();
+    await t.desktop.keyboard.press('ControlOrMeta+z');
+    assert(await t.button('Undo').isDisabled());
+    await t.contexts[0].setOffline(false);
     t.phoneDrops = 'none';
     await t.hear(accepted);
     await t.ready();
@@ -480,17 +535,21 @@ const args = process.argv.slice(2);
 const names = args.filter(arg => !arg.startsWith('--'));
 const engine = args.includes('--firefox') ? firefox : args.includes('--webkit') ? webkit : chromium;
 process.env.CASTLE_BIN = castleBin(); // Build once.
+// Exit in order, so that no castle is left behind.
+for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => process.exit(1));
 const root = mkdtempSync(path.join(tmpdir(), 'castle-table-'));
 const browsers = { desktop: await engine.launch(), phone: await chromium.launch() };
 try {
   const runs = Object.entries(scenarios).filter(([name]) => !names.length || names.includes(name));
-  await Promise.all(
-    runs.map(async ([name, run]) => {
-      // A server each: castle pairs at most four phones at a time.
-      const stack = await startStack(path.join(root, name), { tailnet: true });
-      const table = new Table(stack, browsers);
+  const results = await Promise.allSettled([
+    ...runs.map(async ([name, run]) => {
       const started = performance.now();
+      let stack: Stack | undefined;
+      let table: Table | undefined;
       try {
+        // A server each: castle pairs at most four phones at a time.
+        stack = await startStack(path.join(root, name), { tailnet: true });
+        table = new Table(stack, browsers);
         await table.open();
         await table.pair();
         await run(table);
@@ -498,16 +557,42 @@ try {
       } catch (error) {
         process.exitCode = 1;
         console.log(`${name}: failed`, error);
-        for (const page of [table.desktop, table.phone])
+        for (const page of [table?.desktop, table?.phone])
           console.log((await page?.locator('body').ariaSnapshot().catch(String))?.slice(-2500));
       } finally {
-        await table.close();
-        stack.stop();
+        await table?.close().catch(console.error);
+        await stack?.stop();
       }
     }),
-  );
+    ...(!names.length || names.includes('startup') ? [checkStartup()] : []),
+  ]);
+  for (const result of results)
+    if (result.status === 'rejected') {
+      process.exitCode = 1;
+      console.log('failed', result.reason);
+    }
 } finally {
+  // Every castle has exited, so none can miss its stand-in for Tailscale.
   await browsers.desktop.close();
   await browsers.phone.close();
   rmSync(root, { recursive: true, force: true });
+}
+
+/** A castle whose tailnet route fails must be gone before its stand-in is. */
+async function checkStartup() {
+  const dir = path.join(root, 'startup');
+  // What castle would find next on PATH. The other castles find theirs first.
+  const next = path.join(root, 'next');
+  const fallback = path.join(root, 'fallback');
+  mkdirSync(next);
+  writeFileSync(path.join(next, 'tailscale'), `#!/bin/sh\necho "$*" >> '${fallback}'\nexit 1\n`, { mode: 0o755 });
+  process.env.PATH = `${next}:${process.env.PATH}`;
+  await assert.rejects(startStack(dir, { tailnet: 'refused' }), /no tailnet route/);
+  const calls = readFileSync(path.join(dir, 'calls'), 'utf8');
+  const pid = Number(/^(\d+) serve --bg/m.exec(calls)![1]);
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  rmSync(dir, { recursive: true });
+  await Bun.sleep(11000); // castle tries a failed route again after 10 s.
+  assert(!existsSync(fallback));
+  console.log('startup: passed');
 }
