@@ -207,8 +207,9 @@ For example, scan 10 pages in one go, with pages 1–3 as the first document,
 
 - N works wherever Space takes a picture: with the camera preview focused, or
   in the phone panel. It leaves **Auto capture** and the phone connection alone.
-- A shot already under way, including a running timer, still belongs to the
-  current document. The strip shows **After this page** until it is done.
+- N during a shot, including a running timer, applies to the page after it.
+  The strip shows **After this page** until the shot is done. For documents of
+  one page, press N once for each, even while the last page is still on its way.
 - Undoing the first page of a document keeps the split for the next shot.
 - **Insert** and **Retake** keep the page in the document you are looking at.
 - Deleting or moving the last page of a document removes that document.

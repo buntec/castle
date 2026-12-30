@@ -397,28 +397,48 @@ try {
   await page.getByText('Phone sending page…').waitFor();
   pending = 9;
   await button('Edit page 6, document 3 page 1 of 1').waitFor();
+  // With N before and during a shot, its page starts a document and so does
+  // the one after. Another N takes back only the last request.
+  await page.keyboard.press('n');
+  await page.getByText('Next page: Doc 4', { exact: true }).waitFor();
+  stage = 'capturing';
+  await page.getByText('Capturing on phone…').waitFor();
+  await page.keyboard.press('n');
+  const after = page.getByText('After this page: Doc 5', { exact: true });
+  await after.waitFor();
+  await page.keyboard.press('n');
+  await page.getByText('Next page: Doc 4', { exact: true }).waitFor();
+  await page.keyboard.press('n');
+  await after.waitFor();
+  stage = 'sending';
+  await page.getByText('Phone sending page…').waitFor();
+  pending = 10;
+  await button('Edit page 7, document 4 page 1 of 1').waitFor();
+  await page.getByText('Next page: Doc 5', { exact: true }).waitFor();
+  await page.keyboard.press('n');
+  await page.getByText('Next page: Doc 5', { exact: true }).waitFor({ state: 'hidden' });
   // A shot that replaces a cancelled one isn't the shot N waited for.
   stage = 'capturing';
   await page.getByText('Capturing on phone…').waitFor();
   await page.keyboard.press('n');
-  await page.getByText('After this page: Doc 4', { exact: true }).waitFor();
+  await page.getByText('After this page: Doc 5', { exact: true }).waitFor();
   shot += 1;
   version += 2;
-  await page.getByText('Next page: Doc 4', { exact: true }).waitFor();
+  await page.getByText('Next page: Doc 5', { exact: true }).waitFor();
   await page.keyboard.press('n');
   stage = 'ready';
   await ready();
 
   await button('Save').click();
-  await page.getByText('Document 1 of 3', { exact: true }).waitFor();
+  await page.getByText('Document 1 of 4', { exact: true }).waitFor();
   await page.getByRole('checkbox', { name: 'Save as searchable PDF' }).click();
   await page.getByRole('region', { name: 'Recognized text' }).waitFor();
   await button('Save and continue').click();
-  for (const n of [2, 3]) {
-    await page.getByText(`Document ${n} of 3`, { exact: true }).waitFor();
+  for (const n of [2, 3, 4]) {
+    await page.getByText(`Document ${n} of 4`, { exact: true }).waitFor();
     assert.equal(closes, 0);
     await page.getByRole('region', { name: 'Recognized text' }).waitFor();
-    if (n === 2) await button('Save and continue').click();
+    if (n < 4) await button('Save and continue').click();
   }
   await button('Save and scan next').click();
   await ready();

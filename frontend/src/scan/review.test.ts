@@ -232,13 +232,25 @@ test('captures join the last document until the next one is requested', () => {
 });
 
 test('a shot already under way stays in the document before a requested boundary', () => {
-  let review = addCapture(toggleNext(scan('a')), page('b'), null, undefined, true);
+  const early = {starts: false};
+  let review = addCapture(toggleNext(scan('a')), page('b'), null, undefined, early);
   expect(layout(review)).toBe('ab');
   expect(review.next).toBe(true);
   // Undoing it repeats that page, not the boundary after it.
   expect(undo(review).review.next).toBe(false);
   review = addCapture(review, page('c'), null);
   expect(layout(review)).toBe('ab c');
+});
+
+test('a request during a shot leaves the one that shot uses alone', () => {
+  let review = toggleNext(toggleNext(scan('a')), true);
+  for (const id of ['b', 'c']) review = addCapture(review, page(id), null, undefined, {starts: true});
+  expect(layout(review)).toBe('a b c');
+  expect(review.next).toBe(true);
+  expect(undo(review).review.next).toBe(true);
+  // The very first page starts a document anyway.
+  const first = addCapture({pages: [], history: []}, page('a'), null, undefined, {starts: true});
+  expect(layout(first)).toBe('a');
 });
 
 test('undoing the first page of a document lets its retry start the document again', () => {
@@ -363,8 +375,10 @@ test('any sequence of changes and undos keeps each document in one piece', () =>
     const pick = pages[random(Math.max(1, pages.length))];
     const id = pick?.id;
     const action = random(pages.length > 12 ? 9 : 7);
-    if (action === 0 || !pick) review = addCapture(review, page('p' + i), null, null, !random(3));
-    else if (action === 1) review = toggleNext(review);
+    if (action === 0 || !pick) {
+      const early = random(3) ? undefined : {starts: !random(2)};
+      review = addCapture(review, page('p' + i), null, null, early);
+    } else if (action === 1) review = toggleNext(review);
     else if (action === 2) {
       const placement = (['before', 'after', 'retake'] as const)[random(3)];
       review = addCapture(review, page('p' + i), {id, placement});

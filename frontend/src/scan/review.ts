@@ -93,19 +93,20 @@ export function addCapture(
   page: Page,
   target: Target | null,
   previousSheet?: Guide['last'],
-  // The shot was under way when the next document was requested.
-  early = false,
+  // For a shot already under way at the last request: whether it uses an
+  // earlier one. The last request then waits for the page after it.
+  early?: {starts: boolean},
 ) {
   const {pages} = review;
   if (!target) {
     const last = pages.at(-1);
-    const next = !!last && !!review.next && !early;
+    const next = !!last && !!(early ? early.starts : review.next);
     const document = last && !next ? last.document : crypto.randomUUID();
     const added = record(review, insertPage(pages, {...page, document}), null, {
       previousSheet,
       next,
     });
-    return {...added, next: early && review.next};
+    return {...added, next: !!early && review.next};
   }
   const index = pages.findIndex((item) => item.id === target.id);
   if (index < 0) throw new Error('Page no longer available.');
@@ -130,8 +131,8 @@ export function lastReceived(received: string[], pages: Page[]) {
 
 // Turn "start a document with the next page" on or off. A scan without pages
 // starts one anyway.
-export function toggleNext(review: Review): Review {
-  return {...review, next: !review.next && review.pages.length > 0};
+export function toggleNext(review: Review, next = !review.next): Review {
+  return {...review, next: next && review.pages.length > 0};
 }
 
 // The page joins the document it lands in. By default that is the one of

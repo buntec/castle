@@ -173,7 +173,9 @@ export function PageStrip({
                 />
               )}
               {grouped && first && (
-                <Text type="supporting" style={{paddingInline: 'var(--spacing-1)', whiteSpace: 'nowrap'}}>
+                <Text
+                  type="supporting"
+                  style={{paddingInline: 'var(--spacing-1)', whiteSpace: 'nowrap'}}>
                   Doc {number}
                 </Text>
               )}
