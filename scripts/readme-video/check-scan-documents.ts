@@ -103,6 +103,12 @@ try {
     if (status === 'offline') return route.abort();
     await route.fulfill({ json: { files: upload.files.map(() => ({ status })), ocr_queued: 0 } });
   });
+  // The page behind the scan asks for its results again after each save.
+  let signedOut = false;
+  await page.route('**/api/find*', route =>
+    signedOut ? route.fulfill({ status: 401, json: { error: 'signed out' } }) : route.continue(),
+  );
+  const refused = () => page.waitForResponse(response => response.url().includes('/api/find') && response.status() === 401);
   await page.goto(process.env.CASTLE_TEST_URL ?? 'http://localhost:5173/#token=dev');
   await button('Scan').click();
   await page.mouse.move(0, 350); // Off the info tip.
@@ -220,6 +226,23 @@ try {
     await expectLayout('2 2 1');
   }
 
+  // A cancelled request is news only while its document number holds.
+  const live = () => page.locator('output[aria-live]').allTextContents();
+  await button('Back').click();
+  await page.locator('video').waitFor();
+  await page.keyboard.press('n');
+  await page.keyboard.press('n');
+  await page.getByText('Next page stays in document 3').waitFor();
+  await thumbs.nth(4).click();
+  await button('Merge document 3 into 2').click();
+  await expectLayout('2 3');
+  await button('Back').click();
+  await page.locator('video').waitFor();
+  assert(!(await live()).join().includes('stays in document'));
+  await button('Undo').click();
+  await expectLayout('2 2 1');
+  await thumbs.nth(4).click();
+
   // A small window still fits the camera controls and the strip.
   await button('Back').click();
   await page.locator('video').waitFor();
@@ -244,7 +267,10 @@ try {
   await addTag('shared');
   await page.getByRole('checkbox', { name: 'Save as searchable PDF' }).click();
   await page.getByRole('checkbox', { name: 'Ingest previously removed content' }).click();
+  signedOut = true;
+  const refresh = refused();
   await button('Save and continue').click();
+  await refresh;
   await heading(2).waitFor();
   assert.equal(recognized, 1);
   assert.deepEqual(uploads.map(upload => [upload.files[0].path, upload.tags, upload.allow_removed]), [
@@ -303,14 +329,59 @@ try {
   await button('Save and scan next').click();
   for (const saved of ['First', 'Second', 'Third']) await page.getByText(`Saved /Scans/${saved}.pdf`).waitFor();
   assert.equal(await strip.count(), 0);
+  assert(!(await live()).join().includes('document'));
   await capture(1);
   assert.equal(await layout(), '1');
   await button('Save').click();
   await page.getByText('Save scan', { exact: true }).waitFor();
   await button('Save and scan next').waitFor();
   await button('Save').click();
+  // Signed in again elsewhere in the meantime, the page just carries on.
+  signedOut = false;
   await button('Done').click();
   assert.equal(uploads.length, 8);
+  await page.getByRole('main', { name: 'Results' }).getByText('The store is empty').waitFor();
+
+  // Splitting keeps its control in view, not the page open for review.
+  await button('Scan').click();
+  await page.mouse.move(0, 350);
+  await page.locator('video').waitFor();
+  for (let n = 1; n <= 8; n++) await capture(n);
+  await page.setViewportSize({ width: 360, height: 640 });
+  await thumbs.first().click();
+  await page.getByText('Page 1 of 8').waitFor();
+  const split = button('Split before page 8');
+  const merge = button('Merge document 2 into 1');
+  const inView = async (control: Locator) => {
+    await page.waitForTimeout(200);
+    const row = (await strip.boundingBox())!;
+    const box = (await control.boundingBox())!;
+    assert(box.x >= row.x - 1 && box.x + box.width <= row.x + row.width + 1, JSON.stringify([box, row]));
+  };
+  await split.focus();
+  for (const press of [() => page.keyboard.press('Enter'), () => page.mouse.down().then(() => page.mouse.up())]) {
+    await press();
+    await merge.waitFor();
+    await inView(merge);
+    await merge.hover();
+    await page.mouse.down();
+    await page.mouse.up();
+    await split.waitFor();
+    await inView(split);
+    await split.hover();
+  }
+  await button('Edit page 7').click();
+  await page.getByText('Page 7 of 8').waitFor();
+  await inView(button('Edit page 7'));
+
+  // Closing the scan while still signed out leads to the sign-in page.
+  signedOut = true;
+  const ended = refused();
+  await button('Save').click();
+  await button('Save').click();
+  await ended;
+  await button('Done').click();
+  await page.getByRole('heading', { name: 'Not signed in' }).waitFor();
 } catch (error) {
   console.log((await page.locator('body').ariaSnapshot()).slice(-3000));
   throw error;

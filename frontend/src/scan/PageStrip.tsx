@@ -29,13 +29,24 @@ export function PageStrip({
 }) {
   const strip = useRef<HTMLElement>(null);
   const selectedIndex = selected ? pages.indexOf(selected) : -1;
+  // Splitting or merging resizes the groups. Keep the control just used in
+  // view, not the selected page, until the pages change some other way.
+  const boundary = useRef<HTMLElement | null>(null);
+  const toggled = useRef(false);
+  useLayoutEffect(() => {
+    if (toggled.current) boundary.current?.scrollIntoView({block: 'nearest', inline: 'nearest'});
+    else boundary.current = null;
+    toggled.current = false;
+  }, [pages]);
+
   useEffect(() => {
     const row = strip.current!;
     const target = selectedIndex < 0 ? row.lastElementChild : row.children[selectedIndex];
+    boundary.current = null;
     if (!target) return;
     const observer = new ResizeObserver(() => {
       if (selectedIndex < 0) row.scrollLeft = row.scrollWidth;
-      else target.scrollIntoView({block: 'nearest', inline: 'nearest'});
+      else (boundary.current ?? target).scrollIntoView({block: 'nearest', inline: 'nearest'});
     });
     observer.observe(target);
     observer.observe(row);
@@ -147,7 +158,11 @@ export function PageStrip({
                   size="sm"
                   variant="ghost"
                   icon={<Icon icon={first ? Merge : Scissors} />}
-                  onClick={() => onToggleBoundary(page.id)}
+                  onClick={(event) => {
+                    boundary.current = event.currentTarget;
+                    toggled.current = true;
+                    onToggleBoundary(page.id);
+                  }}
                   style={{
                     flex: 'none',
                     alignSelf: 'stretch',
