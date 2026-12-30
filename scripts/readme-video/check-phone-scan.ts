@@ -1,7 +1,9 @@
-// Run alongside just dev. Start with one local page so we can exercise
-// review and Save without real camera access, a tailnet or store uploads.
+// Run alongside just dev. Exercise the desktop with encrypted test pages
+// without real camera access, a tailnet or store uploads.
 import assert from 'node:assert/strict';
 import { chromium, firefox } from 'playwright';
+import type { Page } from '../../frontend/src/scan/pages';
+import { newSecret, scanKey, seal } from '../../frontend/src/scan/transfer';
 
 const engine = process.argv.includes('--firefox') ? firefox : chromium;
 const browser = await engine.launch();
@@ -12,36 +14,46 @@ const space = () => page.keyboard.press('Space');
 const ready = (single = false) =>
   page.getByText(single ? 'Ready for one shot' : 'Phone connected', { exact: true }).waitFor();
 try {
-  await page.addInitScript(() => {
+  // Give the simulated phone and the desktop the same one-time QR secret.
+  const secret = newSecret();
+  const key = await scanKey(secret);
+  await page.addInitScript(secretBytes => {
     navigator.mediaDevices.getUserMedia = async () => {
-      const canvas = document.createElement('canvas');
-      canvas.width = 800;
-      canvas.height = 600;
-      const stream = canvas.captureStream(10);
-      const draw = () => {
-        if (!stream.active) return;
-        canvas.getContext('2d')!.fillRect(0, 0, 800, 600);
-        requestAnimationFrame(draw);
-      };
-      draw();
-      return stream;
+      throw new DOMException('No desktop camera', 'NotFoundError');
     };
-  });
+    const random = crypto.getRandomValues.bind(crypto);
+    crypto.getRandomValues = <T extends ArrayBufferView | null>(bytes: T) => {
+      if (!(bytes instanceof Uint8Array) || bytes.length !== secretBytes.length) return random(bytes);
+      crypto.getRandomValues = random;
+      bytes.set(secretBytes);
+      return bytes;
+    };
+  }, Array.from(Buffer.from(secret, 'hex')));
+  const jpeg = await page.evaluate(() => document.createElement('canvas').toDataURL('image/jpeg'));
+  const original = await (await fetch(jpeg)).blob();
   // Hold the simulated phone at each stage of a shot until the test advances it.
   const requests = new Map<number, string>();
+  let pending: number | null = 1;
+  const forgotten: number[] = [];
   let busy: number | undefined;
   let stage = 'requested';
   let connected = true;
   let links = 0;
   let closes = 0;
   await page.route('**/api/scan', async route => {
-    const { action, approve, mode, epoch, capture } = route.request().postDataJSON();
+    const { action, approve, mode, epoch, capture, seq, receipt, forget } = route.request().postDataJSON();
     if (action === 'open') {
       links++;
       return route.fulfill({ json: { owner: 'desktop', invite: 'test', url: 'https://scan.test' } });
     }
+    if (action === 'read') {
+      const frame = await seal({ original } as Page, key, epoch, seq);
+      return route.fulfill({ body: Buffer.from(frame) });
+    }
     if (action === 'close') closes++;
     if (action !== 'poll') return route.fulfill({ json: {} });
+    if (receipt?.seq === pending && receipt.accepted) pending = null;
+    if (forget !== undefined) forgotten.push(forget);
     if (capture) {
       requests.set(capture.id, mode);
       busy = epoch;
@@ -55,7 +67,7 @@ try {
         connected,
         camera,
         capture: stage === 'requested' ? capture?.id ?? null : null,
-        pending: null,
+        pending: approve ? pending : null,
         seconds: 120,
         clock: 100,
       },
@@ -84,10 +96,9 @@ try {
 
   await page.goto(process.env.CASTLE_TEST_URL ?? 'http://localhost:5173/#token=dev');
   await button('Scan').click();
-  await button('Capture').click();
-  await button('Edit page 1').waitFor();
   await page.getByText('Use phone', { exact: true }).click();
   await button('Approve').click();
+  await page.getByText('Received capture 1').waitFor();
   await ready();
   await page.keyboard.down('Space');
   await page.getByText('Requesting capture…').waitFor();
@@ -158,6 +169,20 @@ try {
 
   stage = 'ready';
   await ready();
+  assert.deepEqual(forgotten, []);
+  const removed = page.waitForRequest(request =>
+    request.url().endsWith('/api/scan') && request.postDataJSON().forget === 1,
+  );
+  await button('Undo').click();
+  await removed;
+  await page.getByText('0 pages in review').waitFor();
+
+  // Saving the next capture also clears the strip, but the phone must
+  // continue comparing new shots with the sheet under its camera.
+  pending = 2;
+  await page.getByText('Received capture 2').waitFor();
+  await ready();
+  forgotten.length = 0;
   await button('Save').click();
   await page.getByRole('checkbox', { name: 'Save as searchable PDF' }).click();
   await page.getByRole('region', { name: 'Recognized text' }).waitFor();
@@ -170,6 +195,7 @@ try {
   await space();
   await page.getByText('Capturing on phone…').waitFor();
   assert.equal(requests.size, 7);
+  assert.deepEqual(forgotten, []);
   const closed = page.waitForRequest(request =>
     request.url().endsWith('/api/scan') && request.postDataJSON().action === 'close',
   );
