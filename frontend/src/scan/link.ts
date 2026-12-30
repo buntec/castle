@@ -106,23 +106,25 @@ export function closeLink(path: string, credentials: object) {
 
 // A local deadline also stops a camera on a network partition. The server
 // separately enforces both idle and absolute expiry for every operation.
-export function watch(
-  poll: (signal: AbortSignal) => Promise<number>,
+export function watch<T extends Status>(
+  poll: (signal: AbortSignal, seen?: T) => Promise<T>,
   offline: () => void,
   end: (message: string) => void,
 ) {
-  const controller = new AbortController();
-  const {signal} = controller;
-  let timer: number;
-  let deadline: number;
+  let current: AbortController | undefined;
+  let stopped = false;
+  let seen: T | undefined;
+  let timer: ReturnType<typeof setTimeout>;
+  let deadline: ReturnType<typeof setTimeout>;
   function stop() {
-    controller.abort();
+    stopped = true;
+    current?.abort();
     clearTimeout(timer);
     clearTimeout(deadline);
   }
   function expire(seconds: number) {
     clearTimeout(deadline);
-    deadline = window.setTimeout(
+    deadline = setTimeout(
       () => {
         stop();
         end('Connection expired. Get a new QR code on the desktop.');
@@ -130,22 +132,38 @@ export function watch(
       Math.min(30, seconds + 1) * 1000,
     );
   }
-  async function tick() {
+  // An intent change supersedes even a held request. Ignore late replies
+  // and errors from the previous request, including a racing disconnect.
+  async function refresh() {
+    if (stopped) return;
+    clearTimeout(timer);
+    current?.abort();
+    const controller = new AbortController();
+    current = controller;
+    const started = performance.now();
     try {
-      const left = await poll(AbortSignal.any([signal, AbortSignal.timeout(6000)]));
-      if (!signal.aborted) expire(left);
+      const state = await poll(
+        AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]),
+        seen,
+      );
+      if (controller.signal.aborted) return;
+      seen = state;
+      expire(state.seconds);
+      // Renew a held poll immediately, but bound the rate of short replies.
+      timer = setTimeout(refresh, Math.max(0, 100 - (performance.now() - started)));
     } catch (error) {
-      if (signal.aborted) return;
+      if (controller.signal.aborted) return;
       if (error instanceof Ended) {
         stop();
         end(error.message);
         return;
       }
+      seen = undefined;
       offline();
+      if (!stopped) timer = setTimeout(refresh, 700);
     }
-    if (!signal.aborted) timer = window.setTimeout(tick, 700);
   }
   expire(30);
-  void tick();
-  return stop;
+  void refresh();
+  return {stop, refresh};
 }

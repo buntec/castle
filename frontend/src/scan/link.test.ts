@@ -1,5 +1,5 @@
-import {expect, test} from 'bun:test';
-import {Receiver, nextRead, shotAction, type Intent} from './link';
+import {expect, jest, test} from 'bun:test';
+import {Ended, Receiver, nextRead, shotAction, watch, type Intent, type Status} from './link';
 import type {Page} from './pages';
 
 const intent: Intent = {mode: 'single', epoch: 4};
@@ -83,4 +83,77 @@ test('an accepted one-shot survives an epoch change, a cancelled one differs fro
   expect(shotAction(shot, {...state, epoch: 4, receipt: {seq: 2, accepted: true}})).toBe(
     'accepted',
   );
+});
+
+const ready: Status = {approved: true, connected: true, seconds: 90};
+
+test('a desktop change interrupts a held poll, ignoring its late error and retaining seen', async () => {
+  jest.useFakeTimers();
+  const calls: {signal: AbortSignal; seen?: Status}[] = [];
+  const messages: string[] = [];
+  let reject!: (error: Error) => void;
+  const link = watch<Status>(
+    async (signal, seen) => {
+      calls.push({signal, seen});
+      if (calls.length === 2) return new Promise<Status>((_, fail) => (reject = fail));
+      return ready;
+    },
+    () => messages.push('offline'),
+    (message) => messages.push(message),
+  );
+  try {
+    await Promise.resolve();
+    expect(calls[0].seen).toBe(undefined);
+    jest.advanceTimersByTime(50);
+    expect(calls.length).toBe(1);
+    jest.advanceTimersByTime(50);
+    expect(calls[1].seen).toEqual(ready);
+    await link.refresh();
+    expect(calls[1].signal.aborted).toBe(true);
+    expect(calls[2].seen).toEqual(ready);
+    reject(new Ended('stale'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(messages).toEqual([]);
+    link.stop();
+    await link.refresh();
+    jest.advanceTimersByTime(31000);
+    expect(calls.length).toBe(3);
+    expect(messages).toEqual([]);
+  } finally {
+    link.stop();
+    jest.useRealTimers();
+  }
+});
+
+test('status retries back off, request fresh state after errors and stop on expiry', async () => {
+  jest.useFakeTimers();
+  const calls: (Status | undefined)[] = [];
+  const messages: string[] = [];
+  const link = watch<Status>(
+    async (_, seen) => {
+      calls.push(seen);
+      if (calls.length === 1) return ready;
+      if (calls.length === 2) throw new Error();
+      throw new Ended('expired');
+    },
+    () => messages.push('offline'),
+    (message) => messages.push(message),
+  );
+  try {
+    await Promise.resolve();
+    await link.refresh();
+    expect(messages).toEqual(['offline']);
+    jest.advanceTimersByTime(699);
+    expect(calls.length).toBe(2);
+    jest.advanceTimersByTime(1);
+    await Promise.resolve();
+    expect(calls).toEqual([undefined, ready, undefined]);
+    jest.advanceTimersByTime(31000);
+    expect(calls.length).toBe(3);
+    expect(messages).toEqual(['offline', 'expired']);
+  } finally {
+    link.stop();
+    jest.useRealTimers();
+  }
 });

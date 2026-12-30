@@ -18,7 +18,30 @@ import {
 import {newSecret, scanKey, receivedPage, unseal} from './transfer';
 
 type State = Status & {challenge: string | null; pending: number | null};
-type Pairing = {qr?: ReturnType<typeof qrPath>; state?: State; message?: string; result?: string};
+type Pairing = {
+  qr?: ReturnType<typeof qrPath>;
+  state?: State;
+  until?: number;
+  message?: string;
+  result?: string;
+  receipt?: Receiver['receipt'];
+  last?: Receiver['last'];
+};
+
+function Remaining({until}: {until: number}) {
+  const [seconds, setSeconds] = useState(0);
+  useLayoutEffect(() => {
+    const tick = () => setSeconds(Math.max(0, Math.round((until - performance.now()) / 1000)));
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [until]);
+  return (
+    <Text color="secondary">
+      {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')} left
+    </Text>
+  );
+}
 
 function status({message, qr, state}: Pairing, stopped: boolean, mode: Mode) {
   if (message) return message;
@@ -50,9 +73,10 @@ export function usePhone(
   const approve = useRef<string | null>(null);
   const current = useRef({epoch: 0, mode});
   const receiver = useRef<Receiver | null>(null);
-  const removed = useEffectEvent((last: Receiver['last']) =>
-    last && !pages.some((page) => page.id === last.id) ? last.seq : undefined,
-  );
+  const link = useRef<ReturnType<typeof watch> | null>(null);
+  const {last, receipt} = pair;
+  const forget = last && !pages.some((page) => page.id === last.id) ? last.seq : undefined;
+  const forgotten = useEffectEvent(() => forget);
   const accept = useEffectEvent(onPage);
   const lost = useEffectEvent(onLost);
 
@@ -63,6 +87,12 @@ export function usePhone(
     current.current = {mode, epoch: current.current.epoch + 1};
   }, [mode]);
 
+  // Send the receipt after React has committed the page and any resulting
+  // mode change together. Otherwise it can look removed for one poll.
+  useLayoutEffect(() => {
+    void link.current?.refresh();
+  }, [mode, receipt, forget]);
+
   useLayoutEffect(() => {
     setPair({});
     approve.current = null;
@@ -71,10 +101,11 @@ export function usePhone(
     receiver.current = inbox;
     let closed = false;
     let owner: string;
-    let stop: (() => void) | undefined;
+    let status: ReturnType<typeof watch> | undefined;
     function close() {
       closed = true;
-      stop?.();
+      status?.stop();
+      if (link.current === status) link.current = null;
       inbox.cancel();
       if (owner) {
         closeLink(DESKTOP, {owner});
@@ -107,40 +138,48 @@ export function usePhone(
             accept,
           )
           .then((result) => {
-            if (!closed && result) setPair((prev) => ({...prev, result}));
+            if (!closed && result) {
+              const {receipt, last} = inbox;
+              setPair((prev) => ({...prev, result, receipt, last}));
+            }
           });
       }
       // One missed status response is recoverable. Keep the same target
       // through the relay's six-second reconnect window.
       let lastStatus = performance.now();
-      stop = watch(
-        async (signal) => {
+      status = watch<State>(
+        async (signal, seen) => {
           const intent = current.current;
           const res = await request(
             DESKTOP,
             {
               action: 'poll',
               owner,
+              seen,
               ...intent,
               approve: approve.current,
               receipt: inbox.receipt,
-              forget: removed(inbox.last),
+              forget: forgotten(),
             },
             signal,
           );
           const state: State = await res.json();
           signal.throwIfAborted();
           lastStatus = performance.now();
+          const until = lastStatus + state.seconds * 1000;
           if (state.challenge && !state.connected) lost();
           setPair((prev) => ({
             ...prev,
             message: undefined,
             qr: state.challenge ? undefined : prev.qr,
             state,
+            // The relay rounds down to seconds. Keep the clock ticking on
+            // the same beat until the deadline changes (e.g. approval).
+            until: prev.until && Math.abs(prev.until - until) < 1000 ? prev.until : until,
           }));
           const seq = nextRead(state, intent, current.current, inbox.receipt);
           if (seq) receive(seq, intent.epoch);
-          return state.seconds;
+          return state;
         },
         () => {
           if (performance.now() - lastStatus >= 6000) lost();
@@ -152,6 +191,7 @@ export function usePhone(
         },
         end,
       );
+      link.current = status;
     }
     void start().catch((error) => {
       if (!closed)
@@ -186,11 +226,7 @@ export function usePhone(
             {state.challenge}
           </Text>
         )}
-        {state && (
-          <Text color="secondary">
-            {Math.floor(state.seconds / 60)}:{String(state.seconds % 60).padStart(2, '0')} left
-          </Text>
-        )}
+        {pair.until !== undefined && <Remaining until={pair.until} />}
         {state?.approved && (
           <Text>
             {pages.length} {pages.length === 1 ? 'page' : 'pages'} in review
@@ -205,6 +241,7 @@ export function usePhone(
               isDisabled={!state.connected}
               onClick={() => {
                 approve.current = state.challenge;
+                void link.current?.refresh();
               }}
             />
           )}

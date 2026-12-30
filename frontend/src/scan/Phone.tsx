@@ -52,7 +52,7 @@ function connect(
   let token: string;
   let closed = false;
   let shot: Shot | undefined;
-  let stop: (() => void) | undefined;
+  let status: ReturnType<typeof watch> | undefined;
   let count = 0;
   let notice = '';
   // Undo can reinstate the last page. Retain only its tiny detection
@@ -72,7 +72,7 @@ function connect(
   }
   function close() {
     closed = true;
-    stop?.();
+    status?.stop();
     clear();
     last = undefined;
     if (token) closeLink(PHONE, {token});
@@ -115,9 +115,9 @@ function connect(
     const claimed = await response.json();
     token = claimed.token;
     if (closed) return close();
-    stop = watch(
-      async (signal) => {
-        const res = await request(PHONE, {action: 'poll', token}, signal);
+    status = watch<State>(
+      async (signal, seen) => {
+        const res = await request(PHONE, {action: 'poll', token, seen}, signal);
         const state: State = await res.json();
         signal.throwIfAborted();
         const action = shot && shotAction(shot, state);
@@ -191,7 +191,7 @@ function connect(
             capture,
           });
         }
-        return state.seconds;
+        return state;
       },
       () => {
         update(null);
