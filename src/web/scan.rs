@@ -30,7 +30,11 @@ struct Scan {
     phone: Option<String>,
     challenge: Option<String>,
     approved: bool,
+    started: Instant,
     expires: Instant,
+    camera: Option<Camera>,
+    capture: Option<Capture>,
+    last_capture: u32,
     desktop_seen: Instant,
     phone_seen: Option<Instant>,
     // Changing capture mode invalidates even an upload still being read.
@@ -62,6 +66,34 @@ pub(super) struct Receipt {
     accepted: bool,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum CameraState {
+    Starting,
+    Ready,
+    Paused,
+    Error,
+    Capturing,
+    Sending,
+    Failed,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+pub(super) struct Camera {
+    epoch: u32,
+    // Increases on every transition, even within a single capture epoch.
+    version: u32,
+    state: CameraState,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+pub(super) struct Capture {
+    id: u32,
+    version: u32,
+    // Milliseconds on the relay's clock. Retries cannot extend the deadline.
+    expires: u64,
+}
+
 // Clients echo the last status as `seen`. Only compare fields visible to
 // that side, excluding the remaining lifetime returned alongside them.
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -70,6 +102,8 @@ pub(super) struct DesktopStatus {
     approved: bool,
     connected: bool,
     pending: Option<u32>,
+    camera: Option<Camera>,
+    capture: Option<u32>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -81,6 +115,7 @@ pub(super) struct PhoneStatus {
     receipt: Receipt,
     forget: u32,
     pending: bool,
+    capture: Option<Capture>,
 }
 
 #[derive(Serialize)]
@@ -88,12 +123,48 @@ struct Reply<T> {
     #[serde(flatten)]
     status: T,
     seconds: u64,
+    clock: u64,
 }
 
 impl Scan {
+    fn clock(&self, now: Instant) -> u64 {
+        (now - self.started).as_millis() as u64
+    }
+
+    fn active_capture(&self, now: Instant) -> Option<Capture> {
+        self.capture.filter(|c| self.clock(now) < c.expires)
+    }
+
+    fn request_capture(&mut self, capture: Capture, now: Instant) {
+        if capture.id <= self.last_capture {
+            return;
+        }
+        self.last_capture = capture.id;
+        if self.approved
+            && self.mode != Mode::Pause
+            && self.pending.is_none()
+            && self.active_capture(now).is_none()
+            && self.phone_seen.is_some_and(|seen| now - seen < OFFLINE)
+            && self.camera.is_some_and(|camera| {
+                matches!(camera.state, CameraState::Ready | CameraState::Failed)
+                    && camera.version == capture.version
+            })
+            && capture.expires > self.clock(now)
+        {
+            // A browser with a coarse timer can overestimate elapsed time
+            // since the last reply. Cap the deadline on first acceptance.
+            self.capture = Some(Capture {
+                expires: capture.expires.min(self.clock(now) + 4000),
+                ..capture
+            });
+        }
+    }
+
     fn desktop_status(&self, now: Instant) -> DesktopStatus {
         DesktopStatus {
             challenge: self.challenge.clone(),
+            camera: self.camera,
+            capture: self.active_capture(now).map(|c| c.id),
             approved: self.approved,
             connected: self.phone_seen.is_some_and(|seen| now - seen < OFFLINE),
             pending: self.pending.as_ref().map(|_| self.receipt.seq + 1),
@@ -109,6 +180,7 @@ impl Scan {
             receipt: self.receipt,
             forget: self.forget,
             pending: self.pending.is_some(),
+            capture: self.active_capture(now),
         }
     }
 
@@ -180,10 +252,14 @@ impl Scans {
                     return Ok(no_store(Reply {
                         status,
                         seconds: (scan.expires - now).as_secs(),
+                        clock: scan.clock(now),
                     }));
                 }
                 // Contact can lapse without any further traffic.
                 let mut wake = until.min(scan.expires);
+                if let Some(capture) = scan.active_capture(now) {
+                    wake = wake.min(scan.started + Duration::from_millis(capture.expires));
+                }
                 for last in [Some(scan.desktop_seen), scan.phone_seen]
                     .into_iter()
                     .flatten()
@@ -212,6 +288,7 @@ pub(super) enum Desktop {
         mode: Mode,
         receipt: Option<Receipt>,
         forget: Option<u32>,
+        capture: Option<Capture>,
         seen: Option<DesktopStatus>,
     },
     Read {
@@ -271,7 +348,11 @@ pub(super) async fn desktop(
                 phone: None,
                 challenge: None,
                 approved: false,
+                started: now,
                 expires: now + INVITE,
+                camera: None,
+                capture: None,
+                last_capture: 0,
                 desktop_seen: now,
                 phone_seen: None,
                 epoch: 0,
@@ -315,6 +396,7 @@ pub(super) async fn desktop(
             epoch,
             receipt,
             forget,
+            capture,
             owner,
             seen,
         } => {
@@ -345,6 +427,12 @@ pub(super) async fn desktop(
                 // Accept unnumbered clients until the first numbered poll.
                 if epoch >= scan.epoch && (scan.desktop_poll.is_none() || poll > scan.desktop_poll)
                 {
+                    if let Some(capture) = capture
+                        && poll.is_some()
+                        && epoch == scan.epoch
+                    {
+                        scan.request_capture(capture, now);
+                    }
                     scan.desktop_poll = poll;
                     scan.forget = forget
                         .filter(|seq| *seq <= scan.receipt.seq)
@@ -355,6 +443,8 @@ pub(super) async fn desktop(
                         scan.finish(false);
                     }
                     scan.slot.send_replace(());
+                    scan.camera = None;
+                    scan.capture = None;
                     scan.epoch = epoch;
                     scan.mode = mode;
                 }
@@ -375,6 +465,7 @@ pub(super) enum Phone {
     },
     Poll {
         token: String,
+        camera: Option<Camera>,
         seen: Option<PhoneStatus>,
     },
     Close {
@@ -402,17 +493,30 @@ pub(super) async fn phone(
             scan.changed.send_replace(());
             Ok(no_store(json!({"token":token, "challenge":challenge})))
         }
-        Phone::Poll { token, seen } => {
+        Phone::Poll {
+            token,
+            camera,
+            seen,
+        } => {
             let find = |scans: &[Scan]| phone_index(scans, &token);
             {
                 let mut scans = app.scans.active();
                 let index = find(&scans)?;
                 let scan = &mut scans[index];
                 let now = Instant::now();
-                if scan.phone_seen.is_none_or(|last| now - last >= OFFLINE) {
+                let before = scan.desktop_status(now);
+                scan.phone_seen = Some(now);
+                if let Some(camera) = camera
+                    && scan.approved
+                    && camera.epoch == scan.epoch
+                    && scan.camera.is_none_or(|old| camera.version > old.version)
+                {
+                    scan.camera = Some(camera);
+                    scan.capture = None;
+                }
+                if scan.desktop_status(now) != before {
                     scan.changed.send_replace(());
                 }
-                scan.phone_seen = Some(now);
             }
             app.scans.status(find, Scan::phone_status, seen).await
         }
@@ -485,6 +589,7 @@ pub(super) async fn upload(State(app): State<Shared>, req: Request) -> Result<Re
     }
     let mut scans = app.scans.active();
     let index = check(&scans)?;
+    scans[index].capture = None;
     scans[index].pending = Some(bytes.into());
     scans[index].slot.send_replace(());
     scans[index].changed.send_replace(());
@@ -604,6 +709,147 @@ mod tests {
         assert_eq!(confirmed["receipt"], json!({"seq":1,"accepted":true}));
         assert_eq!(desk(&app, desktop(&pending)).await.unwrap(), received);
         assert_eq!(Instant::now(), start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutter_requires_approval_owner_and_a_current_ready_camera() {
+        let app = app();
+        let open = desk(&app, json!({"action":"open"})).await.unwrap();
+        let claim = mobile(&app, json!({"action":"claim","invite":open["invite"]}))
+            .await
+            .unwrap();
+        let poll = |number, epoch, capture: Value| {
+            json!({
+                "action":"poll", "owner":open["owner"], "epoch":epoch, "mode":"single",
+                "poll":number, "capture":capture
+            })
+        };
+        let phone = |version, state: &str, seen: &Value| {
+            mobile(
+                &app,
+                json!({
+                    "action":"poll", "token":claim["token"], "seen":seen,
+                    "camera":{"epoch":1, "version":version, "state":state}
+                }),
+            )
+        };
+        let command = |id, version| json!({"id":id,"version":version,"expires":4000});
+        desk(&app, poll(1, 1, Value::Null)).await.unwrap();
+        phone(1, "ready", &Value::Null).await.unwrap();
+        let first = desk(&app, poll(2, 1, command(1, 1))).await.unwrap();
+        assert_eq!(first["capture"], Value::Null);
+        assert_eq!(first["camera"], Value::Null);
+
+        let mut approve = poll(3, 1, Value::Null);
+        approve["approve"] = claim["challenge"].clone();
+        let approved = desk(&app, approve).await.unwrap();
+        let mut listen = poll(4, 1, Value::Null);
+        listen["seen"] = approved;
+        let waiting = held(desk(&app, listen)).await;
+        let start = Instant::now();
+        phone(1, "ready", &Value::Null).await.unwrap();
+        assert_eq!(waiting.await.unwrap()["camera"]["state"], "ready");
+
+        let mut wrong = poll(5, 1, command(2, 1));
+        wrong["owner"] = claim["token"].clone();
+        assert_eq!(
+            desk(&app, wrong).await.unwrap_err().status,
+            StatusCode::GONE
+        );
+        // Superseded desktop polls, even with a new command, have no effect.
+        desk(&app, poll(3, 1, command(2, 1))).await.unwrap();
+        let ready = phone(1, "ready", &Value::Null).await.unwrap();
+        assert_eq!(ready["capture"], Value::Null);
+        let waiting = held(phone(1, "ready", &ready)).await;
+        let active = desk(&app, poll(5, 1, command(3, 1))).await.unwrap();
+        assert_eq!(active["capture"], 3);
+        assert_eq!(waiting.await.unwrap()["capture"], command(3, 1));
+        assert_eq!(Instant::now(), start);
+
+        // A second command cannot replace the first or wait behind it.
+        let busy = desk(&app, poll(6, 1, command(4, 1))).await.unwrap();
+        assert_eq!(busy["capture"], 3);
+        phone(2, "capturing", &Value::Null).await.unwrap();
+        phone(1, "ready", &Value::Null).await.unwrap();
+        let busy = desk(&app, poll(7, 1, command(5, 1))).await.unwrap();
+        assert_eq!(busy["camera"]["state"], "capturing");
+        assert_eq!(busy["capture"], Value::Null);
+        phone(3, "ready", &Value::Null).await.unwrap();
+        for (n, capture) in [(8, command(4, 3)), (9, command(6, 1))] {
+            assert_eq!(
+                desk(&app, poll(n, 1, capture)).await.unwrap()["capture"],
+                Value::Null
+            );
+        }
+        assert_eq!(
+            desk(&app, poll(10, 1, command(7, 3))).await.unwrap()["capture"],
+            7
+        );
+        let next = desk(&app, poll(11, 2, Value::Null)).await.unwrap();
+        assert_eq!(next["capture"], Value::Null);
+        assert_eq!(next["camera"], Value::Null);
+        phone(4, "ready", &Value::Null).await.unwrap();
+        let stale = desk(&app, poll(12, 1, command(8, 4))).await.unwrap();
+        assert_eq!(stale["camera"], Value::Null);
+        assert_eq!(stale["capture"], Value::Null);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutter_expires_during_a_hold_and_a_retry_cannot_renew_it() {
+        let app = app();
+        let open = desk(&app, json!({"action":"open"})).await.unwrap();
+        {
+            let mut scans = app.scans.active();
+            let scan = &mut scans[0];
+            scan.phone_seen = Some(Instant::now());
+            scan.phone = Some("phone".into());
+            scan.approved = true;
+            scan.mode = Mode::Append;
+            scan.camera = Some(Camera {
+                epoch: 0,
+                version: 1,
+                state: CameraState::Ready,
+            });
+        }
+        let poll = |number, id, expires, seen: &Value| {
+            desk(
+                &app,
+                json!({
+                    "action":"poll", "owner":open["owner"], "epoch":0, "mode":"append",
+                    "poll":number, "seen":seen, "capture":{"id":id,"version":1,"expires":expires}
+                }),
+            )
+        };
+        let active = poll(1, 1, 1000, &Value::Null).await.unwrap();
+        assert_eq!(active["capture"], 1);
+        let expired = poll(2, 1, 4000, &active).await.unwrap();
+        assert_eq!(expired["clock"], 1000);
+        assert_eq!(expired["capture"], Value::Null);
+        assert_eq!(
+            poll(3, 1, 4000, &Value::Null).await.unwrap()["capture"],
+            Value::Null
+        );
+        assert_eq!(
+            poll(4, 2, 1000, &Value::Null).await.unwrap()["capture"],
+            Value::Null
+        );
+        let state = mobile(&app, json!({"action":"poll","token":"phone"}))
+            .await
+            .unwrap();
+        assert_eq!(state["capture"], Value::Null);
+
+        // The desktop rounded up by 100 ms. Deliver the shot, but let
+        // neither the estimate nor a retry extend the four-second limit.
+        assert_eq!(poll(5, 3, 5100, &Value::Null).await.unwrap()["capture"], 3);
+        let state = mobile(&app, json!({"action":"poll","token":"phone"}))
+            .await
+            .unwrap();
+        assert_eq!(state["capture"]["expires"], 5000);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(
+            poll(6, 3, 5100, &Value::Null).await.unwrap()["capture"],
+            Value::Null
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -815,7 +1061,11 @@ mod tests {
             assert!(
                 phone(
                     State(app.clone()),
-                    axum::Json(Phone::Poll { token, seen: None })
+                    axum::Json(Phone::Poll {
+                        token,
+                        camera: None,
+                        seen: None
+                    })
                 )
                 .await
                 .is_err()

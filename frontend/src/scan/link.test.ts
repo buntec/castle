@@ -1,5 +1,14 @@
 import {expect, jest, test} from 'bun:test';
-import {Ended, Receiver, nextRead, shotAction, watch, type Intent, type Status} from './link';
+import {
+  Ended,
+  PhoneShutter,
+  Receiver,
+  nextRead,
+  shotAction,
+  watch,
+  type Intent,
+  type Status,
+} from './link';
 import type {Page} from './pages';
 
 const intent: Intent = {mode: 'single', epoch: 4};
@@ -86,6 +95,96 @@ test('an accepted one-shot survives an epoch change, a cancelled one differs fro
   expect(shotAction(shot, {...state, epoch: 4, receipt: {seq: 2, accepted: true}})).toBe(
     'accepted',
   );
+});
+
+test('the phone consumes capture numbers once, even when a reply is too late', () => {
+  const shutter = new PhoneShutter();
+  let shots = 0;
+  const shoot = () => shots++;
+  const state = {...intent, pending: false, clock: 100};
+  const request = (id: number) => ({...state, capture: {id, version: 1, expires: 4100}});
+  expect(shutter.report(intent.epoch, 'ready', shoot)).toBe(true);
+  expect(shutter.report(intent.epoch, 'ready', shoot)).toBe(false);
+  shutter.receive(request(2), 100);
+  shutter.receive(request(2), 120);
+  shutter.receive(request(1), 10);
+  expect(shots).toBe(1);
+  shutter.receive(request(3), 4000);
+  shutter.receive(request(3), 10);
+  shutter.receive({...request(4), clock: 4100}, 0);
+  shutter.receive({...request(5), epoch: 3}, 0);
+  shutter.receive({...request(6), pending: true}, 0);
+  shutter.receive({...request(7), mode: 'pause'}, 0);
+  expect(shots).toBe(1);
+  shutter.receive({...request(8), mode: 'append'}, 2000);
+  expect(shots).toBe(2);
+});
+
+test('a failed send only affects the current camera attempt', () => {
+  const shutter = new PhoneShutter();
+  const shoot = () => {};
+  function fail() {
+    shutter.report(4, 'capturing', shoot);
+    shutter.report(4, 'sending', shoot);
+    shutter.sendFailed(4);
+    shutter.report(4, 'ready', shoot);
+    expect(shutter.camera?.state).toBe('failed');
+    expect(shutter.hasSendFailure(4)).toBe(true);
+  }
+  function ready(epoch: number) {
+    shutter.report(epoch, 'ready', shoot);
+    expect(shutter.camera?.state).toBe('ready');
+    expect(shutter.hasSendFailure(epoch)).toBe(false);
+  }
+
+  fail();
+  // A new Auto exposure can return to ready without ever sending a page.
+  shutter.report(4, 'capturing', shoot);
+  ready(4);
+  fail();
+  shutter.report(4, 'starting', shoot);
+  ready(4);
+  fail();
+  shutter.reset();
+  ready(4);
+  fail();
+  expect(shutter.hasSendFailure(5)).toBe(false);
+  ready(5);
+  shutter.sendFailed(4);
+  ready(5);
+});
+
+test('mount, reconnect, camera changes and local shots cannot replay a shutter request', () => {
+  const shutter = new PhoneShutter();
+  let shots = 0;
+  const shoot = () => shots++;
+  const request = (id: number, version: number) => ({
+    ...intent,
+    pending: false,
+    clock: 100,
+    capture: {id, version, expires: 4100},
+  });
+  shutter.receive(request(1, 1), 0);
+  shutter.report(4, 'ready', shoot);
+  shutter.receive(request(1, 1), 0);
+  shutter.reset();
+  shutter.receive(request(2, 1), 0);
+  shutter.report(4, 'ready', shoot);
+  shutter.receive(request(3, 1), 0);
+  expect(shots).toBe(0);
+  let id = 4;
+  for (const state of ['paused', 'error', 'starting', 'capturing', 'sending'] as const) {
+    const before = shutter.camera!.version;
+    shutter.report(4, state, shoot);
+    const during = request(id++, shutter.camera!.version);
+    shutter.receive(during, 0);
+    shutter.report(4, 'ready', shoot);
+    shutter.receive(during, 0);
+    shutter.receive(request(id++, before), 0);
+  }
+  expect(shots).toBe(0);
+  shutter.receive(request(id++, shutter.camera!.version), 0);
+  expect(shots).toBe(1);
 });
 
 const ready: Status = {approved: true, connected: true, seconds: 90};

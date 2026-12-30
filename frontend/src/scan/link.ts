@@ -9,6 +9,75 @@ export const PHONE = '/api/scan/phone';
 export const DESKTOP = '/api/scan';
 const RETRY_MS = 700;
 
+export type CameraState =
+  | 'starting'
+  | 'paused'
+  | 'error'
+  | 'ready'
+  | 'failed'
+  | 'capturing'
+  | 'sending';
+export type CameraReport = {epoch: number; version: number; state: CameraState};
+export type CaptureRequest = {id: number; version: number; expires: number};
+
+// A shutter belongs to the connection, not the keyed viewfinder. Each ready
+// interval gets a new version, even after a brief interruption or a local
+// shot that finishes before the desktop sees the busy state.
+export class PhoneShutter {
+  private version = 0;
+  private last = 0;
+  private shoot?: () => void;
+  private failedEpoch?: number;
+  camera?: CameraReport;
+
+  reset() {
+    this.camera = undefined;
+    this.shoot = undefined;
+    this.failedEpoch = undefined;
+  }
+
+  sendFailed(epoch: number) {
+    if (this.camera?.epoch === epoch) this.failedEpoch = epoch;
+  }
+
+  hasSendFailure(epoch: number) {
+    return this.failedEpoch === epoch;
+  }
+
+  report(epoch: number, state: CameraState, shoot: () => void) {
+    // A new exposure supersedes a seal failure even if Auto rejects the
+    // frame before it reaches the sender. A restart also ends that attempt.
+    if (this.camera?.epoch !== epoch || (state !== 'ready' && state !== 'sending'))
+      this.failedEpoch = undefined;
+    if (state === 'ready' && this.hasSendFailure(epoch)) state = 'failed';
+    this.shoot = shoot;
+    if (this.camera?.epoch === epoch && this.camera.state === state) return false;
+    this.camera = {epoch, state, version: ++this.version};
+    return true;
+  }
+
+  receive(
+    state: Intent & {capture: CaptureRequest | null; clock: number; pending: boolean},
+    elapsed: number,
+  ) {
+    const {capture} = state;
+    if (!capture || capture.id <= this.last) return;
+    this.last = capture.id;
+    // Include the whole poll round trip as an upper bound on reply age.
+    // Neither device's wall clock needs to agree with the relay.
+    if (
+      !state.pending &&
+      state.mode !== 'pause' &&
+      this.camera?.epoch === state.epoch &&
+      this.camera.version === capture.version &&
+      (this.camera.state === 'ready' || this.camera.state === 'failed') &&
+      state.clock + elapsed < capture.expires
+    ) {
+      this.shoot?.();
+    }
+  }
+}
+
 export type Intent = {epoch: number; mode: Mode};
 type Pending = {pending: number | null; connected: boolean};
 
