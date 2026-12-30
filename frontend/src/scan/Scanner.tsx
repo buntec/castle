@@ -767,20 +767,22 @@ export function Viewfinder({
                 vectorEffect="non-scaling-stroke"
               />
             ) : (
-              <rect
-                x="4%"
-                y="4%"
-                width="92%"
-                height="92%"
-                fill="none"
-                // The table is usually dark, whatever the theme.
-                stroke="var(--color-on-dark)"
-                strokeOpacity={0.7}
-                filter="drop-shadow(0 0 2px var(--color-overlay))"
-                strokeWidth={2}
-                strokeDasharray="8 8"
-                vectorEffect="non-scaling-stroke"
-              />
+              // Light dashes on a dark line show on any table, in both themes.
+              ['var(--color-on-light)', 'var(--color-on-dark)'].map((stroke, i) => (
+                <rect
+                  key={stroke}
+                  x="4%"
+                  y="4%"
+                  width="92%"
+                  height="92%"
+                  fill="none"
+                  stroke={stroke}
+                  strokeOpacity={i ? 0.8 : 0.4}
+                  strokeWidth={2}
+                  strokeDasharray={i ? '8 8' : undefined}
+                  vectorEffect="non-scaling-stroke"
+                />
+              ))
             )}
           </svg>
         )}
