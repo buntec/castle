@@ -284,9 +284,9 @@ With the phone on a stand, the computer tells you when to change the page.
 #### Auto capture with a phone
 
 The desktop panel and the phone show the same **Auto capture** switch. Use
-either one. If both change at about the same time, the later change wins. If a slow
-connection leaves it unclear whether Auto capture paused before or after you
-turned it on, it stays paused.
+either one. If both change at about the same time, the later change wins. If a
+slow connection leaves it unclear whether Auto capture paused before or after
+you turned it on, it stays paused.
 
 | What happens | Auto capture |
 | --- | --- |
@@ -338,7 +338,8 @@ Select a thumbnail to stop the camera and edit that page. **Back**
 returns to the selected source. Castle remembers the device, resolution
 request, mirror and timer settings for this scan. Turn the torch back on
 if needed. With **This camera**, also turn **Auto capture** back on. With a
-phone, it [resumes by itself](#auto-capture-with-a-phone). The strip shows the original captures.
+phone, it [resumes by itself](#auto-capture-with-a-phone). The strip shows the
+original captures.
 Escape cancels a crop or one-shot capture, then returns from the editor
 to the source. At the source, Escape asks before discarding unsaved work.
 **Close scan** goes directly to that prompt.
@@ -487,8 +488,7 @@ once for each, titled **Document 1 of 3** and so on:
   documents. If **Auto capture** was on, it resumes by itself with the next
   sheet. It doesn't take the last sheet the desktop accepted again. Remove
   or replace it for the next capture. If the panel says **Auto capture
-  paused**, for example because a transfer was interrupted, turn it
-  back on.
+  paused**, for example because a transfer was interrupted, turn it back on.
   The camera settings, preferred preset, filing details, paper, quality,
   searchable PDF choice and languages, background OCR setting and choice
   to keep originals carry over within this batch.

@@ -162,8 +162,8 @@ technology and any simulated conditions with the results.
   after the PDF arrives. Retry with **Save and scan next**. Check that
   the phone stays paired and the undo history is empty. With **Auto
   capture** on and the last sheet still in view, check that it resumes
-  and doesn't capture the sheet again. Replace the sheet, check the fresh PDF name
-  and confirm that a final **Save** ends pairing.
+  and doesn't capture the sheet again. Replace the sheet, check the fresh PDF
+  name and confirm that a final **Save** ends pairing.
 - Search for “Jasmine” and check both words in page order in a searchable
   download. Repeat without OCR tools and verify ordinary save, download
   and **Add files** still work.
