@@ -1,9 +1,10 @@
 // Run alongside just dev. Start with one local page so we can exercise
 // review and Save without real camera access, a tailnet or store uploads.
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { chromium, firefox } from 'playwright';
 
-const browser = await chromium.launch();
+const engine = process.argv.includes('--firefox') ? firefox : chromium;
+const browser = await engine.launch();
 const page = await browser.newPage();
 page.setDefaultTimeout(7000);
 const button = (name: string) => page.getByRole('button', { name, exact: true });

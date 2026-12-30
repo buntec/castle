@@ -102,7 +102,9 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const workspace = useRef<HTMLElement>(null);
   const refocus = useRef(false);
   const phoneView = phone && pairing.approved && !paused;
-  useLayoutEffect(() => {
+  // Returning from Save mounts a new dialog. Wait for its showModal()
+  // effect so native initial focus cannot move back to the source selector.
+  useEffect(() => {
     if (phoneView) workspace.current?.focus();
   }, [phoneView, placement]);
   useLayoutEffect(() => {
