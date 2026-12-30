@@ -571,7 +571,7 @@ folder can still occupy the name.
 | --- | --- |
 | Camera access denied or no permission prompt | Open Castle on localhost on the host or over HTTPS on the phone. Allow the site in the browser and the browser in system camera settings, then choose **Retry**. |
 | Auto capture stalls or skips a similar page | Use a dark, plain background and even light. Move glare off the print, uncover the corners and check the last thumbnail before using **Capture**. |
-| Space or N does nothing, or presses a button | Click an empty spot in the phone panel, or the preview of **This camera**. Wait for **Phone connected** before the first page, and for the rising notes or **Received capture** before each next one. Castle ignores earlier presses. |
+| Space or N does nothing, or presses a button | Click an empty spot in the phone panel, or the preview of **This camera**. Wait for **Phone connected** before the first page, and for the rising notes or **Received capture** before each next one. Castle ignores Space before that. N needs at least one page in the scan. |
 | **Auto capture** switched itself off | The panel [says why](#auto-capture-with-a-phone). Fix that, then turn it back on. |
 | The phone locks or pairing ends mid-scan | Keep the desktop scan open, choose **New QR code** and [pair again](#connection-and-pairing-time). Your pages stay. Check the phone's [screen lock settings](#watch-the-paper-not-the-phone). |
 | **Signed out** while scanning | Sign in again in another tab of the same browser. Back in the scan, choose **New QR code**. |
