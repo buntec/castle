@@ -1,7 +1,7 @@
 import {expect, test} from 'bun:test';
 import {boundary, distance, grayscale, type Corners} from './boundary';
 import {analyze, detect, type Detection} from './detection';
-import {announceStatus, Guide} from './guidance';
+import {announceStatus, cancelAutomatic, Guide} from './guidance';
 
 const portrait: Corners = [
   {x: 132, y: 16},
@@ -85,6 +85,14 @@ test('quality and OCR warnings use the sheet in original pixels', () => {
   expect(detect(frame(blurred))!.hint).toBe('Check focus and text contrast');
   const nearEdge = portrait.map(({x, y}) => ({x, y: y - 10})) as Corners;
   expect(detect(frame(scene(nearEdge)))!.hint).toBe('Move back to leave room around the edges');
+});
+
+test('pausing Auto on Undo preserves a simultaneous manual exposure or countdown', () => {
+  const page = detect(frame())!;
+  expect(cancelAutomatic(page)).toBeNull();
+  expect(cancelAutomatic(null)).toBeNull();
+  expect(cancelAutomatic(0)).toBe(0);
+  expect(cancelAutomatic(3)).toBe(3);
 });
 
 test('motion, missing samples, quality and pauses restart the steady interval', () => {

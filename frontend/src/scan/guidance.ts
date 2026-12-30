@@ -8,6 +8,12 @@ export type Guidance = {
   capture: boolean;
 };
 
+// Manual requests are countdowns, including zero for an immediate shot.
+// Pausing Auto must only discard a request made by the detector.
+export function cancelAutomatic(request: Detection | number | null) {
+  return typeof request === 'number' ? request : null;
+}
+
 export const searching: Guidance = {
   state: 'Searching',
   hint: 'Show all four edges against a darker background',

@@ -15,7 +15,7 @@ import {Camera, Settings, Undo2, X} from 'lucide-react';
 import {readStored, writeStored} from '../storage';
 import {CAMERA_KEY, resolutions, useCamera} from './camera';
 import {inspectCapture, type Detection} from './detection';
-import {announceStatus, Guide} from './guidance';
+import {announceStatus, cancelAutomatic, Guide} from './guidance';
 import {useGuidance} from './useGuidance';
 import {capture, insertionLimit, type Edits, type Page} from './pages';
 import {
@@ -470,7 +470,8 @@ export function Viewfinder({
     if (count < previousCount.current || pause !== previousPause.current) {
       const message = count < previousCount.current ? 'Capture undone' : '';
       setFeedback([message, auto && 'Auto capture paused.'].filter(Boolean).join(' · '));
-      setRequest(null);
+      // The phone can receive Undo and a new manual shutter in one poll.
+      setRequest(count < previousCount.current ? null : cancelAutomatic);
       setAuto(false);
     }
     previousCount.current = count;
@@ -655,7 +656,7 @@ export function Viewfinder({
                 value={auto}
                 onChange={(value) => {
                   setAuto(value);
-                  if (!value && typeof request === 'object') setRequest(null);
+                  if (!value) setRequest(cancelAutomatic);
                 }}
                 labelTooltip="Turn on for continuous capture once steady. Turn off to pause. Remove each page before showing the next. The timer applies only to manual shots. For sharper text, move closer or raise the resolution."
               />
