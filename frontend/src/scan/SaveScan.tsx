@@ -34,9 +34,11 @@ import {
   type SaveProgress,
 } from './save';
 
-export function useBatch(onBack: () => void) {
+// Choices for the whole batch, and a name for the document to save next.
+export function useBatch(document: string | undefined, onBack: () => void) {
   const [open, setOpen] = useState(false);
-  const [name, setName] = useState<string | null>(null);
+  // Going back can put another document first. It gets a name of its own.
+  const [names, setNames] = useState<Record<string, string>>({});
   const [paper, setPaper] = useState<Paper>('Auto');
   const [quality, setQuality] = useState<Quality>('High');
   const [keep, setKeep] = useState(false);
@@ -47,8 +49,10 @@ export function useBatch(onBack: () => void) {
   const filing = useFiling('/Scans', open);
   return {
     open,
-    name,
-    setName,
+    name: (document && names[document]) ?? null,
+    setName: (name: string) => {
+      if (document) setNames((names) => ({...names, [document]: name}));
+    },
     paper,
     setPaper,
     quality,
@@ -60,17 +64,15 @@ export function useBatch(onBack: () => void) {
     searchable,
     setSearchable,
     scanLanguages,
-    show: () => {
-      if (name == null) setName(scanName());
-      setOpen(true);
-    },
+    show: () => setOpen(true),
     back: () => {
       setOpen(false);
       onBack();
     },
-    reset: () => {
-      setOpen(false);
-      setName(null);
+    // Stay open while documents of the same scan are left.
+    saved: (more: boolean) => {
+      setOpen(more);
+      if (!more) setNames({});
       filing.nextDocument();
     },
   };
@@ -107,15 +109,25 @@ function usePdf(pages: Page[], paper: Paper, quality: Quality) {
   return {...document, first: result.images?.[0], page, retry: () => setAttempt((n) => n + 1)};
 }
 
+// Mount with the document's ID as key, so nothing about one upload, its
+// retries or its preview reaches the next document.
 export function SaveScan({
   pages,
+  number,
+  total: count,
+  receipt,
   batch,
   onSaved,
 }: {
   pages: Page[];
+  number: number;
+  total: number;
+  receipt?: string; // What the previous document was saved as.
   batch: ReturnType<typeof useBatch>;
   onSaved: (next: boolean, message: string) => void;
 }) {
+  const more = number < count;
+  const title = count > 1 ? `Document ${number} of ${count}` : 'Save scan';
   const {filing, paper, quality, keep} = batch;
   const {options, info} = filing;
   const pdf = usePdf(pages, paper, quality);
@@ -137,6 +149,7 @@ export function SaveScan({
   const form = useRef<HTMLElement>(null);
   const focusName = () => form.current?.querySelector('input')?.focus();
   useLayoutEffect(() => {
+    if (batch.name == null) batch.setName(scanName());
     focusName();
     return () => controller.current?.abort();
   }, []);
@@ -183,7 +196,6 @@ export function SaveScan({
       form.current.scrollTop = 0;
       return;
     }
-    batch.reset();
     const extra = keep
       ? ` and ${pages.length} original capture${pages.length === 1 ? '' : 's'}`
       : '';
@@ -195,7 +207,7 @@ export function SaveScan({
   return (
     <Dialog
       isOpen
-      aria-label="Save scan"
+      aria-label={title}
       variant="fullscreen"
       padding={0}
       onOpenChange={(open) => {
@@ -214,7 +226,7 @@ export function SaveScan({
         }}>
         <HStack hAlign="between" vAlign="center">
           <Button label="Back" isDisabled={!!progress} onClick={batch.back} />
-          <Text weight="medium">Save scan</Text>
+          <Text weight="medium">{title}</Text>
           <Text>
             {pages.length} {pages.length === 1 ? 'page' : 'pages'}
           </Text>
@@ -224,6 +236,7 @@ export function SaveScan({
           inert={!!progress}
           style={{overflow: 'auto', padding: 'var(--spacing-1)'}}>
           <VStack gap={3}>
+            {receipt && <output style={{overflowWrap: 'anywhere'}}>{receipt}</output>}
             {failure && !progress && (
               <Banner
                 status="error"
@@ -343,13 +356,15 @@ export function SaveScan({
               <Button label="Cancel upload" onClick={() => controller.current?.abort()} />
             ) : (
               <>
+                {!more && (
+                  <Button
+                    label="Save and scan next"
+                    isDisabled={!ready}
+                    onClick={() => void save(true)}
+                  />
+                )}
                 <Button
-                  label="Save and scan next"
-                  isDisabled={!ready}
-                  onClick={() => void save(true)}
-                />
-                <Button
-                  label={failure ? 'Retry' : 'Save'}
+                  label={failure ? 'Retry' : more ? 'Save and continue' : 'Save'}
                   variant="primary"
                   isDisabled={!ready}
                   onClick={() => void save(false)}

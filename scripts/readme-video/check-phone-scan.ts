@@ -72,6 +72,7 @@ try {
   const requests = new Map<number, string>();
   let pending: number | null = 1;
   const forgotten: number[] = [];
+  const intents = new Set<string>(); // Each epoch and mode the desktop asked for.
   let busy: number | undefined;
   let stage = 'requested';
   let connected = true;
@@ -97,6 +98,7 @@ try {
     }
     if (action === 'close') closes++;
     if (action !== 'poll') return route.fulfill({ json: {} });
+    intents.add(`${epoch} ${mode}`);
     if (receipt?.seq === pending) pending = null;
     if (forget !== undefined) forgotten.push(forget);
     if (capture) {
@@ -130,7 +132,8 @@ try {
   );
   await page.route('**/api/ocr/scan-pdf?*', async route => {
     await heartbeat();
-    const text = Buffer.from('First page\fSecond page\f');
+    const pages = route.request().postDataBuffer()!.toString('latin1').match(/\/Type\s*\/Page\b/g)!;
+    const text = Buffer.from('Printed page\f'.repeat(pages.length));
     await route.fulfill({
       headers: { 'x-castle-preview-bytes': String(text.length) },
       body: Buffer.concat([text, route.request().postDataBuffer()!]),
@@ -156,7 +159,7 @@ try {
   const small = { width: 360, height: 400 };
   const checkFit = async (small: { width: number; height: number }, status: string) => {
     await page.setViewportSize(small);
-    for (const control of [text(status), button('Capture'), button('Disconnect'), button('Edit page 1'), button('Save'), page.getByRole('switch', { name: 'Sounds' })]) {
+    for (const control of [text(status), button('Capture'), button('Disconnect'), button('Next document'), page.getByRole('button', { name: /^Edit page 1/ }), button('Save'), page.getByRole('switch', { name: 'Sounds' })]) {
       const box = (await control.boundingBox())!;
       assert(box.y >= 0 && box.y + box.height <= small.height, `${control} at ${JSON.stringify(box)}`);
       if (await control.isEnabled()) await control.click({ trial: true });
@@ -336,8 +339,44 @@ try {
   await text('Received capture 5').waitFor();
   await ready();
   forgotten.length = 0;
+
+  // N during a shot applies after that page, and never touches the link.
+  // A click on Capture leaves N and Space to the panel.
+  intents.clear();
+  stage = 'requested';
+  await button('Capture').click();
+  await page.getByText('Requesting capture…').waitFor();
+  stage = 'capturing';
+  await page.getByText('Capturing on phone…').waitFor();
+  await page.keyboard.press('n');
+  await page.getByText('After this page: Doc 2', { exact: true }).waitFor();
+  stage = 'sending';
+  pending = 6;
+  await text('Received capture 6').waitFor();
+  assert.equal(await page.getByText('Doc 1', { exact: true }).count(), 0);
+  stage = 'ready';
+  await ready();
+  const boundary = page.getByText('Next page: Doc 2', { exact: true });
+  await boundary.waitFor();
+  await page.keyboard.press('n');
+  await boundary.waitFor({ state: 'hidden' });
+  await button('Next document').click();
+  await boundary.waitFor();
+  await checkFit(small, 'Phone connected');
+  await checkFit({ width: 640, height: 360 }, 'Phone connected');
+  pending = 7;
+  await text('Received capture 7').waitFor();
+  await button('Edit page 4, document 2 page 1 of 1').waitFor();
+  await boundary.waitFor({ state: 'hidden' });
+  assert.equal(intents.size, 1);
+
   await button('Save').click();
+  await page.getByText('Document 1 of 2', { exact: true }).waitFor();
   await page.getByRole('checkbox', { name: 'Save as searchable PDF' }).click();
+  await page.getByRole('region', { name: 'Recognized text' }).waitFor();
+  await button('Save and continue').click();
+  await page.getByText('Document 2 of 2', { exact: true }).waitFor();
+  assert.equal(closes, 0);
   await page.getByRole('region', { name: 'Recognized text' }).waitFor();
   await button('Save and scan next').click();
   await ready();
@@ -347,7 +386,7 @@ try {
   stage = 'capturing';
   await space();
   await page.getByText('Capturing on phone…').waitFor();
-  assert.equal(requests.size, 9);
+  assert.equal(requests.size, 10);
   assert.deepEqual(forgotten, []);
   // The switch holds for the next pairing, even if storage refuses it.
   await page.evaluate(() => {
