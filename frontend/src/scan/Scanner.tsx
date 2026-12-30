@@ -102,6 +102,10 @@ export default function Scanner({onClose}: {onClose: () => void}) {
     // It ended without a page, or gave way to another shot.
     setEarly((early) => (early?.shot === underway ? early : undefined));
   }, [underway]);
+  // Undo would take the page before this shot. The arrival then hides the
+  // loss, and nothing brings that page back. Unlike Save, wait even while
+  // reconnecting, as the page can still arrive.
+  const shooting = pairing.underway !== undefined;
   const canSplit = !paused && !placement && pages.length > 0 && (!phone || !!pairing.approved);
   const upcoming = saved.length + groups.length + (early?.starts ? 2 : 1);
   // Announce a cancelled request only while its document number holds.
@@ -193,7 +197,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   }
 
   function restore() {
-    if (!history.length) return;
+    if (!history.length || shooting) return;
     const previous = undo(review, editing);
     const kept = new Set(previous.review.pages.map((page) => page.id));
     if (pages.some((page) => !kept.has(page.id))) pairing.removed(previous.review.pages);
@@ -294,7 +298,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
       size="sm"
       isIconOnly
       icon={<Icon icon={Undo2} />}
-      isDisabled={!history.length}
+      isDisabled={!history.length || shooting}
       onClick={restore}
     />
   );
@@ -346,7 +350,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             </>
           ) : selected ? (
             <>
-              {crop ? <Text>Crop</Text> : <Button label="Back" onClick={stepBack} />}
+              {crop ? <Text>Crop</Text> : <Button label="Back" style={{flex: 'none'}} onClick={stepBack} />}
               <output tabIndex={-1} ref={position}>
                 Page {selectedIndex + 1} of {pages.length}
                 {saved.length + groups.length > 1 &&
@@ -442,7 +446,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
                 saved={saved.length}
                 next={
                   starts && !selected
-                    ? `${early ? 'After this page' : 'Next page'}: Doc ${upcoming}`
+                    ? `${early ? 'After this page' : 'Next page'}: Doc\u00a0${upcoming}`
                     : undefined
                 }
                 selected={selected}
@@ -763,17 +767,22 @@ export function Viewfinder({
                 vectorEffect="non-scaling-stroke"
               />
             ) : (
-              <rect
-                x="4%"
-                y="4%"
-                width="92%"
-                height="92%"
-                fill="none"
-                stroke={color}
-                strokeWidth={2}
-                strokeDasharray="8 8"
-                vectorEffect="non-scaling-stroke"
-              />
+              // Light dashes on a dark line show on any table, in both themes.
+              ['var(--color-on-light)', 'var(--color-on-dark)'].map((stroke, i) => (
+                <rect
+                  key={stroke}
+                  x="4%"
+                  y="4%"
+                  width="92%"
+                  height="92%"
+                  fill="none"
+                  stroke={stroke}
+                  strokeOpacity={i ? 0.8 : 0.4}
+                  strokeWidth={2}
+                  strokeDasharray={i ? '8 8' : undefined}
+                  vectorEffect="non-scaling-stroke"
+                />
+              ))
             )}
           </svg>
         )}

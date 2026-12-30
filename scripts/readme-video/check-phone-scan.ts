@@ -485,9 +485,54 @@ try {
   await page.getByText('Phone sending page…').waitFor();
   await page.keyboard.press('n');
   await page.getByText('Next page: Doc 3', { exact: true }).waitFor();
+  // A press after the arrival waits until the phone is ready. Past its
+  // deadline it sends nothing, as the sheet may have changed.
+  const before = requests.size;
+  const undoable = () => button('Undo').isEnabled();
+  assert(await undoable());
+  await record();
+  await space();
+  await page.getByText('Requesting capture…').waitFor();
+  assert(!(await undoable()));
+  assert(await button('Save').isDisabled());
+  await page.waitForTimeout(3500);
+  await page.getByText('Requesting capture…').waitFor();
+  await expired.waitFor();
+  assert.deepEqual((await record()).tones, failed);
+  assert(await undoable());
+  local = 'ready';
+  await ready();
+  await page.waitForTimeout(300);
+  assert.equal(requests.size, before);
+  local = undefined;
+  sheet = 8;
+  await page.getByText('Phone sending page…').waitFor();
+  // It counts as a shot at once, for Undo and for N. A split requested
+  // before it starts with its page, and N now asks for another one.
+  await space();
+  await page.keyboard.press('Control+z');
+  await button('Edit page 5, document 2 page 2 of 2').waitFor();
+  await page.keyboard.press('n');
+  const second = page.getByText('After this page: Doc 4', { exact: true });
+  await second.waitFor();
+  assert.equal(requests.size, before);
+  stage = 'requested';
+  busy = undefined;
+  for (let i = 0; i < 50 && requests.size === before; i++) await page.waitForTimeout(50);
   stage = 'capturing';
   await page.getByText('Capturing on phone…').waitFor();
+  assert.equal(requests.size, before + 1);
+  await second.waitFor();
+  await page.keyboard.press('n');
   await page.getByText('Next page: Doc 3', { exact: true }).waitFor();
+  // Undo during a shot would take the page before it, also while a poll fails.
+  assert(!(await undoable()));
+  await page.route('**/api/scan', route => route.abort(), { times: 1 });
+  await page.getByText('Reconnecting…').first().waitFor();
+  assert(!(await undoable()));
+  await page.keyboard.press('Control+z');
+  await page.getByText('Capturing on phone…').waitFor();
+  await button('Edit page 5, document 2 page 2 of 2').waitFor();
   stage = 'sending';
   await page.getByText('Phone sending page…').waitFor();
   pending = 9;
@@ -561,7 +606,7 @@ try {
   stage = 'capturing';
   await space();
   await page.getByText('Capturing on phone…').waitFor();
-  assert.equal(requests.size, 11);
+  assert.equal(requests.size, 12);
   assert.deepEqual(forgotten, []);
   // The switch holds for the next pairing, even if storage refuses it.
   await page.evaluate(() => {
