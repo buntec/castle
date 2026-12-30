@@ -158,7 +158,7 @@ function connect(
         const retrySeq = shot?.body && !shot.upload ? shot.seq : undefined;
         const started = performance.now();
         const {changes} = auto;
-        const report = guidance.take();
+        const carried = guidance.take();
         const res = await request(
           PHONE,
           {
@@ -166,16 +166,16 @@ function connect(
             token,
             // Guidance changes nothing here, so the relay would hold the
             // reply. Under a stream of hints, none would ever arrive.
-            seen: report ? undefined : seen,
+            seen: carried ? undefined : seen,
             camera: shutter.camera,
-            guidance: report,
+            guidance: carried,
             auto: changes,
           },
           signal,
         );
         const state: State = await res.json();
         signal.throwIfAborted();
-        guidance.done(report);
+        guidance.done(carried);
         auto.receive(state, changes, started);
         const action = shot && shotAction(shot, state, retrySeq);
         const active = state.connected && state.approved && state.mode !== 'pause';
