@@ -379,6 +379,8 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   );
 }
 
+const SENT = 'Captured';
+
 export function Viewfinder({
   guide,
   captureSettings,
@@ -488,7 +490,7 @@ export function Viewfinder({
     onCapture(page, detection && {...detection, captureId: page.id});
     const pause = auto && !detection;
     if (pause) setAuto(false);
-    const feedback = paired ? 'Captured' : `Captured page ${count + 1}`;
+    const feedback = paired ? SENT : `Captured page ${count + 1}`;
     setFeedback(feedback + (pause ? ' · No outline. Auto capture paused.' : ''));
   });
 
@@ -641,7 +643,8 @@ export function Viewfinder({
           style={{textAlign: 'center', color: !notice && !busy ? color : undefined}}>
           {status}
         </output>
-        <Announcement text={status} immediate={!!notice} />
+        {/* On a paired phone, the desktop's receipt says so. */}
+        <Announcement text={feedback === SENT ? '' : status} immediate={!!notice} />
         {warning && (
           <output role="alert" style={{textAlign: 'center'}}>
             {warning}

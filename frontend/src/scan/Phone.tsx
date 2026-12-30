@@ -65,11 +65,18 @@ function connect(
   const shutter = new PhoneShutter();
   let count = 0;
   let notice = '';
+  let view = '';
   // Undo can reinstate the last page. Retain only its tiny detection
   // grids, never the image, until another receipt or disconnect.
   let last: {seq: number; removed?: Guide['last']} | undefined;
   let pause = 0;
 
+  // A notice belongs to the view it appeared in. Don't repeat it after a
+  // pause or reconnect, but keep one that arrives with the change.
+  function show(next: string) {
+    if (next !== view) notice = '';
+    view = next;
+  }
   function clear() {
     shot?.upload?.abort();
     shot = undefined;
@@ -133,6 +140,8 @@ function connect(
         const state: State = await res.json();
         signal.throwIfAborted();
         const action = shot && shotAction(shot, state, retrySeq);
+        const active = state.connected && state.approved && state.mode !== 'pause';
+        show(active ? 'camera' : state.connected ? 'paused' : 'offline');
         if (shot && action === 'accepted') {
           count++;
           // A late shot cancelled by Save must not displace the sheet
@@ -159,7 +168,7 @@ function connect(
           last.removed = undefined;
           notice = 'Capture restored on desktop';
         }
-        if (!state.connected || !state.approved || state.mode === 'pause') {
+        if (!active) {
           shutter.reset();
           update(null);
           notify(
@@ -232,6 +241,7 @@ function connect(
         return state;
       },
       () => {
+        show('offline');
         shutter.reset();
         update(null);
         notify('Connection interrupted · Reconnecting…');
@@ -278,6 +288,9 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
     setMessage(message);
   }
   const mode = camera?.state.mode === 'single' ? 'One shot requested' : 'Connected';
+  const text = fragment ? 'Send captures to this desktop scan?' : message;
+  // The desktop's receipt follows a shot. Only a stuck transfer needs action.
+  const quiet = camera?.busy && !camera.stuck;
   return (
     <main
       style={{
@@ -298,6 +311,7 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
           />
         )}
       </HStack>
+      <Announcement text={quiet ? '' : camera ? camera.notice || mode : text} immediate />
       {camera ? (
         <section
           style={{
@@ -308,11 +322,6 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
           <output aria-hidden="true">
             {mode} · {camera.notice || 'Ready to send'}
           </output>
-          {/* The desktop's receipt follows. Only a stuck transfer needs action. */}
-          <Announcement
-            text={camera.busy && !camera.stuck ? '' : camera.notice || mode}
-            immediate
-          />
           <Viewfinder
             key={camera.state.epoch}
             guide={guide}
@@ -331,7 +340,7 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
         </section>
       ) : (
         <VStack hAlign="center" vAlign="center" gap={3}>
-          <output>{fragment ? 'Send captures to this desktop scan?' : message}</output>
+          <output aria-hidden="true">{text}</output>
           {fragment && (
             <Button
               variant="primary"

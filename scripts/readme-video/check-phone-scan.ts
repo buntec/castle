@@ -153,16 +153,19 @@ try {
   assert.deepEqual((await record()).tones, accepted);
   // The preview gives way so the controls and strip stay on a small window.
   const viewport = page.viewportSize()!;
-  for (const small of [{ width: 360, height: 400 }, { width: 640, height: 360 }]) {
+  const small = { width: 360, height: 400 };
+  const checkFit = async (small: { width: number; height: number }, status: string) => {
     await page.setViewportSize(small);
-    for (const control of [text('Phone connected'), button('Capture'), button('Disconnect'), button('Edit page 1'), button('Save'), page.getByRole('switch', { name: 'Sounds' })]) {
+    for (const control of [text(status), button('Capture'), button('Disconnect'), button('Edit page 1'), button('Save'), page.getByRole('switch', { name: 'Sounds' })]) {
       const box = (await control.boundingBox())!;
       assert(box.y >= 0 && box.y + box.height <= small.height, `${control} at ${JSON.stringify(box)}`);
-      await control.click({ trial: true });
+      if (await control.isEnabled()) await control.click({ trial: true });
     }
-    assert((await lastCapture(1).boundingBox())!.height > 40);
-  }
-  await page.setViewportSize(viewport);
+    assert((await page.getByRole('img', { name: /^Last capture/ }).boundingBox())!.height > 40);
+    await page.setViewportSize(viewport);
+  };
+  await checkFit(small, 'Phone connected');
+  await checkFit({ width: 640, height: 360 }, 'Phone connected');
 
   // A click leaves Space to the shutter. The choice survives a reload.
   const sounds = page.getByRole('switch', { name: 'Sounds' });
@@ -274,6 +277,7 @@ try {
   assert.deepEqual((await record()).spoken, []);
   local = 'paused';
   await text(/Camera paused/).waitFor();
+  await checkFit(small, 'Camera paused · Bring the phone tab to the foreground');
   await settle();
   local = undefined;
   await ready();
@@ -376,6 +380,14 @@ async function checkPhoneCamera() {
   const phone = await browser.newPage();
   phone.setDefaultTimeout(10000);
   await phone.addInitScript(() => {
+    const spoken: string[] = [];
+    Object.assign(window, { spoken });
+    new MutationObserver(changes => {
+      for (const { target } of changes) {
+        const live = target.parentElement?.closest('output:not([aria-hidden])') ?? (target as Element).closest?.('output:not([aria-hidden])');
+        if (live?.textContent) spoken.push(live.textContent);
+      }
+    }).observe(document, { subtree: true, childList: true, characterData: true });
     // Headless browsers refuse real wake locks.
     const locks: { released: boolean }[] = [];
     Object.assign(window, { locks });
@@ -456,11 +468,17 @@ async function checkPhoneCamera() {
   await capture.click();
   await duplicate.waitFor();
   await capture.click();
-  await phone.getByText(/Paused for desktop review · Capture cancelled/).waitFor();
+  await phone.getByText(/Paused for desktop review · Capture cancelled/).first().waitFor();
   epoch = 3;
   await phone.getByRole('switch', { name: 'Auto capture' }).click();
   await duplicate.waitFor();
   assert.deepEqual(uploads, [1, 2]);
+  // Each outcome is announced once, not again after a pause.
+  const spoken = await phone.evaluate(() => (window as unknown as { spoken: string[] }).spoken);
+  assert.deepEqual(spoken.filter(text => /desktop|connected|captured/i.test(text)), [
+    'Send captures to this desktop scan?', 'Connected', 'Desktop received capture 1',
+    'Paused for desktop review · Capture cancelled on desktop', 'Connected',
+  ]);
   // One lock spans the pause for Save and ends with the pairing.
   const locks = () => phone.evaluate(() => (window as unknown as { locks: { released: boolean }[] }).locks);
   assert.deepEqual((await locks()).map(lock => lock.released), [false]);
@@ -474,6 +492,6 @@ async function checkPhoneCamera() {
   assert.deepEqual(uploads, [1, 2, 3, 3]);
   assert.deepEqual(reports.slice(-4), ['capturing', 'sending', 'retrying', 'ready']);
   await phone.getByRole('button', { name: 'Disconnect' }).click();
-  await phone.getByText(/Disconnected/).waitFor();
+  await phone.getByText(/Disconnected/).first().waitFor();
   assert.deepEqual((await locks()).map(lock => lock.released), [true]);
 }
