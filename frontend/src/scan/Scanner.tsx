@@ -773,9 +773,11 @@ export function Viewfinder({
               <Switch
                 label="Auto capture"
                 value={auto}
-                onChange={(value) => {
+                onChange={(value, event) => {
                   setAuto(value);
                   if (!value) setRequest(cancelAutomatic);
+                  // After a click, leave Space and N to the camera.
+                  if (!event.target.matches(':focus-visible')) video?.focus();
                 }}
                 labelTooltip="Turn on for continuous capture once steady. Turn off to pause. Remove each page before showing the next. The timer applies only to manual shots. For sharper text, move closer or raise the resolution."
               />

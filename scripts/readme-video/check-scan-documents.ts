@@ -142,12 +142,11 @@ try {
   // Auto capture stays on across N.
   const auto = page.getByRole('switch', { name: 'Auto capture' });
   await auto.click();
-  await page.locator('video').focus();
   await page.keyboard.press('n');
+  await strip.getByText('Next page: Doc 3').waitFor();
   assert(await auto.isChecked());
   await page.keyboard.press('n');
   await auto.click();
-  await page.locator('video').focus();
   // Repeating an undone first page starts the document again.
   await page.keyboard.press('n');
   await capture(5);
