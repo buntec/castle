@@ -468,7 +468,8 @@ If saving stops, keep this tab open. The PDF goes first. Originals only
 start uploading once Castle confirms the PDF. **Cancel upload** stops
 further uploads. Anything already saved stays in the store, even if the
 reply was lost. If the upload reports that you’re signed out, sign in
-again in another tab. **Retry** sends the files again.
+again in another tab. The scan stays open meanwhile. **Retry** sends the
+files again.
 
 Once the PDF is confirmed, Retry keeps its exact bytes, name, device and
 folder. Paper, quality and searchable PDF settings lock. Retry skips

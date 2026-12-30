@@ -185,8 +185,7 @@ export function SaveScan({
     if (!form.current) return;
     controller.current = null;
     setProgress(null);
-    // A 401 from a background refresh would close the scanner, losing
-    // the originals before the user can sign in again and retry.
+    // Signed out, there is nothing to refresh until the user signs in again.
     if (!result.signedOut) {
       if (result.confirmed) ingest?.refresh();
       if (result.ocr) ocr?.refresh();
