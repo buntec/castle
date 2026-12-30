@@ -1,4 +1,4 @@
-import {useLayoutEffect, useEffectEvent, useRef, useState, type ReactNode} from 'react';
+import {useEffect, useLayoutEffect, useEffectEvent, useRef, useState, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Switch} from '@astryxdesign/core/Switch';
@@ -132,6 +132,7 @@ export function usePhone(
   const current = useRef({epoch: 0, mode});
   const sequence = useRef(0);
   const requested = useRef<CaptureRequest | undefined>(undefined);
+  const waiting = useRef(false); // A press the phone is not yet ready for.
   const clockOffset = useRef(0);
   const receiver = useRef<Receiver | null>(null);
   const link = useRef<ReturnType<typeof watch> | null>(null);
@@ -183,6 +184,7 @@ export function usePhone(
     receiver.current?.cancel();
     cues.current.cancel();
     requested.current = undefined;
+    waiting.current = false;
     setPair((prev) => ({
       ...prev,
       missed: undefined,
@@ -396,7 +398,12 @@ export function usePhone(
     !state.pending &&
     !state.capture &&
     (state.camera?.state === 'ready' || state.camera?.state === 'failed');
+  const underway = state && shotUnderway(state, receipt);
+  // The page is here, but the phone has yet to hear of it.
+  const settling = busy && underway === undefined;
   function capture() {
+    // The sound has just asked for the next page, so don't lose the press.
+    if (settling) waiting.current = true;
     if (!ready || !state?.camera || requested.current || mode === 'pause') return;
     // Estimate relay time from the last reply. Transit time only shortens
     // the four-second delivery window, including on a delayed first poll.
@@ -416,6 +423,12 @@ export function usePhone(
     }));
     void link.current?.refresh();
   }
+
+  useEffect(() => {
+    if (!waiting.current || settling) return;
+    waiting.current = false;
+    capture();
+  });
 
   const text = status(pair, attempt < 0, mode);
   const result =
@@ -583,6 +596,6 @@ export function usePhone(
     removed,
     editorStatus,
     busy,
-    underway: state && shotUnderway(state, receipt),
+    underway,
   };
 }

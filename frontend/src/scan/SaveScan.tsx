@@ -150,7 +150,6 @@ export function SaveScan({
   const focusName = () => form.current?.querySelector('input')?.focus();
   useLayoutEffect(() => {
     if (batch.name == null) batch.setName(scanName());
-    focusName();
     return () => controller.current?.abort();
   }, []);
   const originals = keep ? pages : [];
@@ -265,9 +264,10 @@ export function SaveScan({
               isReadOnly={locked}
               value={batch.name ?? ''}
               onChange={batch.setName}
+              hasAutoFocus
               autoComplete="off"
               labelTooltip="Castle adds .pdf if needed. Suggest name lets you send the top 40% of the first PDF page to Castle for in-memory OCR. Its language choices apply only to naming. Use a different name if this device and folder already have another document at that path."
-              status={error ? {type: 'error', message: error} : undefined}
+              status={error && batch.name != null ? {type: 'error', message: error} : undefined}
             />
             {!locked && !progress && (
               <SuggestName

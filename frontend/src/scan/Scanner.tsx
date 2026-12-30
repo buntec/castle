@@ -102,6 +102,9 @@ export default function Scanner({onClose}: {onClose: () => void}) {
     // It ended without a page, or gave way to another shot.
     setEarly((early) => (early?.shot === underway ? early : undefined));
   }, [underway]);
+  // Undo would take the page before this shot. The arrival then hides the
+  // loss, and nothing brings that page back.
+  const shooting = pairing.busy && pairing.underway !== undefined;
   const canSplit = !paused && !placement && pages.length > 0 && (!phone || !!pairing.approved);
   const upcoming = saved.length + groups.length + (early?.starts ? 2 : 1);
   // Announce a cancelled request only while its document number holds.
@@ -193,7 +196,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   }
 
   function restore() {
-    if (!history.length) return;
+    if (!history.length || shooting) return;
     const previous = undo(review, editing);
     const kept = new Set(previous.review.pages.map((page) => page.id));
     if (pages.some((page) => !kept.has(page.id))) pairing.removed(previous.review.pages);
@@ -294,7 +297,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
       size="sm"
       isIconOnly
       icon={<Icon icon={Undo2} />}
-      isDisabled={!history.length}
+      isDisabled={!history.length || shooting}
       onClick={restore}
     />
   );
@@ -346,7 +349,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             </>
           ) : selected ? (
             <>
-              {crop ? <Text>Crop</Text> : <Button label="Back" onClick={stepBack} />}
+              {crop ? <Text>Crop</Text> : <Button label="Back" style={{flex: 'none'}} onClick={stepBack} />}
               <output tabIndex={-1} ref={position}>
                 Page {selectedIndex + 1} of {pages.length}
                 {saved.length + groups.length > 1 &&
@@ -442,7 +445,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
                 saved={saved.length}
                 next={
                   starts && !selected
-                    ? `${early ? 'After this page' : 'Next page'}: Doc ${upcoming}`
+                    ? `${early ? 'After this page' : 'Next page'}: Doc\u00a0${upcoming}`
                     : undefined
                 }
                 selected={selected}
@@ -769,7 +772,10 @@ export function Viewfinder({
                 width="92%"
                 height="92%"
                 fill="none"
-                stroke={color}
+                // The table is usually dark, whatever the theme.
+                stroke="var(--color-on-dark)"
+                strokeOpacity={0.7}
+                filter="drop-shadow(0 0 2px var(--color-overlay))"
                 strokeWidth={2}
                 strokeDasharray="8 8"
                 vectorEffect="non-scaling-stroke"
