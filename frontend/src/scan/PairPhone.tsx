@@ -23,6 +23,7 @@ import {
   Receiver,
   movedOn,
   nextRead,
+  nextShot,
   shotUnderway,
   type Status,
 } from './link';
@@ -49,6 +50,9 @@ type Pairing = {
   removed?: number;
   shot?: boolean; // The phone started a shot since its last other change.
   retrying?: number; // The page whose last read failed.
+  // Space pressed after a page arrived, but before the phone knows. Counts as
+  // a shot from then on. The deadline on the relay's clock and on ours.
+  queued?: {expires: number; until: number};
   auto?: Auto;
   receipt?: Receiver['receipt'];
   last?: Receiver['last'];
@@ -78,12 +82,13 @@ function Remaining({until}: {until: number}) {
   );
 }
 
-function status({message, qr, state, retrying}: Pairing, stopped: boolean, mode: Mode) {
+function status({message, qr, state, retrying, queued}: Pairing, stopped: boolean, mode: Mode) {
   if (message) return message;
   if (qr) return 'Scan with a phone on your tailnet';
   if (!state?.challenge) return stopped ? 'Phone disconnected' : 'Starting pairing…';
   if (!state.connected) return 'Phone disconnected · Reconnecting…';
   if (!state.approved) return 'Approve only if this matches the phone';
+  if (queued) return 'Requesting capture…';
   if (state.pending) return state.pending === retrying ? RETRYING : 'Receiving page…';
   if (state.capture) return 'Requesting capture…';
   switch (state.camera?.state) {
@@ -132,7 +137,6 @@ export function usePhone(
   const current = useRef({epoch: 0, mode});
   const sequence = useRef(0);
   const requested = useRef<CaptureRequest | undefined>(undefined);
-  const waiting = useRef(false); // A press the phone is not yet ready for.
   const clockOffset = useRef(0);
   const receiver = useRef<Receiver | null>(null);
   const link = useRef<ReturnType<typeof watch> | null>(null);
@@ -141,6 +145,10 @@ export function usePhone(
   const cues = useRef(new Cues());
   const sounds = useSounds(enabled && attempt >= 0);
   const cue = useEffectEvent(sounds.play);
+  // Pairing ended. That also loses a press still waiting for the phone.
+  const cueEnd = useEffectEvent(() =>
+    sounds.play(cues.current.ended() ?? (pair.queued && 'failed')),
+  );
   // In order of arrival, across documents and links.
   const [received, setReceived] = useState<string[]>([]);
   const {last, receipt} = pair;
@@ -184,9 +192,9 @@ export function usePhone(
     receiver.current?.cancel();
     cues.current.cancel();
     requested.current = undefined;
-    waiting.current = false;
     setPair((prev) => ({
       ...prev,
+      queued: undefined,
       missed: undefined,
       result: undefined,
       removed: undefined,
@@ -236,7 +244,7 @@ export function usePhone(
       }
     }
     function end(message: string) {
-      cue(cues.current.ended());
+      cueEnd();
       close();
       lost();
       setPair({message});
@@ -386,37 +394,41 @@ export function usePhone(
   const {state, qr, message} = pair;
   const autoOn = !!pair.auto?.on;
   const connected = !!state?.connected && state.approved;
-  const busy =
+  const {queued} = pair;
+  const moving =
     connected &&
     (!!state.capture ||
       !!state.pending ||
       state.camera?.state === 'capturing' ||
       state.camera?.state === 'sending' ||
       state.camera?.state === 'retrying');
+  const busy = moving || (connected && !!queued);
   const ready =
     connected &&
     !state.pending &&
     !state.capture &&
     (state.camera?.state === 'ready' || state.camera?.state === 'failed');
-  const underway = state && shotUnderway(state, receipt);
-  // The page is here, but the phone has yet to hear of it.
-  const settling = busy && underway === undefined;
+  const shot = state && shotUnderway(state, receipt);
   function capture() {
-    // The sound has just asked for the next page, so don't lose the press.
-    if (settling) waiting.current = true;
-    if (!ready || !state?.camera || requested.current || mode === 'pause') return;
+    if (!connected || !state.camera || requested.current || queued || mode === 'pause') return;
     // Estimate relay time from the last reply. Transit time only shortens
     // the four-second delivery window, including on a delayed first poll.
-    const command = {
-      id: ++sequence.current,
-      version: state.camera.version,
-      expires: Math.floor(performance.now() + clockOffset.current) + 4000,
-    };
+    const now = performance.now();
+    const expires = Math.floor(now + clockOffset.current) + 4000;
+    if (ready) send(state.camera, expires);
+    // The page is here, but the phone has yet to hear of it. The sound has
+    // just asked for the next sheet, so don't lose the press.
+    else if (moving && shot === undefined)
+      setPair((prev) => ({...prev, queued: {expires, until: now + 4000}}));
+  }
+  function send({version}: CameraReport, expires: number) {
+    const command = {id: ++sequence.current, version, expires};
     requested.current = command;
     cues.current.requested();
     setPair((prev) => ({
       ...prev,
       state: prev.state && {...prev.state, capture: command.id},
+      queued: undefined,
       missed: undefined,
       removed: undefined,
       result: undefined,
@@ -425,9 +437,23 @@ export function usePhone(
   }
 
   useEffect(() => {
-    if (!waiting.current || settling) return;
-    waiting.current = false;
-    capture();
+    if (!queued) return;
+    function miss(missed: string) {
+      sounds.play('failed');
+      setPair((prev) => ({...prev, queued: undefined, missed}));
+    }
+    const camera = state?.camera;
+    // Auto capture was faster.
+    if (shot !== undefined) return setPair((prev) => ({...prev, queued: undefined}));
+    if (camera?.state === 'paused' || camera?.state === 'error')
+      return miss('Capture interrupted. Try again.');
+    // The sheet can change after the deadline, so never take it late.
+    const left = queued.until - performance.now();
+    const expired = 'Capture request expired. Try again.';
+    if (left <= 0) return miss(expired);
+    if (ready && camera) return send(camera, queued.expires);
+    const timer = setTimeout(() => miss(expired), left);
+    return () => clearTimeout(timer);
   });
 
   const text = status(pair, attempt < 0, mode);
@@ -531,7 +557,7 @@ export function usePhone(
               label="Capture"
               variant="primary"
               aria-keyshortcuts="Space"
-              isDisabled={!ready}
+              isDisabled={!ready || !!queued}
               onClick={(event) => {
                 capture();
                 // After a click, leave Space and N to the panel.
@@ -596,6 +622,7 @@ export function usePhone(
     removed,
     editorStatus,
     busy,
-    underway,
+    // The shot that can still bring a page, also while reconnecting.
+    underway: shot ?? (queued && state?.camera ? nextShot(state.camera, receipt) : undefined),
   };
 }

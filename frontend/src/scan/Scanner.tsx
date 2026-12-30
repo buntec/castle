@@ -103,8 +103,9 @@ export default function Scanner({onClose}: {onClose: () => void}) {
     setEarly((early) => (early?.shot === underway ? early : undefined));
   }, [underway]);
   // Undo would take the page before this shot. The arrival then hides the
-  // loss, and nothing brings that page back.
-  const shooting = pairing.busy && pairing.underway !== undefined;
+  // loss, and nothing brings that page back. Unlike Save, wait even while
+  // reconnecting, as the page can still arrive.
+  const shooting = pairing.underway !== undefined;
   const canSplit = !paused && !placement && pages.length > 0 && (!phone || !!pairing.approved);
   const upcoming = saved.length + groups.length + (early?.starts ? 2 : 1);
   // Announce a cancelled request only while its document number holds.

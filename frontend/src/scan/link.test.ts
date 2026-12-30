@@ -8,6 +8,7 @@ import {
   movedOn,
   nextRead,
   shotAction,
+  nextShot,
   shotUnderway,
   watch,
   type Auto,
@@ -253,6 +254,18 @@ test('a shot is under way until its page arrives, however late the phone reports
   }
   report('ready', 2);
   expect(shotUnderway({...idle, camera: report('capturing', 2)}, first)).toBe(2);
+  // The next shot has the same number before the phone hears of the receipt,
+  // after it, and once it reports that shot.
+  const next = new PhoneShutter();
+  const late = (state: CameraState, page: number) => {
+    next.report(1, state, () => {}, page);
+    return nextShot(next.camera!, first);
+  };
+  expect(late('ready', 1)).toBe(2);
+  for (const state of ['capturing', 'sending', 'retrying'] as const) expect(late(state, 1)).toBe(2);
+  expect(late('ready', 2)).toBe(2);
+  next.report(1, 'capturing', () => {}, 2);
+  expect(shotUnderway({...idle, camera: next.camera!}, first)).toBe(2);
   // A cancelled shot gives its page number to the next one, not its own.
   report('ready', 2);
   expect(shotUnderway({...idle, camera: report('capturing', 2)}, first)).toBe(3);

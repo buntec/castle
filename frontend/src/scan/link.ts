@@ -233,10 +233,20 @@ export function shotUnderway(
 ) {
   if (!camera) return;
   const received = receipt?.seq ?? 0;
-  const busy = ['capturing', 'sending', 'retrying'].includes(camera.state);
-  if (busy && camera.page > received) return camera.shot;
+  if (exposing(camera) && camera.page > received) return camera.shot;
   // The relay can know of a shot before the phone reports starting it.
   if (capture || (pending ?? 0) > received) return camera.shot + 1;
+}
+
+function exposing({state}: CameraReport) {
+  return ['capturing', 'sending', 'retrying'].includes(state);
+}
+
+// The shot to come once the phone knows that the last page has arrived. Its
+// report can even predate the shot of that page.
+export function nextShot(camera: CameraReport, receipt?: Receipt) {
+  const behind = !exposing(camera) && camera.page <= (receipt?.seq ?? 0);
+  return camera.shot + (behind ? 2 : 1);
 }
 
 export type Intent = {epoch: number; mode: Mode};

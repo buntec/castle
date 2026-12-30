@@ -264,8 +264,8 @@ Split a scan while you take the pages, or afterwards in the strip.
    [**Auto capture**](#auto-capture-with-a-phone) on the desktop or the phone.
 5. Listen for the [sound](#watch-the-paper-not-the-phone) or wait for the
    receipt before the next shot. Until the page arrives, Castle ignores Space
-   and **Undo** and **Save** are unavailable. A shutter request expires after
-   four seconds if the phone misses it. If the desktop reports a paused camera
+   and **Undo** and **Save** are unavailable. A shutter request expires four
+   seconds after you press Space if the phone misses it. You hear the low notes. If the desktop reports a paused camera
    or an error, check the phone before trying again.
 6. Review and arrange pages on the desktop. The phone counts successful
    transfers, including replacements. The desktop shows the current page
@@ -392,7 +392,8 @@ to the source. At the source, Escape asks before discarding unsaved work.
 - **Undo** (Ctrl+Z or Command+Z) reverses the most recent action across
   the scan, including captures, splits and merges. You can undo directly
   from the camera, which also pauses auto capture. While the phone is taking or
-  sending a page, wait for it to arrive first. Undoing an appended shot keeps the
+  sending a page, also while it reconnects, wait for it to arrive first. Opening
+  any page cancels the transfer. Undoing an appended shot keeps the
   editor open if the selected page remains. Up to 40 actions stay in memory.
   Deleted and replaced frames in undo history count toward the 128 MiB
   limit. New shots can shorten history, including losing the option to
@@ -570,7 +571,7 @@ folder can still occupy the name.
 | --- | --- |
 | Camera access denied or no permission prompt | Open Castle on localhost on the host or over HTTPS on the phone. Allow the site in the browser and the browser in system camera settings, then choose **Retry**. |
 | Auto capture stalls or skips a similar page | Use a dark, plain background and even light. Move glare off the print, uncover the corners and check the last thumbnail before using **Capture**. |
-| Space or N does nothing, or presses a button | Click an empty spot in the phone panel, or the preview of **This camera**. Space waits for the phone's camera and for the last page to arrive. |
+| Space or N does nothing, or presses a button | Click an empty spot in the phone panel, or the preview of **This camera**. Wait for **Phone connected** before the first page, and for the rising notes or **Received capture** before each next one. Castle ignores earlier presses. |
 | **Auto capture** switched itself off | The panel [says why](#auto-capture-with-a-phone). Fix that, then turn it back on. |
 | The phone locks or pairing ends mid-scan | Keep the desktop scan open, choose **New QR code** and [pair again](#connection-and-pairing-time). Your pages stay. Check the phone's [screen lock settings](#watch-the-paper-not-the-phone). |
 | **Signed out** while scanning | Sign in again in another tab of the same browser. Back in the scan, choose **New QR code**. |
