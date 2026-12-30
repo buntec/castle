@@ -15,6 +15,7 @@ Common tasks live in the [`justfile`](../justfile); run `just` to list them.
 | `bun scripts/readme-video/check-bulk-actions.ts` | Check bulk actions and the similarity slider in Chromium while `just dev` runs with the demo samples. |
 | `bun scripts/readme-video/check-phone-scan.ts` | Check Space, focus, Undo, the shared Auto capture switch, phone guidance, pairing across saves and duplicate detection after a cancelled shot in Chromium or pass `--firefox` to run in Firefox. Requires `just dev`. Uses a simulated relay, a synthetic camera and encrypted test pages. |
 | `bun scripts/readme-video/check-scan-documents.ts` | Check splitting a scan into documents with N, by pointer, touch and keyboard, saving them one by one and retrying in the middle, in Chromium or pass `--firefox` to run in Firefox. Requires `just dev`. Uses a synthetic camera and stubbed uploads. |
+| `bun scripts/readme-video/check-table-top-scan.ts` | Scan and save whole batches with a desktop tab and a phone tab through the real relay, including lost contact, a suspended phone, Undo, a failed save and signing out. Runs without `just dev`, in a temporary store. Builds Castle unless `CASTLE_BIN` names a binary. Uses a synthetic camera and a stand-in for Tailscale. Pass `--firefox` or `--webkit` for the desktop tab, or scenario names to run only those. |
 | `bun scripts/readme-video/check-searchable-scan.ts` | Check PDF rendering, stale OCR previews, when Save is enabled, image-only saving and byte-identical retries in Chromium. Requires `just dev`, Poppler and Tesseract with English data. Uses a simulated camera and real OCR with stubbed store uploads. |
 | `just docs` | Serve the docs website locally with live reload |
 | `just docs-build` | Check, test, build the docs site, and verify links and anchors |
@@ -145,6 +146,7 @@ technology and any simulated conditions with the results.
   retake leaves the old page. Let a tab sleep and check recovery.
 - With the phone on a stand and a short auto-lock time, check that its screen
   stays on between shots, during review and after switching apps and back.
+  Repeat without touching the phone after pairing, and in low power mode.
   Check that it locks as usual after **Disconnect**. Listen for the rising
   notes on each page and the low ones on an interrupted transfer, in each
   desktop browser. Blur a shot and cut off an edge, and check that both are

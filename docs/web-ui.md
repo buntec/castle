@@ -122,30 +122,55 @@ Each document becomes one PDF.
 | Phone | [Sign in over Tailscale](#over-tailscale) on the phone, open **Scan** and choose **This camera**. This gives the phone full access to Castle. |
 | Computer using a phone camera | Choose **Use phone** on the computer and [pair the phone](#use-a-phone-as-the-desktop-camera). The phone only needs permission to send pages. |
 
-### From a stack of paper to a searchable PDF
+### Scan a stack on a table
 
-1. Try one document first. Turn on **Auto capture**, hold each page
-   steady and wait for the page count to advance before moving on.
-   For similar forms, take the sheet out of view for a second between pages.
-2. Before the first page of the next document, press N or choose
-   **Next document**. You can scan the whole stack in one go and
-   [correct the split](#several-documents-in-one-scan) later.
-3. Open a thumbnail to [review the pages](#reviewing-a-scan). Check
-   the order, all four edges and the smallest print at high zoom.
-   Retake blurred pages while you still have the paper in front of you.
-4. Choose **Save**, enter a name or try **Suggest name**, and check the
-   destination. Tick **Save as searchable PDF**. This sends the whole PDF
-   to the computer running Castle for [temporary processing](#scan-privacy).
-5. Check **Recognized text** against the paper. If words are wrong, change
-   the languages or go **Back** to rotate or retake the page.
-6. Choose **Save and continue** and repeat steps 4 and 5 for each document.
-   [Save the last one](#saving-a-scan) or choose **Save and scan next** for
-   another stack.
-   Try a distinctive word in **Search** right away. Use **Download** to
-   select and copy text in your PDF reader.
+Mount a phone above the table, pair it with the computer and change the paper
+under it. You don't have to touch the phone again until the stack is done.
 
-Check **About** for [Poppler and Tesseract](install.md#optional-tools)
-before scanning a large batch.
+| Set up | How |
+| --- | --- |
+| Stand | Point the phone's rear camera straight down. Mount it as low as you can with a margin around your largest sheet. Plug it in. |
+| Light | Use bright, even light from the side. Keep lamps from reflecting in the paper and the phone's shadow off it. |
+| Background | Lay the paper on something dark, plain and matt. |
+| Screen lock | Castle [keeps the screen awake](#watch-the-paper-not-the-phone). If it still dims, turn off the phone's power saving and set a longer auto-lock time. |
+
+Keys in the phone panel on the computer:
+
+| Key | Action |
+| --- | --- |
+| Space | Take a page |
+| N | Start a [new document](#several-documents-in-one-scan) with the next page, or cancel that |
+| Ctrl+Z or Command+Z | Undo, for example the last page |
+
+If Space presses a button instead, click an empty spot in the panel.
+
+1. [Pair the phone](#use-a-phone-as-the-desktop-camera). Lay down a sheet and
+   move the stand until the panel says **Ready**. If it adds **OCR may miss
+   text**, move the phone closer or raise the resolution in its
+   **Camera settings**.
+2. Press Space, or turn on [**Auto capture**](#auto-capture-with-a-phone) and
+   hold each page still. Change the sheet when you hear the
+   [rising notes](#watch-the-paper-not-the-phone). With Auto capture, leave the
+   table empty for a second between sheets that look alike.
+3. Press N before the first page of the next document. If you forget, go on and
+   [split the scan](#several-documents-in-one-scan) afterwards.
+4. After the first few pages, open a thumbnail and zoom in on the smallest
+   print. At the end, [check every page](#reviewing-a-scan) while you still
+   have the paper in front of you, and retake blurred ones.
+5. Choose **Save**. Enter a name or try **Suggest name** and check the
+   destination. For text you can search and select, tick
+   **Save as searchable PDF** and compare **Recognized text** with the paper.
+   This sends the PDF to the computer running Castle for
+   [temporary processing](#scan-privacy).
+6. Choose **Save and continue** and repeat step 5 for each document. On the
+   last one, **Save and scan next** keeps the phone paired for another stack.
+   **Save** [finishes and disconnects it](#saving-a-scan).
+
+For example, scan 10 pages in one go. With N before pages 4 and 8 you get three
+PDFs with 3, 4 and 3 pages.
+
+Before a large batch, check **About** for
+[Poppler and Tesseract](install.md#optional-tools) if you want searchable PDFs.
 
 ### Capturing pages
 
@@ -195,8 +220,7 @@ before scanning a large batch.
 
 ### Several documents in one scan
 
-For example, scan 10 pages in one go, with pages 1–3 as the first document,
-4–7 as the second and 8–10 as the third.
+Split a scan while you take the pages, or afterwards in the strip.
 
 | To | Do this |
 | --- | --- |
@@ -239,10 +263,10 @@ For example, scan 10 pages in one go, with pages 1–3 as the first document,
    To scan without touching either device, turn on
    [**Auto capture**](#auto-capture-with-a-phone) on the desktop or the phone.
 5. Listen for the [sound](#watch-the-paper-not-the-phone) or wait for the
-   receipt before the next shot. Extra presses during capture or transfer
-   are ignored. A shutter request expires after four seconds if the phone
-   misses it. If the desktop reports a paused camera or an error, check
-   the phone before trying again.
+   receipt before the next shot. Until the page arrives, Castle ignores Space
+   and **Undo** and **Save** are unavailable. A shutter request expires after
+   four seconds if the phone misses it. If the desktop reports a paused camera
+   or an error, check the phone before trying again.
 6. Review and arrange pages on the desktop. The phone counts successful
    transfers, including replacements. The desktop shows the current page
    count. Opening a page pauses the phone. **Insert** and **Retake** allow
@@ -252,7 +276,8 @@ For example, scan 10 pages in one go, with pages 1–3 as the first document,
 
 #### Watch the paper, not the phone
 
-With the phone on a stand, the computer tells you when to change the page.
+With the phone [on a stand](#scan-a-stack-on-a-table), the computer tells you
+when to change the page.
 
 | Sound on the computer | Meaning |
 | --- | --- |
@@ -262,8 +287,9 @@ With the phone on a stand, the computer tells you when to change the page.
 - A failed transfer that Castle retries makes the low sound once. The rising
   notes follow if the page arrives after all.
 - **Sounds** in the phone panel turns them off or on. Turning it on plays the
-  rising notes as a test. This browser remembers the choice. If the browser blocks sound, click anywhere in the scanner.
-  Castle skips sounds that were blocked instead of playing them late.
+  rising notes as a test. This browser remembers the choice. If the browser
+  blocks sound, click anywhere in the scanner. Castle skips sounds that were
+  blocked instead of playing them late.
 - The phone panel shows the last received capture as the camera saw it, with
   its detected outline. Check the focus and all four edges. **No outline**
   means Castle keeps the full frame until you crop it. After **Undo** or
@@ -276,10 +302,10 @@ With the phone on a stand, the computer tells you when to change the page.
   fails, it says what to do on the phone. The phone sends only which of these
   messages applies, never pictures or other text.
 - If the screen still dims, tap the phone page once. Some browsers don't
-  support this or refuse it to save power. Then set a longer time under
-  **Auto-Lock** (iPhone and iPad) or **Screen timeout** (Android) in the
-  phone's display settings while you scan. A locked phone ends pairing after
-  30 seconds.
+  support this or refuse it to save power. Then turn off power saving and set a
+  longer time under **Auto-Lock** (iPhone and iPad) or **Screen timeout**
+  (Android) in the phone's display settings while you scan. A locked phone ends
+  pairing after 30 seconds.
 
 #### Auto capture with a phone
 
@@ -310,18 +336,20 @@ Keep the phone tab in the foreground and the desktop tab visible and
 unminimised. Browsers can suspend background tabs and end pairing.
 Short interruptions retry the pending page automatically. While reconnecting,
 Insert and Retake wait for the phone. If transfers keep failing on a slow
-connection, disconnect, pair again and lower the phone camera resolution.
+connection, disconnect, pair again and lower the resolution in the phone's
+**Camera settings**.
 If Castle reports that Tailscale is starting, wait and retry **New QR code**.
 
 Pairing lasts 30 minutes from approval. Each page the desktop accepts
 starts a fresh 30 minutes. Declined pages and keeping the tabs open
 do not extend it. Pairing also ends if either tab loses contact with
-Castle for 30 seconds. To reconnect, get a new QR code and check the
-desktop thumbnails before repeating a shot.
+Castle for 30 seconds or the desktop is signed out. Your pages, documents and a
+requested split stay on the desktop. To go on, choose **New QR code**, pair again
+and check the thumbnails before repeating a shot.
 
-Pairing ends when you finish the last document with **Save**, choose **Disconnect** on
-either device, switch to **This camera**, close the scanner or leave
-the page.
+Pairing ends when you finish the last document with **Save**, choose
+**Disconnect** on either device, switch to **This camera**, close the scanner or
+leave the page.
 Received pages stay in desktop review until saved or discarded.
 
 The live preview and detection stay on the phone. Each shot sends only
@@ -363,7 +391,8 @@ to the source. At the source, Escape asks before discarding unsaved work.
   without changing the preset.
 - **Undo** (Ctrl+Z or Command+Z) reverses the most recent action across
   the scan, including captures, splits and merges. You can undo directly
-  from the camera, which also pauses auto capture. Undoing an appended shot keeps the
+  from the camera, which also pauses auto capture. While the phone is taking or
+  sending a page, wait for it to arrive first. Undoing an appended shot keeps the
   editor open if the selected page remains. Up to 40 actions stay in memory.
   Deleted and replaced frames in undo history count toward the 128 MiB
   limit. New shots can shorten history, including losing the option to
@@ -437,6 +466,8 @@ once for each, titled **Document 1 of 3** and so on:
   it stay saved.
 - Closing the scan asks before discarding unsaved documents and says how many
   were already saved.
+
+On this screen:
 
 - Edit the timestamped name. Castle adds `.pdf` if needed. The suggested
   folder is `/Scans`. Device, folder, tags and OCR work as in
@@ -539,7 +570,11 @@ folder can still occupy the name.
 | --- | --- |
 | Camera access denied or no permission prompt | Open Castle on localhost on the host or over HTTPS on the phone. Allow the site in the browser and the browser in system camera settings, then choose **Retry**. |
 | Auto capture stalls or skips a similar page | Use a dark, plain background and even light. Move glare off the print, uncover the corners and check the last thumbnail before using **Capture**. |
-| Phone says it sent more pages than the desktop shows | The phone counts transfers across saves, including retakes. Check the desktop strip for replacements or deletions. If pairing expired, keep the desktop scan open and choose **New QR code**. |
+| Space or N does nothing, or presses a button | Click an empty spot in the phone panel, or the preview of **This camera**. Space waits for the phone's camera and for the last page to arrive. |
+| **Auto capture** switched itself off | The panel [says why](#auto-capture-with-a-phone). Fix that, then turn it back on. |
+| The phone locks or pairing ends mid-scan | Keep the desktop scan open, choose **New QR code** and [pair again](#connection-and-pairing-time). Your pages stay. Check the phone's [screen lock settings](#watch-the-paper-not-the-phone). |
+| **Signed out** while scanning | Sign in again in another tab of the same browser. Back in the scan, choose **New QR code**. |
+| Phone says it sent more pages than the desktop shows | The phone counts transfers across saves, including retakes. Check the desktop strip for replacements or deletions. |
 | Page processing fails | Go **Back** and check the full frame for private details. For JPEG captures, choose **Original** on the affected pages and **High** quality when saving. Castle can then use those JPEGs directly. This skips all edits, including cropping. |
 | PDF images exceed the size limit | Try **Compact** to compress the images again. This requires working image processing. |
 | The tab runs low on memory | Save while the tab is still open. Save documents as you go and use a lower camera resolution for future shots. A browser can close the tab before Castle reaches its limits. Unsaved pages cannot be recovered. |
