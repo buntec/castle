@@ -17,6 +17,7 @@ import {
   type CaptureRequest,
   type Mode,
   Receiver,
+  movedOn,
   nextRead,
   type Status,
 } from './link';
@@ -39,6 +40,7 @@ type Pairing = {
   missed?: string;
   result?: string;
   removed?: number;
+  shot?: boolean; // The phone started a shot since its last other change.
   retrying?: number; // The page whose last read failed.
   receipt?: Receiver['receipt'];
   last?: Receiver['last'];
@@ -143,13 +145,20 @@ export function usePhone(
       missed: undefined,
       result: undefined,
       removed: undefined,
+      shot: undefined,
       state: prev.state && {...prev.state, camera: null, capture: null},
     }));
     current.current = {mode, epoch: current.current.epoch + 1};
   }, [mode]);
 
   // Mention a removal once, not again on each return from review.
-  useLayoutEffect(() => setPair((prev) => ({...prev, removed: forget})), [forget]);
+  useLayoutEffect(() => {
+    setPair((prev) => ({
+      ...prev,
+      removed: forget,
+      missed: forget === undefined ? prev.missed : undefined,
+    }));
+  }, [forget]);
 
   // Send the receipt after React has committed the page and any resulting
   // mode change together. Otherwise it can look removed for one poll.
@@ -271,8 +280,14 @@ export function usePhone(
           if (state.challenge && !state.connected) lost();
           setPair((prev) => ({
             ...prev,
+            ...(movedOn(prev.state, state) && {
+              result: undefined,
+              removed: undefined,
+              missed: undefined,
+              shot: state.connected && state.camera?.state === 'capturing',
+            }),
             message: undefined,
-            missed: missed ?? prev.missed,
+            ...(missed && {missed}),
             qr: state.challenge ? undefined : prev.qr,
             state,
             // The relay rounds down to seconds. Keep the clock ticking on
@@ -290,6 +305,12 @@ export function usePhone(
           }
           setPair((prev) => ({
             ...prev,
+            ...(prev.state?.connected && {
+              result: undefined,
+              removed: undefined,
+              missed: undefined,
+              shot: undefined,
+            }),
             state: prev.state && {...prev.state, connected: false},
             message: 'Reconnecting…',
           }));
@@ -346,10 +367,12 @@ export function usePhone(
   const result =
     pair.missed ??
     (pair.removed !== undefined ? `Removed capture ${pair.removed}` : pair.result);
-  // Announce each outcome once. Skip the steps of a shot that goes well and
-  // give a problem with the phone precedence over the last result.
-  const quiet = busy && text !== RETRYING;
-  const settled = connected && state.camera?.state === 'ready' ? result : undefined;
+  // Announce each outcome once. Skip the steps of a shot that goes well or is
+  // cancelled on the phone. A problem with the phone takes precedence over
+  // the last result, but not over a missed attempt to try again.
+  const idle = connected && state.camera?.state === 'ready';
+  const settled = connected && !busy ? (pair.missed ?? (idle ? result : undefined)) : undefined;
+  const quiet = (busy && text !== RETRYING) || (idle && !!pair.shot && !settled);
   // The QR code and the matching code need the space for themselves.
   const shown = state?.approved || (!state && !qr) ? lastReceived(received, pages) : undefined;
   const position = shown && `page ${pages.indexOf(shown) + 1}`;

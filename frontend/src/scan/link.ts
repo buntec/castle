@@ -79,6 +79,16 @@ export class PhoneShutter {
   }
 }
 
+// An outcome on the desktop is old news once the phone starts another shot,
+// stops or loses contact. Only the change counts, not each poll repeating it,
+// so an Undo made while the phone is paused or away still shows.
+type PhoneView = {connected: boolean; camera: CameraReport | null};
+export function movedOn(before: PhoneView | undefined, now: PhoneView) {
+  if (!now.connected) return !!before?.connected;
+  if (!now.camera || now.camera.version === before?.camera?.version) return false;
+  return ['capturing', 'paused', 'error', 'failed'].includes(now.camera.state);
+}
+
 export type Intent = {epoch: number; mode: Mode};
 type Pending = {pending: number | null; connected: boolean};
 

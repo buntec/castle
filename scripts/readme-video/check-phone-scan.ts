@@ -77,6 +77,7 @@ try {
   let connected = true;
   let links = 0;
   let version = 0;
+  let local: string | undefined; // A state the phone enters by itself.
   let reported = '';
   let closes = 0;
   let reads = 0;
@@ -102,7 +103,7 @@ try {
       requests.set(capture.id, mode);
       busy = epoch;
     }
-    const state = busy === epoch && stage !== 'requested' ? stage : 'ready';
+    const state = local ?? (busy === epoch && stage !== 'requested' ? stage : 'ready');
     const report = `${epoch} ${state}`;
     if (report !== reported) version++;
     reported = report;
@@ -262,6 +263,46 @@ try {
   await text('Received capture 3').waitFor();
   await lastCapture(2).waitFor();
   assert.deepEqual(await record(), { tones: accepted, spoken: ['Received capture 3'], urls: 1 });
+  // A shot cancelled on the phone is not news, and neither is the old outcome.
+  const settle = () => page.waitForTimeout(1300);
+  stage = 'ready';
+  local = 'capturing';
+  await page.getByText('Capturing on phone…').waitFor();
+  local = undefined;
+  await ready();
+  await settle();
+  assert.deepEqual((await record()).spoken, []);
+  local = 'paused';
+  await text(/Camera paused/).waitFor();
+  await settle();
+  local = undefined;
+  await ready();
+  await settle();
+  connected = false;
+  await text(/Phone disconnected/).waitFor();
+  await settle();
+  connected = true;
+  await ready();
+  await settle();
+  assert.deepEqual((await record()).spoken, [
+    'Camera paused · Bring the phone tab to the foreground', 'Phone connected',
+    'Phone disconnected · Reconnecting…', 'Phone connected',
+  ]);
+  // A missed second attempt is announced over the failure it follows.
+  local = 'failed';
+  await text(/Capture failed/).waitFor();
+  assert.equal(await page.getByText(/Received capture/).count(), 0);
+  await settle();
+  await space();
+  await expired.waitFor();
+  await settle();
+  assert.deepEqual(await record(), {
+    tones: [...failed, ...failed],
+    spoken: ['Capture failed · Check the phone and try again', 'Capture request expired. Try again.'],
+    urls: 1,
+  });
+  local = undefined;
+  await ready();
   // Undo steps back to the previous capture.
   await button('Undo').click();
   await lastCapture(1).waitFor();
@@ -302,8 +343,22 @@ try {
   stage = 'capturing';
   await space();
   await page.getByText('Capturing on phone…').waitFor();
-  assert.equal(requests.size, 8);
+  assert.equal(requests.size, 9);
   assert.deepEqual(forgotten, []);
+  // The switch holds for the next pairing, even if storage refuses it.
+  await page.evaluate(() => {
+    Storage.prototype.setItem = () => { throw new DOMException('Refused', 'QuotaExceededError'); };
+  });
+  await sounds.click();
+  await button('Disconnect').click();
+  await button('New QR code').click();
+  await button('Approve').click();
+  await record();
+  pending = 1;
+  await text('Phone image unreadable. Try a lower resolution.').waitFor();
+  assert(!(await sounds.isChecked()));
+  await page.waitForTimeout(200);
+  assert.deepEqual((await record()).tones, []);
   const closed = page.waitForRequest(request =>
     request.url().endsWith('/api/scan') && request.postDataJSON().action === 'close',
   );
