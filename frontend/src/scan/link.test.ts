@@ -126,6 +126,48 @@ test('a desktop change interrupts a held poll, ignoring its late error and retai
   }
 });
 
+test('a failed transfer interrupts a held poll after 700 ms and requests fresh status', async () => {
+  jest.useFakeTimers();
+  const calls: {seen?: Status; signal: AbortSignal}[] = [];
+  const link = watch<Status>(
+    async (signal, seen) => {
+      calls.push({seen, signal});
+      if (seen) return new Promise<Status>(() => {});
+      return ready;
+    },
+    () => {},
+    () => {},
+  );
+  try {
+    await Promise.resolve();
+    jest.advanceTimersByTime(400);
+    expect(calls[1].seen).toEqual(ready);
+    link.retryTransfer(() => true);
+    jest.advanceTimersByTime(699);
+    expect(calls.length).toBe(2);
+    expect(calls[1].signal.aborted).toBe(false);
+    jest.advanceTimersByTime(1);
+    expect(calls[1].signal.aborted).toBe(true);
+    expect(calls[2].seen).toBe(undefined);
+
+    await Promise.resolve();
+    jest.advanceTimersByTime(100);
+    expect(calls[3].seen).toEqual(ready);
+    let outstanding = true;
+    link.retryTransfer(() => outstanding);
+    outstanding = false;
+    jest.advanceTimersByTime(700);
+    expect(calls.length).toBe(4);
+    link.retryTransfer(() => true);
+    link.stop();
+    jest.advanceTimersByTime(700);
+    expect(calls.length).toBe(4);
+  } finally {
+    link.stop();
+    jest.useRealTimers();
+  }
+});
+
 test('status retries back off, request fresh state after errors and stop on expiry', async () => {
   jest.useFakeTimers();
   const calls: (Status | undefined)[] = [];

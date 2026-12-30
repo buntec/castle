@@ -1,12 +1,13 @@
 import type {Page} from './pages';
 
-// Serial status requests. Both tabs can retry a lost response. The phone
-// keeps one sealed frame until it sees the desktop receipt for that number.
+// Both tabs can retry a lost response. The phone keeps one sealed frame
+// until it sees the desktop receipt for that number.
 export type Mode = 'pause' | 'single' | 'append';
 export type Receipt = {seq: number; accepted: boolean};
 export type Status = {approved: boolean; connected: boolean; seconds: number};
 export const PHONE = '/api/scan/phone';
 export const DESKTOP = '/api/scan';
+const RETRY_MS = 700;
 
 export type Intent = {epoch: number; mode: Mode};
 type Pending = {pending: number | null; connected: boolean};
@@ -115,11 +116,13 @@ export function watch<T extends Status>(
   let stopped = false;
   let seen: T | undefined;
   let timer: ReturnType<typeof setTimeout>;
+  let retry: ReturnType<typeof setTimeout>;
   let deadline: ReturnType<typeof setTimeout>;
   function stop() {
     stopped = true;
     current?.abort();
     clearTimeout(timer);
+    clearTimeout(retry);
     clearTimeout(deadline);
   }
   function expire(seconds: number) {
@@ -134,10 +137,11 @@ export function watch<T extends Status>(
   }
   // An intent change supersedes even a held request. Ignore late replies
   // and errors from the previous request, including a racing disconnect.
-  async function refresh() {
+  async function refresh({fresh = false} = {}) {
     if (stopped) return;
     clearTimeout(timer);
     current?.abort();
+    if (fresh) seen = undefined;
     const controller = new AbortController();
     current = controller;
     const started = performance.now();
@@ -159,11 +163,21 @@ export function watch<T extends Status>(
         return;
       }
       seen = undefined;
+      clearTimeout(retry);
       offline();
-      if (!stopped) timer = setTimeout(refresh, 700);
+      if (!stopped) timer = setTimeout(refresh, RETRY_MS);
     }
+  }
+  // A failed transfer may leave the relay unchanged. Keep listening for a
+  // receipt or cancellation during backoff, then ask for an unheld reply.
+  function retryTransfer(needed: () => boolean) {
+    if (stopped) return;
+    clearTimeout(retry);
+    retry = setTimeout(() => {
+      if (needed()) void refresh({fresh: true});
+    }, RETRY_MS);
   }
   expire(30);
   void refresh();
-  return {stop, refresh};
+  return {stop, refresh, retryTransfer};
 }

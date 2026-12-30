@@ -140,6 +140,11 @@ export function usePhone(
           .then((result) => {
             if (!closed && result) {
               const {receipt, last} = inbox;
+              if (receipt?.seq !== seq) {
+                status?.retryTransfer(
+                  () => current.current.epoch === epoch && (inbox.receipt?.seq ?? 0) < seq,
+                );
+              }
               setPair((prev) => ({...prev, result, receipt, last}));
             }
           });
@@ -147,6 +152,7 @@ export function usePhone(
       // One missed status response is recoverable. Keep the same target
       // through the relay's six-second reconnect window.
       let lastStatus = performance.now();
+      let poll = 0;
       status = watch<State>(
         async (signal, seen) => {
           const intent = current.current;
@@ -155,6 +161,7 @@ export function usePhone(
             {
               action: 'poll',
               owner,
+              poll: ++poll,
               seen,
               ...intent,
               approve: approve.current,

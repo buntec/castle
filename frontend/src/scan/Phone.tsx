@@ -99,13 +99,17 @@ function connect(
         body: current.body,
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]),
       });
-      if (response.status === 410 && shot === current)
-        finish('Pairing ended. Check the desktop for the last page.');
+      if (response.ok) return;
+      if (response.status === 410) {
+        if (shot === current) finish('Pairing ended. Check the desktop for the last page.');
+        return;
+      }
     } catch {
       // The next status decides whether to retry these exact bytes.
     } finally {
       current.upload = undefined;
     }
+    if (shot === current) status?.retryTransfer(() => shot === current && !current.upload);
   }
   async function start() {
     const [invite, secret] = fragment.slice(1).split('.');
@@ -176,6 +180,7 @@ function connect(
                 forget(current.id);
                 clear();
                 notice = 'Cannot send. Try a lower resolution and a browser with JPEG support.';
+                void status?.refresh({fresh: true});
               });
           }
           update({

@@ -42,6 +42,8 @@ struct Scan {
     // Status can change without invalidating an upload (e.g. Undo).
     changed: watch::Sender<()>,
     receipt: Receipt,
+    // Superseded polls can arrive after a newer Undo in the same epoch.
+    desktop_poll: Option<u32>,
     // Suppress the last comparison while its page is absent from review.
     forget: u32,
 }
@@ -204,6 +206,7 @@ pub(super) enum Desktop {
     Open,
     Poll {
         owner: String,
+        poll: Option<u32>,
         approve: Option<String>,
         epoch: u32,
         mode: Mode,
@@ -277,6 +280,7 @@ pub(super) async fn desktop(
                 slot: watch::Sender::new(()),
                 changed: watch::Sender::new(()),
                 receipt: Receipt::default(),
+                desktop_poll: None,
                 forget: 0,
             });
             Ok(no_store(
@@ -305,6 +309,7 @@ pub(super) async fn desktop(
             Ok(([(header::CACHE_CONTROL, NO_STORE)], bytes).into_response())
         }
         Desktop::Poll {
+            poll,
             approve,
             mode,
             epoch,
@@ -337,7 +342,10 @@ pub(super) async fn desktop(
                 {
                     scan.finish(r.accepted);
                 }
-                if epoch >= scan.epoch {
+                // Accept unnumbered clients until the first numbered poll.
+                if epoch >= scan.epoch && (scan.desktop_poll.is_none() || poll > scan.desktop_poll)
+                {
+                    scan.desktop_poll = poll;
                     scan.forget = forget
                         .filter(|seq| *seq <= scan.receipt.seq)
                         .unwrap_or_default();
@@ -596,6 +604,38 @@ mod tests {
         assert_eq!(confirmed["receipt"], json!({"seq":1,"accepted":true}));
         assert_eq!(desk(&app, desktop(&pending)).await.unwrap(), received);
         assert_eq!(Instant::now(), start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_desktop_poll_refreshes_contact_without_reversing_undo() {
+        let app = app();
+        let open = desk(&app, json!({"action":"open"})).await.unwrap();
+        let claim = mobile(&app, json!({"action":"claim","invite":open["invite"]}))
+            .await
+            .unwrap();
+        app.scans.active()[0].receipt.seq = 5;
+        let poll = |number, forget: Option<u32>, seen: &Value| {
+            desk(
+                &app,
+                json!({
+                    "action":"poll", "owner":open["owner"], "epoch":1, "mode":"append",
+                    "poll":number, "forget":forget, "seen":seen
+                }),
+            )
+        };
+        let phone = || mobile(&app, json!({"action":"poll","token":claim["token"]}));
+        let state = poll(1, None, &Value::Null).await.unwrap();
+        let _undo = held(poll(3, Some(5), &state)).await;
+        assert_eq!(phone().await.unwrap()["forget"], 5);
+
+        tokio::time::advance(Duration::from_millis(100)).await;
+        poll(2, None, &Value::Null).await.unwrap();
+        assert_eq!(app.scans.active()[0].desktop_seen, Instant::now());
+        assert_eq!(phone().await.unwrap()["forget"], 5);
+
+        poll(4, None, &Value::Null).await.unwrap();
+        poll(3, Some(5), &Value::Null).await.unwrap();
+        assert_eq!(phone().await.unwrap()["forget"], 0);
     }
 
     #[tokio::test(start_paused = true)]
