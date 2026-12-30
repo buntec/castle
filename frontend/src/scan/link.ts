@@ -18,7 +18,13 @@ export type CameraState =
   | 'capturing'
   | 'sending'
   | 'retrying';
-export type CameraReport = {epoch: number; version: number; state: CameraState};
+export type CameraReport = {
+  epoch: number;
+  version: number;
+  state: CameraState;
+  shot: number; // Counts shots across epochs, including cancelled ones.
+  page: number; // The number this shot's page has, or the next one will get.
+};
 export type CaptureRequest = {id: number; version: number; expires: number};
 
 // A shutter belongs to the connection, not the keyed viewfinder. Each ready
@@ -27,6 +33,7 @@ export type CaptureRequest = {id: number; version: number; expires: number};
 export class PhoneShutter {
   private version = 0;
   private last = 0;
+  private shot = 0;
   private shoot?: () => void;
   private failedEpoch?: number;
   camera?: CameraReport;
@@ -45,7 +52,7 @@ export class PhoneShutter {
     return this.failedEpoch === epoch;
   }
 
-  report(epoch: number, state: CameraState, shoot: () => void) {
+  report(epoch: number, state: CameraState, shoot: () => void, page: number) {
     // A new exposure supersedes a seal failure even if Auto rejects the
     // frame before it reaches the sender. A restart also ends that attempt.
     if (this.camera?.epoch !== epoch || (state !== 'ready' && state !== 'sending'))
@@ -53,7 +60,8 @@ export class PhoneShutter {
     if (state === 'ready' && this.hasSendFailure(epoch)) state = 'failed';
     this.shoot = shoot;
     if (this.camera?.epoch === epoch && this.camera.state === state) return false;
-    this.camera = {epoch, state, version: ++this.version};
+    if (state === 'capturing') this.shot++;
+    this.camera = {epoch, state, version: ++this.version, shot: this.shot, page};
     return true;
   }
 
@@ -82,11 +90,30 @@ export class PhoneShutter {
 // An outcome on the desktop is old news once the phone starts another shot,
 // stops or loses contact. Only the change counts, not each poll repeating it,
 // so an Undo made while the phone is paused or away still shows.
-type PhoneView = {connected: boolean; camera: CameraReport | null};
+type PhoneView = {connected: boolean; camera: Pick<CameraReport, 'version' | 'state'> | null};
 export function movedOn(before: PhoneView | undefined, now: PhoneView) {
   if (!now.connected) return !!before?.connected;
   if (!now.camera || now.camera.version === before?.camera?.version) return false;
   return ['capturing', 'paused', 'error', 'failed'].includes(now.camera.state);
+}
+
+// The shot whose page is still to come. The phone reports sending until it
+// sees the receipt, so its state alone can't tell. A page number can't tell
+// either: a new shot reuses the number of a cancelled one.
+export function shotUnderway(
+  {
+    camera,
+    capture,
+    pending,
+  }: {camera: CameraReport | null; capture: number | null; pending: number | null},
+  receipt?: Receipt,
+) {
+  if (!camera) return;
+  const received = receipt?.seq ?? 0;
+  const busy = ['capturing', 'sending', 'retrying'].includes(camera.state);
+  if (busy && camera.page > received) return camera.shot;
+  // The relay can know of a shot before the phone reports starting it.
+  if (capture || (pending ?? 0) > received) return camera.shot + 1;
 }
 
 export type Intent = {epoch: number; mode: Mode};

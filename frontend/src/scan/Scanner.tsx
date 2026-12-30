@@ -94,19 +94,24 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   );
   // A shot already under way when the next document is requested still belongs
   // to the current one. Its page can arrive seconds later from a phone.
-  const [early, setEarly] = useState(false);
-  const [kept, setKept] = useState('');
-  const settled = phone ? pairing.connected && !pairing.busy : !capturing;
+  const [early, setEarly] = useState<number>();
+  const underway = phone ? pairing.underway : capturing ? 1 : undefined;
   useEffect(() => {
-    if (settled) setEarly(false);
-  }, [settled]);
+    // It ended without a page, or gave way to another shot.
+    setEarly((shot) => (shot === underway ? shot : undefined));
+  }, [underway]);
   const canSplit = !paused && !placement && pages.length > 0 && (!phone || !!pairing.approved);
   const upcoming = saved.length + groups.length + 1;
+  // Announce a cancelled request only while its document number holds.
+  const [kept, setKept] = useState<Review['pages']>();
+  useEffect(() => {
+    if (!canSplit) setKept(undefined);
+  }, [canSplit]);
   function nextDocument() {
     if (!canSplit) return;
     setReview(toggleNext);
-    setEarly(!armed && !settled);
-    setKept(armed ? `Next page stays in document ${upcoming - 1}` : '');
+    setEarly(armed ? undefined : underway);
+    setKept(armed ? pages : undefined);
   }
   const unsaved = pages.length > 0 || history.length > 0;
   const close = () => {
@@ -168,10 +173,9 @@ export default function Scanner({onClose}: {onClose: () => void}) {
       {...page, edits: {...page.edits, preset}},
       target,
       phone ? undefined : guide.last,
-      early,
+      early !== undefined,
     );
-    setEarly(false);
-    setKept('');
+    setEarly(undefined);
     setReceipt('');
     setReview(next);
     if (target) returnTo(page.id);
@@ -430,7 +434,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
                 saved={saved.length}
                 next={
                   starts && !selected
-                    ? `${early ? 'After this page' : 'Next page'}: Doc ${upcoming}`
+                    ? `${early !== undefined ? 'After this page' : 'Next page'}: Doc ${upcoming}`
                     : undefined
                 }
                 selected={selected}
@@ -460,10 +464,10 @@ export default function Scanner({onClose}: {onClose: () => void}) {
         <VisuallyHidden as="section">
           <output aria-live="polite" aria-atomic="true">
             {starts && !selected
-              ? early
+              ? early !== undefined
                 ? `Document ${upcoming} starts after this page`
                 : `Next page starts document ${upcoming}`
-              : kept}
+              : canSplit && kept === pages && `Next page stays in document ${upcoming - 1}`}
           </output>
         </VisuallyHidden>
       </section>

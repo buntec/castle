@@ -19,6 +19,7 @@ import {
   Receiver,
   movedOn,
   nextRead,
+  shotUnderway,
   type Status,
 } from './link';
 import {lastReceived} from './review';
@@ -496,5 +497,6 @@ export function usePhone(
     saved,
     editorStatus,
     busy,
+    underway: state && shotUnderway(state, receipt),
   };
 }

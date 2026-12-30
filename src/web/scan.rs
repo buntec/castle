@@ -86,6 +86,10 @@ pub(super) struct Camera {
     // Increases on every transition, even within a single capture epoch.
     version: u32,
     state: CameraState,
+    // The shot and its page number, so the desktop can tell a late report
+    // about a page it has from the next shot.
+    shot: u32,
+    page: u32,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -798,7 +802,7 @@ mod tests {
                 &app,
                 json!({
                     "action":"poll", "token":claim["token"], "seen":seen,
-                    "camera":{"epoch":1, "version":version, "state":state}
+                    "camera":{"epoch":1, "version":version, "state":state, "shot":1, "page":1}
                 }),
             )
         };
@@ -882,6 +886,8 @@ mod tests {
                 epoch: 0,
                 version: 1,
                 state: CameraState::Ready,
+                shot: 0,
+                page: 1,
             });
         }
         let poll = |number, id, expires, seen: &Value| {

@@ -6,6 +6,7 @@ import {
   movedOn,
   nextRead,
   shotAction,
+  shotUnderway,
   watch,
   type CameraState,
   type Intent,
@@ -141,8 +142,8 @@ test('the phone consumes capture numbers once, even when a reply is too late', (
   const shoot = () => shots++;
   const state = {...intent, pending: false, clock: 100};
   const request = (id: number) => ({...state, capture: {id, version: 1, expires: 4100}});
-  expect(shutter.report(intent.epoch, 'ready', shoot)).toBe(true);
-  expect(shutter.report(intent.epoch, 'ready', shoot)).toBe(false);
+  expect(shutter.report(intent.epoch, 'ready', shoot, 1)).toBe(true);
+  expect(shutter.report(intent.epoch, 'ready', shoot, 1)).toBe(false);
   shutter.receive(request(2), 100);
   shutter.receive(request(2), 120);
   shutter.receive(request(1), 10);
@@ -162,25 +163,25 @@ test('a failed send only affects the current camera attempt', () => {
   const shutter = new PhoneShutter();
   const shoot = () => {};
   function fail() {
-    shutter.report(4, 'capturing', shoot);
-    shutter.report(4, 'sending', shoot);
+    shutter.report(4, 'capturing', shoot, 1);
+    shutter.report(4, 'sending', shoot, 1);
     shutter.sendFailed(4);
-    shutter.report(4, 'ready', shoot);
+    shutter.report(4, 'ready', shoot, 1);
     expect(shutter.camera?.state).toBe('failed');
     expect(shutter.hasSendFailure(4)).toBe(true);
   }
   function ready(epoch: number) {
-    shutter.report(epoch, 'ready', shoot);
+    shutter.report(epoch, 'ready', shoot, 1);
     expect(shutter.camera?.state).toBe('ready');
     expect(shutter.hasSendFailure(epoch)).toBe(false);
   }
 
   fail();
   // A new Auto exposure can return to ready without ever sending a page.
-  shutter.report(4, 'capturing', shoot);
+  shutter.report(4, 'capturing', shoot, 1);
   ready(4);
   fail();
-  shutter.report(4, 'starting', shoot);
+  shutter.report(4, 'starting', shoot, 1);
   ready(4);
   fail();
   shutter.reset();
@@ -203,26 +204,56 @@ test('mount, reconnect, camera changes and local shots cannot replay a shutter r
     capture: {id, version, expires: 4100},
   });
   shutter.receive(request(1, 1), 0);
-  shutter.report(4, 'ready', shoot);
+  shutter.report(4, 'ready', shoot, 1);
   shutter.receive(request(1, 1), 0);
   shutter.reset();
   shutter.receive(request(2, 1), 0);
-  shutter.report(4, 'ready', shoot);
+  shutter.report(4, 'ready', shoot, 1);
   shutter.receive(request(3, 1), 0);
   expect(shots).toBe(0);
   let id = 4;
   for (const state of ['paused', 'error', 'starting', 'capturing', 'sending'] as const) {
     const before = shutter.camera!.version;
-    shutter.report(4, state, shoot);
+    shutter.report(4, state, shoot, 1);
     const during = request(id++, shutter.camera!.version);
     shutter.receive(during, 0);
-    shutter.report(4, 'ready', shoot);
+    shutter.report(4, 'ready', shoot, 1);
     shutter.receive(during, 0);
     shutter.receive(request(id++, before), 0);
   }
   expect(shots).toBe(0);
   shutter.receive(request(id++, shutter.camera!.version), 0);
   expect(shots).toBe(1);
+});
+
+test('a shot is under way until its page arrives, however late the phone reports it', () => {
+  const shutter = new PhoneShutter();
+  const report = (state: CameraState, page: number) => {
+    shutter.report(4, state, () => {}, page);
+    return shutter.camera!;
+  };
+  const idle = {capture: null, pending: null};
+  const first = {seq: 1, accepted: true};
+  let camera = report('ready', 1);
+  expect(shotUnderway({...idle, camera: null})).toBe(undefined);
+  expect(shotUnderway({...idle, camera})).toBe(undefined);
+  // Requested, or already delivered, before the phone reports the shot.
+  expect(shotUnderway({...idle, camera, capture: 9})).toBe(1);
+  expect(shotUnderway({...idle, camera, pending: 1})).toBe(1);
+  expect(shotUnderway({...idle, camera, pending: 1}, first)).toBe(undefined);
+  for (const state of ['capturing', 'sending', 'retrying'] as const) {
+    camera = report(state, 1);
+    expect(shotUnderway({...idle, camera, pending: 1})).toBe(1);
+    // The same report after this page has arrived is late.
+    expect(shotUnderway({...idle, camera, pending: 1}, first)).toBe(undefined);
+  }
+  report('ready', 2);
+  expect(shotUnderway({...idle, camera: report('capturing', 2)}, first)).toBe(2);
+  // A cancelled shot gives its page number to the next one, not its own.
+  report('ready', 2);
+  expect(shotUnderway({...idle, camera: report('capturing', 2)}, first)).toBe(3);
+  shutter.reset();
+  expect(shotUnderway({...idle, camera: report('sending', 2)}, first)).toBe(3);
 });
 
 const ready: Status = {approved: true, connected: true, seconds: 90};
