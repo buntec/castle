@@ -302,14 +302,10 @@ when to change the page.
   fails, it says what to do on the phone. The phone sends only which of these
   messages applies, never pictures or other text.
 - The guidance and the dot before it have a color you can see from the table:
-
-  | Color | Meaning |
-  | --- | --- |
-  | Green | Ready, or done with this page: remove or replace it. |
-  | Yellow | Adjust the page, camera or light, or hold still. |
-  | Gray | No page found yet, or no guidance available. |
-  | Red | The camera doesn't work. Follow the message. |
-
+  - Green: ready, or done with this page. Remove or replace it.
+  - Yellow: adjust the page, camera or light, or hold still.
+  - Gray: no page found yet, or no guidance available.
+  - Red: the camera doesn't work. Follow the message.
 - If the screen still dims, tap the phone page once. Some browsers don't
   support this or refuse it to save power. Then turn off power saving and set a
   longer time under **Auto-Lock** (iPhone and iPad) or **Screen timeout**
