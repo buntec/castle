@@ -24,6 +24,37 @@ export const searching: Guidance = {
 // Nothing to say before the first look, e.g. after each shot.
 export const waiting: Guidance = {...searching, hint: ''};
 
+export const stateColors: Record<Guidance['state'], string> = {
+  Searching: 'var(--color-text-secondary)',
+  Adjust: 'var(--color-text-warning)',
+  Ready: 'var(--color-text-success)',
+};
+const {Searching, Adjust, Ready} = stateColors;
+const problem = 'var(--color-text-error)';
+
+// The desktop only gets the code. Live guidance takes the color of the state in
+// which the phone shows it. After a rejected shot, the phone can briefly show
+// `edges` as Adjust. The code can't tell, so it stays gray here.
+export const hintColors: Record<HintCode, string> = {
+  edges: Searching,
+  manual: Searching,
+  still: Adjust,
+  back: Adjust,
+  face: Adjust,
+  closer: Adjust,
+  light: Adjust,
+  glare: Adjust,
+  focus: Adjust,
+  ready: Ready,
+  small: Ready,
+  replace: Ready,
+  denied: problem,
+  missing: problem,
+  interrupted: problem,
+  insecure: problem,
+  unsupported: problem,
+};
+
 // What a paired phone tells the desktop.
 export function guidanceCode({state, hint, page}: Guidance): HintCode | null {
   if (hint) return hintCode(hint);

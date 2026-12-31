@@ -25,7 +25,7 @@ import {readStored, writeStored} from '../storage';
 import {Announcement} from './Announcement';
 import {CAMERA_KEY, resolutions, useCamera} from './camera';
 import {inspectCapture, type Detection} from './detection';
-import {cancelAutomatic, guidanceCode, Guide} from './guidance';
+import {cancelAutomatic, guidanceCode, Guide, stateColors} from './guidance';
 import {hintCode, type HintCode} from './hints';
 import {useGuidance} from './useGuidance';
 import {capture, insertionLimit, type Edits, type Page} from './pages';
@@ -588,12 +588,7 @@ export function Viewfinder({
     (busy
       ? 'Capturing…'
       : [state, hint, page?.warn && 'OCR may miss text'].filter(Boolean).join(' · '));
-  const color =
-    state === 'Searching'
-      ? 'var(--color-text-secondary)'
-      : state === 'Adjust'
-        ? 'var(--color-text-warning)'
-        : 'var(--color-text-success)';
+  const color = stateColors[state];
 
   useEffect(() => {
     setLit(false);

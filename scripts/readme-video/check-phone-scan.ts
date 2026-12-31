@@ -6,6 +6,7 @@ import { chromium, firefox } from 'playwright';
 import type { Page } from '../../frontend/src/scan/pages';
 import { frame } from '../../frontend/src/scan/geometry';
 import type { Auto, AutoChange } from '../../frontend/src/scan/link';
+import { hintColors } from '../../frontend/src/scan/guidance';
 import { hints, type HintCode } from '../../frontend/src/scan/hints';
 import { newSecret, scanKey, seal } from '../../frontend/src/scan/transfer';
 
@@ -217,6 +218,49 @@ try {
   await autoIs(false);
   relay.set(true);
   await autoIs(true);
+  // Each hint has its color, in light and dark, with a dot before it that is
+  // hidden from screen readers. The dot and the rest of the panel stay in place.
+  const shots = process.argv.find(arg => arg.startsWith('--shots='))?.slice(8);
+  const boxes = () => Promise.all([
+    lastCapture(1), text('Phone connected'), text('Showing page 1 · No outline'), button('Capture'), auto,
+  ].map(part => part.boundingBox()));
+  const still = await boxes();
+  const dots = new Set<string>();
+  const looks = { light: new Set<string>(), dark: new Set<string>() };
+  for (const code of Object.keys(hints) as HintCode[]) {
+    hint = code;
+    const shown = page.locator('output[aria-hidden]', { hasText: new RegExp(`^${RegExp.escape(hints[code])}$`) });
+    await shown.waitFor();
+    assert.deepEqual(await boxes(), still, code);
+    const line = (await shown.boundingBox())!;
+    assert(line.height < 30, `${code} wraps: ${JSON.stringify(line)}`);
+    dots.add(JSON.stringify(await shown.locator('xpath=preceding-sibling::*[1]').boundingBox()));
+    assert.equal(dots.size, 1, `The dot moved for ${code}: ${[...dots].join(' ')}`);
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme });
+      const look = await shown.evaluate((output, token) => {
+        const dot = output.previousElementSibling!;
+        const probe = document.createElement('i');
+        probe.style.color = token;
+        output.parentElement!.parentElement!.append(probe);
+        const want = getComputedStyle(probe).color;
+        probe.remove();
+        return {
+          want, text: getComputedStyle(output).color, dot: getComputedStyle(dot).fill,
+          hidden: dot.getAttribute('aria-hidden'), width: dot.getBoundingClientRect().width,
+        };
+      }, hintColors[code]);
+      assert.deepEqual(look, { want: look.want, text: look.want, dot: look.want, hidden: 'true', width: 20 }, code);
+      looks[colorScheme].add(look.text);
+      if (shots) await page.screenshot({ path: `${shots}/${code}-${colorScheme}.png` });
+    }
+  }
+  // An unknown token would inherit the text color.
+  assert.deepEqual([looks.light.size, looks.dark.size], [4, 4]);
+  await page.emulateMedia({ colorScheme: null });
+  hint = null;
+  await page.locator('output[aria-hidden]', { hasText: hints.unsupported }).waitFor({ state: 'hidden' });
+  assert.deepEqual(await boxes(), still);
   // The phone says what it sees and why Auto capture paused.
   hint = 'edges';
   await text(hints.edges).waitFor();

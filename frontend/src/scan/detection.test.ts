@@ -6,10 +6,14 @@ import {
   cancelAutomatic,
   Guide,
   guidanceCode,
+  hintColors,
   searching,
+  stateColors,
   unsaid,
   waiting,
+  type Guidance,
 } from './guidance';
+import {hints, type HintCode} from './hints';
 
 const portrait: Corners = [
   {x: 132, y: 16},
@@ -213,6 +217,39 @@ test('the desktop gets a code for each kind of guidance and none before the firs
   expect(guidanceCode({...ready, page: {...page, warn: true}})).toBe('small');
   expect(guidanceCode({...ready, hint: 'Remove or replace the page'})).toBe('replace');
   expect(guidanceCode({...ready, state: 'Adjust', hint: 'Hold still'})).toBe('still');
+});
+
+test('each hint has its color on the desktop', () => {
+  const colors: Record<string, HintCode[]> = {
+    success: ['ready', 'small', 'replace'],
+    warning: ['still', 'back', 'face', 'closer', 'light', 'glare', 'focus'],
+    secondary: ['edges', 'manual'],
+    error: ['denied', 'missing', 'interrupted', 'insecure', 'unsupported'],
+  };
+  expect(Object.values(colors).flat().sort()).toEqual((Object.keys(hints) as HintCode[]).sort());
+  for (const [color, codes] of Object.entries(colors))
+    for (const code of codes) expect(hintColors[code]).toBe(`var(--color-text-${color})`);
+});
+
+test('live guidance has the same color on the desktop as on the phone', () => {
+  const seen = new Set<HintCode>();
+  const check = (guidance: Guidance) => {
+    const code = guidanceCode(guidance)!;
+    seen.add(code);
+    expect([code, hintColors[code]]).toEqual([code, stateColors[guidance.state]]);
+  };
+  const page = {...detect(frame())!, hint: '' as const, warn: false};
+  check(new Guide().update(null, true, 0));
+  for (const code of ['back', 'face', 'closer', 'light', 'glare', 'focus'] as const)
+    check(new Guide().update({...page, hint: hints[code]}, false, 0));
+  const guide = new Guide();
+  check(guide.update(page, false, 0));
+  check(hold(guide, page));
+  check(hold(new Guide(), {...page, warn: true}));
+  guide.last = page;
+  check(hold(guide, page));
+  check({...searching, hint: hints.manual}); // As useGuidance fails.
+  expect(seen.size).toBe(12);
 });
 
 test('rotating the camera with the same sheet in view does not capture again', () => {

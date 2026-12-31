@@ -297,10 +297,15 @@ when to change the page.
 - The phone's screen stays awake from the first camera picture until pairing
   ends, including while you review or save on the computer. A camera error
   or hiding the tab lets it sleep. Returning to the tab keeps it awake again.
-- Next to the phone's status, the panel repeats its guidance, such as
+- Below the phone's status, the panel repeats its guidance, such as
   **Hold still**, **Ready** or **Remove or replace the page**. If the camera
   fails, it says what to do on the phone. The phone sends only which of these
   messages applies, never pictures or other text.
+- The guidance and the dot before it have a color you can see from the table:
+  - Green: ready, or done with this page. Remove or replace it.
+  - Yellow: adjust the page, camera or light, or hold still.
+  - Gray: no page found yet, or no guidance available.
+  - Red: the camera doesn't work. Follow the message.
 - If the screen still dims, tap the phone page once. Some browsers don't
   support this or refuse it to save power. Then turn off power saving and set a
   longer time under **Auto-Lock** (iPhone and iPad) or **Screen timeout**
