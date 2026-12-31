@@ -80,13 +80,12 @@ export async function encodePages(
   pages: Page[],
   quality: Quality,
   signal: AbortSignal,
-  progress: (page: number) => void,
+  encoded: (image: EncodedPage) => void,
   render = renderPage,
 ) {
   const images: EncodedPage[] = [];
   let size = 0;
-  for (const [i, page] of pages.entries()) {
-    progress(i + 1);
+  for (const page of pages) {
     // Keep Original usable even if the processing worker failed. At High,
     // browser JPEGs can be embedded without a second lossy encode.
     const direct =
@@ -102,6 +101,7 @@ export async function encodePages(
     if (size > 128 * 1024 * 1024)
       throw new Error('PDF images exceed 128 MiB. Lower the quality or save fewer pages.');
     images.push(image);
+    encoded(image);
   }
   return images;
 }
