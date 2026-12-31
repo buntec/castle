@@ -398,6 +398,27 @@ const scenarios: Record<string, [BrowserContextOptions, (scan: Scan) => Promise<
     },
   ],
 
+  /** A scrollbar that takes space, as on Linux and Windows, leaves even margins. */
+  scrollbar: [
+    wide,
+    async scan => {
+      const { page } = scan;
+      await page.addStyleTag({ content: '::-webkit-scrollbar { width: 16px; background: #ccc }' });
+      await scan.capture(-1, 2);
+      await scan.save();
+      await scan.ready();
+      if (engine === chromium) assert.equal(await scan.view().evaluate(el => (el as HTMLElement).offsetWidth - el.clientWidth), 16);
+      for (const fit of ['Fit width', 'Fit page']) {
+        await page.getByRole('radio', { name: fit }).click();
+        for (const n of [1, 2]) {
+          const { x, width } = await scan.box(n, 2);
+          near(x, (await scan.view().evaluate(el => el.clientWidth)) - x - width);
+        }
+        await scan.shot('scrollbar-' + fit);
+      }
+    },
+  ],
+
   /** A page that can't be prepared: an error, no endless loading, and a retry. */
   broken: [
     wide,
@@ -511,7 +532,7 @@ async function describe(page: Page, name: string) {
 const root = mkdtempSync(path.join(tmpdir(), 'castle-preview-'));
 const stack = process.env.CASTLE_TEST_URL ? undefined : await startStack(root);
 const engine = options.includes('--firefox') ? firefox : options.includes('--webkit') ? webkit : chromium;
-const browser = await engine.launch();
+const browser = await engine.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] });
 try {
   const url = stack ? `${stack.url}/#token=${stack.token}` : process.env.CASTLE_TEST_URL!;
   const names = chosen.length ? chosen : Object.keys(scenarios);

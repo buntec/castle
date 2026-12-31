@@ -158,10 +158,10 @@ If Space presses a button instead, click an empty spot in the panel.
    print. At the end, [check every page](#reviewing-a-scan) while you still
    have the paper in front of you, and retake blurred ones.
 5. Choose **Save**. Read the document [beside the form](#check-the-pages-while-saving)
-   while you enter a name or try **Suggest name**, and check the destination. For text you can search and select, tick
-   **Save as searchable PDF** and compare **Recognized text** with the paper.
-   This sends the PDF to the computer running Castle for
-   [temporary processing](#scan-privacy).
+   while you enter a name or try **Suggest name**, and check the destination.
+   For text you can search and select, tick **Save as searchable PDF** and
+   compare **Recognized text** with the paper. This sends the PDF to the
+   computer running Castle for [temporary processing](#scan-privacy).
 6. Choose **Save and continue** and repeat step 5 for each document. On the
    last one, **Save and scan next** keeps the phone paired for another stack.
    **Save** [finishes and disconnects it](#saving-a-scan).

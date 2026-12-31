@@ -102,11 +102,12 @@ const MARGIN = 'var(--spacing-4)';
 // Keeps the floating control off a page that fits the view.
 const CONTROL = 'var(--spacing-12)';
 
+// Widths in percent leave out a scrollbar that takes space. 100cqw doesn't.
 const fitted = {
   page: (aspect: number) => ({
-    width: `min(100cqw - 2 * ${MARGIN}, max(100cqh - ${MARGIN} - ${CONTROL}, 6rem) * ${aspect})`,
+    width: `min(100%, max(100cqh - ${MARGIN} - ${CONTROL}, 6rem) * ${aspect})`,
   }),
-  width: () => ({width: `calc(100cqw - 2 * ${MARGIN})`}),
+  width: () => ({width: '100%'}),
 };
 
 export function ScanPreview({
