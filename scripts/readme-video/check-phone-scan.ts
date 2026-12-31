@@ -219,14 +219,14 @@ try {
   relay.set(true);
   await autoIs(true);
   // Each hint has its color, in light and dark, with a dot before it that is
-  // hidden from screen readers. The dot and the rest of the
-  // panel stay in place.
+  // hidden from screen readers. The dot and the rest of the panel stay in place.
   const shots = process.argv.find(arg => arg.startsWith('--shots='))?.slice(8);
   const boxes = () => Promise.all([
     lastCapture(1), text('Phone connected'), text('Showing page 1 · No outline'), button('Capture'), auto,
   ].map(part => part.boundingBox()));
   const still = await boxes();
   const dots = new Set<string>();
+  const looks = { light: new Set<string>(), dark: new Set<string>() };
   for (const code of Object.keys(hints) as HintCode[]) {
     hint = code;
     const shown = page.locator('output[aria-hidden]', { hasText: new RegExp(`^${RegExp.escape(hints[code])}$`) });
@@ -251,9 +251,12 @@ try {
         };
       }, hintColors[code]);
       assert.deepEqual(look, { want: look.want, text: look.want, dot: look.want, hidden: 'true', width: 20 }, code);
+      looks[colorScheme].add(look.text);
       if (shots) await page.screenshot({ path: `${shots}/${code}-${colorScheme}.png` });
     }
   }
+  // An unknown token would inherit the text color.
+  assert.deepEqual([looks.light.size, looks.dark.size], [4, 4]);
   await page.emulateMedia({ colorScheme: null });
   hint = null;
   await page.locator('output[aria-hidden]', { hasText: hints.unsupported }).waitFor({ state: 'hidden' });

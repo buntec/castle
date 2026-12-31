@@ -32,8 +32,9 @@ export const stateColors: Record<Guidance['state'], string> = {
 const {Searching, Adjust, Ready} = stateColors;
 const problem = 'var(--color-text-error)';
 
-// The desktop only gets the code, so it takes the color of the state in which
-// the phone shows that hint.
+// The desktop only gets the code. Live guidance takes the color of the state in
+// which the phone shows it. After a rejected shot, the phone can briefly show
+// `edges` as Adjust. The code can't tell, so it stays gray here.
 export const hintColors: Record<HintCode, string> = {
   edges: Searching,
   manual: Searching,
