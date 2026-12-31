@@ -513,13 +513,15 @@ export function usePhone(
             <output aria-hidden="true">{paused}</output>
           )}
         </HStack>
-        {/* A line of its own, kept during shots, so changes move nothing else. */}
+        {/* A line of its own, kept during shots, so changes move nothing else.
+            Wide enough for the longest hint, so the dot stays in place too. */}
         {state?.approved && (
           <HStack
             gap={2}
-            hAlign="center"
+            hAlign="start"
             vAlign="center"
             style={{
+              width: 'min(100%, 32em)',
               minHeight: 'var(--spacing-6)',
               color: code && hintColors[code],
             }}>

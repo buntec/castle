@@ -219,17 +219,23 @@ try {
   relay.set(true);
   await autoIs(true);
   // Each hint has its color, in light and dark, with a dot before it that is
-  // hidden from screen readers. Nothing else in the panel moves.
+  // hidden from screen readers. The dot and the rest of the
+  // panel stay in place.
   const shots = process.argv.find(arg => arg.startsWith('--shots='))?.slice(8);
   const boxes = () => Promise.all([
     lastCapture(1), text('Phone connected'), text('Showing page 1 · No outline'), button('Capture'), auto,
   ].map(part => part.boundingBox()));
   const still = await boxes();
+  const dots = new Set<string>();
   for (const code of Object.keys(hints) as HintCode[]) {
     hint = code;
     const shown = page.locator('output[aria-hidden]', { hasText: new RegExp(`^${RegExp.escape(hints[code])}$`) });
     await shown.waitFor();
     assert.deepEqual(await boxes(), still, code);
+    const line = (await shown.boundingBox())!;
+    assert(line.height < 30, `${code} wraps: ${JSON.stringify(line)}`);
+    dots.add(JSON.stringify(await shown.locator('xpath=preceding-sibling::*[1]').boundingBox()));
+    assert.equal(dots.size, 1, `The dot moved for ${code}: ${[...dots].join(' ')}`);
     for (const colorScheme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme });
       const look = await shown.evaluate((output, token) => {
