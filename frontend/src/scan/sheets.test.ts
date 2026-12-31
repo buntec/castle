@@ -2,7 +2,7 @@ import {expect, test} from 'bun:test';
 import type {Edits, Page} from './pages';
 import {encodePages, placement, type EncodedPage} from './pdf';
 import type {Rendered} from './render';
-import {placeAt, scrollTo, sheetLayout, sheets} from './sheets';
+import {placeAt, refit, scrollTo, sheetLayout, sheets} from './sheets';
 
 function page(edits: Partial<Edits> = {}): Page {
   return {
@@ -71,6 +71,24 @@ test('the page being read stays in place when every page changes size', () => {
   expect(scrollTo(small, {page: 0, offset: -1}, 16)).toBe(0);
   expect(scrollTo([], {page: 0, offset: 0}, 16)).toBe(0);
   expect(placeAt([], 0, 760, 16).offset).toBe(0);
+});
+
+test('among short pages the one at the top is being read, until it is mostly gone', () => {
+  const short = [0, 1, 2, 3].map((i) => ({top: 16 + i * 244, height: 228}));
+  expect(placeAt(short, 244, 700, 16)).toEqual({page: 1, offset: 0});
+  expect(placeAt(short, 244 + 57, 700, 16)).toEqual({page: 1, offset: 0.25});
+  expect(placeAt(short, 244 + 171, 700, 16).page).toBe(2);
+  // A tall page stays until the next one starts in the upper half.
+  const tall = [0, 1].map((i) => ({top: 16 + i * 1016, height: 1000}));
+  expect(placeAt(tall, 600, 700, 16).page).toBe(0);
+  expect(placeAt(tall, 800, 700, 16).page).toBe(1);
+});
+
+test('another fit starts at the top of the page only if its size changes', () => {
+  const place = {page: 1, offset: 0.25};
+  const boxes = [700, 228].map((height) => ({top: 0, height}));
+  expect(refit(place, boxes, [{top: 0, height: 900}, boxes[1]])).toBe(place);
+  expect(refit(place, boxes, [boxes[0], {top: 0, height: 400}])).toEqual({page: 1, offset: 0});
 });
 
 test('encoding hands over each page before the next, and none after it stops', async () => {

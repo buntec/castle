@@ -11,7 +11,16 @@ import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/Segment
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {useImage} from './PageEditor';
 import type {Paper} from './pdf';
-import {placeAt, scrollTo, sheetLayout, type Fit, type Place, type Sheet} from './sheets';
+import {
+  placeAt,
+  refit,
+  scrollTo,
+  sheetLayout,
+  type Box,
+  type Fit,
+  type Place,
+  type Sheet,
+} from './sheets';
 
 type Pages = {
   sheets: Sheet[];
@@ -125,16 +134,21 @@ export function ScanPreview({
     };
   }
 
-  // Another fit starts at the top of the page being read. A new window size,
-  // paper or page shape keeps the same part of it in view.
+  // Another fit, window size, paper or page shape keeps the same page in view.
+  const measured = useRef<Box[]>([]);
+  const restored = useRef<number | null>(null);
   useLayoutEffect(() => {
-    place.current = {...place.current, offset: 0};
-    function restore() {
+    function restore(isRefit = false) {
       const {box, boxes, margin} = measure();
-      if (box.clientHeight) box.scrollTop = scrollTo(boxes, place.current, margin);
+      if (!box.clientHeight) return;
+      if (isRefit && measured.current.length)
+        place.current = refit(place.current, measured.current, boxes);
+      measured.current = boxes;
+      box.scrollTop = scrollTo(boxes, place.current, margin);
+      restored.current = box.scrollTop;
     }
-    restore();
-    const observer = new ResizeObserver(restore);
+    restore(true);
+    const observer = new ResizeObserver(() => restore());
     observer.observe(view.current!);
     observer.observe(column.current!);
     return () => observer.disconnect();
@@ -155,8 +169,11 @@ export function ScanPreview({
         tabIndex={0}
         onScroll={() => {
           const {box, boxes, margin} = measure();
-          if (box.clientHeight)
-            place.current = placeAt(boxes, box.scrollTop, box.clientHeight, margin);
+          // Our own scrolling keeps the page chosen, even if the end of the
+          // pages stops it short of the top.
+          if (!box.clientHeight || box.scrollTop === restored.current) return;
+          restored.current = null;
+          place.current = placeAt(boxes, box.scrollTop, box.clientHeight, margin);
         }}
         style={{
           position: 'relative',

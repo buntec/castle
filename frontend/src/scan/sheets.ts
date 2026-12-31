@@ -48,18 +48,29 @@ export type Box = {top: number; height: number};
 // How far the page being read is scrolled past the top, in page heights.
 export type Place = {page: number; offset: number};
 
-// The page in the middle of the view. Between two pages, the one after.
+// The page at the top of the view, or the next one once that is mostly gone
+// and the next starts in the upper half.
 export function placeAt(
   boxes: Box[],
   scrollTop: number,
   viewHeight: number,
   margin: number,
 ): Place {
-  const middle = scrollTop + viewHeight / 2;
-  const next = boxes.findIndex(({top, height}) => top + height >= middle);
-  const page = next < 0 ? boxes.length - 1 : next;
+  const line = scrollTop + margin;
+  // Offsets are whole pixels, scroll positions are not.
+  const top = boxes.findIndex(({top, height}) => top + height > line + 1);
+  let page = top < 0 ? boxes.length - 1 : top;
+  const next = boxes[page + 1];
+  const hidden = boxes[page] && line - boxes[page].top > boxes[page].height / 2;
+  if (hidden && next && next.top < scrollTop + viewHeight / 2) page++;
   const box = boxes[page];
-  return {page, offset: box?.height ? (scrollTop + margin - box.top) / box.height : 0};
+  return {page, offset: box?.height ? (line - box.top) / box.height : 0};
+}
+
+// Another fit starts at the top of the page, unless its size stays the same.
+export function refit(place: Place, before: Box[], after: Box[]): Place {
+  const same = before[place.page]?.height === after[place.page]?.height;
+  return same ? place : {...place, offset: 0};
 }
 
 export function scrollTo(boxes: Box[], {page, offset}: Place, margin: number) {

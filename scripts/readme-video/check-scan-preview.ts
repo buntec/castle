@@ -356,6 +356,48 @@ const scenarios: Record<string, [BrowserContextOptions, (scan: Scan) => Promise<
     },
   ],
 
+  /** Changing the fit keeps the chosen page, also with several in view. */
+  fits: [
+    { viewport: { width: 390, height: 844 }, hasTouch: true },
+    async scan => {
+      const { page } = scan;
+      await scan.capture(1, -2, -3, -4, 5, -6);
+      await scan.save();
+      await scan.ready();
+      await scan.opened();
+      const view = () => scan.view().boundingBox();
+      // The last page can't reach the top. It must stay in view all the same.
+      for (const n of [2, 3, 6]) {
+        await scan.button(`Open page ${n} of 6`).tap();
+        await scan.expectAt(n, 6);
+        await scan.opened();
+        const place = async () => (await scan.box(n, 6)).y - (await view())!.y;
+        const start = await place();
+        if (n < 6) near(start, 16);
+        for (const fit of ['Fit width', 'Fit page', 'Fit width', 'Fit page']) {
+          await page.getByRole('radio', { name: fit }).tap();
+          await page.waitForTimeout(150); // Past the scroll event.
+          near(await place(), start);
+        }
+        await scan.shot(`fits-${n}`);
+        await scan.button('Done').tap();
+        await scan.button('Done').waitFor({ state: 'hidden' });
+      }
+      // Scrolled a little into a page, equal sheets stay where they are.
+      await scan.button('Open page 2 of 6').tap();
+      await scan.expectAt(2, 6);
+      await scan.opened();
+      await scan.view().evaluate(el => el.scrollBy(0, 40));
+      await page.waitForTimeout(150);
+      const { y } = await scan.box(2, 6);
+      for (const fit of ['Fit width', 'Fit page']) {
+        await page.getByRole('radio', { name: fit }).tap();
+        await page.waitForTimeout(150);
+        near((await scan.box(2, 6)).y, y);
+      }
+    },
+  ],
+
   /** A page that can't be prepared: an error, no endless loading, and a retry. */
   broken: [
     wide,
@@ -391,6 +433,7 @@ const scenarios: Record<string, [BrowserContextOptions, (scan: Scan) => Promise<
       await scan.expectImages();
       await scan.shot('narrow');
       await scan.name().fill('Pocket');
+      await scan.opened();
 
       const form = page.locator('section:has(> [aria-label="PDF pages"])');
       const third = 'Open page 3 of 3';
