@@ -1,10 +1,13 @@
 import {useEffect, useLayoutEffect, useEffectEvent, useRef, useState, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
+import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Switch} from '@astryxdesign/core/Switch';
 import {Text} from '@astryxdesign/core/Text';
+import {Circle} from 'lucide-react';
 import {qrPath} from '../tailnet';
 import {Announcement} from './Announcement';
+import {hintColors} from './guidance';
 import {hints, type HintCode} from './hints';
 import {LastCapture} from './LastCapture';
 import type {Page} from './pages';
@@ -471,7 +474,8 @@ export function usePhone(
   // Live guidance, or what is wrong with the camera. During a shot, the
   // phone has none.
   const usable = idle || state?.camera?.state === 'failed' || state?.camera?.state === 'error';
-  const hint = connected && !busy && usable && state.hint ? hints[state.hint] : undefined;
+  const code = connected && !busy && usable && state.hint ? state.hint : undefined;
+  const hint = code && hints[code];
   const quiet = (busy && text !== RETRYING) || (idle && !!pair.shot);
   // The QR code and the matching code need the space for themselves.
   const shown = state?.approved || (!state && !qr) ? lastReceived(received, pages) : undefined;
@@ -505,11 +509,28 @@ export function usePhone(
         <HStack gap={3} wrap="wrap" hAlign="center">
           <output aria-hidden="true">{text}</output>
           {result && <output aria-hidden="true">{result}</output>}
-          {hint && <output aria-hidden="true">{hint}</output>}
           {connected && mode === 'append' && paused && (
             <output aria-hidden="true">{paused}</output>
           )}
         </HStack>
+        {/* A line of its own, kept during shots, so changes move nothing else. */}
+        {state?.approved && (
+          <HStack
+            gap={2}
+            hAlign="center"
+            vAlign="center"
+            style={{
+              minHeight: 'var(--spacing-6)',
+              color: code && hintColors[code],
+            }}>
+            {hint && (
+              <>
+                <Icon icon={Circle} size="md" fill="currentColor" />
+                <output aria-hidden="true">{hint}</output>
+              </>
+            )}
+          </HStack>
+        )}
         <Announcement
           text={quiet ? '' : text}
           immediate={quiet}
