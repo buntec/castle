@@ -185,6 +185,8 @@ try {
     assert(!(await preview.isVisible()));
   }
   await waiting(0);
+  // The page itself doesn't wait for its text.
+  await page.getByRole('img', { name: 'Page 1 of 1', exact: true }).locator('img').waitFor();
   await page.getByRole('combobox', { name: 'Paper size' }).click();
   await page.getByRole('option', { name: 'Letter' }).click();
   await stale(0);

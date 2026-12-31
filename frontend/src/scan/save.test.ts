@@ -1,6 +1,6 @@
 import {expect, test} from 'bun:test';
 import {SignedOut, type UploadReply, type UploadStatus} from '../api';
-import {encodePages, pdf as assemblePdf, placement} from './pdf';
+import {encodePages, pdf as assemblePdf, placement, type EncodedPage} from './pdf';
 import type {Page} from './pages';
 import {renderPage} from './render';
 import {destinations, saveScan, scanEntries, scanName} from './save';
@@ -43,10 +43,10 @@ test('Auto follows each image, fixed paper centres it and turns for landscape', 
 });
 
 test('local PDF embeds original JPEG streams in review order with byte-accurate cross references', async () => {
-  const progress: number[] = [];
-  const images = await encodePages(pages, 'High', signal, (i) => progress.push(i));
+  const encoded: EncodedPage[] = [];
+  const images = await encodePages(pages, 'High', signal, (image) => encoded.push(image));
   const pdf = assemblePdf(images, 'Auto');
-  expect(progress).toEqual([1, 2]);
+  expect(encoded).toEqual(images);
   expect(pdf.type).toBe('application/pdf');
   const text = new TextDecoder('latin1').decode(await pdf.arrayBuffer());
   expect(text.startsWith('%PDF-1.4')).toBe(true);

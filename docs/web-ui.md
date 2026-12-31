@@ -157,11 +157,11 @@ If Space presses a button instead, click an empty spot in the panel.
 4. After the first few pages, open a thumbnail and zoom in on the smallest
    print. At the end, [check every page](#reviewing-a-scan) while you still
    have the paper in front of you, and retake blurred ones.
-5. Choose **Save**. Enter a name or try **Suggest name** and check the
-   destination. For text you can search and select, tick
-   **Save as searchable PDF** and compare **Recognized text** with the paper.
-   This sends the PDF to the computer running Castle for
-   [temporary processing](#scan-privacy).
+5. Choose **Save**. Read the document [beside the form](#check-the-pages-while-saving)
+   while you enter a name or try **Suggest name**, and check the destination.
+   For text you can search and select, tick **Save as searchable PDF** and
+   compare **Recognized text** with the paper. This sends the PDF to the
+   computer running Castle for [temporary processing](#scan-privacy).
 6. Choose **Save and continue** and repeat step 5 for each document. On the
    last one, **Save and scan next** keeps the phone paired for another stack.
    **Save** [finishes and disconnects it](#saving-a-scan).
@@ -452,6 +452,27 @@ stays paired during text recognition and upload. The usual
 [pairing time limits](#use-a-phone-as-the-desktop-camera) still apply.
 Choose **Save** on this screen to finish and disconnect the phone.
 
+#### Check the pages while saving
+
+The save screen shows the pages as they will be in the PDF, for a single scan
+and for each document of a batch.
+
+| Window | Where the pages are |
+| --- | --- |
+| Wide | Beside the form, in one scroll. Choose **Fit page** to see whole pages or **Fit width** for small print. |
+| Narrow, or a phone | A row of thumbnails above the form. Choose one to open the pages full screen there. **Done** or Escape returns to the form as you left it. |
+
+- Each page appears as soon as it is prepared, before any text recognition.
+- **Paper size** and **Quality** show in the pages, including the margins of
+  fixed sizes and paper turned for landscape images.
+- With the keyboard, press Shift+Tab from the form to reach the pages, then
+  scroll with the arrow keys, Page Up and Page Down.
+- You can keep reading while a save runs and after one fails. The next document
+  starts at its first page, in the same fit.
+- The pages stay in this tab's memory. Castle doesn't cache them on disk.
+
+#### Save several documents
+
 With [several documents](#several-documents-in-one-scan), this screen comes up
 once for each, titled **Document 1 of 3** and so on:
 
@@ -468,7 +489,7 @@ once for each, titled **Document 1 of 3** and so on:
 - Closing the scan asks before discarding unsaved documents and says how many
   were already saved.
 
-On this screen:
+#### Fill in the form
 
 - Edit the timestamped name. Castle adds `.pdf` if needed. The suggested
   folder is `/Scans`. Device, folder, tags and OCR work as in
@@ -527,7 +548,9 @@ On this screen:
   The option to restore removed content resets
   after each document and when you go **Back** to review.
 
-If saving stops, keep this tab open. The PDF goes first. Originals only
+#### If saving stops
+
+Keep this tab open. The PDF goes first. Originals only
 start uploading once Castle confirms the PDF. **Cancel upload** stops
 further uploads. Anything already saved stays in the store, even if the
 reply was lost. If the upload reports that you’re signed out, sign in
@@ -579,7 +602,7 @@ folder can still occupy the name.
 | Page processing fails | Go **Back** and check the full frame for private details. For JPEG captures, choose **Original** on the affected pages and **High** quality when saving. Castle can then use those JPEGs directly. This skips all edits, including cropping. |
 | PDF images exceed the size limit | Try **Compact** to compress the images again. This requires working image processing. |
 | The tab runs low on memory | Save while the tab is still open. Save documents as you go and use a lower camera resolution for future shots. A browser can close the tab before Castle reaches its limits. Unsaved pages cannot be recovered. |
-| Upload stopped | Keep the review open and [retry the same save](#saving-a-scan). Check for a saved PDF before starting over. |
+| Upload stopped | Keep the save screen open and [retry the same save](#if-saving-stops). Check for a saved PDF before starting over. |
 | No suggestion or wrong heading | Check the first page, orientation and languages. Small print can make a body line look like the title. Enter a name manually. |
 | The saved filename is missing from results | Clear search filters and check the destination in [Folders](#folders). Identical PDFs saved under different names share one search result. |
 | Searchable PDF unavailable | Check **About**, Tesseract language data and PDF support (`pdf.ttf`). If a preview or export is running, wait for it to finish and choose **Retry OCR**. |
