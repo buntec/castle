@@ -30,9 +30,15 @@ class Relay {
   auto: Auto = { on: false, pause: null, at: 0 };
   changes: AutoChange[] = [];
   private last = 0;
+  private round = 0;
+  // Each scan starts with it off.
+  enter(round: number) {
+    if (round > this.round) this.auto = { on: false, pause: null, at: 0 };
+    this.round = Math.max(this.round, round);
+  }
   receive(changes: AutoChange[]) {
     for (const change of changes) {
-      if (change.id <= this.last) continue;
+      if (change.id <= this.last || change.round !== this.round) continue;
       this.last = change.id;
       this.changes.push(change);
       const { on, pause } = change;
@@ -112,7 +118,7 @@ try {
   let relay = new Relay();
   let hint: HintCode | null = null;
   await page.route('**/api/scan', async route => {
-    const { action, approve, mode, epoch, capture, seq, receipt, forget, auto } = route.request().postDataJSON();
+    const { action, approve, mode, epoch, capture, seq, receipt, forget, auto, round } = route.request().postDataJSON();
     if (action === 'open') {
       links++;
       relay = new Relay();
@@ -129,6 +135,7 @@ try {
     assert.equal(action, 'poll');
     approved ||= !!approve;
     intents.add(`${epoch} ${mode}`);
+    relay.enter(round);
     relay.receive(auto);
     if (receipt?.seq === pending) pending = null;
     if (forget !== undefined) forgotten.push(forget);
@@ -802,6 +809,7 @@ async function checkPhoneCamera() {
   // Serve the local scanner as the HTTPS phone page, with a simulated desktop.
   await phone.routeWebSocket('**/*', () => {}); // No Vite hot reload on the simulated phone.
   let epoch = 1;
+  const round = () => (epoch < 8 ? 0 : 8); // The scanner closes then.
   const uploads: number[] = [];
   const reports: string[] = [];
   const shots: [shot: number, page: number][] = [];
@@ -828,6 +836,7 @@ async function checkPhoneCamera() {
     }
     if (pathname === '/api/scan/phone') {
       const { action, camera, guidance: report, auto, seen } = request.postDataJSON();
+      relay.enter(round());
       if (auto) relay.receive(auto);
       if (report) {
         guidance.push({ ...report, at: performance.now() });
@@ -840,7 +849,7 @@ async function checkPhoneCamera() {
       }
       if (action === 'claim') return route.fulfill({ json: { token: 'test', challenge: 'AB1234' } });
       const status = () => ({
-        connected: true, approved: true, epoch,
+        connected: true, approved: true, epoch, round: round(),
         mode: epoch === 6 ? 'single' : epoch === 8 ? 'away' : epoch % 2 ? 'append' : 'pause',
         auto: relay.auto,
         receipt: { seq: received, accepted: received > 0 && received !== 2 },

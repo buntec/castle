@@ -368,6 +368,7 @@ While the scanner is closed:
 
 - **Scan** in the header shows a phone symbol, and screen readers say **phone
   paired**. This can lag up to half a minute behind an **Unpair** on the phone.
+  If **Unpair** can't reach Castle, that page keeps trying while it stays open.
 - The phone turns its camera off and may lock. Leave its scanner tab open.
 - The next scan opens on the source you used last. **Use phone** connects without
   a new code. If the phone is asleep, unlock it and open its scanner tab.

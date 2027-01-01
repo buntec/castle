@@ -372,6 +372,7 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
 
     // Unpair on the phone, then on the computer. Then reload the page.
     await t.away();
+    await t.desktop.waitForTimeout(3000); // Until the desktop asks only rarely.
     await t.phone.getByRole('button', { name: 'Unpair' }).tap();
     await t.reopen();
     await t.text(/^Pairing ended/).waitFor();
@@ -588,6 +589,107 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
     assert(await t.awake());
     await t.desktop.waitForTimeout(1000);
     assert.deepEqual(await t.layout(), [2]);
+  },
+
+  /** The scanner closes and opens while the computer is offline. */
+  async missed(t) {
+    await t.desktop.route('**/api/scan', route => route.abort());
+    await t.button('Close scan').click();
+    await t.sheet(1);
+    // The phone hasn't heard yet and still has its switch.
+    await t.phone.getByRole('switch', { name: 'Auto capture' }).tap();
+    await t.desktop.unroute('**/api/scan');
+    await t.reopen();
+    await t.ready();
+    await t.phone.getByRole('switch', { name: 'Auto capture', checked: false }).waitFor();
+    await t.desktop.waitForTimeout(3000);
+    assert(!(await t.auto().isChecked()));
+    assert.deepEqual(await t.layout(), []);
+    await t.auto().click();
+    await t.hear(accepted);
+    assert.deepEqual(await t.layout(), [1]);
+  },
+
+  /** The phone loses contact as it is approved, and for longer than a scan waits for approval. */
+  async approval(t) {
+    await t.button('Unpair').click();
+    await t.button('New QR code').click();
+    await t.request();
+    t.phoneDrops = 'all';
+    await t.button('Approve').click();
+    await t.button('Unpair').waitFor();
+    await t.desktop.waitForTimeout(36000);
+    await t.text(/Reconnecting/, t.phone).waitFor();
+    t.phoneDrops = 'none';
+    await t.ready();
+    await t.space(1);
+  },
+
+  /** The one request that unpairs gets lost, from either end. */
+  async unpair(t) {
+    await t.desktop.route('**/api/scan/close', route => route.abort(), { times: 1 });
+    await t.button('Unpair').click();
+    await t.text('Phone unpaired').waitFor();
+    await t.text(/^Pairing ended/, t.phone).waitFor();
+    await t.button('New QR code').click();
+    await t.pair();
+    t.phoneDrops = 'all';
+    await t.phone.getByRole('button', { name: 'Unpair' }).tap();
+    await t.text(/^Unpaired/, t.phone).waitFor();
+    await t.desktop.waitForTimeout(500);
+    t.phoneDrops = 'none';
+    await t.text(/^Pairing ended/).waitFor();
+  },
+
+  /** A retake with this camera doesn't depend on a phone kept for later. */
+  async local(t) {
+    await t.space(1);
+    await t.desktop.getByText('This camera', { exact: true }).click();
+    await t.away();
+    const retake = async () => {
+      await t.button('Edit page 1').click();
+      await t.desktop.getByText('Pages', { exact: true }).click();
+      await t.button('Retake').click();
+      await t.text('Retake page 1').waitFor();
+    };
+    // Ask the relay at once, as on returning to this tab.
+    const check = async () => {
+      const answered = t.desktop.waitForResponse(/\/api\/scan$/);
+      await t.desktop.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      await answered;
+      await t.desktop.waitForTimeout(300);
+      await t.text('Retake page 1').waitFor();
+    };
+    await retake();
+    t.phoneDrops = 'all';
+    await t.desktop.waitForTimeout(8000);
+    await check();
+    t.phoneDrops = 'none';
+    await t.away();
+    await t.phone.getByRole('button', { name: 'Unpair' }).tap();
+    await t.desktop.waitForTimeout(500);
+    await check();
+  },
+
+  /** The phone sleeps through the end of a scan and the start of the next. */
+  async boundary(t) {
+    await t.space(1);
+    const cdp = await t.contexts[1].newCDPSession(t.phone);
+    await cdp.send('Debugger.enable');
+    await cdp.send('Debugger.pause');
+    await t.button('Close scan').click();
+    await t.button('Discard').click();
+    await t.reopen();
+    await t.asleep();
+    await cdp.send('Debugger.resume');
+    await t.ready();
+    await t.text('Connected · Ready to send', t.phone).waitFor();
+    await t.desktop.waitForTimeout(1500);
+    assert.equal(await t.phone.getByText(/capture (1|removed)/i).count(), 0);
+    // It may take the discarded sheet again.
+    await t.auto().click();
+    await t.hear(accepted);
+    await t.text(/Desktop received capture 2/, t.phone).waitFor();
   },
 
   /** Undo as soon as the page is there, and too early. */
