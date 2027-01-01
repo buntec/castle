@@ -362,6 +362,11 @@ function post(path: string, data: object, signal?: AbortSignal, keepalive = !sig
 
 export async function request(path: string, data: object, signal?: AbortSignal) {
   const res = await post(path, data, signal);
+  // A proxy can refuse a request while Castle still has the pairing. Only a login
+  // that ended, a pairing that is gone or a Castle that no longer understands this
+  // page ends one.
+  const paired = 'action' in data && (data.action === 'poll' || data.action === 'read');
+  if (paired && !res.ok && ![401, 410, 422].includes(res.status)) throw new Error();
   if (res.status === 503 && 'action' in data && data.action === 'open') {
     const {error} = await res.json();
     throw new Ended(error);

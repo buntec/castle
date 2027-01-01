@@ -22,6 +22,7 @@ async function pair({approved = true} = {}) {
   };
   let gone = false;
   let dropped = false;
+  let refusal = 0;
   let uploads = 0;
   const actions: string[] = [];
   const changes: AutoChange[] = [];
@@ -30,6 +31,7 @@ async function pair({approved = true} = {}) {
     await settle();
     init.signal?.throwIfAborted();
     if (dropped) throw new Error('Connection lost');
+    if (refusal) return new Response('', {status: refusal});
     if (gone) return new Response('{}', {status: 410});
     if (path.endsWith('/page')) {
       uploads++;
@@ -72,6 +74,7 @@ async function pair({approved = true} = {}) {
     uploads: () => uploads,
     end: () => (gone = true),
     drop: (on: boolean) => (dropped = on),
+    refuse: (status: number) => (refusal = status),
   };
 }
 const original = {size: 1, type: 'image/jpeg', arrayBuffer: async () => new ArrayBuffer(1)};
@@ -200,6 +203,26 @@ test('an approval whose reply was lost still counts after a long outage', async 
     }
     expect(phone.ended).toBe('');
     expect(!!phone.camera).toBe(true);
+  } finally {
+    await close();
+  }
+});
+
+test('a proxy that refuses requests for a while does not end pairing', async () => {
+  const {phone, close, next, refuse, end} = await pair();
+  try {
+    for (const status of [404, 429]) {
+      refuse(status);
+      await next();
+      expect(phone.message).toBe('Connection interrupted · Reconnecting…');
+      refuse(0);
+      await settle(800);
+      expect(phone.ended).toBe('');
+      expect(!!phone.camera).toBe(true);
+    }
+    end();
+    await next();
+    expect(phone.ended.startsWith('Pairing ended')).toBe(true);
   } finally {
     await close();
   }
