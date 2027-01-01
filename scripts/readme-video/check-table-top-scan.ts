@@ -147,6 +147,11 @@ class Table {
 
   /** Open the QR code's link on the phone and approve the matching code. */
   async pair() {
+    await this.request();
+    await this.button('Approve').click();
+    await this.ready();
+  }
+  async request() {
     const qr = this.desktop.getByRole('img', { name: /^Scan to request phone camera/ });
     await qr.waitFor();
     const { url, invite } = await this.invited;
@@ -156,8 +161,6 @@ class Table {
     await this.phone.getByRole('button', { name: 'Request pairing' }).tap();
     const code = await this.phone.getByText(/^Confirm [0-9A-F]{6} on the desktop$/).first().textContent();
     await this.desktop.getByText(code!.split(' ')[1], { exact: true }).waitFor();
-    await this.button('Approve').click();
-    await this.ready();
   }
 
   ready = () => this.text('Phone connected').waitFor();
@@ -177,6 +180,19 @@ class Table {
     await this.desktop.keyboard.press('Space');
     await this.hear(accepted);
   }
+
+  /** Open the scanner from the header while a phone is paired. */
+  async reopen() {
+    await this.button('Scan, phone paired').click();
+  }
+  asleep = () => this.text(/^Phone not responding · Unlock it/).waitFor();
+  /** The phone's camera and screen are off, but it is still paired. */
+  async away() {
+    await this.text(/^Scanner closed on the desktop · This phone stays paired/, this.phone).waitFor();
+    assert.equal(await this.phone.locator('video').count(), 0);
+    assert.equal(await this.awake(), false);
+  }
+  awake = async () => (await this.state(this.phone)).locks.some(lock => !lock.released);
 
   /** Pages per document, such as [3, 4, 3]. */
   async layout() {
@@ -265,7 +281,130 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
     await t.save(['Receipt'], 'Save');
     await t.button('Done').click();
     await t.expectSaved({ Invoice: range(1, 3), Letter: range(4, 7), Form: range(8, 10), Receipt: [11, 12] });
-    await t.text(/Pairing ended/, t.phone).waitFor();
+    await t.away();
+    await t.reopen();
+    await t.ready();
+    await t.space(13);
+    assert.deepEqual(await t.layout(), [1]);
+  },
+
+  /** Close and open the scanner in every way, with one pairing. */
+  async reopen(t) {
+    // Nothing from the scan before, and nothing captured by itself.
+    const fresh = async () => {
+      await t.ready();
+      await t.text('0 pages in review').waitFor();
+      assert(!(await t.auto().isChecked()));
+      for (const old of [/Received capture/, /Removed capture/, /Auto capture paused/, /left$/]) assert.equal(await t.desktop.getByText(old).count(), 0);
+      assert.equal(await t.desktop.getByRole('img', { name: /^Last capture/ }).count(), 0);
+      assert(await t.button('Undo').isHidden());
+    };
+    const discard = async () => {
+      await t.button('Close scan').click();
+      await t.button('Discard').click();
+    };
+    const quiet = async () => {
+      await t.desktop.waitForTimeout(2500);
+      assert.deepEqual(await t.layout(), []);
+      assert.equal((await t.state(t.desktop)).tones.length, t.heard);
+    };
+    await t.auto().click();
+    await t.sheet(1);
+    await t.hear(accepted);
+    await t.save(['Invoice'], 'Save');
+    await t.away(); // Before the last dialog closes.
+    await t.button('Done').click();
+    await t.reopen();
+    await fresh();
+    assert(await t.awake());
+    await quiet();
+    // Switched on again, it still knows the saved sheet.
+    await t.auto().click();
+    await t.text('Remove or replace the page').waitFor();
+    await quiet();
+    await t.sheet(2);
+    await t.hear(accepted);
+    await discard();
+    await t.away();
+    await t.reopen();
+    await fresh();
+    await quiet();
+
+    // Use this camera for a while, then open the scanner on it again.
+    await t.space(3);
+    await t.auto().click();
+    await t.desktop.getByText('This camera', { exact: true }).click();
+    await t.away();
+    await t.desktop.getByText('Use phone', { exact: true }).click();
+    await t.ready();
+    assert(!(await t.auto().isChecked()));
+    assert.deepEqual(await t.layout(), [1]);
+    await t.space(4);
+    await t.desktop.getByText('This camera', { exact: true }).click();
+    await discard();
+    await t.reopen();
+    await t.desktop.getByRole('region', { name: 'This camera' }).waitFor();
+    await t.away();
+    await t.desktop.getByText('Use phone', { exact: true }).click();
+    await fresh();
+
+    // A closed scanner leaves the relay alone, apart from a rare check.
+    await t.button('Close scan').click();
+    await t.away();
+    let polls = 0;
+    t.desktop.on('request', request => { if (request.url().endsWith('/api/scan')) polls++; });
+    await t.desktop.waitForTimeout(6000);
+    assert(polls <= 1, `${polls} polls`);
+
+    // The phone sleeps. The scanner says what to do and waits.
+    await t.hide(true);
+    t.phoneDrops = 'all';
+    await t.desktop.waitForTimeout(7000);
+    await t.reopen();
+    await t.asleep();
+    t.phoneDrops = 'none';
+    await t.hide(false);
+    await fresh();
+    assert(await t.awake());
+    await t.space(5);
+    assert.deepEqual(await t.layout(), [1]);
+    await discard();
+
+    // Unpair on the phone, then on the computer. Then reload the page.
+    await t.away();
+    await t.phone.getByRole('button', { name: 'Unpair' }).tap();
+    await t.reopen();
+    await t.text(/^Pairing ended/).waitFor();
+    await t.button('New QR code').click();
+    await t.pair();
+    await t.button('Unpair').click();
+    await t.text('Phone unpaired').waitFor();
+    await t.text(/^Pairing ended/, t.phone).waitFor();
+    await t.button('New QR code').click();
+    await t.pair();
+    await t.button('Close scan').click();
+    await t.away();
+    await t.desktop.reload();
+    await t.text(/^Pairing ended/, t.phone).waitFor();
+    await t.button('Scan').waitFor();
+  },
+
+  /** Cancelled before approval, closing the scanner ends the pairing. */
+  async unapproved(t) {
+    const camera = () => t.desktop.getByRole('region', { name: 'This camera' }).waitFor();
+    await t.button('Unpair').click();
+    await t.button('New QR code').click();
+    await t.request();
+    await t.text(/^\d:\d\d left$/).waitFor();
+    await t.desktop.getByText('This camera', { exact: true }).click();
+    await t.text(/^Pairing ended/, t.phone).waitFor();
+    await camera();
+    await t.desktop.getByText('Use phone', { exact: true }).click();
+    await t.request();
+    await t.button('Close scan').click();
+    await t.text(/^Pairing ended/, t.phone).waitFor();
+    await t.button('Scan').click();
+    await camera();
   },
 
   /** The same with Auto capture, switched on once from the desktop. */
@@ -375,12 +514,12 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
     t.phoneDrops = 'none';
     await t.hear(accepted);
     await t.ready();
-    for (const drop of [
-      async (on: boolean) => { t.phoneDrops = on ? 'all' : 'none'; },
-      (on: boolean) => t.contexts[0].setOffline(on),
-    ]) {
+    for (const [drop, lost] of [
+      [async (on: boolean) => { t.phoneDrops = on ? 'all' : 'none'; }, /^Phone not responding/],
+      [(on: boolean) => t.contexts[0].setOffline(on), /Reconnecting/],
+    ] as const) {
       await drop(true);
-      await t.text(/Reconnecting/).waitFor();
+      await t.text(lost).waitFor();
       await t.desktop.waitForTimeout(3000);
       await drop(false);
       await t.ready();
@@ -392,7 +531,7 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
     await t.desktop.keyboard.press('Space');
     await t.hear(failed);
     t.phoneDrops = 'all';
-    await t.text(/Phone disconnected/).waitFor();
+    await t.asleep();
     t.phoneDrops = 'none';
     await t.hear(accepted);
     await t.space(4);
@@ -401,7 +540,7 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
     await t.expectSaved({ Letter: range(1, 4) });
   },
 
-  /** The phone's tab hidden, suspended for a moment, then for too long. */
+  /** The phone's tab hidden, suspended for a moment, then for a while. */
   async background(t) {
     await t.space(1);
     await t.hide(true);
@@ -419,21 +558,36 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
     const suspend = () => cdp.send('Debugger.pause');
     const resume = () => cdp.send('Debugger.resume');
     await suspend();
-    await t.text(/Phone disconnected/).waitFor();
+    await t.asleep();
     await resume();
     await t.ready();
     await t.space(3);
     await t.desktop.keyboard.press('n');
     await suspend();
-    await t.text(/Pairing ended/).waitFor({ timeout: 40000 });
+    await t.asleep();
+    await t.desktop.waitForTimeout(32000);
     assert.deepEqual(await t.layout(), [3]);
     await resume();
-    await t.text(/Pairing ended|Connection expired/, t.phone).waitFor();
-    // Pair again. The pages and the requested split are still there.
-    await t.button('New QR code').click();
-    await t.pair();
+    await t.ready();
     await t.space(4);
     assert.deepEqual(await t.layout(), [3, 1]);
+  },
+
+  /** The computer sleeps while the phone sends. The page arrives once. */
+  async asleep(t) {
+    await t.space(1);
+    await t.sheet(2);
+    await t.contexts[0].route('**/api/scan', route => route.abort());
+    await t.phone.getByRole('button', { name: 'Capture', exact: true }).tap();
+    await t.text(/^Desktop disconnected/, t.phone).waitFor();
+    await t.desktop.waitForTimeout(32000);
+    assert.equal(await t.awake(), false);
+    await t.contexts[0].unroute('**/api/scan');
+    await t.ready();
+    await t.desktop.getByRole('button', { name: 'Edit page 2' }).waitFor();
+    assert(await t.awake());
+    await t.desktop.waitForTimeout(1000);
+    assert.deepEqual(await t.layout(), [2]);
   },
 
   /** Undo as soon as the page is there, and too early. */
@@ -507,6 +661,7 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
     await t.space(1);
     await t.contexts[0].clearCookies();
     await t.text('Signed out. Sign in again to pair.').waitFor();
+    await t.text(/^Pairing ended/, t.phone).waitFor();
     const other = await t.contexts[0].newPage();
     await other.goto(t.signIn);
     await other.getByRole('button', { name: 'Scan', exact: true }).waitFor();
@@ -515,10 +670,10 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
     await t.pair();
     await t.space(2);
     // To both tabs, a closed link looks like one that expired.
-    await t.desktop.evaluate(owner => fetch('/api/scan', {
+    await t.desktop.evaluate(owner => fetch('/api/scan/close', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'close', owner }),
+      body: JSON.stringify({ owner }),
     }), (await t.invited).owner);
     await t.text(/^Pairing ended/).waitFor();
     await t.text(/^Pairing ended/, t.phone).waitFor();
@@ -528,6 +683,11 @@ const scenarios: Record<string, (table: Table) => Promise<void>> = {
     await t.save(['Letter'], 'Save');
     await t.button('Done').click();
     await t.expectSaved({ Letter: range(1, 3) });
+    // Signed out with the scanner closed. Any page that notices ends it.
+    await t.away();
+    await t.contexts[0].clearCookies();
+    await t.desktop.getByRole('link', { name: 'Statistics' }).click();
+    await t.text(/^Pairing ended/, t.phone).waitFor();
   },
 };
 

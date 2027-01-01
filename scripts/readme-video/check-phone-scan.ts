@@ -99,6 +99,7 @@ try {
   let busy: number | undefined;
   let stage = 'requested';
   let connected = true;
+  let approved = false;
   let links = 0;
   let version = 0;
   let shot = 0;
@@ -115,6 +116,7 @@ try {
     if (action === 'open') {
       links++;
       relay = new Relay();
+      approved = false;
       return route.fulfill({ json: { owner: 'desktop', invite: 'test', url: 'https://scan.test' } });
     }
     if (action === 'read') {
@@ -124,8 +126,8 @@ try {
       const sealed = await seal({ original, detectedCorners } as Page, key, epoch, seq);
       return route.fulfill({ body: Buffer.from(sealed) });
     }
-    if (action === 'close') closes++;
-    if (action !== 'poll') return route.fulfill({ json: {} });
+    assert.equal(action, 'poll');
+    approved ||= !!approve;
     intents.add(`${epoch} ${mode}`);
     relay.receive(auto);
     if (receipt?.seq === pending) pending = null;
@@ -142,21 +144,25 @@ try {
       if (state !== 'sending' && state !== 'retrying') sheet = (receipt?.seq ?? 0) + 1;
     }
     reported = report;
-    const camera = mode === 'pause' ? null : { epoch, version, state, shot, page: sheet };
+    const camera = mode === 'pause' || mode === 'away' ? null : { epoch, version, state, shot, page: sheet };
     return route.fulfill({
       json: {
         challenge: 'AB1234',
-        approved: !!approve,
+        approved,
         connected,
         camera,
         capture: stage === 'requested' ? capture?.id ?? null : null,
         pending: approve ? pending : null,
         auto: relay.auto,
         hint: camera && hint,
-        seconds: 120,
+        seconds: approved ? null : 120,
         clock: 100,
       },
     });
+  });
+  await page.route('**/api/scan/close', route => {
+    closes++;
+    return route.fulfill({ json: {} });
   });
   await page.route('**/api/ocr/languages', route =>
     route.fulfill({ json: { available: true, languages: ['eng'], default: 'eng' } }),
@@ -195,7 +201,7 @@ try {
   const small = { width: 360, height: 400 };
   const checkFit = async (small: { width: number; height: number }, status: string) => {
     await page.setViewportSize(small);
-    for (const control of [text(status), button('Capture'), button('Disconnect'), button('Next document'), page.getByRole('button', { name: /^Edit page 1/ }), button('Save'), page.getByRole('switch', { name: 'Sounds' }), auto]) {
+    for (const control of [text(status), button('Capture'), button('Unpair'), button('Next document'), page.getByRole('button', { name: /^Edit page 1/ }), button('Save'), page.getByRole('switch', { name: 'Sounds' }), auto]) {
       const box = (await control.boundingBox())!;
       assert(box.y >= 0 && box.y + box.height <= small.height, `${control} at ${JSON.stringify(box)}`);
       if (await control.isEnabled()) await control.click({ trial: true });
@@ -316,7 +322,7 @@ try {
   await page.getByText('Phone sending page…').waitFor();
   assert(await button('Save').isDisabled());
   connected = false;
-  await text(/Phone disconnected/).waitFor();
+  await text(/Phone not responding/).waitFor();
   assert(await button('Save').isEnabled());
   connected = true;
   stage = 'ready';
@@ -427,14 +433,14 @@ try {
   await ready();
   await settle();
   connected = false;
-  await text(/Phone disconnected/).waitFor();
+  await text(/Phone not responding/).waitFor();
   await settle();
   connected = true;
   await ready();
   await settle();
   assert.deepEqual((await record()).spoken, [
     'Camera paused · Bring the phone tab to the foreground', 'Phone connected',
-    'Phone disconnected · Reconnecting…', 'Phone connected',
+    'Phone not responding · Unlock it and open its scanner tab', 'Phone connected',
   ]);
   // A missed second attempt is announced over the failure it follows.
   local = 'failed';
@@ -652,12 +658,78 @@ try {
   await page.getByText('Capturing on phone…').waitFor();
   assert.equal(requests.size, 12);
   assert.deepEqual(forgotten, []);
+
+  // Closing the scanner keeps the phone, but nothing of the scan. A discarded
+  // page must not look restored to the phone later. A saved one isn't removed.
+  stage = 'ready';
+  await ready();
+  const reopened = async () => {
+    await autoIs(false);
+    await page.getByText('0 pages in review').waitFor();
+    assert.equal(await page.getByText(/(Received|Removed) capture|Auto capture paused|\d left$/).count(), 0);
+    assert.equal(await page.getByRole('img', { name: /^Last capture/ }).count(), 0);
+    assert(await button('Undo').isHidden());
+  };
+  const latest = () => [...intents].at(-1)!.split(' ')[1];
+  const reopen = async () => {
+    assert.equal(latest(), 'away');
+    assert(!relay.auto.on);
+    await button('Scan, phone paired').click();
+    await ready();
+    await reopened();
+  };
+  pending = 11;
+  await text('Received capture 11').waitFor();
+  await button('Close scan').click();
+  await button('Discard').click();
+  await button('Scan, phone paired').waitFor();
+  await page.waitForTimeout(300);
+  await reopen();
+  await page.waitForTimeout(300);
+  assert.equal(forgotten.at(-1), 11);
+  await auto.click();
+  await autoIs(true);
+  pending = 12;
+  await text('Received capture 12').waitFor();
+  await ready();
+  await page.waitForTimeout(300);
+  forgotten.length = 0;
+  await button('Save').click();
+  await button('Save').click();
+  await button('Done').waitFor();
+  await page.waitForTimeout(300);
+  assert.equal(latest(), 'away'); // The phone can rest before this dialog closes.
+  await button('Done').click();
+  await reopen();
+  assert.deepEqual(forgotten, []);
+  // This camera keeps the phone too, also for the next scan.
+  const source = (name: string) => page.getByText(name, { exact: true }).click();
+  await auto.click();
+  await autoIs(true);
+  await source('This camera');
+  await page.waitForTimeout(300);
+  assert.equal(latest(), 'away');
+  assert(!relay.auto.on);
+  await source('Use phone');
+  await ready();
+  await reopened();
+  await source('This camera');
+  await button('Close scan').click();
+  await button('Scan, phone paired').click();
+  await page.getByRole('region', { name: 'This camera' }).waitFor();
+  await source('Use phone');
+  await ready();
+  await reopened();
+  assert.deepEqual([links, closes], [1, 0]);
+
   // The switch holds for the next pairing, even if storage refuses it.
   await page.evaluate(() => {
     Storage.prototype.setItem = () => { throw new DOMException('Refused', 'QuotaExceededError'); };
   });
   await sounds.click();
-  await button('Disconnect').click();
+  await button('Unpair').click();
+  await text('Phone unpaired').waitFor();
+  assert.equal(closes, 1);
   await button('New QR code').click();
   await button('Approve').click();
   await record();
@@ -667,12 +739,14 @@ try {
   await autoIs(false); // A new pairing starts with it off.
   await page.waitForTimeout(200);
   assert.deepEqual((await record()).tones, []);
-  const closed = page.waitForRequest(request =>
-    request.url().endsWith('/api/scan') && request.postDataJSON().action === 'close',
-  );
   await button('Close scan').click();
-  await closed;
+  await button('Scan, phone paired').waitFor();
+  assert.equal(closes, 1);
   assert.equal((await record()).urls, 0);
+  // Leaving the page ends it.
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  await button('Scan').waitFor();
+  assert.equal(closes, 2);
   await checkPhoneCamera();
 } finally {
   await browser.close();
@@ -767,7 +841,7 @@ async function checkPhoneCamera() {
       if (action === 'claim') return route.fulfill({ json: { token: 'test', challenge: 'AB1234' } });
       const status = () => ({
         connected: true, approved: true, epoch,
-        mode: epoch === 6 ? 'single' : epoch % 2 ? 'append' : 'pause',
+        mode: epoch === 6 ? 'single' : epoch === 8 ? 'away' : epoch % 2 ? 'append' : 'pause',
         auto: relay.auto,
         receipt: { seq: received, accepted: received > 0 && received !== 2 },
         pending: false, forget: 0, capture: null,
@@ -779,7 +853,7 @@ async function checkPhoneCamera() {
       while (isDeepStrictEqual(before, status()) && performance.now() < until)
         await new Promise(resolve => setTimeout(resolve, 20));
       return route.fulfill({
-        json: { ...status(), clock: Math.floor(performance.now()), seconds: 1800 },
+        json: { ...status(), clock: Math.floor(performance.now()), seconds: null },
       }).catch(() => {}); // Superseded by a newer poll.
     }
     const local = new URL(pathname + search, page.url());
@@ -881,7 +955,20 @@ async function checkPhoneCamera() {
   assert.equal(new Set(guidance.map(({ version }) => version)).size, guidance.length);
   for (const [i, { at }] of guidance.entries())
     assert(!i || at - guidance[i - 1].at > 400, `${at - guidance[i - 1]?.at} ms`);
-  await phone.getByRole('button', { name: 'Disconnect' }).click();
-  await phone.getByText(/Disconnected/).first().waitFor();
+  // Once the desktop closes its scanner, the camera and the screen may go off.
+  // Both return without a tap, but the sheet in view isn't taken again.
+  epoch = 8;
+  await phone.getByText(/Scanner closed on the desktop · This phone stays paired/).first().waitFor();
+  assert.equal(await phone.locator('video').count(), 0);
   assert.deepEqual((await locks()).map(lock => lock.released), [true]);
+  epoch = 9;
+  await autoIs(false);
+  await duplicate.waitFor();
+  assert.deepEqual((await locks()).map(lock => lock.released), [true, false]);
+  await auto.click();
+  await phone.waitForTimeout(1500);
+  assert.equal(uploads.length, 4);
+  await phone.getByRole('button', { name: 'Unpair' }).click();
+  await phone.getByText(/Unpaired/).first().waitFor();
+  assert.deepEqual((await locks()).map(lock => lock.released), [true, true]);
 }
