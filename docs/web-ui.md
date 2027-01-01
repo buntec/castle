@@ -163,8 +163,8 @@ If Space presses a button instead, click an empty spot in the panel.
    compare **Recognized text** with the paper. This sends the PDF to the
    computer running Castle for [temporary processing](#scan-privacy).
 6. Choose **Save and continue** and repeat step 5 for each document. On the
-   last one, **Save and scan next** keeps the phone paired for another stack.
-   **Save** [finishes and disconnects it](#saving-a-scan).
+   last one, **Save and scan next** goes on with another stack. **Save**
+   finishes, and the phone [stays paired](#connection-and-pairing-time) for later.
 
 For example, scan 10 pages in one go. With N before pages 4 and 8 you get three
 PDFs with 3, 4 and 3 pages.
@@ -246,9 +246,9 @@ Split a scan while you take the pages, or afterwards in the strip.
    [same tailnet](#over-tailscale). Enable MagicDNS and HTTPS certificates.
    Sign in on the desktop. The desktop can use localhost.
    The phone needs the HTTPS address. A localhost-only server cannot pair.
-2. **Scan** opens on **This camera**. If the desktop asks for camera
-   access, you can deny it and still choose **Use phone**. Scan that QR code
-   with the phone and choose **Request pairing**. The code works once
+2. **Scan** opens on **This camera** until a phone is paired. If the desktop
+   asks for camera access, you can deny it and still choose **Use phone**.
+   Scan that QR code with the phone and choose **Request pairing**. The code works once
    and expires in two minutes. Keep it private. The phone page clears
    the invitation from its address bar, but a QR reader may keep a history.
    If you started Castle in a terminal, its QR code signs a device in.
@@ -273,6 +273,8 @@ Split a scan while you take the pages, or afterwards in the strip.
    one manual shot. When the camera is ready, press Space or choose
    **Capture**. **Back** resumes continuous scanning and **Auto capture**,
    if it was on.
+7. Close the scanner when you are done. The phone
+   [stays paired](#connection-and-pairing-time) for the next scan.
 
 #### Watch the paper, not the phone
 
@@ -294,9 +296,10 @@ when to change the page.
   its detected outline. Check the focus and all four edges. **No outline**
   means Castle keeps the full frame until you crop it. After **Undo** or
   **Delete**, the panel shows the capture received before it.
-- The phone's screen stays awake from the first camera picture until pairing
-  ends, including while you review or save on the computer. A camera error
-  or hiding the tab lets it sleep. Returning to the tab keeps it awake again.
+- The phone's screen stays awake from the first camera picture until the scanner
+  closes, including while you review or save on the computer. A camera error,
+  hiding the tab or 30 seconds without contact with the computer also lets it
+  sleep. It stays awake again once the camera is back.
 - Below the phone's status, the panel repeats its guidance, such as
   **Hold still**, **Ready** or **Remove or replace the page**. If the camera
   fails, it says what to do on the phone. The phone sends only which of these
@@ -309,8 +312,8 @@ when to change the page.
 - If the screen still dims, tap the phone page once. Some browsers don't
   support this or refuse it to save power. Then turn off power saving and set a
   longer time under **Auto-Lock** (iPhone and iPad) or **Screen timeout**
-  (Android) in the phone's display settings while you scan. A locked phone ends
-  pairing after 30 seconds.
+  (Android) in the phone's display settings while you scan. A locked phone stays
+  paired. Unlock it to go on.
 
 #### Auto capture with a phone
 
@@ -328,6 +331,7 @@ you turned it on, it stays paused.
 | The desktop declines a page | Pauses |
 | A manual shot has no outline | Pauses |
 | A shot fails, or opening a page or **Cancel** interrupts its transfer | Pauses |
+| You close the scanner, finish with **Save** or switch to **This camera** | Switches off |
 | You pair again | Starts switched off |
 
 When it pauses by itself, the desktop shows why, for example **Auto capture
@@ -337,24 +341,46 @@ captures the sheet in view again.
 
 #### Connection and pairing time
 
-Keep the phone tab in the foreground and the desktop tab visible and
-unminimised. Browsers can suspend background tabs and end pairing.
-Short interruptions retry the pending page automatically. While reconnecting,
-Insert and Retake wait for the phone. If transfers keep failing on a slow
-connection, disconnect, pair again and lower the resolution in the phone's
-**Camera settings**.
+While scanning, keep the phone tab in the foreground and the desktop tab visible
+and unminimised, as browsers suspend background tabs. Interruptions don't end
+pairing, and a page that was on its way arrives once both are back. While
+reconnecting, Insert and Retake wait for the phone. If transfers keep failing on
+a slow connection, choose **Unpair**, pair again and lower the resolution in the
+phone's **Camera settings**.
 If Castle reports that Tailscale is starting, wait and retry **New QR code**.
 
-Pairing lasts 30 minutes from approval. Each page the desktop accepts
-starts a fresh 30 minutes. Declined pages and keeping the tabs open
-do not extend it. Pairing also ends if either tab loses contact with
-Castle for 30 seconds or the desktop is signed out. Your pages, documents and a
-requested split stay on the desktop. To go on, choose **New QR code**, pair again
-and check the thumbnails before repeating a shot.
+The code and the approval have to happen within two minutes, as the desktop
+shows, and without losing contact for 30 seconds. After that, the phone stays
+paired with no time limit:
 
-Pairing ends when you finish the last document with **Save**, choose
-**Disconnect** on either device, switch to **This camera**, close the scanner or
-leave the page.
+| What happens | Pairing |
+| --- | --- |
+| You close the scanner, also by discarding pages | Stays |
+| You finish the last document with **Save** | Stays |
+| You switch to **This camera** | Stays |
+| The phone locks, or either device sleeps or loses contact | Stays, and reconnects by itself |
+| You choose **Unpair** on either device | Ends |
+| You reload or leave either page, or the browser discards the tab | Ends |
+| The desktop is signed out, or Castle restarts | Ends |
+| You close the scanner or switch to **This camera** before approval | Ends |
+
+While the scanner is closed:
+
+- **Scan** in the header shows a phone symbol, and screen readers say **phone
+  paired**. This can lag up to half a minute behind an **Unpair** on the phone.
+- The phone turns its camera off and may lock. Leave its scanner tab open.
+- The next scan opens on the source you used last. **Use phone** connects without
+  a new code. If the phone is asleep, unlock it and open its scanner tab.
+  The camera returns by itself, unless the browser asks for permission again.
+- The next scan starts empty, and **Auto capture** is off.
+
+Castle keeps up to four pairings. A fifth replaces the one that was used longest
+ago among those with a closed scanner or without contact. If all four are
+scanning, or still waiting for approval, close or unpair one first.
+
+If pairing ends during a scan, your pages, documents and a requested split stay on
+the desktop. To go on, choose **New QR code**, pair again and check the
+thumbnails before repeating a shot.
 Received pages stay in desktop review until saved or discarded.
 
 The live preview and detection stay on the phone. Each shot sends only
@@ -362,8 +388,10 @@ the original JPEG and detected outline, encrypted in the browser with a
 key in the QR fragment. Desktop review requires ordinary colour JPEG
 captures with no EXIF rotation or reflection. The phone uses HTTPS. Castle relays one encrypted
 page at a time in memory, up to 16 MiB per page including framing. Lower
-the camera resolution if needed. The relay drops it on receipt, cancellation
-or expiry. Pairing uses no external QR or image processing service.
+the camera resolution if needed. The relay drops it on receipt or cancellation,
+when pairing ends, or once the desktop has been silent for 30 seconds. The phone
+then keeps its encrypted copy and sends it again. Pairing uses no external QR
+or image processing service.
 
 ### Reviewing a scan
 
@@ -448,14 +476,13 @@ New shots use the last preset you chose in **Preset**.
 Wait for the last thumbnail, then choose **Save** beside the strip. The
 camera stops. While the phone is connected, Save waits for a requested
 shot, the timer and the page transfer to finish. If a transfer keeps
-retrying, choose **Disconnect** to abandon it and save the pages already
+retrying, choose **Unpair** to abandon it and save the pages already
 in the strip. If the phone loses contact, you can still save. Opening
 the save screen pauses the phone and cancels any undelivered shot.
 The tab assembles an image PDF in thumbnail order and shows the final
 size. **Back** or Escape returns to your pages without saving. The phone
-stays paired during text recognition and upload. The usual
-[pairing time limits](#use-a-phone-as-the-desktop-camera) still apply.
-Choose **Save** on this screen to finish and disconnect the phone.
+[stays paired](#connection-and-pairing-time) during text recognition and upload,
+and after you finish with **Save** on this screen.
 
 #### Check the pages while saving
 
@@ -541,8 +568,8 @@ once for each, titled **Document 1 of 3** and so on:
   This makes new scans searchable in Castle. For selectable text in a
   separate download, [export a searchable copy](#searchable-pdf-export).
 - **Save and scan next** starts another document with a fresh name,
-  empty strip and no undo history. It returns to the same camera and
-  keeps a paired phone connected. The phone counts transfers across
+  empty strip and no undo history. It returns to the same camera, or the
+  paired phone. The phone counts transfers across
   documents. If **Auto capture** was on, it resumes by itself with the next
   sheet. It doesn't take the last sheet the desktop accepted again. Remove
   or replace it for the next capture. If the panel says **Auto capture
@@ -601,7 +628,9 @@ folder can still occupy the name.
 | Auto capture stalls or skips a similar page | Use a dark, plain background and even light. Move glare off the print, uncover the corners and check the last thumbnail before using **Capture**. |
 | Space or N does nothing, or presses a button | Click an empty spot in the phone panel, or the preview of **This camera**. Wait for **Phone connected** before the first page, and for the rising notes or **Received capture** before each next one. Castle ignores Space before that. N needs at least one page in the scan. |
 | **Auto capture** switched itself off | The panel [says why](#auto-capture-with-a-phone). Fix that, then turn it back on. |
-| The phone locks or pairing ends mid-scan | Keep the desktop scan open, choose **New QR code** and [pair again](#connection-and-pairing-time). Your pages stay. Check the phone's [screen lock settings](#watch-the-paper-not-the-phone). |
+| **Phone not responding** | Unlock the phone and open its scanner tab. It reconnects by itself. If it locks while you scan, check its [screen lock settings](#watch-the-paper-not-the-phone). |
+| The phone asks for a new QR code, or **Pairing ended** | The phone's tab was reloaded or discarded, or someone [ended pairing](#connection-and-pairing-time). On the desktop, choose **Unpair** if it still shows the phone as paired, then **New QR code**. Your pages stay. |
+| **All four scan slots are in use** | Close the scanner in another tab, or choose **Unpair** there, then **New QR code**. |
 | **Signed out** while scanning | Sign in again in another tab of the same browser. Back in the scan, choose **New QR code**. |
 | Phone says it sent more pages than the desktop shows | The phone counts transfers across saves, including retakes. Check the desktop strip for replacements or deletions. |
 | Page processing fails | Go **Back** and check the full frame for private details. For JPEG captures, choose **Original** on the affected pages and **High** quality when saving. Castle can then use those JPEGs directly. This skips all edits, including cropping. |
@@ -1202,12 +1231,18 @@ may serve something else by now. For port 8071:
   `/api/scan/phone` and `/api/scan/page` on the tailnet without a login
   cookie. The QR contains a single-use 256-bit invitation valid for two
   minutes. After desktop approval, the phone can send captures to that
-  scan only. Its pairing secret grants no store access. The browsers
+  desktop tab only, and only while its scanner is open and set to **Use phone**.
+  Its pairing secret grants no store access. The browsers
   share an AES-GCM key via the QR fragment and never send it to Castle.
   Castle holds one encrypted page per scan in memory (up to 16 MiB).
-  Pairing expires 30 minutes after approval or the last accepted page,
-  whichever is later, or if either device loses contact with Castle for
-  30 seconds.
+  It drops a page that the desktop hasn't fetched once the desktop has been
+  silent for 30 seconds. Before approval, pairing ends if either device loses
+  contact with Castle for 30 seconds. After it, pairing has
+  [no time limit](#connection-and-pairing-time). The secrets and the key stay in
+  the memory of Castle and the two pages, never in browser storage, so
+  reloading a page or restarting Castle ends pairing. `/api/scan/close` ends one
+  without a login cookie, so that a signed-out desktop can still unpair. It
+  needs the desktop's 256-bit secret.
 - One-time codes are 10 random characters (50 bits), work once and briefly, with
   at most 16 pending at once. The cookie (`__Host-castle_tailnet_<port>`) is
   `HttpOnly`, `Secure`, and `SameSite=Strict`; its `__Host-` prefix keeps other
