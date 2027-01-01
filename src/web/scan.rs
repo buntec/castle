@@ -1,6 +1,9 @@
-//! One slot per scan. The phone can put ciphertext in the slot and see
+//! One slot per paired phone. The phone can put ciphertext in the slot and see
 //! receipts. Only the desktop can read it, and only the two tabs have the
 //! key. No store operations, temporary files or credentials in request URLs.
+//!
+//! An approved pairing lasts until either end closes it or a new one needs its
+//! place. Both ends can sleep meanwhile.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -13,11 +16,11 @@ use tokio::time::Instant;
 use super::*;
 
 const INVITE: Duration = Duration::from_secs(120);
-const SESSION: Duration = Duration::from_secs(1800);
 const IDLE: Duration = Duration::from_secs(30);
 const OFFLINE: Duration = Duration::from_secs(6);
 const HOLD: Duration = Duration::from_secs(2);
 const MAX_PAGE: usize = 16 * 1024 * 1024;
+const MAX_SCANS: usize = 4;
 static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 #[derive(Default)]
@@ -31,16 +34,23 @@ struct Scan {
     challenge: Option<String>,
     approved: bool,
     started: Instant,
-    expires: Instant,
+    expires: Instant, // Only until approval.
     camera: Option<Camera>,
     capture: Option<Capture>,
     last_capture: u32,
     desktop_seen: Instant,
+    used: Instant, // When a desktop with an open scanner last asked.
     phone_seen: Option<Instant>,
     // Changing capture mode invalidates even an upload still being read.
     epoch: u32,
     mode: Mode,
+    // Increases when a scanner closes. Tells its scan from the next one, even
+    // for an end that never heard of the gap.
+    round: u32,
     pending: Option<Bytes>,
+    // Gave up on a pending page. The desktop may still have read it before, so
+    // its receipt counts. Otherwise the phone sends the page again.
+    dropped: bool,
     // Wake stalled body readers when this slot changes or the scan drops.
     slot: watch::Sender<()>,
     // Status can change without invalidating an upload (e.g. Undo).
@@ -61,6 +71,14 @@ pub(super) enum Mode {
     Pause,
     Append,
     Single,
+    // No open scanner uses the phone.
+    Away,
+}
+
+impl Mode {
+    fn captures(self) -> bool {
+        matches!(self, Mode::Append | Mode::Single)
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
@@ -126,6 +144,7 @@ pub(super) struct Auto {
 #[derive(Clone, Copy, Deserialize)]
 pub(super) struct AutoChange {
     id: u32,
+    round: u32,
     #[serde(flatten)]
     to: Auto,
 }
@@ -146,7 +165,7 @@ impl AutoSwitch {
     // a pause with the latest time it can have been and anything else with
     // the earliest, so the pause wins if their order is uncertain.
     fn change(&mut self, end: End, change: AutoChange, clock: u64) {
-        let AutoChange { id, to } = change;
+        let AutoChange { id, to, .. } = change;
         let last = match end {
             End::Desktop => &mut self.desktop,
             End::Phone => &mut self.phone,
@@ -247,6 +266,7 @@ pub(super) struct PhoneStatus {
     connected: bool,
     mode: Mode,
     epoch: u32,
+    round: u32,
     receipt: Receipt,
     forget: u32,
     pending: bool,
@@ -258,7 +278,7 @@ pub(super) struct PhoneStatus {
 struct Reply<T> {
     #[serde(flatten)]
     status: T,
-    seconds: u64,
+    seconds: Option<u64>, // Left to approve the phone.
     clock: u64,
 }
 
@@ -277,10 +297,10 @@ impl Scan {
         }
         self.last_capture = capture.id;
         if self.approved
-            && self.mode != Mode::Pause
+            && self.mode.captures()
             && self.pending.is_none()
             && self.active_capture(now).is_none()
-            && self.phone_seen.is_some_and(|seen| now - seen < OFFLINE)
+            && self.phone_connected(now)
             && self.camera.is_some_and(|camera| {
                 matches!(camera.state, CameraState::Ready | CameraState::Failed)
                     && camera.version == capture.version
@@ -298,8 +318,11 @@ impl Scan {
 
     fn change_auto(&mut self, end: End, changes: Option<Vec<AutoChange>>, now: Instant) {
         if self.approved {
+            // A change made in the last scan must not switch this one.
             for change in changes.unwrap_or_default() {
-                self.auto.change(end, change, self.clock(now));
+                if change.round == self.round {
+                    self.auto.change(end, change, self.clock(now));
+                }
             }
         }
     }
@@ -310,7 +333,7 @@ impl Scan {
             camera: self.camera,
             capture: self.active_capture(now).map(|c| c.id),
             approved: self.approved,
-            connected: self.phone_seen.is_some_and(|seen| now - seen < OFFLINE),
+            connected: self.phone_connected(now),
             pending: self.pending.as_ref().map(|_| self.receipt.seq + 1),
             auto: self.auto.state,
             hint: self
@@ -323,9 +346,10 @@ impl Scan {
     fn phone_status(&self, now: Instant) -> PhoneStatus {
         PhoneStatus {
             approved: self.approved,
-            connected: now - self.desktop_seen < OFFLINE,
+            connected: self.desktop_connected(now),
             mode: self.mode,
             epoch: self.epoch,
+            round: self.round,
             receipt: self.receipt,
             forget: self.forget,
             pending: self.pending.is_some(),
@@ -334,17 +358,43 @@ impl Scan {
         }
     }
 
-    fn live(&self, now: Instant) -> bool {
-        now < self.expires
-            && now - self.desktop_seen < IDLE
-            && self.phone_seen.is_none_or(|seen| now - seen < IDLE)
+    fn phone_connected(&self, now: Instant) -> bool {
+        self.phone_seen.is_some_and(|seen| now - seen < OFFLINE)
     }
 
-    fn finish(&mut self, accepted: bool, now: Instant) {
-        self.pending = None;
-        if accepted {
-            self.expires = now + SESSION;
+    fn desktop_connected(&self, now: Instant) -> bool {
+        now - self.desktop_seen < OFFLINE
+    }
+
+    fn live(&self, now: Instant) -> bool {
+        self.approved
+            || (now < self.expires
+                && now - self.desktop_seen < IDLE
+                && self.phone_seen.is_none_or(|seen| now - seen < IDLE))
+    }
+
+    // A new pairing may take the place of this one.
+    fn replaceable(&self, now: Instant) -> bool {
+        self.approved
+            && !(self.mode != Mode::Away
+                && self.desktop_connected(now)
+                && self.phone_connected(now))
+    }
+
+    fn drop_undelivered(&mut self, now: Instant) {
+        if now - self.desktop_seen >= IDLE && self.pending.take().is_some() {
+            self.dropped = true;
+            self.changed.send_replace(());
         }
+    }
+
+    fn undelivered(&self) -> bool {
+        self.pending.is_some() || self.dropped
+    }
+
+    fn finish(&mut self, accepted: bool) {
+        self.pending = None;
+        self.dropped = false;
         self.receipt = Receipt {
             seq: self.receipt.seq + 1,
             accepted,
@@ -353,7 +403,7 @@ impl Scan {
 
     fn can_send(&self, epoch: u32, seq: u32) -> bool {
         self.approved
-            && self.mode != Mode::Pause
+            && self.mode.captures()
             && self.epoch == epoch
             && self.pending.is_none()
             && seq == self.receipt.seq + 1
@@ -381,7 +431,10 @@ impl Scans {
     fn active(&self) -> std::sync::MutexGuard<'_, Vec<Scan>> {
         let mut scans = self.0.lock().unwrap();
         let now = Instant::now();
-        scans.retain(|s| s.live(now));
+        scans.retain_mut(|s| {
+            s.drop_undelivered(now);
+            s.live(now)
+        });
         scans
     }
 
@@ -404,12 +457,15 @@ impl Scans {
                 if seen.as_ref() != Some(&status) || now >= until {
                     return Ok(no_store(Reply {
                         status,
-                        seconds: (scan.expires - now).as_secs(),
+                        seconds: (!scan.approved).then(|| (scan.expires - now).as_secs()),
                         clock: scan.clock(now),
                     }));
                 }
                 // Contact can lapse without any further traffic.
-                let mut wake = until.min(scan.expires);
+                let mut wake = until;
+                if !scan.approved {
+                    wake = wake.min(scan.expires);
+                }
                 if let Some(capture) = scan.active_capture(now) {
                     wake = wake.min(scan.started + Duration::from_millis(capture.expires));
                 }
@@ -417,10 +473,11 @@ impl Scans {
                     .into_iter()
                     .flatten()
                 {
-                    if last + OFFLINE > now {
-                        wake = wake.min(last + OFFLINE);
+                    for lapse in [last + OFFLINE, last + IDLE] {
+                        if lapse > now {
+                            wake = wake.min(lapse);
+                        }
                     }
-                    wake = wake.min(last + IDLE);
                 }
                 (scan.changed.subscribe(), wake)
             };
@@ -439,6 +496,8 @@ pub(super) enum Desktop {
         approve: Option<String>,
         epoch: u32,
         mode: Mode,
+        #[serde(default)]
+        round: u32,
         receipt: Option<Receipt>,
         forget: Option<u32>,
         capture: Option<Capture>,
@@ -449,9 +508,6 @@ pub(super) enum Desktop {
         owner: String,
         epoch: u32,
         seq: u32,
-    },
-    Close {
-        owner: String,
     },
 }
 
@@ -486,15 +542,20 @@ pub(super) async fn desktop(
                 }
                 Some(tailscale::Status::Serving { url }) => url,
             };
-            if scans.len() >= 4 {
-                return Err(ApiError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "too many scans",
-                ));
-            }
             let owner = random_token()?;
             let invite = random_token()?;
             let now = Instant::now();
+            if scans.len() >= MAX_SCANS {
+                let (oldest, _) = scans
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.replaceable(now))
+                    .min_by_key(|(_, s)| s.used)
+                    .ok_or_else(|| {
+                        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too many scans")
+                    })?;
+                scans.swap_remove(oldest);
+            }
             scans.push(Scan {
                 owner: owner.clone(),
                 side,
@@ -508,10 +569,13 @@ pub(super) async fn desktop(
                 capture: None,
                 last_capture: 0,
                 desktop_seen: now,
+                used: now,
                 phone_seen: None,
                 epoch: 0,
                 mode: Mode::Pause,
+                round: 0,
                 pending: None,
+                dropped: false,
                 slot: watch::Sender::new(()),
                 changed: watch::Sender::new(()),
                 receipt: Receipt::default(),
@@ -524,18 +588,12 @@ pub(super) async fn desktop(
                 json!({ "owner": owner, "invite": invite, "url": url }),
             ))
         }
-        Desktop::Close { owner } => {
-            let mut scans = app.scans.active();
-            let index = desktop_index(&scans, side, &owner)?;
-            scans.swap_remove(index);
-            Ok(no_store(()))
-        }
         Desktop::Read { owner, epoch, seq } => {
             let mut scans = app.scans.active();
             let index = desktop_index(&scans, side, &owner)?;
             let scan = &mut scans[index];
             let now = Instant::now();
-            if now - scan.desktop_seen >= OFFLINE {
+            if !scan.desktop_connected(now) {
                 scan.changed.send_replace(());
             }
             scan.desktop_seen = now;
@@ -550,6 +608,7 @@ pub(super) async fn desktop(
             approve,
             mode,
             epoch,
+            round,
             receipt,
             forget,
             capture,
@@ -565,21 +624,26 @@ pub(super) async fn desktop(
                 let now = Instant::now();
                 let before = scan.phone_status(now);
                 scan.desktop_seen = now;
-                let connected = scan.phone_seen.is_some_and(|seen| now - seen < OFFLINE);
                 if let Some(code) = approve
                     && !scan.approved
                 {
-                    if !connected || scan.challenge.as_ref() != Some(&code) {
+                    if !scan.phone_connected(now) || scan.challenge.as_ref() != Some(&code) {
                         return Err(gone());
                     }
                     scan.approved = true;
-                    scan.expires = now + SESSION;
                 }
-                if scan.pending.is_some()
+                if scan.undelivered()
                     && let Some(r) = receipt
                     && r.seq == scan.receipt.seq + 1
                 {
-                    scan.finish(r.accepted, now);
+                    scan.finish(r.accepted);
+                }
+                // Each scan starts with Auto capture off. Every poll says which
+                // one it is, as the one that closed the scanner can get lost.
+                if round > scan.round {
+                    scan.round = round;
+                    scan.auto.state = Auto::default();
+                    scan.auto.latent = None;
                 }
                 // Numbered and timed by itself, so any poll can carry it.
                 scan.change_auto(End::Desktop, auto, now);
@@ -598,14 +662,17 @@ pub(super) async fn desktop(
                         .unwrap_or_default();
                 }
                 if epoch > scan.epoch {
-                    if scan.pending.is_some() {
-                        scan.finish(false, now);
+                    if scan.undelivered() {
+                        scan.finish(false);
                     }
                     scan.slot.send_replace(());
                     scan.camera = None;
                     scan.capture = None;
                     scan.epoch = epoch;
                     scan.mode = mode;
+                }
+                if scan.mode != Mode::Away {
+                    scan.used = now;
                 }
                 if scan.phone_status(now) != before {
                     scan.changed.send_replace(());
@@ -614,6 +681,24 @@ pub(super) async fn desktop(
             app.scans.status(find, Scan::desktop_status, seen).await
         }
     }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Close {
+    owner: String,
+}
+
+/// End a pairing from the desktop. Needs no login, as the phone must also hear
+/// of it if the desktop was signed out.
+pub(super) async fn close(
+    State(app): State<Shared>,
+    axum::Extension(side): axum::Extension<Side>,
+    axum::Json(Close { owner }): axum::Json<Close>,
+) -> Result<Response, ApiError> {
+    let mut scans = app.scans.active();
+    let index = desktop_index(&scans, side, &owner)?;
+    scans.swap_remove(index);
+    Ok(no_store(()))
 }
 
 #[derive(Deserialize)]
@@ -763,6 +848,7 @@ pub(super) async fn upload(State(app): State<Shared>, req: Request) -> Result<Re
     let index = check(&scans)?;
     scans[index].capture = None;
     scans[index].pending = Some(bytes.into());
+    scans[index].dropped = false;
     scans[index].slot.send_replace(());
     scans[index].changed.send_replace(());
     Ok(no_store(()))
@@ -814,6 +900,27 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    async fn hang_up(app: &Shared, owner: &Value) {
+        let owner = owner.as_str().unwrap().into();
+        let _ = close(
+            State(app.clone()),
+            axum::Extension(Side::Local),
+            axum::Json(Close { owner }),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn send(app: &Shared, token: &Value, epoch: u32, seq: u32) -> Result<(), ApiError> {
+        let request = Request::post("/api/scan/page")
+            .header("x-scan-token", token.as_str().unwrap())
+            .header("x-scan-epoch", epoch)
+            .header("x-scan-seq", seq)
+            .body(Body::from("page"))
+            .unwrap();
+        upload(State(app.clone()), request).await.map(drop)
+    }
+
     // Poll once to verify the request is waiting before changing the scan.
     async fn held<F: Future>(poll: F) -> Pin<Box<F>> {
         let mut poll = Box::pin(poll);
@@ -859,13 +966,7 @@ mod tests {
         assert_eq!(approved["approved"], true);
 
         let waiting = held(desk(&app, desktop(&ready))).await;
-        let request = Request::post("/api/scan/page")
-            .header("x-scan-token", claim["token"].as_str().unwrap())
-            .header("x-scan-epoch", "1")
-            .header("x-scan-seq", "1")
-            .body(Body::from("page"))
-            .unwrap();
-        let _ = upload(State(app.clone()), request).await.unwrap();
+        send(&app, &claim["token"], 1, 1).await.unwrap();
         let pending = waiting.await.unwrap();
         assert_eq!(pending["pending"], 1);
         // The upload landed *between* phone polls. Echoing the older view
@@ -884,67 +985,253 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn only_a_new_accepted_page_renews_the_session() {
+    async fn only_an_approved_pairing_outlives_the_invitation_and_lost_contact() {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        // Both ends keep polling, but nobody approves.
         let app = app();
         let open = desk(&app, json!({"action":"open"})).await.unwrap();
         let claim = mobile(&app, json!({"action":"claim","invite":open["invite"]}))
             .await
             .unwrap();
+        let poll = json!({"action":"poll","owner":open["owner"],"epoch":1,"mode":"append"});
         let phone = || mobile(&app, json!({"action":"poll","token":claim["token"]}));
-        let desktop = |epoch: u32, seq: u32, accepted| {
-            let mode = if epoch == 2 { "pause" } else { "append" };
+        for left in (1..INVITE.as_secs()).rev() {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(desk(&app, poll.clone()).await.unwrap()["seconds"], left);
+            assert_eq!(phone().await.unwrap()["seconds"], left);
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(phone().await.unwrap_err().status, StatusCode::GONE);
+
+        let (owner, token) = paired(&app).await;
+        let desktop = |seen: &Value| {
             desk(
                 &app,
+                json!({"action":"poll","owner":owner,"epoch":1,"mode":"append","seen":seen}),
+            )
+        };
+        let phone = |seen: &Value| mobile(&app, json!({"action":"poll","token":token,"seen":seen}));
+        // Each end returns after the other, and both, were gone for days.
+        for _ in 0..2 {
+            tokio::time::advance(DAY).await;
+            let state = desktop(&Value::Null).await.unwrap();
+            assert_eq!(state["approved"], true);
+            assert_eq!(state["connected"], false);
+            assert_eq!(state["seconds"], Value::Null);
+            // A lapse long ago must not wake a held poll over and over.
+            let start = Instant::now();
+            desktop(&state).await.unwrap();
+            assert_eq!(Instant::now() - start, HOLD);
+            assert_eq!(phone(&Value::Null).await.unwrap()["connected"], true);
+            assert_eq!(desktop(&Value::Null).await.unwrap()["connected"], true);
+
+            tokio::time::advance(DAY).await;
+            let state = phone(&Value::Null).await.unwrap();
+            assert_eq!(state["connected"], false);
+            assert_eq!(state["seconds"], Value::Null);
+            let start = Instant::now();
+            phone(&state).await.unwrap();
+            assert_eq!(Instant::now() - start, HOLD);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_without_an_open_scanner_cannot_send_or_be_asked_to() {
+        let app = app();
+        let (owner, token) = paired(&app).await;
+        let number = std::cell::Cell::new(1);
+        let desktop = |epoch: u32, mode: &str, more: Value| {
+            number.set(number.get() + 1);
+            let mut poll = json!({
+                "action":"poll", "owner":owner, "epoch":epoch, "mode":mode, "poll":number.get()
+            });
+            for (key, value) in more.as_object().unwrap() {
+                poll[key] = value.clone();
+            }
+            desk(&app, poll)
+        };
+        let phone = |epoch: u32, auto: Value, seen: &Value| {
+            mobile(
+                &app,
                 json!({
-                    "action":"poll", "owner":open["owner"], "approve":claim["challenge"],
-                    "epoch":epoch, "mode":mode,
-                    "receipt":{"seq":seq,"accepted":accepted}
+                    "action":"poll", "token":token, "auto":auto, "seen":seen,
+                    "camera":{"epoch":epoch, "version":epoch, "state":"ready", "shot":0, "page":1}
                 }),
             )
         };
-        assert_eq!(desktop(1, 0, false).await.unwrap()["seconds"], 1800);
-        let start = Instant::now();
-        let tick = Duration::from_secs(5);
-        let keep_polling = async |epoch, seq, accepted, duration| {
-            let until = Instant::now() + duration;
-            while Instant::now() < until {
-                tokio::time::advance(tick).await;
-                phone().await.unwrap();
-                desktop(epoch, seq, accepted).await.unwrap();
-            }
-        };
-        // Both tabs keep polling, repeating the last receipt. Accept a page
-        // just before expiry, then another past the original deadline.
-        for seq in 1..=2 {
-            keep_polling(1, seq - 1, true, SESSION - tick).await;
-            assert_eq!(phone().await.unwrap()["seconds"], 5);
-            app.scans.active()[0].pending = Some(Bytes::from_static(b"page"));
-            let renewed = desktop(1, seq, true).await.unwrap();
-            assert_eq!(renewed["seconds"], 1800);
-            assert_eq!(renewed["clock"], start.elapsed().as_millis() as u64);
-            assert_eq!(phone().await.unwrap()["seconds"], 1800);
-        }
+        let none = &Value::Null;
+        let change =
+            |id: u32, round: u32, at: u64| json!([{"id":id, "round":round, "on":true, "at":at}]);
+        let shutter =
+            |id: u32, epoch: u32| json!({"capture":{"id":id,"version":epoch,"expires":9000}});
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let state = phone(1, change(1, 0, 900), none).await.unwrap();
+        assert_eq!(state["auto"]["on"], true);
+        send(&app, &token, 1, 1).await.unwrap();
 
-        tokio::time::advance(tick).await;
-        app.scans.active()[0].pending = Some(Bytes::from_static(b"declined"));
-        assert_eq!(desktop(1, 3, false).await.unwrap()["seconds"], 1795);
-        // Opening Save cancels a late frame. A delayed receipt cannot
-        // resurrect it, even after capture resumes for the next document.
-        app.scans.active()[0].pending = Some(Bytes::from_static(b"late"));
-        assert_eq!(desktop(2, 3, false).await.unwrap()["seconds"], 1795);
-        assert_eq!(desktop(3, 3, false).await.unwrap()["seconds"], 1795);
-        assert_eq!(desktop(1, 4, true).await.unwrap()["seconds"], 1795);
+        // The phone hears of it at once. The page in between is declined.
+        let state = phone(1, Value::Null, none).await.unwrap();
+        let waiting = held(phone(1, Value::Null, &state)).await;
+        desktop(2, "away", json!({"round":2})).await.unwrap();
+        let state = waiting.await.unwrap();
+        assert_eq!(state["mode"], "away");
+        assert_eq!(state["auto"]["on"], false);
+        assert_eq!(state["receipt"], json!({"seq":1,"accepted":false}));
+        for epoch in [1, 2] {
+            let refused = send(&app, &token, epoch, 2).await.unwrap_err();
+            assert_eq!(refused.status, StatusCode::CONFLICT);
+        }
+        phone(2, Value::Null, none).await.unwrap();
+        let state = desktop(2, "away", shutter(1, 2)).await.unwrap();
+        assert_eq!(state["capture"], none.clone());
+
+        // The phone turned Auto capture on again before it heard.
+        phone(2, change(2, 0, 1000), none).await.unwrap();
+        let seen = phone(2, Value::Null, none).await.unwrap();
+        let waiting = held(phone(2, Value::Null, &seen)).await;
+        desktop(3, "append", json!({"round":2})).await.unwrap();
+        let state = waiting.await.unwrap();
+        assert_eq!(state["mode"], "append");
+        assert_eq!(state["auto"]["on"], false);
+        phone(3, Value::Null, none).await.unwrap();
+        let state = desktop(3, "append", shutter(2, 3)).await.unwrap();
+        assert_eq!(state["capture"], 2);
+        send(&app, &token, 3, 2).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_capture_ends_with_its_scan_even_if_the_relay_missed_the_gap() {
+        let app = app();
+        let (owner, token) = paired(&app).await;
+        let desktop = |epoch: u32, round: u32, auto: Value| {
+            desk(
+                &app,
+                json!({
+                    "action":"poll", "owner":owner, "epoch":epoch, "mode":"append",
+                    "round":round, "auto":auto
+                }),
+            )
+        };
+        let phone = |auto: Value| mobile(&app, json!({"action":"poll","token":token,"auto":auto}));
+        let set = |id: u32, round: u32, on: bool, pause: Value| json!([{"id":id, "round":round, "on":on, "pause":pause, "at":1000 * id}]);
+        let none = Value::Null;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let state = phone(set(1, 0, true, none.clone())).await.unwrap();
+        assert_eq!(state["auto"]["on"], true);
+        // The scanner closed in epoch 2 and opened again. Only this poll arrives.
+        let state = desktop(3, 2, none.clone()).await.unwrap();
+        assert_eq!(state["auto"], json!({"on":false,"pause":null,"at":0}));
+        // The phone switched it on before it heard, however late that arrives.
+        let state = phone(set(2, 0, true, none.clone())).await.unwrap();
         assert_eq!(
-            phone().await.unwrap()["receipt"],
-            json!({"seq":4,"accepted":false})
+            (&state["round"], &state["mode"]),
+            (&json!(2), &json!("append"))
         );
-        keep_polling(3, 3, false, SESSION - 2 * tick).await;
-        tokio::time::advance(tick).await;
-        assert_eq!(phone().await.unwrap_err().status, StatusCode::GONE);
-        assert_eq!(
-            desktop(3, 3, false).await.unwrap_err().status,
-            StatusCode::GONE
-        );
+        assert_eq!(state["auto"]["on"], false);
+        // A late poll from the last scan changes nothing either.
+        let state = desktop(1, 0, set(1, 0, true, none.clone())).await.unwrap();
+        assert_eq!(state["auto"]["on"], false);
+        // Nor is a shot lost with that scan a reason to pause this one.
+        phone(set(3, 0, false, json!("cancelled"))).await.unwrap();
+        let state = desktop(3, 2, set(2, 2, true, none.clone())).await.unwrap();
+        assert_eq!(state["auto"]["on"], true);
+        // A change can come with the poll that opens the scanner.
+        let state = desktop(5, 4, set(3, 4, true, none)).await.unwrap();
+        assert_eq!(state["auto"]["on"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_undelivered_page_is_dropped_but_its_receipt_still_counts() {
+        let app = app();
+        let (owner, token) = paired(&app).await;
+        let desktop = |epoch: u32, seq: u32| {
+            desk(
+                &app,
+                json!({
+                    "action":"poll", "owner":owner, "epoch":epoch, "mode":"append",
+                    "receipt":{"seq":seq, "accepted":true}
+                }),
+            )
+        };
+        let phone = || mobile(&app, json!({"action":"poll","token":token}));
+        let sleep = async |pending| {
+            send(&app, &token, 1, pending).await.unwrap();
+            tokio::time::advance(IDLE - Duration::from_secs(1)).await;
+            assert_eq!(phone().await.unwrap()["pending"], true);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let state = phone().await.unwrap();
+            assert_eq!(state["pending"], false);
+            assert_eq!(state["receipt"]["seq"], pending - 1);
+        };
+        // The desktop never saw the page. The phone sends it again.
+        sleep(1).await;
+        assert_eq!(desktop(1, 0).await.unwrap()["pending"], Value::Null);
+        send(&app, &token, 1, 1).await.unwrap();
+        assert_eq!(desktop(1, 0).await.unwrap()["pending"], 1);
+        desktop(1, 1).await.unwrap();
+        // It fell asleep with the page, before it could say so.
+        sleep(2).await;
+        desktop(1, 2).await.unwrap();
+        let received = json!({"seq":2,"accepted":true});
+        assert_eq!(phone().await.unwrap()["receipt"], received);
+        // That holds if it moved on meanwhile. The next page needs a new number,
+        // or the same receipt would count for it.
+        sleep(3).await;
+        desktop(2, 3).await.unwrap();
+        let received = json!({"seq":3,"accepted":true});
+        assert_eq!(phone().await.unwrap()["receipt"], received);
+        send(&app, &token, 2, 4).await.unwrap();
+        assert_eq!(desktop(2, 3).await.unwrap()["pending"], 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_pairing_replaces_the_one_unused_for_longest() {
+        let app = app();
+        let poll = async |(owner, token): &(Value, Value), epoch: u32, mode: &str| {
+            desk(
+                &app,
+                json!({"action":"poll","owner":owner,"epoch":epoch,"mode":mode}),
+            )
+            .await
+            .unwrap();
+            mobile(&app, json!({"action":"poll","token":token}))
+                .await
+                .unwrap();
+        };
+        let open = || desk(&app, json!({"action":"open"}));
+        let alive = |(owner, _): &(Value, Value)| {
+            let owner = owner.as_str().unwrap();
+            app.scans.active().iter().any(|s| s.owner == owner)
+        };
+        let second = Duration::from_secs(1);
+        let in_use = paired(&app).await;
+        let crashed = paired(&app).await;
+        tokio::time::advance(second).await;
+        let away = paired(&app).await;
+        tokio::time::advance(second).await;
+        let asleep = paired(&app).await;
+        tokio::time::advance(OFFLINE).await;
+        // Going on in the background doesn't count as use.
+        poll(&away, 2, "away").await;
+        let desktop = json!({"action":"poll","owner":asleep.0,"epoch":1,"mode":"append"});
+        desk(&app, desktop).await.unwrap();
+
+        for replaced in [&crashed, &away, &asleep] {
+            poll(&in_use, 1, "append").await;
+            assert!(alive(replaced));
+            open().await.unwrap();
+            assert!(!alive(replaced));
+            assert_eq!(app.scans.active().len(), MAX_SCANS);
+        }
+        // Nor does review. The rest are invitations.
+        poll(&in_use, 2, "pause").await;
+        let error = open().await.unwrap_err();
+        assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(alive(&in_use));
+        // Out of contact for a moment.
+        tokio::time::advance(OFFLINE).await;
+        open().await.unwrap();
+        assert!(!alive(&in_use));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1132,7 +1419,7 @@ mod tests {
                 json!({"action":"poll", "token":token, "auto":auto, "seen":seen}),
             )
         };
-        let set = |id: u32, on: bool, at: u64| json!([{"id":id, "on":on, "at":at}]);
+        let set = |id: u32, on: bool, at: u64| json!([{"id":id, "round":0, "on":on, "at":at}]);
         let auto = |on: bool, at: u64| json!({"on":on, "pause":null, "at":at});
         let none = &Value::Null;
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -1180,7 +1467,7 @@ mod tests {
             .await
             .unwrap();
         let on = json!({
-            "action":"poll", "token":claim["token"], "auto":[{"id":1, "on":true, "at":1}]
+            "action":"poll", "token":claim["token"], "auto":[{"id":1, "round":0, "on":true, "at":1}]
         });
         let state = mobile(&app, on.clone()).await.unwrap();
         assert_eq!(state["auto"]["on"], false);
@@ -1192,6 +1479,7 @@ mod tests {
     fn auto_change(id: u32, on: bool, pause: Option<Pause>, at: u64) -> AutoChange {
         AutoChange {
             id,
+            round: 0,
             to: Auto { on, pause, at },
         }
     }
@@ -1428,9 +1716,7 @@ mod tests {
             let state = poll(Value::Null).await.unwrap();
             let waiting = held(poll(state)).await;
             if reason == "close" {
-                desk(&app, json!({"action":"close","owner":open["owner"]}))
-                    .await
-                    .unwrap();
+                hang_up(&app, &open["owner"]).await;
             }
             assert_eq!(waiting.await.unwrap_err().status, StatusCode::GONE);
             assert_eq!(
@@ -1487,13 +1773,7 @@ mod tests {
         assert!(!task.is_finished());
         slot.send(Ok(vec![2; 1024]));
         let _slot = tx.reserve().await.unwrap();
-        let _ = desktop(
-            State(app),
-            axum::Extension(Side::Local),
-            axum::Json(Desktop::Close { owner }),
-        )
-        .await
-        .unwrap();
+        hang_up(&app, &json!(owner)).await;
         let error = tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .expect("still holding the upload buffer")
@@ -1503,60 +1783,34 @@ mod tests {
         assert!(tx.is_closed());
     }
 
-    #[tokio::test]
-    async fn expire_even_with_pending_frame_and_revoke_from_phone() {
+    #[tokio::test(start_paused = true)]
+    async fn unapproved_ends_time_out_and_the_phone_can_unpair() {
         let app = app();
-        for reason in ["phone idle", "desktop idle", "expiry", "disconnect"] {
-            let _ = desktop(
-                State(app.clone()),
-                axum::Extension(Side::Local),
-                axum::Json(Desktop::Open),
-            )
-            .await
-            .unwrap();
-            let invite = app.scans.active()[0].invite.clone().unwrap();
-            let _ = phone(State(app.clone()), axum::Json(Phone::Claim { invite }))
+        for reason in ["phone idle", "desktop idle", "expiry"] {
+            let open = desk(&app, json!({"action":"open"})).await.unwrap();
+            let claim = mobile(&app, json!({"action":"claim","invite":open["invite"]}))
                 .await
                 .unwrap();
-            let token = {
+            {
                 let mut scans = app.scans.active();
-                let scan = &mut scans[0];
-                scan.approved = true;
-                scan.pending = Some(Bytes::from_static(b"pending"));
                 let now = Instant::now();
                 match reason {
-                    "phone idle" => scan.phone_seen = Some(now - IDLE),
-                    "desktop idle" => scan.desktop_seen = now - IDLE,
-                    "expiry" => scan.expires = now,
-                    _ => (),
+                    "phone idle" => scans[0].phone_seen = Some(now - IDLE),
+                    "desktop idle" => scans[0].desktop_seen = now - IDLE,
+                    _ => scans[0].expires = now,
                 }
-                scan.phone.clone().unwrap()
-            };
-            if reason == "disconnect" {
-                let _ = phone(
-                    State(app.clone()),
-                    axum::Json(Phone::Close {
-                        token: token.clone(),
-                    }),
-                )
-                .await
-                .unwrap();
             }
-            assert!(
-                phone(
-                    State(app.clone()),
-                    axum::Json(Phone::Poll {
-                        token,
-                        camera: None,
-                        guidance: None,
-                        auto: None,
-                        seen: None
-                    })
-                )
-                .await
-                .is_err()
-            );
+            let poll = json!({"action":"poll","token":claim["token"]});
+            assert!(mobile(&app, poll).await.is_err(), "{reason}");
             assert!(app.scans.active().is_empty());
         }
+        let (owner, token) = paired(&app).await;
+        send(&app, &token, 1, 1).await.unwrap();
+        mobile(&app, json!({"action":"close","token":token}))
+            .await
+            .unwrap();
+        let poll = json!({"action":"poll","owner":owner,"epoch":1,"mode":"append"});
+        assert_eq!(desk(&app, poll).await.unwrap_err().status, StatusCode::GONE);
+        assert!(app.scans.active().is_empty());
     }
 }

@@ -166,6 +166,7 @@ export function App({
   // The responsive header remounts its buttons across breakpoints. Keep the
   // scanner outside the shell so rotating a phone preserves pages and video.
   const [scanning, setScanning] = useState(false);
+  const [paired, setPaired] = useState(false);
   const onSignedOut = useCallback(() => setSession('signed-out'), []);
   // Any page behind the scanner can notice that the session ended. Keep the
   // scan, so the user can sign in elsewhere and save it.
@@ -203,7 +204,7 @@ export function App({
       endContent={
         <HStack gap={2} vAlign="center">
           {shown === 'ready' && <AddFilesButton />}
-          {shown === 'ready' && <ScanButton onOpen={() => setScanning(true)} />}
+          {shown === 'ready' && <ScanButton paired={paired} onOpen={() => setScanning(true)} />}
           {shown === 'ready' && <ConnectDevice onSignedOut={onSignedOut} />}
           {shown === 'ready' && <AboutButton onSignedOut={onSignedOut} />}
           <ThemeToggle value={theme} onChange={onThemeChange} />
@@ -271,7 +272,8 @@ export function App({
           {body}
           <AddFilesDialog onSignedOut={onSignedOut} />
         </AppShell>
-        {scanning && <ScanDialog onClose={closeScan} />}
+        {/* Also holds a paired phone between scans. Signing out unmounts it. */}
+        <ScanDialog isOpen={scanning} onClose={closeScan} onPaired={setPaired} />
       </IngestProvider>
     </OcrProvider>
   );

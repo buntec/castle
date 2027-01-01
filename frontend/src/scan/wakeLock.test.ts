@@ -63,6 +63,33 @@ test('the first live frame acquires one lock, kept until pairing ends', async ()
   expect(requests()).toBe(1);
 });
 
+test('closing the scanner lets the phone sleep and the next live frame wakes it', async () => {
+  const {awake, held, requests, refuse, show, tap} = phone();
+  awake.camera('ready');
+  await settle();
+  for (const refused of [false, true]) {
+    awake.release();
+    awake.release(); // Each poll says that the scanner is closed.
+    expect(held()).toBe(0);
+    const before = requests();
+    show(false);
+    show(true);
+    tap();
+    awake.camera('starting');
+    await settle();
+    expect(requests()).toBe(before);
+    refuse(refused);
+    awake.camera('ready');
+    await settle();
+    expect(held()).toBe(refused ? 0 : 1);
+  }
+  // This browser wants a tap after all.
+  refuse(false);
+  tap();
+  await settle();
+  expect(held()).toBe(1);
+});
+
 test('the lock returns with the tab, even if hidden while requesting', async () => {
   const {awake, held, show, hold} = phone();
   awake.camera('ready');

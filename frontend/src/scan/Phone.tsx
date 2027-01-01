@@ -14,10 +14,12 @@ import {
   type Auto,
   type CameraState,
   type CaptureRequest,
-  closeLink,
+  CONTACT_MS,
   Ended,
+  captures,
   request,
   shotAction,
+  unpairPhone,
   watch,
   type Mode,
   type Pause,
@@ -33,6 +35,7 @@ type State = Status & {
   capture: CaptureRequest | null;
   mode: Mode;
   epoch: number;
+  round: number;
   receipt: Receipt;
   pending: boolean;
   forget: number;
@@ -58,11 +61,16 @@ type Camera = {
   capture: (page: Page, sheet: Guide['last']) => void;
 };
 
-function connect(
+const AWAY = 'Scanner closed on the desktop · This phone stays paired';
+
+// `rest` lets the phone sleep while the desktop doesn't need it. The next live
+// frame keeps it awake again.
+export function connect(
   fragment: string,
   guide: Guide,
   update: (camera: Camera | null) => void,
   notify: (message: string) => void,
+  rest: () => void,
   finish: (message: string) => void,
 ) {
   let token: string;
@@ -76,6 +84,8 @@ function connect(
   let count = 0;
   let notice = '';
   let view = '';
+  let round: number | undefined; // Tells scans apart, also after sleep.
+  let contact = performance.now(); // With the desktop.
   // Undo can reinstate the last page. Retain only its tiny detection
   // grids, never the image, until another receipt or disconnect.
   let last: {seq: number; removed?: Guide['last']} | undefined;
@@ -97,6 +107,9 @@ function connect(
     if (next !== view) notice = '';
     view = next;
   }
+  function restIfAlone() {
+    if (performance.now() - contact >= CONTACT_MS) rest();
+  }
   function clear() {
     shot?.upload?.abort();
     shot = undefined;
@@ -107,7 +120,7 @@ function connect(
     guidance.reset();
     clear();
     last = undefined;
-    if (token) closeLink(PHONE, {token});
+    if (token) unpairPhone(token);
   }
 
   async function upload(current: Shot) {
@@ -176,10 +189,20 @@ function connect(
         const state: State = await res.json();
         signal.throwIfAborted();
         guidance.done(carried);
+        // The phone may have missed that the last scan ended. What became of
+        // its captures counts, but is no news in this one.
+        const next = state.round !== round;
+        round = state.round;
+        auto.enter(round);
         auto.receive(state, changes, started);
         const action = shot && shotAction(shot, state, retrySeq);
-        const active = state.connected && state.approved && state.mode !== 'pause';
-        enter(active ? 'camera' : state.connected ? 'paused' : 'offline');
+        // The desktop rarely checks in while its scanner is closed.
+        const away = state.approved && state.mode === 'away';
+        const active = state.connected && state.approved && captures(state.mode);
+        enter(active ? 'camera' : away ? 'away' : state.connected ? 'paused' : 'offline');
+        if (state.connected) contact = performance.now();
+        if (away) rest();
+        else restIfAlone();
         if (shot && action === 'accepted') {
           count++;
           // A late shot cancelled by Save must not displace the sheet
@@ -191,7 +214,7 @@ function connect(
         } else if (shot && (action === 'declined' || action === 'cancelled')) {
           // The desktop pauses Auto capture for a page it declines or removes.
           // Only this end knows that a shot was lost. The next poll says so.
-          if (action === 'cancelled') auto.set(false, 'cancelled');
+          if (action === 'cancelled' && !next) auto.set(false, 'cancelled');
           notice =
             action === 'declined'
               ? 'Page declined. Check the desktop.'
@@ -207,16 +230,19 @@ function connect(
           last.removed = undefined;
           notice = 'Capture restored on desktop';
         }
+        if (next) notice = '';
         if (!active) {
           shutter.reset();
           guidance.reset();
           show(null);
           notify(
-            !state.connected
-              ? 'Desktop disconnected · Reconnecting…'
-              : !state.approved
-                ? `Confirm ${claimed.challenge} on the desktop`
-                : ['Paused for desktop review', notice].filter(Boolean).join(' · '),
+            away
+              ? AWAY
+              : !state.connected
+                ? 'Desktop disconnected · Reconnecting…'
+                : !state.approved
+                  ? `Confirm ${claimed.challenge} on the desktop`
+                  : ['Paused for desktop review', notice].filter(Boolean).join(' · '),
           );
         } else {
           if (action === 'retry' && shot) void upload(shot);
@@ -268,7 +294,7 @@ function connect(
                 ? 'Cannot send. Try a lower resolution and a browser with JPEG support.'
                 : notice
               : stuck
-                ? 'Transfer keeps failing. Disconnect and retry at a lower resolution.'
+                ? 'Transfer keeps failing. Unpair and retry at a lower resolution.'
                 : 'Waiting for desktop receipt…',
             capture,
           };
@@ -278,6 +304,7 @@ function connect(
       },
       () => {
         enter('offline');
+        restIfAlone();
         shutter.reset();
         guidance.reset();
         show(null);
@@ -325,7 +352,7 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
     setMessage(message);
   }
   const mode = camera?.state.mode === 'single' ? 'One shot requested' : 'Connected';
-  const text = fragment ? 'Send captures to this desktop scan?' : message;
+  const text = fragment ? 'Send captures to this desktop until you unpair?' : message;
   // The desktop's receipt follows a shot. Only a stuck transfer needs action.
   const quiet = camera?.busy && !camera.stuck;
   return (
@@ -341,9 +368,9 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
         <Text weight="semibold">Castle · Phone scanner</Text>
         {active && (
           <Button
-            label="Disconnect"
+            label="Unpair"
             onClick={() => {
-              finish('Disconnected. Check the desktop for the last page.');
+              finish('Unpaired. Check the desktop for the last page.');
             }}
           />
         )}
@@ -385,7 +412,8 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
                 setMessage('Requesting approval…');
                 clear();
                 setActive(true);
-                close.current = connect(fragment, guide, setCamera, setMessage, finish);
+                const rest = () => awake.release();
+                close.current = connect(fragment, guide, setCamera, setMessage, rest, finish);
               }}
             />
           )}

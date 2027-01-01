@@ -1,8 +1,8 @@
 import type {CameraState} from './link';
 
-// Keeps the phone awake from its first live frame until pairing ends. The
-// desktop pauses the camera to review and save. Sleeping then would suspend
-// this tab and end pairing, so only a broken camera or release() lets go.
+// Keeps the phone awake from its first live frame, also while the desktop pauses
+// the camera to review and save. A broken camera lets go, as does release() when
+// the desktop closes its scanner or pairing ends.
 export class ScreenAwake {
   private active?: boolean;
   private lock?: WakeLockSentinel;

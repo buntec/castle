@@ -572,6 +572,10 @@ fn router_for(app: Shared, side: Side) -> Router {
                 post(pair).layer(axum::extract::DefaultBodyLimit::max(1024)),
             ),
     }
+    .route(
+        "/scan/close",
+        post(scan::close).layer(axum::extract::DefaultBodyLimit::max(1024)),
+    )
     .layer(middleware::from_fn_with_state(
         (app.clone(), side),
         require_same_origin_for_changes,
@@ -3305,7 +3309,20 @@ mod tests {
             json!({"seq":2,"accepted":false})
         );
         assert_eq!(call(&tailnet, upload(1, 3)).await.0, StatusCode::CONFLICT);
-        ok(&local, desktop(json!({"action":"close","owner":owner}))).await;
+        // A desktop that was signed out can still end the pairing it has the
+        // secret for.
+        let close = |secret: &Value| {
+            Request::post("/api/scan/close")
+                .header(header::HOST, "127.0.0.1:8001")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"owner":secret}).to_string()))
+                .unwrap()
+        };
+        for secret in [&claimed["token"], &claimed["challenge"]] {
+            assert_eq!(call(&local, close(secret)).await.0, StatusCode::GONE);
+        }
+        ok(&tailnet, status()).await;
+        ok(&local, close(owner)).await;
         assert_eq!(call(&tailnet, status()).await.0, StatusCode::GONE);
         assert_eq!(call(&tailnet, upload(1, 3)).await.0, StatusCode::GONE);
     }

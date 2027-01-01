@@ -10,6 +10,8 @@ import {
   shotAction,
   nextShot,
   shotUnderway,
+  unpairDesktop,
+  unpairPhone,
   watch,
   type Auto,
   type AutoChange,
@@ -84,6 +86,34 @@ test('saving retires only the saved capture from removal tracking and keeps its 
   expect(inbox.last).toEqual({id: other.id, seq: 2});
 });
 
+test('a new scan forgets the last capture, but not that the phone must', async () => {
+  const inbox = new Receiver();
+  const take = (seq: number, id: string) =>
+    inbox.receive(seq, async () => ({id}) as Page, () => {});
+  const pages: string[] = [];
+  const late = inbox.receive(
+    1,
+    async () => page,
+    (p) => pages.push(p.id),
+  );
+  inbox.leave();
+  await late;
+  expect(pages).toEqual([]);
+  // Saved pages are not removed.
+  await take(1, 'saved');
+  inbox.saved([{id: 'saved'} as Page]);
+  inbox.leave();
+  expect([inbox.last, inbox.discarded]).toEqual([undefined, undefined]);
+  // Undone or discarded ones are, until the next capture.
+  await take(2, 'discarded');
+  inbox.leave();
+  inbox.leave();
+  expect([inbox.last, inbox.discarded]).toEqual([undefined, 2]);
+  expect(inbox.receipt).toEqual({seq: 2, accepted: true});
+  await take(3, 'next');
+  expect([inbox.last, inbox.discarded]).toEqual([{id: 'next', seq: 3}, undefined]);
+});
+
 test('a read from before Save cannot append to the next document or replace its receipt', async () => {
   const inbox = new Receiver();
   const pages: Page[] = [];
@@ -94,6 +124,7 @@ test('a read from before Save cannot append to the next document or replace its 
   const paused: Intent = {mode: 'pause', epoch: 5};
   const next: Intent = {mode: 'append', epoch: 6};
   expect(nextRead(pending, paused, paused)).toBeNull();
+  expect(nextRead(pending, {...paused, mode: 'away'}, {...paused, mode: 'away'})).toBeNull();
   expect(nextRead(pending, intent, next)).toBeNull();
   const fresh = {id: 'next'} as Page;
   await inbox.receive(2, async () => fresh, append);
@@ -159,6 +190,7 @@ test('the phone consumes capture numbers once, even when a reply is too late', (
   shutter.receive({...request(5), epoch: 3}, 0);
   shutter.receive({...request(6), pending: true}, 0);
   shutter.receive({...request(7), mode: 'pause'}, 0);
+  shutter.receive({...request(7), mode: 'away'}, 0);
   expect(shots).toBe(1);
   shutter.receive({...request(8), mode: 'append'}, 2000);
   expect(shots).toBe(2);
@@ -275,29 +307,196 @@ test('a shot is under way until its page arrives, however late the phone reports
 
 const ready: Status = {approved: true, connected: true, seconds: 90};
 
-test('a renewal can arrive past the old deadline but lost contact still ends the link', async () => {
-  jest.useFakeTimers();
-  let renew!: (state: Status) => void;
-  const messages: string[] = [];
-  const link = watch<Status>(
-    async (_, seen) => {
-      if (!seen) return {...ready, seconds: 0};
-      return new Promise((resolve) => (renew = resolve));
+// A tab whose clock can jump, as it does when the device sleeps.
+function tab() {
+  const page = Object.assign(new EventTarget(), {visibilityState: 'visible'});
+  const {now} = performance;
+  let slept = 0;
+  performance.now = () => now.call(performance) + slept;
+  return {
+    page: page as unknown as Document,
+    sleep: (ms: number) => (slept += ms),
+    show(visible: boolean) {
+      page.visibilityState = visible ? 'visible' : 'hidden';
+      page.dispatchEvent(new Event('visibilitychange'));
     },
-    () => {},
+    restore: () => (performance.now = now),
+  };
+}
+const flush = async () => {
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+};
+
+test('lost contact never ends a link, as the desktop may have approved unseen', async () => {
+  for (const approved of [false, true]) {
+    jest.useFakeTimers();
+    const messages: string[] = [];
+    let polls = 0;
+    let reply: 'lost' | 'gone' | undefined;
+    const link = watch<Status>(
+      async () => {
+        polls++;
+        if (reply === 'lost') throw new Error();
+        if (reply === 'gone') throw new Ended('gone');
+        return {...ready, approved, seconds: approved ? null : 90};
+      },
+      () => {},
+      (message) => messages.push(message),
+    );
+    const pass = async (seconds: number) => {
+      for (let i = 0; i < seconds * 10; i++) {
+        jest.advanceTimersByTime(100);
+        await flush();
+      }
+    };
+    try {
+      await flush();
+      reply = 'lost';
+      await pass(60);
+      // Keeps trying, but less often.
+      const before = polls;
+      await pass(300);
+      expect(polls - before > 50).toBe(true);
+      expect(polls - before < 70).toBe(true);
+      expect(messages).toEqual([]);
+      reply = undefined;
+      await pass(6);
+      expect(polls - before > 70).toBe(true);
+      reply = 'gone';
+      await pass(1);
+      expect(messages).toEqual(['gone']);
+    } finally {
+      link.stop();
+      jest.useRealTimers();
+    }
+  }
+});
+
+test('either end repeats an unpairing until the relay has it', async () => {
+  const {fetch} = globalThis;
+  for (const [unpair, path] of [
+    [unpairDesktop, '/api/scan/close'],
+    [unpairPhone, '/api/scan/phone'],
+  ] as const) {
+    for (const last of [200, 410]) {
+      jest.useFakeTimers();
+      const calls: {path: string; keepalive?: boolean}[] = [];
+      const replies = [undefined, 502, 404, undefined, last];
+      globalThis.fetch = (async (path: string, {keepalive}: RequestInit) => {
+        calls.push({path, keepalive});
+        const status = replies[calls.length - 1];
+        if (!status) throw new Error('Connection lost');
+        return new Response('{}', {status});
+      }) as typeof globalThis.fetch;
+      try {
+        unpair('secret');
+        // At once, as the page may be about to go.
+        expect(calls).toEqual([{path, keepalive: true}]);
+        const at: number[] = [];
+        for (let i = 1; i <= 3000; i++) {
+          await flush();
+          const {length} = calls;
+          jest.advanceTimersByTime(100);
+          await flush();
+          if (calls.length > length) at.push(i / 10);
+        }
+        expect(at).toEqual([0.7, 2.1, 4.9, 10.5]);
+      } finally {
+        globalThis.fetch = fetch;
+        jest.useRealTimers();
+      }
+    }
+  }
+});
+
+test('after a long sleep, the tab asks at once and a late timer ends nothing', async () => {
+  jest.useFakeTimers();
+  const phone = tab();
+  const messages: string[] = [];
+  const calls: {signal: AbortSignal; seen?: Status}[] = [];
+  let reply: Status = {...ready, approved: false};
+  const link = watch<Status>(
+    async (signal, seen) => {
+      calls.push({signal, seen});
+      if (seen) return new Promise(() => {});
+      return reply;
+    },
+    () => messages.push('offline'),
     (message) => messages.push(message),
+    undefined,
+    phone.page,
   );
   try {
-    await Promise.resolve();
-    const waiting = link.refresh();
-    jest.advanceTimersByTime(1500);
+    await flush();
+    jest.advanceTimersByTime(100);
+    expect(calls.length).toBe(2);
+    phone.show(false);
+    expect(calls.length).toBe(2);
+    // The desktop approved meanwhile.
+    phone.sleep(600000);
+    jest.advanceTimersByTime(60000);
+    await flush();
+    reply = ready;
+    const before = calls.length;
+    phone.show(true);
+    expect(calls.length).toBe(before + 1);
+    expect(calls.at(-1)!.seen).toBe(undefined);
+    await flush();
+    // Approved now. It can sleep through any timer, with a dead request.
+    for (let i = 0; i < 3; i++) {
+      jest.advanceTimersByTime(100);
+      const held = calls.at(-1)!;
+      expect(held.seen).toEqual(ready);
+      phone.show(false);
+      phone.sleep(86400000);
+      jest.advanceTimersByTime(60000);
+      await flush();
+      const before = calls.length;
+      phone.show(true);
+      expect(held.signal.aborted).toBe(true);
+      expect(calls.length).toBe(before + 1);
+      await flush();
+    }
     expect(messages).toEqual([]);
-    renew({...ready, seconds: 1799});
-    await waiting;
-    jest.advanceTimersByTime(29999);
-    expect(messages).toEqual([]);
-    jest.advanceTimersByTime(1);
-    expect(messages).toEqual(['Connection expired. Get a new QR code on the desktop.']);
+    link.stop();
+    const after = calls.length;
+    phone.show(true);
+    expect(calls.length).toBe(after);
+  } finally {
+    link.stop();
+    phone.restore();
+    jest.useRealTimers();
+  }
+});
+
+test('an idle desktop polls rarely until the scanner opens', async () => {
+  jest.useFakeTimers();
+  let polls = 0;
+  let mode: Intent['mode'] = 'away';
+  const link = watch<Status>(
+    async () => {
+      polls++;
+      return ready;
+    },
+    () => {},
+    () => {},
+    () => (mode === 'away' ? 30000 : 0),
+  );
+  const pass = async (seconds: number) => {
+    for (let i = 0; i < seconds * 10; i++) {
+      jest.advanceTimersByTime(100);
+      await flush();
+    }
+  };
+  try {
+    await pass(300);
+    expect(polls < 13).toBe(true);
+    const before = polls;
+    mode = 'append';
+    void link.refresh();
+    expect(polls).toBe(before + 1);
+    await pass(1);
+    expect(polls > before + 5).toBe(true);
   } finally {
     link.stop();
     jest.useRealTimers();
@@ -528,6 +727,18 @@ test('a reply to an earlier poll does not flip a switch changed meanwhile', () =
   expect(end.changes.map(({id}) => id)).toEqual([2]);
   end.receive({auto: off, clock: 40}, end.changes, 39, 40);
   expect(end.changes).toEqual([]);
+});
+
+test('the next scan starts with the switch off and without changes from the last', () => {
+  const end = new AutoSwitch();
+  end.receive({auto: {on: false, pause: null, at: 0}, clock: 10}, [], 9, 10);
+  end.set(true, null, 20);
+  end.enter(3);
+  expect(end.state.on).toBe(false);
+  expect(end.changes).toEqual([]);
+  end.set(true, null, 30);
+  end.enter(3);
+  expect(end.changes.map(({round, on}) => [round, on])).toEqual([[3, true]]);
 });
 
 test('Auto says why it paused, whichever change reaches the relay first', () => {

@@ -13,9 +13,9 @@ Common tasks live in the [`justfile`](../justfile); run `just` to list them.
 | `just dev` | Seed the store if missing, then start the backend and Vite with hot reload. If seeding fails, start empty. Use `just try <dirs>` to add files or `just reset` to retry on the next run. |
 | `just check-frontend` | Type-check, test, and run `astryx doctor` on `frontend/` |
 | `bun scripts/readme-video/check-bulk-actions.ts` | Check bulk actions and the similarity slider in Chromium while `just dev` runs with the demo samples. |
-| `bun scripts/readme-video/check-phone-scan.ts` | Check Space, focus, Undo, the shared Auto capture switch, phone guidance and its colors, pairing across saves and duplicate detection after a cancelled shot in Chromium or pass `--firefox` to run in Firefox. Requires `just dev`. Uses a simulated relay, a synthetic camera and encrypted test pages. Pass `--shots=DIR` to keep screenshots of each hint in light and dark mode. |
+| `bun scripts/readme-video/check-phone-scan.ts` | Check Space, focus, Undo, the shared Auto capture switch, phone guidance and its colors, pairing across saves and closed scanners and duplicate detection after a cancelled shot in Chromium or pass `--firefox` to run in Firefox. Requires `just dev`. Uses a simulated relay, a synthetic camera and encrypted test pages. Pass `--shots=DIR` to keep screenshots of each hint in light and dark mode. |
 | `bun scripts/readme-video/check-scan-documents.ts` | Check splitting a scan into documents with N, by pointer, touch and keyboard, saving them one by one and retrying in the middle, in Chromium or pass `--firefox` to run in Firefox. Requires `just dev`. Uses a synthetic camera and stubbed uploads. |
-| `bun scripts/readme-video/check-table-top-scan.ts` | Scan and save whole batches with a desktop tab and a phone tab through the real relay, including lost contact, a suspended phone, keys pressed early, Undo, a failed save and signing out. Runs without `just dev`, in a temporary store. Builds Castle unless `CASTLE_BIN` names a binary. Uses a synthetic camera and a stand-in for Tailscale. Pass `--firefox` or `--webkit` for the desktop tab, or scenario names to run only those. |
+| `bun scripts/readme-video/check-table-top-scan.ts` | Scan and save whole batches with a desktop tab and a phone tab through the real relay, including closing and reopening the scanner with one pairing, requests lost while closing, approving or unpairing, lost contact, a suspended phone or computer, keys pressed early, Undo, a failed save and signing out. Runs without `just dev`, in a temporary store. Builds Castle unless `CASTLE_BIN` names a binary. Uses a synthetic camera and a stand-in for Tailscale. Pass `--firefox` or `--webkit` for the desktop tab, or scenario names to run only those. |
 | `bun scripts/readme-video/check-scan-preview.ts` | Check the pages beside the form when saving a scan: every paper and fit, wide and narrow windows, many pages, a batch with a failed save, and a page that can't be prepared. Runs without `just dev`, in a temporary store. Builds Castle unless `CASTLE_BIN` names a binary. Uses a synthetic camera. Pass `--firefox` or `--webkit`, `--shots=DIR` to keep screenshots, or scenario names to run only those. |
 | `bun scripts/readme-video/check-searchable-scan.ts` | Check PDF rendering, stale OCR previews, when Save is enabled, image-only saving and byte-identical retries in Chromium. Requires `just dev`, Poppler and Tesseract with English data. Uses a simulated camera and real OCR with stubbed store uploads. |
 | `just docs` | Serve the docs website locally with live reload |
@@ -148,10 +148,15 @@ technology and any simulated conditions with the results.
 - With the phone on a stand and a short auto-lock time, check that its screen
   stays on between shots, during review and after switching apps and back.
   Repeat without touching the phone after pairing, and in low power mode.
-  Check that it locks as usual after **Disconnect**. Listen for the rising
+  Check that it locks as usual after closing the scanner and after **Unpair**. Listen for the rising
   notes on each page and the low ones on an interrupted transfer, in each
   desktop browser. Blur a shot and cut off an edge, and check that both are
   obvious in the phone panel. Turn **Sounds** off and reload.
+- Pair a real phone, scan a page and close the scanner. Lock the phone, wait
+  several minutes, unlock it and reopen the scanner. Check that the camera
+  returns without a new code and which taps the browser asks for. Repeat with
+  the scanner opened before unlocking, with the phone locked during a scan, and
+  after a night. Use Safari on an iPhone and Chrome on Android.
 - Scan a few sheets with **Auto capture** switched on from the computer, without
   touching the phone. Check that the guidance in the panel is readable and
   keeps up. Open a page and return, in dim light too, and check that the sheet
@@ -166,7 +171,8 @@ technology and any simulated conditions with the results.
   the phone stays paired and the undo history is empty. With **Auto
   capture** on and the last sheet still in view, check that it resumes
   and doesn't capture the sheet again. Replace the sheet, check the fresh PDF
-  name and confirm that a final **Save** ends pairing.
+  name and confirm that a final **Save** turns the phone's camera off but keeps
+  it paired for the next **Scan**.
 - Search for “Jasmine” and check both words in page order in a searchable
   download. Repeat without OCR tools and verify ordinary save, download
   and **Add files** still work.
