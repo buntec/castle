@@ -98,7 +98,8 @@ export function Scanner({
     !phone || done ? 'away' : paused ? 'pause' : placement ? 'single' : 'append',
     pages,
     accept,
-    () => setPlacement(null),
+    // A phone that is only kept for later doesn't matter to this camera.
+    () => phone && setPlacement(null),
   );
   // A shot already under way when the next document is requested still belongs
   // to the document before, or starts one if that was requested before the
