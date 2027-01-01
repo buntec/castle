@@ -49,7 +49,7 @@ import {
 } from './review';
 import {SaveScan, useBatch} from './SaveScan';
 import {PageStrip} from './PageStrip';
-import {usePhone} from './PairPhone';
+import {usePhone, type usePairing} from './PairPhone';
 import type {Auto, CameraState, Pause} from './link';
 import {PageEditor} from './PageEditor';
 
@@ -64,7 +64,13 @@ export function useCaptureSettings(phone = false) {
   return {mobile, device, setDevice, resolution, setResolution, mirror, setMirror, timer, setTimer};
 }
 
-export default function Scanner({onClose}: {onClose: () => void}) {
+export function Scanner({
+  link,
+  onClose,
+}: {
+  link: ReturnType<typeof usePairing>;
+  onClose: () => void;
+}) {
   const captureSettings = useCaptureSettings();
   const [review, setReview] = useState<Review>({pages: [], history: []});
   const {pages, history, next: armed} = review;
@@ -82,13 +88,14 @@ export default function Scanner({onClose}: {onClose: () => void}) {
   const [capturing, setCapturing] = useState(false);
   const [receipt, setReceipt] = useState('');
   const [done, setDone] = useState(false);
-  const [phone, setPhone] = useState(false);
+  // While a phone stays paired, a new scan starts with the source used last.
+  const {phone, select: selectPhone} = link;
   const [discard, setDiscard] = useState(false);
   // Pausing changes the capture epoch so late uploads cannot change the PDF.
   const paused = batch.open || done || discard || (selected && !placement);
   const pairing = usePhone(
-    phone,
-    paused ? 'pause' : placement ? 'single' : 'append',
+    link,
+    !phone || done ? 'away' : paused ? 'pause' : placement ? 'single' : 'append',
     pages,
     accept,
     () => setPlacement(null),
@@ -260,8 +267,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
         onSaved={(next, message) => {
           const [{id, pages}, ...rest] = groups;
           const more = rest.length > 0;
-          if (more || next) pairing.saved(pages);
-          else setPhone(false);
+          pairing.saved(pages);
           setReview(removeDocument(review, id));
           batch.saved(more);
           if (more) {
@@ -363,13 +369,13 @@ export default function Scanner({onClose}: {onClose: () => void}) {
               label="Scan source"
               size="sm"
               value={phone ? 'phone' : 'camera'}
-              onChange={(source) => setPhone(source === 'phone')}>
+              onChange={(source) => selectPhone(source === 'phone')}>
               <SegmentedControlItem value="camera" label="This camera" />
               <SegmentedControlItem value="phone" label="Use phone" />
             </SegmentedControl>
           )}
           {!crop && !placement && (selected || history.length > 0) && undoButton}
-          <InfoTip content="Press Space in the camera preview or the paired phone panel to capture. You can also choose Capture on either device. Both use the phone’s timer when paired. Auto capture can be switched from either one. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Press N or choose Next document to start a new document with the next page, or again to cancel. With a page open, the buttons between thumbnails split or merge documents. Save takes them one by one. Use phone pairs a camera over Tailscale for this scan. The preview stays on the phone. Castle relays encrypted captures to this tab for review. Choose Save to prepare a PDF in this tab. Requesting a name sends the top 40% of the document’s first page to Castle for temporary OCR. Save as searchable PDF sends the whole PDF for temporary OCR. Files enter the store only when you confirm saving." />
+          <InfoTip content="Press Space in the camera preview or the paired phone panel to capture. You can also choose Capture on either device. Both use the phone’s timer when paired. Auto capture can be switched from either one. Select a thumbnail to edit. Drag the selected thumbnail or use Alt and Left or Right arrow to reorder. Press N or choose Next document to start a new document with the next page, or again to cancel. With a page open, the buttons between thumbnails split or merge documents. Save takes them one by one. Use phone pairs a camera over Tailscale. It stays paired for later scans until you choose Unpair, or reload or leave either page. The preview stays on the phone. Castle relays encrypted captures to this tab for review. Choose Save to prepare a PDF in this tab. Requesting a name sends the top 40% of the document’s first page to Castle for temporary OCR. Save as searchable PDF sends the whole PDF for temporary OCR. Files enter the store only when you confirm saving." />
           <Button
             label="Close scan"
             size="sm"
@@ -394,7 +400,7 @@ export default function Scanner({onClose}: {onClose: () => void}) {
             onMove={(step) => move(selected.id, stepPage(review, selected.id, step))}
             captureDisabled={pairing.active && !pairing.connected}
             onCapture={(where) => {
-              if (!pairing.active) setPhone(false);
+              if (!pairing.active) selectPhone(false);
               setPlacement(where);
             }}
             onDelete={() => {

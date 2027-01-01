@@ -3,12 +3,16 @@ import type {Page} from './pages';
 
 // Both tabs can retry a lost response. The phone keeps one sealed frame
 // until it sees the desktop receipt for that number.
-export type Mode = 'pause' | 'single' | 'append';
+// Away: no open scanner uses the phone.
+export type Mode = 'pause' | 'single' | 'append' | 'away';
 export type Receipt = {seq: number; accepted: boolean};
-export type Status = {approved: boolean; connected: boolean; seconds: number};
+// An approved pairing has no seconds left to count down.
+export type Status = {approved: boolean; connected: boolean; seconds: number | null};
 export const PHONE = '/api/scan/phone';
 export const DESKTOP = '/api/scan';
 const RETRY_MS = 700;
+const SLOW_RETRY_MS = 5000;
+export const CONTACT_MS = 30000;
 
 export type CameraState =
   | 'starting'
@@ -77,7 +81,7 @@ export class PhoneShutter {
     // Neither device's wall clock needs to agree with the relay.
     if (
       !state.pending &&
-      state.mode !== 'pause' &&
+      captures(state.mode) &&
       this.camera?.epoch === state.epoch &&
       this.camera.version === capture.version &&
       (this.camera.state === 'ready' || this.camera.state === 'failed') &&
@@ -250,10 +254,11 @@ export function nextShot(camera: CameraReport, receipt?: Receipt) {
 }
 
 export type Intent = {epoch: number; mode: Mode};
+export const captures = (mode: Mode) => mode === 'append' || mode === 'single';
 type Pending = {pending: number | null; connected: boolean};
 
 export function nextRead(state: Pending, intent: Intent, current: Intent, receipt?: Receipt) {
-  if (!state.connected || intent.mode === 'pause' || intent.epoch !== current.epoch) return null;
+  if (!state.connected || !captures(intent.mode) || intent.epoch !== current.epoch) return null;
   return state.pending && state.pending > (receipt?.seq ?? 0) ? state.pending : null;
 }
 
@@ -263,11 +268,21 @@ export class Receiver {
   private reading?: AbortController;
   receipt?: Receipt;
   last?: {id: string; seq: number};
+  // The last capture, if the scan ended without it.
+  discarded?: number;
 
   // Stop tracking a saved page for Undo before it leaves review. Keep
   // the receipt and any removal of a different page across documents.
   saved(pages: Page[]) {
     if (pages.some((page) => page.id === this.last?.id)) this.last = undefined;
+  }
+
+  // A new scan knows nothing of this one, except that the phone must not take
+  // a capture removed from it for restored. Saved pages are no longer tracked.
+  leave() {
+    this.cancel();
+    this.discarded = this.last?.seq ?? this.discarded;
+    this.last = undefined;
   }
 
   cancel() {
@@ -293,6 +308,7 @@ export class Receiver {
         accept(page);
         this.receipt = {seq, accepted: true};
         this.last = {id: page.id, seq};
+        this.discarded = undefined;
         return `Received capture ${seq}`;
       } catch (error) {
         return (error as Error).message;
@@ -340,7 +356,7 @@ export async function request(path: string, data: object, signal?: AbortSignal) 
       'Localhost alone can’t reach your phone. Run castle serve --tailscale and join the same tailnet on the phone.',
     );
   if (res.status === 429)
-    throw new Ended('Too many scans. Close another scan or try again in 30 seconds.');
+    throw new Ended('All four scan slots are in use. Close or unpair another scan, then try again.');
   if (res.status === 401) throw new Ended('Signed out. Sign in again to pair.');
   if (res.status >= 400 && res.status < 500)
     throw new Ended('Pairing ended or code already used. Get a new QR code on the desktop.');
@@ -348,20 +364,29 @@ export async function request(path: string, data: object, signal?: AbortSignal) 
   return res;
 }
 
-export function closeLink(path: string, credentials: object) {
-  void request(path, {action: 'close', ...credentials}).catch(() => {});
+// Neither needs a login, so a desktop that was signed out can also unpair.
+export function unpairDesktop(owner: string) {
+  void request(`${DESKTOP}/close`, {owner}).catch(() => {});
+}
+export function unpairPhone(token: string) {
+  void request(PHONE, {action: 'close', token}).catch(() => {});
 }
 
-// Stop locally after 30 seconds without a reply. Only the relay knows
-// whether a receipt renewed the session while a poll was in flight.
+// Before approval, stop locally after 30 seconds without a reply. After it, only
+// the relay can say that the pairing ended, as either device may have slept.
+// `pace` is how long to wait between polls that nobody is waiting for.
 export function watch<T extends Status>(
   poll: (signal: AbortSignal, seen?: T) => Promise<T>,
   offline: () => void,
   end: (message: string) => void,
+  pace: () => number = () => 0,
+  page: Document | undefined = globalThis.document,
 ) {
   let current: AbortController | undefined;
   let stopped = false;
+  let approved = false;
   let seen: T | undefined;
+  let failing: number | undefined; // Since when.
   let timer: ReturnType<typeof setTimeout>;
   let retry: ReturnType<typeof setTimeout>;
   let deadline: ReturnType<typeof setTimeout>;
@@ -371,13 +396,28 @@ export function watch<T extends Status>(
     clearTimeout(timer);
     clearTimeout(retry);
     clearTimeout(deadline);
+    page?.removeEventListener('visibilitychange', wake);
   }
   function resetTimeout() {
     clearTimeout(deadline);
+    if (approved) return;
+    const started = performance.now();
     deadline = setTimeout(() => {
+      // Late after sleep. The desktop may have approved meanwhile, so ask.
+      if (performance.now() - started > CONTACT_MS + 1000) {
+        resetTimeout();
+        void refresh({fresh: true});
+        return;
+      }
       stop();
       end('Connection expired. Get a new QR code on the desktop.');
-    }, 30000);
+    }, CONTACT_MS);
+  }
+  // Timers and requests from before the tab was hidden may be dead or late.
+  function wake() {
+    if (page?.visibilityState !== 'visible') return;
+    failing = undefined;
+    void refresh({fresh: true});
   }
   // An intent change supersedes even a held request. Ignore late replies
   // and errors from the previous request, including a racing disconnect.
@@ -396,9 +436,12 @@ export function watch<T extends Status>(
       );
       if (controller.signal.aborted) return;
       seen = state;
+      failing = undefined;
+      approved ||= state.approved;
       resetTimeout();
       // Renew a held poll immediately, but bound the rate of short replies.
-      timer = setTimeout(refresh, Math.max(0, 100 - (performance.now() - started)));
+      const wait = Math.max(pace(), 100 - (performance.now() - started), 0);
+      timer = setTimeout(refresh, wait);
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error instanceof Ended) {
@@ -409,7 +452,9 @@ export function watch<T extends Status>(
       seen = undefined;
       clearTimeout(retry);
       offline();
-      if (!stopped) timer = setTimeout(refresh, RETRY_MS);
+      failing ??= started;
+      const wait = performance.now() - failing < CONTACT_MS ? RETRY_MS : SLOW_RETRY_MS;
+      if (!stopped) timer = setTimeout(refresh, Math.max(pace(), wait));
     }
   }
   // A failed transfer may leave the relay unchanged. Keep listening for a
@@ -421,6 +466,7 @@ export function watch<T extends Status>(
       if (needed()) void refresh({fresh: true});
     }, RETRY_MS);
   }
+  page?.addEventListener('visibilitychange', wake);
   resetTimeout();
   void refresh();
   return {stop, refresh, retryTransfer};

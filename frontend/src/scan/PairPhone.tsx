@@ -1,4 +1,5 @@
 import {useEffect, useLayoutEffect, useEffectEvent, useRef, useState, type ReactNode} from 'react';
+import {flushSync} from 'react-dom';
 import {Button} from '@astryxdesign/core/Button';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
@@ -15,12 +16,13 @@ import {
   AutoSwitch,
   DESKTOP,
   Ended,
-  closeLink,
   request,
+  unpairDesktop,
   watch,
   type Auto,
   type CameraReport,
   type CaptureRequest,
+  type Intent,
   type Mode,
   type Pause,
   Receiver,
@@ -31,7 +33,7 @@ import {
   type Status,
 } from './link';
 import {lastReceived} from './review';
-import {Cues, useSounds} from './sound';
+import {Cues, useSounds, type Outcome} from './sound';
 import {newSecret, scanKey, receivedPage, unseal} from './transfer';
 
 type State = Status & {
@@ -61,6 +63,15 @@ type Pairing = {
   last?: Receiver['last'];
 };
 
+// What the open scanner does for the link.
+type Scan = {
+  accept: (page: Page) => void;
+  lost: () => void;
+  forget?: number;
+  cue: (outcome?: Outcome) => void;
+};
+
+const AWAY_MS = 30000;
 const RETRYING = 'Retrying page transfer…';
 const PAUSED: Record<Pause, string> = {
   removed: 'Page removed',
@@ -85,11 +96,14 @@ function Remaining({until}: {until: number}) {
   );
 }
 
-function status({message, qr, state, retrying, queued}: Pairing, stopped: boolean, mode: Mode) {
+function status({message, qr, state, retrying, queued}: Pairing, mode: Mode) {
   if (message) return message;
   if (qr) return 'Scan with a phone on your tailnet';
-  if (!state?.challenge) return stopped ? 'Phone disconnected' : 'Starting pairing…';
-  if (!state.connected) return 'Phone disconnected · Reconnecting…';
+  if (!state?.challenge) return 'Starting pairing…';
+  if (!state.connected)
+    return state.approved
+      ? 'Phone not responding · Unlock it and open its scanner tab'
+      : 'Phone disconnected · Reconnecting…';
   if (!state.approved) return 'Approve only if this matches the phone';
   if (queued) return 'Requesting capture…';
   if (state.pending) return state.pending === retrying ? RETRYING : 'Receiving page…';
@@ -127,76 +141,54 @@ async function invite() {
   return {owner, key, qr: qrPath(`${url}/scanner#${invite}.${secret}`)};
 }
 
-export function usePhone(
-  enabled: boolean,
-  mode: Mode,
-  pages: Page[],
-  onPage: (page: Page) => void,
-  onLost: () => void,
-) {
+// The link to a phone. It outlives each scan, so call this where the scanner
+// can close. `usePhone` connects an open scanner to it.
+export function usePairing(open: boolean) {
   const [pair, setPair] = useState<Pairing>({});
+  // Each number is a link of its own. Zero is none.
   const [attempt, restart] = useState(0);
+  const [phone, setPhone] = useState(false); // The source used last.
   const approve = useRef<string | null>(null);
-  const current = useRef({epoch: 0, mode});
+  const approved = useRef(false);
+  const current = useRef<Intent>({epoch: 0, mode: 'away'});
   const sequence = useRef(0);
   const requested = useRef<CaptureRequest | undefined>(undefined);
   const clockOffset = useRef(0);
   const receiver = useRef<Receiver | null>(null);
   const link = useRef<ReturnType<typeof watch> | null>(null);
   const auto = useRef(new AutoSwitch());
-  const said = useRef(new Set<string>()); // Across visits to review and Save.
   const cues = useRef(new Cues());
-  const sounds = useSounds(enabled && attempt >= 0);
-  const cue = useEffectEvent(sounds.play);
+  const scan = useRef<Scan | null>(null);
+  const live = attempt > 0 && (!!pair.state || !!pair.qr || !pair.message);
   // Pairing ended. That also loses a press still waiting for the phone.
   const cueEnd = useEffectEvent(() =>
-    sounds.play(cues.current.ended() ?? (pair.queued && 'failed')),
+    scan.current?.cue(cues.current.ended() ?? (pair.queued && 'failed')),
   );
   // In order of arrival, across documents and links.
   const [received, setReceived] = useState<string[]>([]);
-  const {last, receipt} = pair;
-  const forget = last && !pages.some((page) => page.id === last.id) ? last.seq : undefined;
-  const forgotten = useEffectEvent(() => forget);
-  const accept = useEffectEvent(onPage);
-  const lost = useEffectEvent(onLost);
 
-  function saved(pages: Page[]) {
-    const inbox = receiver.current;
-    if (!inbox) return;
-    inbox.saved(pages);
-    const {last} = inbox;
-    setPair((prev) => ({...prev, last, result: undefined}));
+  function stop(message?: string) {
+    restart(0);
+    setPair({message});
   }
 
-  function setAuto(on: boolean) {
-    auto.current.set(on);
-    setPair((prev) => ({...prev, auto: auto.current.state}));
-    void link.current?.refresh();
-  }
-
-  // Call when Undo or Delete leaves only these pages. Shows the removal and
-  // the pause as one change.
-  function removed(left: Page[]) {
-    if (!pair.state?.approved) return;
-    auto.current.set(false, 'removed');
-    const gone = last && !left.some((page) => page.id === last.id) ? last.seq : undefined;
-    setPair((prev) => ({
-      ...prev,
-      auto: auto.current.state,
-      removed: gone,
-      missed: gone === undefined ? prev.missed : undefined,
-    }));
-    void link.current?.refresh();
+  function select(on: boolean) {
+    setPhone(on);
+    if (on && !live) restart((n) => n + 1);
   }
 
   // Each change of intent cancels captures, even if the phone misses a
   // short pause or a JPEG finishes decoding after Cancel.
-  useLayoutEffect(() => {
+  function enter(mode: Mode) {
     receiver.current?.cancel();
     cues.current.cancel();
     requested.current = undefined;
+    current.current = {mode, epoch: current.current.epoch + 1};
+    // The next scan must not take the sheet in view by itself.
+    if (mode === 'away') auto.current.set(false);
     setPair((prev) => ({
       ...prev,
+      auto: auto.current.state,
       queued: undefined,
       missed: undefined,
       result: undefined,
@@ -204,29 +196,37 @@ export function usePhone(
       shot: undefined,
       state: prev.state && {...prev.state, camera: null, capture: null},
     }));
-    current.current = {mode, epoch: current.current.epoch + 1};
-  }, [mode]);
+    // Only an approved phone waits for the next scan.
+    if (mode === 'away' && !approved.current) stop();
+  }
 
-  // Mention a removal once, not again on each return from review.
   useLayoutEffect(() => {
-    setPair((prev) => ({
-      ...prev,
-      removed: forget,
-      missed: forget === undefined ? prev.missed : undefined,
-    }));
-  }, [forget]);
-
-  // Send the receipt after React has committed the page and any resulting
-  // mode change together. Otherwise it can look removed for one poll.
-  useLayoutEffect(() => {
+    if (open) return;
+    enter('away');
+    receiver.current?.leave();
+    setReceived([]);
+    setPair(({state, message, receipt, auto}) => ({state, message, receipt, auto}));
     void link.current?.refresh();
-  }, [mode, receipt, forget]);
+  }, [open]);
+
+  const paired = !!pair.state?.approved;
+  useLayoutEffect(() => {
+    if (!open && !paired) setPhone(false);
+  }, [open, paired]);
+
+  // Going back could otherwise restore this page from the browser's cache,
+  // with a pairing that the phone has lost.
+  useEffect(() => {
+    const leave = () => flushSync(() => stop());
+    window.addEventListener('pagehide', leave);
+    return () => window.removeEventListener('pagehide', leave);
+  }, []);
 
   useLayoutEffect(() => {
+    if (!attempt) return;
     setPair({});
     approve.current = null;
     requested.current = undefined;
-    if (!enabled || attempt < 0) return;
     const inbox = new Receiver();
     receiver.current = inbox;
     const shared = new AutoSwitch();
@@ -237,19 +237,20 @@ export function usePhone(
     let status: ReturnType<typeof watch> | undefined;
     function close() {
       closed = true;
+      approved.current = false;
       status?.stop();
       if (link.current === status) link.current = null;
       inbox.cancel();
       if (receiver.current === inbox) receiver.current = null;
       if (owner) {
-        closeLink(DESKTOP, {owner});
+        unpairDesktop(owner);
         owner = '';
       }
     }
     function end(message: string) {
       cueEnd();
       close();
-      lost();
+      scan.current?.lost();
       setPair({message});
     }
     async function start() {
@@ -270,13 +271,14 @@ export function usePhone(
                 return null;
               }
             },
-            accept,
+            // Cancelled once the scanner closes.
+            (page) => scan.current!.accept(page),
           )
           .then((result) => {
             if (!closed && result) {
               const {receipt, last} = inbox;
               const retrying = receipt?.seq !== seq;
-              cue(cues.current.transfer(seq, receipt));
+              scan.current?.cue(cues.current.transfer(seq, receipt));
               if (retrying) {
                 status?.retryTransfer(
                   () => current.current.epoch === epoch && (inbox.receipt?.seq ?? 0) < seq,
@@ -319,13 +321,14 @@ export function usePhone(
               approve: approve.current,
               capture: requested.current,
               receipt: inbox.receipt,
-              forget: forgotten(),
+              forget: scan.current?.forget ?? inbox.discarded,
               auto: changes,
             },
             signal,
           );
           const state: State = await res.json();
           signal.throwIfAborted();
+          approved.current = state.approved;
           shared.receive(state, changes, asked);
           lastStatus = performance.now();
           clockOffset.current = state.clock - lastStatus;
@@ -340,9 +343,9 @@ export function usePhone(
                 missed = 'Capture interrupted. Try again.';
             }
           }
-          cue(cues.current.status(state, (inbox.receipt?.seq ?? 0) + 1, !!missed));
-          const until = lastStatus + state.seconds * 1000;
-          if (state.challenge && !state.connected) lost();
+          scan.current?.cue(cues.current.status(state, (inbox.receipt?.seq ?? 0) + 1, !!missed));
+          const until = state.seconds === null ? undefined : lastStatus + state.seconds * 1000;
+          if (state.challenge && !state.connected) scan.current?.lost();
           setPair((prev) => ({
             ...prev,
             ...(movedOn(prev.state, state) && {
@@ -357,8 +360,8 @@ export function usePhone(
             qr: state.challenge ? undefined : prev.qr,
             state,
             // The relay rounds down to seconds. Keep the clock ticking on
-            // the same beat until the deadline changes (e.g. approval).
-            until: prev.until && Math.abs(prev.until - until) < 1000 ? prev.until : until,
+            // the same beat.
+            until: until && prev.until && Math.abs(prev.until - until) < 1000 ? prev.until : until,
           }));
           const seq = nextRead(state, intent, current.current, inbox.receipt);
           if (seq) receive(seq, intent.epoch);
@@ -366,8 +369,8 @@ export function usePhone(
         },
         () => {
           if (performance.now() - lastStatus >= 6000) {
-            lost();
-            cue(cues.current.ended());
+            scan.current?.lost();
+            scan.current?.cue(cues.current.ended());
           }
           setPair((prev) => ({
             ...prev,
@@ -382,6 +385,7 @@ export function usePhone(
           }));
         },
         end,
+        () => (current.current.mode === 'away' ? AWAY_MS : 0),
       );
       link.current = status;
     }
@@ -392,11 +396,103 @@ export function usePhone(
         );
     });
     return close;
-  }, [enabled, attempt]);
+  }, [attempt]);
 
-  const {state, qr, message} = pair;
+  return {
+    pair,
+    setPair,
+    phone,
+    select,
+    live,
+    paired,
+    started: attempt > 0,
+    enter,
+    stop,
+    received,
+    approve,
+    sequence,
+    requested,
+    clockOffset,
+    receiver,
+    link,
+    auto,
+    cues,
+    scan,
+  };
+}
+
+export function usePhone(
+  pairing: ReturnType<typeof usePairing>,
+  mode: Mode,
+  pages: Page[],
+  onPage: (page: Page) => void,
+  onLost: () => void,
+) {
+  const {pair, setPair, phone, live, select, stop, received} = pairing;
+  const {approve, sequence, requested, clockOffset, receiver, link, auto, cues, scan} = pairing;
+  const said = useRef(new Set<string>()); // Across visits to review and Save.
+  const sounds = useSounds(mode !== 'away' && pairing.started);
+  const {last, receipt} = pair;
+  const forget = last && !pages.some((page) => page.id === last.id) ? last.seq : undefined;
+  useLayoutEffect(() => {
+    scan.current = {accept: onPage, lost: onLost, forget, cue: sounds.play};
+  });
+  useLayoutEffect(
+    () => () => {
+      scan.current = null;
+    },
+    [scan],
+  );
+
+  function saved(pages: Page[]) {
+    const inbox = receiver.current;
+    if (!inbox) return;
+    inbox.saved(pages);
+    const {last} = inbox;
+    setPair((prev) => ({...prev, last, result: undefined}));
+  }
+
+  function setAuto(on: boolean) {
+    auto.current.set(on);
+    setPair((prev) => ({...prev, auto: auto.current.state}));
+    void link.current?.refresh();
+  }
+
+  // Call when Undo or Delete leaves only these pages. Shows the removal and
+  // the pause as one change.
+  function removed(left: Page[]) {
+    if (!pair.state?.approved) return;
+    auto.current.set(false, 'removed');
+    const gone = last && !left.some((page) => page.id === last.id) ? last.seq : undefined;
+    setPair((prev) => ({
+      ...prev,
+      auto: auto.current.state,
+      removed: gone,
+      missed: gone === undefined ? prev.missed : undefined,
+    }));
+    void link.current?.refresh();
+  }
+
+  useLayoutEffect(() => pairing.enter(mode), [mode]);
+
+  // Mention a removal once, not again on each return from review.
+  useLayoutEffect(() => {
+    setPair((prev) => ({
+      ...prev,
+      removed: forget,
+      missed: forget === undefined ? prev.missed : undefined,
+    }));
+  }, [forget]);
+
+  // Send the receipt after React has committed the page and any resulting
+  // mode change together. Otherwise it can look removed for one poll.
+  useLayoutEffect(() => {
+    void link.current?.refresh();
+  }, [mode, receipt, forget]);
+
+  const {state, qr} = pair;
   const autoOn = !!pair.auto?.on;
-  const connected = !!state?.connected && state.approved;
+  const connected = phone && !!state?.connected && state.approved;
   const {queued} = pair;
   const moving =
     connected &&
@@ -411,7 +507,7 @@ export function usePhone(
     !state.pending &&
     !state.capture &&
     (state.camera?.state === 'ready' || state.camera?.state === 'failed');
-  const shot = state && shotUnderway(state, receipt);
+  const shot = phone && state ? shotUnderway(state, receipt) : undefined;
   function capture() {
     if (!connected || !state.camera || requested.current || queued || mode === 'pause') return;
     // Estimate relay time from the last reply. Transit time only shortens
@@ -459,7 +555,7 @@ export function usePhone(
     return () => clearTimeout(timer);
   });
 
-  const text = status(pair, attempt < 0, mode);
+  const text = status(pair, mode);
   const result =
     pair.missed ??
     (pair.removed !== undefined ? `Removed capture ${pair.removed}` : pair.result);
@@ -561,6 +657,7 @@ export function usePhone(
               {pages.length} {pages.length === 1 ? 'page' : 'pages'} in review
             </Text>
           )}
+          {/* An approved pairing has no deadline. */}
           {pair.until !== undefined && <Remaining until={pair.until} />}
         </HStack>
         <HStack gap={2} wrap="wrap" hAlign="center" vAlign="center">
@@ -591,16 +688,14 @@ export function usePhone(
           {state?.approved && controls}
           {state || qr ? (
             <Button
-              label={state?.approved ? 'Disconnect' : 'Cancel pairing'}
+              label={state?.approved ? 'Unpair' : 'Cancel pairing'}
               onClick={() => {
                 onLost();
-                restart(-1);
+                stop(state?.approved ? 'Phone unpaired' : 'Pairing cancelled');
               }}
             />
           ) : (
-            (message || attempt < 0) && (
-              <Button label="New QR code" onClick={() => restart((n) => Math.max(1, n + 1))} />
-            )
+            !live && <Button label="New QR code" onClick={() => select(true)} />
           )}
           {state?.approved && mode === 'append' && (
             <Switch
@@ -629,15 +724,14 @@ export function usePhone(
       </VStack>
     </section>
   );
-  const active = enabled && attempt >= 0 && (!!state || !!qr || !message);
   const editorStatus = !state?.approved
     ? 'Phone not paired'
     : connected
       ? 'Phone paused'
-      : 'Phone reconnecting…';
+      : 'Phone not responding';
   return {
     panel,
-    active,
+    active: phone && live,
     connected,
     approved: state?.approved,
     capture,
@@ -646,6 +740,6 @@ export function usePhone(
     editorStatus,
     busy,
     // The shot that can still bring a page, also while reconnecting.
-    underway: shot ?? (queued && state?.camera ? nextShot(state.camera, receipt) : undefined),
+    underway: shot ?? (phone && queued && state?.camera ? nextShot(state.camera, receipt) : undefined),
   };
 }
