@@ -601,7 +601,7 @@ export function usePhone(
             style={{maxWidth: '100%'}}
             viewBox={`-2 -2 ${qr.size + 4} ${qr.size + 4}`}
             role="img"
-            aria-label="Scan to request phone camera access for this scan"
+            aria-label="Scan to request phone camera access"
             shapeRendering="crispEdges">
             <rect x={-2} y={-2} width={qr.size + 4} height={qr.size + 4} fill="white" />
             <path d={qr.path} fill="black" />

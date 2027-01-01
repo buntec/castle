@@ -896,7 +896,7 @@ async function checkPhoneCamera() {
   // Each outcome is announced once, not again after a pause.
   const spoken = await phone.evaluate(() => (window as unknown as { spoken: string[] }).spoken);
   assert.deepEqual(spoken.filter(text => /desktop|connected|captured/i.test(text)), [
-    'Send captures to this desktop scan?', 'Connected', 'Desktop received capture 1',
+    'Send captures to this desktop until you unpair?', 'Connected', 'Desktop received capture 1',
     'Paused for desktop review · Capture cancelled on desktop', 'Connected',
   ]);
   // One lock spans the pause for Save and ends with the pairing.

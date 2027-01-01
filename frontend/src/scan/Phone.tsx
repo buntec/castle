@@ -352,7 +352,7 @@ export default function Phone({fragment, clear}: {fragment: string; clear: () =>
     setMessage(message);
   }
   const mode = camera?.state.mode === 'single' ? 'One shot requested' : 'Connected';
-  const text = fragment ? 'Send captures to this desktop scan?' : message;
+  const text = fragment ? 'Send captures to this desktop until you unpair?' : message;
   // The desktop's receipt follows a shot. Only a stuck transfer needs action.
   const quiet = camera?.busy && !camera.stuck;
   return (
