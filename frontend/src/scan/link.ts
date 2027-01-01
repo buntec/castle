@@ -12,6 +12,7 @@ export const PHONE = '/api/scan/phone';
 export const DESKTOP = '/api/scan';
 const RETRY_MS = 700;
 const SLOW_RETRY_MS = 5000;
+const UNPAIR_RETRY_MS = 30000;
 export const CONTACT_MS = 30000;
 
 export type CameraState =
@@ -94,19 +95,29 @@ export class PhoneShutter {
 
 export type Pause = 'removed' | 'declined' | 'cancelled' | 'outline' | 'failed';
 export type Auto = {on: boolean; pause: Pause | null; at: number};
-export type AutoChange = Auto & {id: number};
+export type AutoChange = Auto & {id: number; round: number};
 
 // The desktop and the phone each have an Auto capture switch for the same
 // state. Both show their own change at once and resend it until the relay has
 // it. The relay keeps the latest by its own clock and both adopt that.
 export class AutoSwitch {
   private id = 0;
+  private round = 0;
   // Relay time minus ours lies between these. A reply left the relay after we
   // asked and before it arrived. The best bounds come from different replies.
   private least = -Infinity;
   private most = Infinity;
   state: Auto = {on: false, pause: null, at: 0};
   changes: AutoChange[] = [];
+
+  // The next scan starts with the switch off. A change from the last one that
+  // the relay never got must not switch it on.
+  enter(round: number) {
+    if (round === this.round) return;
+    this.round = round;
+    this.state = {on: false, pause: null, at: 0};
+    this.changes = [];
+  }
 
   // Give the reason when Auto pauses by itself. Send that even if it is off
   // here, as the other end may have just turned it on. A slow connection
@@ -116,7 +127,7 @@ export class AutoSwitch {
     const time = pause ? Math.ceil(now + this.most) : Math.floor(now + this.least);
     // Always newer than the state it replaces, however coarse the clock.
     const at = Math.max(this.state.at + 1, Number.isFinite(time) ? time : 0);
-    const change = {id: ++this.id, on, pause, at};
+    const change = {id: ++this.id, round: this.round, on, pause, at};
     // The relay needs an unsent enable to know that a pause ended it.
     this.changes = pause ? [...this.changes, change] : [change];
     this.state = pause && !this.state.on ? {...this.state, at} : {on, pause, at};
@@ -336,17 +347,21 @@ export function shotAction(
 
 export class Ended extends Error {}
 
-export async function request(path: string, data: object, signal?: AbortSignal) {
-  const res = await fetch(path, {
+function post(path: string, data: object, signal?: AbortSignal, keepalive = !signal) {
+  return fetch(path, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(data),
     credentials: path === DESKTOP ? 'same-origin' : 'omit',
     cache: 'no-store',
     redirect: 'error',
-    keepalive: !signal,
+    keepalive,
     signal,
   });
+}
+
+export async function request(path: string, data: object, signal?: AbortSignal) {
+  const res = await post(path, data, signal);
   if (res.status === 503 && 'action' in data && data.action === 'open') {
     const {error} = await res.json();
     throw new Ended(error);
@@ -364,16 +379,26 @@ export async function request(path: string, data: object, signal?: AbortSignal) 
   return res;
 }
 
-// Neither needs a login, so a desktop that was signed out can also unpair.
-export function unpairDesktop(owner: string) {
-  void request(`${DESKTOP}/close`, {owner}).catch(() => {});
-}
-export function unpairPhone(token: string) {
-  void request(PHONE, {action: 'close', token}).catch(() => {});
+// The other end waits forever unless the relay hears of this. Try again until it
+// does, as long as this page stays. On leaving the page, only the first try counts.
+async function unpair(path: string, data: object) {
+  for (let wait = RETRY_MS; ; wait = Math.min(wait * 2, UNPAIR_RETRY_MS)) {
+    const res = await post(path, data, AbortSignal.timeout(6000), true).catch(() => undefined);
+    if (res?.ok || res?.status === 410) return;
+    await new Promise((resolve) => setTimeout(resolve, wait));
+  }
 }
 
-// Before approval, stop locally after 30 seconds without a reply. After it, only
-// the relay can say that the pairing ended, as either device may have slept.
+// Neither needs a login, so a desktop that was signed out can also unpair.
+export function unpairDesktop(owner: string) {
+  void unpair(`${DESKTOP}/close`, {owner});
+}
+export function unpairPhone(token: string) {
+  void unpair(PHONE, {action: 'close', token});
+}
+
+// Only the relay knows whether a pairing expired or was approved meanwhile, as a
+// reply can get lost and either device can sleep. Keep asking until it says so.
 // `pace` is how long to wait between polls that nobody is waiting for.
 export function watch<T extends Status>(
   poll: (signal: AbortSignal, seen?: T) => Promise<T>,
@@ -384,34 +409,16 @@ export function watch<T extends Status>(
 ) {
   let current: AbortController | undefined;
   let stopped = false;
-  let approved = false;
   let seen: T | undefined;
   let failing: number | undefined; // Since when.
   let timer: ReturnType<typeof setTimeout>;
   let retry: ReturnType<typeof setTimeout>;
-  let deadline: ReturnType<typeof setTimeout>;
   function stop() {
     stopped = true;
     current?.abort();
     clearTimeout(timer);
     clearTimeout(retry);
-    clearTimeout(deadline);
     page?.removeEventListener('visibilitychange', wake);
-  }
-  function resetTimeout() {
-    clearTimeout(deadline);
-    if (approved) return;
-    const started = performance.now();
-    deadline = setTimeout(() => {
-      // Late after sleep. The desktop may have approved meanwhile, so ask.
-      if (performance.now() - started > CONTACT_MS + 1000) {
-        resetTimeout();
-        void refresh({fresh: true});
-        return;
-      }
-      stop();
-      end('Connection expired. Get a new QR code on the desktop.');
-    }, CONTACT_MS);
   }
   // Timers and requests from before the tab was hidden may be dead or late.
   function wake() {
@@ -437,8 +444,6 @@ export function watch<T extends Status>(
       if (controller.signal.aborted) return;
       seen = state;
       failing = undefined;
-      approved ||= state.approved;
-      resetTimeout();
       // Renew a held poll immediately, but bound the rate of short replies.
       const wait = Math.max(pace(), 100 - (performance.now() - started), 0);
       timer = setTimeout(refresh, wait);
@@ -467,7 +472,6 @@ export function watch<T extends Status>(
     }, RETRY_MS);
   }
   page?.addEventListener('visibilitychange', wake);
-  resetTimeout();
   void refresh();
   return {stop, refresh, retryTransfer};
 }

@@ -150,7 +150,9 @@ export function usePairing(open: boolean) {
   const [phone, setPhone] = useState(false); // The source used last.
   const approve = useRef<string | null>(null);
   const approved = useRef(false);
-  const current = useRef<Intent>({epoch: 0, mode: 'away'});
+  // `round` is the epoch in which the last scan ended. Every poll carries it, as
+  // the one that says so can get lost.
+  const current = useRef<Intent & {round: number}>({epoch: 0, round: 0, mode: 'away'});
   const sequence = useRef(0);
   const requested = useRef<CaptureRequest | undefined>(undefined);
   const clockOffset = useRef(0);
@@ -183,9 +185,11 @@ export function usePairing(open: boolean) {
     receiver.current?.cancel();
     cues.current.cancel();
     requested.current = undefined;
-    current.current = {mode, epoch: current.current.epoch + 1};
+    const epoch = current.current.epoch + 1;
+    const round = mode === 'away' ? epoch : current.current.round;
+    current.current = {mode, epoch, round};
     // The next scan must not take the sheet in view by itself.
-    if (mode === 'away') auto.current.set(false);
+    auto.current.enter(round);
     setPair((prev) => ({
       ...prev,
       auto: auto.current.state,
@@ -230,6 +234,7 @@ export function usePairing(open: boolean) {
     const inbox = new Receiver();
     receiver.current = inbox;
     const shared = new AutoSwitch();
+    shared.enter(current.current.round);
     auto.current = shared;
     cues.current = new Cues();
     let closed = false;

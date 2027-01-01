@@ -44,6 +44,9 @@ struct Scan {
     // Changing capture mode invalidates even an upload still being read.
     epoch: u32,
     mode: Mode,
+    // Increases when a scanner closes. Tells its scan from the next one, even
+    // for an end that never heard of the gap.
+    round: u32,
     pending: Option<Bytes>,
     // Gave up on a pending page. The desktop may still have read it before, so
     // its receipt counts. Otherwise the phone sends the page again.
@@ -141,6 +144,7 @@ pub(super) struct Auto {
 #[derive(Clone, Copy, Deserialize)]
 pub(super) struct AutoChange {
     id: u32,
+    round: u32,
     #[serde(flatten)]
     to: Auto,
 }
@@ -157,20 +161,11 @@ struct AutoSwitch {
 }
 
 impl AutoSwitch {
-    // Forget changes from before, even those still on their way.
-    fn reset(&mut self, clock: u64) {
-        self.latent = None;
-        self.state = Auto {
-            at: clock.max(self.state.at),
-            ..Auto::default()
-        };
-    }
-
     // The latest change wins, whichever request arrives first. Clients stamp
     // a pause with the latest time it can have been and anything else with
     // the earliest, so the pause wins if their order is uncertain.
     fn change(&mut self, end: End, change: AutoChange, clock: u64) {
-        let AutoChange { id, to } = change;
+        let AutoChange { id, to, .. } = change;
         let last = match end {
             End::Desktop => &mut self.desktop,
             End::Phone => &mut self.phone,
@@ -271,6 +266,7 @@ pub(super) struct PhoneStatus {
     connected: bool,
     mode: Mode,
     epoch: u32,
+    round: u32,
     receipt: Receipt,
     forget: u32,
     pending: bool,
@@ -322,8 +318,11 @@ impl Scan {
 
     fn change_auto(&mut self, end: End, changes: Option<Vec<AutoChange>>, now: Instant) {
         if self.approved {
+            // A change made in the last scan must not switch this one.
             for change in changes.unwrap_or_default() {
-                self.auto.change(end, change, self.clock(now));
+                if change.round == self.round {
+                    self.auto.change(end, change, self.clock(now));
+                }
             }
         }
     }
@@ -350,6 +349,7 @@ impl Scan {
             connected: self.desktop_connected(now),
             mode: self.mode,
             epoch: self.epoch,
+            round: self.round,
             receipt: self.receipt,
             forget: self.forget,
             pending: self.pending.is_some(),
@@ -496,6 +496,8 @@ pub(super) enum Desktop {
         approve: Option<String>,
         epoch: u32,
         mode: Mode,
+        #[serde(default)]
+        round: u32,
         receipt: Option<Receipt>,
         forget: Option<u32>,
         capture: Option<Capture>,
@@ -571,6 +573,7 @@ pub(super) async fn desktop(
                 phone_seen: None,
                 epoch: 0,
                 mode: Mode::Pause,
+                round: 0,
                 pending: None,
                 dropped: false,
                 slot: watch::Sender::new(()),
@@ -605,6 +608,7 @@ pub(super) async fn desktop(
             approve,
             mode,
             epoch,
+            round,
             receipt,
             forget,
             capture,
@@ -634,6 +638,13 @@ pub(super) async fn desktop(
                 {
                     scan.finish(r.accepted);
                 }
+                // Each scan starts with Auto capture off. Every poll says which
+                // one it is, as the one that closed the scanner can get lost.
+                if round > scan.round {
+                    scan.round = round;
+                    scan.auto.state = Auto::default();
+                    scan.auto.latent = None;
+                }
                 // Numbered and timed by itself, so any poll can carry it.
                 scan.change_auto(End::Desktop, auto, now);
                 // Accept unnumbered clients until the first numbered poll.
@@ -653,11 +664,6 @@ pub(super) async fn desktop(
                 if epoch > scan.epoch {
                     if scan.undelivered() {
                         scan.finish(false);
-                    }
-                    // The next scan starts with Auto capture off, also if the
-                    // phone turned it on before it heard that this one ended.
-                    if (mode == Mode::Away) != (scan.mode == Mode::Away) {
-                        scan.auto.reset(scan.clock(now));
                     }
                     scan.slot.send_replace(());
                     scan.camera = None;
@@ -1054,18 +1060,19 @@ mod tests {
             )
         };
         let none = &Value::Null;
-        let change = |id: u32, at: u64| json!([{"id":id, "on":true, "at":at}]);
+        let change =
+            |id: u32, round: u32, at: u64| json!([{"id":id, "round":round, "on":true, "at":at}]);
         let shutter =
             |id: u32, epoch: u32| json!({"capture":{"id":id,"version":epoch,"expires":9000}});
         tokio::time::advance(Duration::from_secs(1)).await;
-        let state = phone(1, change(1, 900), none).await.unwrap();
+        let state = phone(1, change(1, 0, 900), none).await.unwrap();
         assert_eq!(state["auto"]["on"], true);
         send(&app, &token, 1, 1).await.unwrap();
 
         // The phone hears of it at once. The page in between is declined.
         let state = phone(1, Value::Null, none).await.unwrap();
         let waiting = held(phone(1, Value::Null, &state)).await;
-        desktop(2, "away", json!({})).await.unwrap();
+        desktop(2, "away", json!({"round":2})).await.unwrap();
         let state = waiting.await.unwrap();
         assert_eq!(state["mode"], "away");
         assert_eq!(state["auto"]["on"], false);
@@ -1079,22 +1086,58 @@ mod tests {
         assert_eq!(state["capture"], none.clone());
 
         // The phone turned Auto capture on again before it heard.
-        tokio::time::advance(Duration::from_secs(1)).await;
-        phone(2, change(2, 1500), none).await.unwrap();
-        let waiting = held(phone(
-            2,
-            Value::Null,
-            &phone(2, Value::Null, none).await.unwrap(),
-        ))
-        .await;
-        let state = desktop(3, "append", json!({})).await.unwrap();
-        assert_eq!(state["auto"], json!({"on":false,"pause":null,"at":2000}));
-        assert_eq!(waiting.await.unwrap()["mode"], "append");
-        phone(3, change(3, 1600), none).await.unwrap();
-        let state = desktop(3, "append", shutter(2, 3)).await.unwrap();
+        phone(2, change(2, 0, 1000), none).await.unwrap();
+        let seen = phone(2, Value::Null, none).await.unwrap();
+        let waiting = held(phone(2, Value::Null, &seen)).await;
+        desktop(3, "append", json!({"round":2})).await.unwrap();
+        let state = waiting.await.unwrap();
+        assert_eq!(state["mode"], "append");
         assert_eq!(state["auto"]["on"], false);
+        phone(3, Value::Null, none).await.unwrap();
+        let state = desktop(3, "append", shutter(2, 3)).await.unwrap();
         assert_eq!(state["capture"], 2);
         send(&app, &token, 3, 2).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_capture_ends_with_its_scan_even_if_the_relay_missed_the_gap() {
+        let app = app();
+        let (owner, token) = paired(&app).await;
+        let desktop = |epoch: u32, round: u32, auto: Value| {
+            desk(
+                &app,
+                json!({
+                    "action":"poll", "owner":owner, "epoch":epoch, "mode":"append",
+                    "round":round, "auto":auto
+                }),
+            )
+        };
+        let phone = |auto: Value| mobile(&app, json!({"action":"poll","token":token,"auto":auto}));
+        let set = |id: u32, round: u32, on: bool, pause: Value| json!([{"id":id, "round":round, "on":on, "pause":pause, "at":1000 * id}]);
+        let none = Value::Null;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let state = phone(set(1, 0, true, none.clone())).await.unwrap();
+        assert_eq!(state["auto"]["on"], true);
+        // The scanner closed in epoch 2 and opened again. Only this poll arrives.
+        let state = desktop(3, 2, none.clone()).await.unwrap();
+        assert_eq!(state["auto"], json!({"on":false,"pause":null,"at":0}));
+        // The phone switched it on before it heard, however late that arrives.
+        let state = phone(set(2, 0, true, none.clone())).await.unwrap();
+        assert_eq!(
+            (&state["round"], &state["mode"]),
+            (&json!(2), &json!("append"))
+        );
+        assert_eq!(state["auto"]["on"], false);
+        // A late poll from the last scan changes nothing either.
+        let state = desktop(1, 0, set(1, 0, true, none.clone())).await.unwrap();
+        assert_eq!(state["auto"]["on"], false);
+        // Nor is a shot lost with that scan a reason to pause this one.
+        phone(set(3, 0, false, json!("cancelled"))).await.unwrap();
+        let state = desktop(3, 2, set(2, 2, true, none.clone())).await.unwrap();
+        assert_eq!(state["auto"]["on"], true);
+        // A change can come with the poll that opens the scanner.
+        let state = desktop(5, 4, set(3, 4, true, none)).await.unwrap();
+        assert_eq!(state["auto"]["on"], true);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1376,7 +1419,7 @@ mod tests {
                 json!({"action":"poll", "token":token, "auto":auto, "seen":seen}),
             )
         };
-        let set = |id: u32, on: bool, at: u64| json!([{"id":id, "on":on, "at":at}]);
+        let set = |id: u32, on: bool, at: u64| json!([{"id":id, "round":0, "on":on, "at":at}]);
         let auto = |on: bool, at: u64| json!({"on":on, "pause":null, "at":at});
         let none = &Value::Null;
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -1424,7 +1467,7 @@ mod tests {
             .await
             .unwrap();
         let on = json!({
-            "action":"poll", "token":claim["token"], "auto":[{"id":1, "on":true, "at":1}]
+            "action":"poll", "token":claim["token"], "auto":[{"id":1, "round":0, "on":true, "at":1}]
         });
         let state = mobile(&app, on.clone()).await.unwrap();
         assert_eq!(state["auto"]["on"], false);
@@ -1436,6 +1479,7 @@ mod tests {
     fn auto_change(id: u32, on: bool, pause: Option<Pause>, at: u64) -> AutoChange {
         AutoChange {
             id,
+            round: 0,
             to: Auto { on, pause, at },
         }
     }

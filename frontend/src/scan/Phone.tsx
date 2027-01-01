@@ -35,6 +35,7 @@ type State = Status & {
   capture: CaptureRequest | null;
   mode: Mode;
   epoch: number;
+  round: number;
   receipt: Receipt;
   pending: boolean;
   forget: number;
@@ -83,6 +84,7 @@ export function connect(
   let count = 0;
   let notice = '';
   let view = '';
+  let round: number | undefined; // Tells scans apart, also after sleep.
   let contact = performance.now(); // With the desktop.
   // Undo can reinstate the last page. Retain only its tiny detection
   // grids, never the image, until another receipt or disconnect.
@@ -187,6 +189,11 @@ export function connect(
         const state: State = await res.json();
         signal.throwIfAborted();
         guidance.done(carried);
+        // The phone may have missed that the last scan ended. What became of
+        // its captures counts, but is no news in this one.
+        const next = state.round !== round;
+        round = state.round;
+        auto.enter(round);
         auto.receive(state, changes, started);
         const action = shot && shotAction(shot, state, retrySeq);
         // The desktop rarely checks in while its scanner is closed.
@@ -207,7 +214,7 @@ export function connect(
         } else if (shot && (action === 'declined' || action === 'cancelled')) {
           // The desktop pauses Auto capture for a page it declines or removes.
           // Only this end knows that a shot was lost. The next poll says so.
-          if (action === 'cancelled') auto.set(false, 'cancelled');
+          if (action === 'cancelled' && !next) auto.set(false, 'cancelled');
           notice =
             action === 'declined'
               ? 'Page declined. Check the desktop.'
@@ -223,6 +230,7 @@ export function connect(
           last.removed = undefined;
           notice = 'Capture restored on desktop';
         }
+        if (next) notice = '';
         if (!active) {
           shutter.reset();
           guidance.reset();

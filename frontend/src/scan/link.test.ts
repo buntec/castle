@@ -10,6 +10,8 @@ import {
   shotAction,
   nextShot,
   shotUnderway,
+  unpairDesktop,
+  unpairPhone,
   watch,
   type Auto,
   type AutoChange,
@@ -325,50 +327,84 @@ const flush = async () => {
   for (let i = 0; i < 10; i++) await Promise.resolve();
 };
 
-test('lost contact ends a link before approval, but only the relay ends it after', async () => {
+test('lost contact never ends a link, as the desktop may have approved unseen', async () => {
   for (const approved of [false, true]) {
     jest.useFakeTimers();
     const messages: string[] = [];
     let polls = 0;
-    let gone = false;
+    let reply: 'lost' | 'gone' | undefined;
     const link = watch<Status>(
       async () => {
-        if (gone) throw new Ended('gone');
-        if (polls++) throw new Error();
+        polls++;
+        if (reply === 'lost') throw new Error();
+        if (reply === 'gone') throw new Ended('gone');
         return {...ready, approved, seconds: approved ? null : 90};
       },
       () => {},
       (message) => messages.push(message),
     );
+    const pass = async (seconds: number) => {
+      for (let i = 0; i < seconds * 10; i++) {
+        jest.advanceTimersByTime(100);
+        await flush();
+      }
+    };
     try {
       await flush();
-      for (let i = 0; i < 29; i++) {
-        jest.advanceTimersByTime(1000);
-        await flush();
-      }
-      expect(messages).toEqual([]);
-      const before = polls;
-      jest.advanceTimersByTime(1000);
-      await flush();
-      if (!approved) {
-        expect(messages).toEqual(['Connection expired. Get a new QR code on the desktop.']);
-        continue;
-      }
-      for (let i = 0; i < 600; i++) {
-        jest.advanceTimersByTime(1000);
-        await flush();
-      }
-      expect(messages).toEqual([]);
+      reply = 'lost';
+      await pass(60);
       // Keeps trying, but less often.
-      expect(polls - before > 100).toBe(true);
-      expect(polls - before < 130).toBe(true);
-      gone = true;
-      jest.advanceTimersByTime(5000);
-      await flush();
+      const before = polls;
+      await pass(300);
+      expect(polls - before > 50).toBe(true);
+      expect(polls - before < 70).toBe(true);
+      expect(messages).toEqual([]);
+      reply = undefined;
+      await pass(6);
+      expect(polls - before > 70).toBe(true);
+      reply = 'gone';
+      await pass(1);
       expect(messages).toEqual(['gone']);
     } finally {
       link.stop();
       jest.useRealTimers();
+    }
+  }
+});
+
+test('either end repeats an unpairing until the relay has it', async () => {
+  const {fetch} = globalThis;
+  for (const [unpair, path] of [
+    [unpairDesktop, '/api/scan/close'],
+    [unpairPhone, '/api/scan/phone'],
+  ] as const) {
+    for (const last of [200, 410]) {
+      jest.useFakeTimers();
+      const calls: {path: string; keepalive?: boolean}[] = [];
+      const replies = [undefined, 502, 404, undefined, last];
+      globalThis.fetch = (async (path: string, {keepalive}: RequestInit) => {
+        calls.push({path, keepalive});
+        const status = replies[calls.length - 1];
+        if (!status) throw new Error('Connection lost');
+        return new Response('{}', {status});
+      }) as typeof globalThis.fetch;
+      try {
+        unpair('secret');
+        // At once, as the page may be about to go.
+        expect(calls).toEqual([{path, keepalive: true}]);
+        const at: number[] = [];
+        for (let i = 1; i <= 3000; i++) {
+          await flush();
+          const {length} = calls;
+          jest.advanceTimersByTime(100);
+          await flush();
+          if (calls.length > length) at.push(i / 10);
+        }
+        expect(at).toEqual([0.7, 2.1, 4.9, 10.5]);
+      } finally {
+        globalThis.fetch = fetch;
+        jest.useRealTimers();
+      }
     }
   }
 });
@@ -378,11 +414,10 @@ test('after a long sleep, the tab asks at once and a late timer ends nothing', a
   const phone = tab();
   const messages: string[] = [];
   const calls: {signal: AbortSignal; seen?: Status}[] = [];
-  let reply: Status | undefined = {...ready, approved: false};
+  let reply: Status = {...ready, approved: false};
   const link = watch<Status>(
     async (signal, seen) => {
       calls.push({signal, seen});
-      if (!reply) throw new Error();
       if (seen) return new Promise(() => {});
       return reply;
     },
@@ -397,13 +432,10 @@ test('after a long sleep, the tab asks at once and a late timer ends nothing', a
     expect(calls.length).toBe(2);
     phone.show(false);
     expect(calls.length).toBe(2);
-    // The desktop approved meanwhile. The phone's timer from before fires first,
-    // while the network is still down.
+    // The desktop approved meanwhile.
     phone.sleep(600000);
-    reply = undefined;
-    jest.advanceTimersByTime(30000);
+    jest.advanceTimersByTime(60000);
     await flush();
-    expect(messages).toEqual(['offline']);
     reply = ready;
     const before = calls.length;
     phone.show(true);
@@ -425,7 +457,7 @@ test('after a long sleep, the tab asks at once and a late timer ends nothing', a
       expect(calls.length).toBe(before + 1);
       await flush();
     }
-    expect(messages).toEqual(['offline']);
+    expect(messages).toEqual([]);
     link.stop();
     const after = calls.length;
     phone.show(true);
@@ -695,6 +727,18 @@ test('a reply to an earlier poll does not flip a switch changed meanwhile', () =
   expect(end.changes.map(({id}) => id)).toEqual([2]);
   end.receive({auto: off, clock: 40}, end.changes, 39, 40);
   expect(end.changes).toEqual([]);
+});
+
+test('the next scan starts with the switch off and without changes from the last', () => {
+  const end = new AutoSwitch();
+  end.receive({auto: {on: false, pause: null, at: 0}, clock: 10}, [], 9, 10);
+  end.set(true, null, 20);
+  end.enter(3);
+  expect(end.state.on).toBe(false);
+  expect(end.changes).toEqual([]);
+  end.set(true, null, 30);
+  end.enter(3);
+  expect(end.changes.map(({round, on}) => [round, on])).toEqual([[3, true]]);
 });
 
 test('Auto says why it paused, whichever change reaches the relay first', () => {
